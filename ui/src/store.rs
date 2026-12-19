@@ -1,0 +1,340 @@
+//! Global application state, shared through Leptos context.
+
+use cd_models::*;
+use leptos::prelude::*;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+pub const HISTORY_LEN: usize = 120;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Page {
+    Overview,
+    Containers,
+    Images,
+    Volumes,
+    Networks,
+    Builds,
+    Settings,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Theme {
+    Dark,
+    Light,
+    System,
+}
+
+impl Theme {
+    pub fn key(self) -> &'static str {
+        match self {
+            Theme::Dark => "dark",
+            Theme::Light => "light",
+            Theme::System => "system",
+        }
+    }
+    pub fn from_key(k: &str) -> Theme {
+        match k {
+            "light" => Theme::Light,
+            "system" => Theme::System,
+            _ => Theme::Dark,
+        }
+    }
+}
+
+pub struct Accent {
+    pub name: &'static str,
+    pub a: &'static str,
+    pub b: &'static str,
+    pub a_rgb: &'static str,
+    pub b_rgb: &'static str,
+}
+
+pub const ACCENTS: [Accent; 6] = [
+    Accent { name: "Aurora", a: "#22d3ee", b: "#7c5cff", a_rgb: "34, 211, 238", b_rgb: "124, 92, 255" },
+    Accent { name: "Emerald", a: "#34d399", b: "#22d3ee", a_rgb: "52, 211, 153", b_rgb: "34, 211, 238" },
+    Accent { name: "Sunset", a: "#fb923c", b: "#f43f5e", a_rgb: "251, 146, 60", b_rgb: "244, 63, 94" },
+    Accent { name: "Orchid", a: "#c084fc", b: "#6366f1", a_rgb: "192, 132, 252", b_rgb: "99, 102, 241" },
+    Accent { name: "Lime", a: "#a3e635", b: "#22c55e", a_rgb: "163, 230, 53", b_rgb: "34, 197, 94" },
+    Accent { name: "Slate", a: "#94a3b8", b: "#64748b", a_rgb: "148, 163, 184", b_rgb: "100, 116, 139" },
+];
+
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Point {
+    pub cpu: f64,
+    pub mem: f64,
+    pub rx: f64,
+    pub tx: f64,
+    pub rd: f64,
+    pub wr: f64,
+}
+
+/// Rolling per-second history of the last `HISTORY_LEN` stats samples.
+#[derive(Clone, Default)]
+pub struct History {
+    pub totals: VecDeque<Point>,
+    pub per: HashMap<String, VecDeque<Point>>,
+}
+
+impl History {
+    pub fn push(&mut self, snap: &StatsSnapshot) {
+        let live: HashSet<&str> = snap.containers.iter().map(|c| c.id.as_str()).collect();
+        self.per.retain(|id, _| live.contains(id.as_str()));
+
+        let mut total = Point::default();
+        for c in &snap.containers {
+            let p = Point {
+                cpu: c.cpu_percent,
+                mem: c.mem_usage as f64,
+                rx: c.net_rx_bps,
+                tx: c.net_tx_bps,
+                rd: c.blk_read_bps,
+                wr: c.blk_write_bps,
+            };
+            total.cpu += p.cpu;
+            total.mem += p.mem;
+            total.rx += p.rx;
+            total.tx += p.tx;
+            total.rd += p.rd;
+            total.wr += p.wr;
+            let q = self.per.entry(c.id.clone()).or_default();
+            q.push_back(p);
+            while q.len() > HISTORY_LEN {
+                q.pop_front();
+            }
+        }
+        self.totals.push_back(total);
+        while self.totals.len() > HISTORY_LEN {
+            self.totals.pop_front();
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ToastKind {
+    Ok,
+    Bad,
+    Info,
+}
+
+#[derive(Clone, PartialEq)]
+pub struct Toast {
+    pub id: u64,
+    pub kind: ToastKind,
+    pub text: String,
+}
+
+#[derive(Clone)]
+pub struct Confirm {
+    pub title: String,
+    pub message: String,
+    pub label: String,
+    pub danger: bool,
+    pub on_confirm: Callback<()>,
+}
+
+#[derive(Clone, Copy)]
+pub struct Store {
+    pub page: RwSignal<Page>,
+    pub status: RwSignal<EngineStatus>,
+    pub containers: RwSignal<Vec<ContainerSummary>>,
+    pub containers_loaded: RwSignal<bool>,
+    pub images: RwSignal<Vec<ImageSummary>>,
+    pub images_loaded: RwSignal<bool>,
+    pub networks: RwSignal<Vec<NetworkSummary>>,
+    pub networks_loaded: RwSignal<bool>,
+    pub disk: RwSignal<Option<DiskUsage>>,
+    pub builders: RwSignal<Option<BuildersReport>>,
+    pub contexts: RwSignal<Vec<ContextInfo>>,
+    pub stats: RwSignal<HashMap<String, ContainerStats>>,
+    pub history: RwSignal<History>,
+    pub events: RwSignal<Vec<EngineEvent>>,
+    pub toasts: RwSignal<Vec<Toast>>,
+    pub confirm: RwSignal<Option<Confirm>>,
+    pub drawer: RwSignal<Option<String>>,
+    pub theme: RwSignal<Theme>,
+    pub accent: RwSignal<usize>,
+    pub collapsed: RwSignal<bool>,
+    pub busy: RwSignal<HashSet<String>>,
+    pub refresh_tick: RwSignal<u64>,
+    pub force: RwSignal<bool>,
+    pub context_pref: RwSignal<String>,
+}
+
+fn storage() -> Option<web_sys::Storage> {
+    web_sys::window()?.local_storage().ok().flatten()
+}
+
+pub fn load_pref(key: &str) -> Option<String> {
+    storage()?.get_item(key).ok().flatten()
+}
+
+pub fn save_pref(key: &str, value: &str) {
+    if let Some(s) = storage() {
+        let _ = s.set_item(key, value);
+    }
+}
+
+static TOAST_ID: AtomicU64 = AtomicU64::new(1);
+
+impl Store {
+    pub fn new() -> Self {
+        let theme = load_pref("cd.theme").map(|k| Theme::from_key(&k)).unwrap_or(Theme::Dark);
+        let accent = load_pref("cd.accent").and_then(|a| a.parse().ok()).unwrap_or(0usize);
+        let collapsed = load_pref("cd.collapsed").map(|v| v == "1").unwrap_or(false);
+        let page = match load_pref("cd.page").as_deref() {
+            Some("containers") => Page::Containers,
+            Some("images") => Page::Images,
+            Some("volumes") => Page::Volumes,
+            Some("networks") => Page::Networks,
+            Some("builds") => Page::Builds,
+            Some("settings") => Page::Settings,
+            _ => Page::Overview,
+        };
+        Store {
+            page: RwSignal::new(page),
+            status: RwSignal::new(EngineStatus::default()),
+            containers: RwSignal::new(Vec::new()),
+            containers_loaded: RwSignal::new(false),
+            images: RwSignal::new(Vec::new()),
+            images_loaded: RwSignal::new(false),
+            networks: RwSignal::new(Vec::new()),
+            networks_loaded: RwSignal::new(false),
+            disk: RwSignal::new(None),
+            builders: RwSignal::new(None),
+            contexts: RwSignal::new(Vec::new()),
+            stats: RwSignal::new(HashMap::new()),
+            history: RwSignal::new(History::default()),
+            events: RwSignal::new(Vec::new()),
+            toasts: RwSignal::new(Vec::new()),
+            confirm: RwSignal::new(None),
+            drawer: RwSignal::new(None),
+            theme: RwSignal::new(theme),
+            accent: RwSignal::new(accent.min(ACCENTS.len() - 1)),
+            collapsed: RwSignal::new(collapsed),
+            busy: RwSignal::new(HashSet::new()),
+            refresh_tick: RwSignal::new(0),
+            force: RwSignal::new(false),
+            context_pref: RwSignal::new(load_pref("cd.context").unwrap_or_else(|| "auto".to_string())),
+        }
+    }
+
+    pub fn go(&self, page: Page) {
+        self.page.set(page);
+        let key = match page {
+            Page::Overview => "overview",
+            Page::Containers => "containers",
+            Page::Images => "images",
+            Page::Volumes => "volumes",
+            Page::Networks => "networks",
+            Page::Builds => "builds",
+            Page::Settings => "settings",
+        };
+        save_pref("cd.page", key);
+    }
+
+    pub fn toast(&self, kind: ToastKind, text: impl Into<String>) {
+        let id = TOAST_ID.fetch_add(1, Ordering::Relaxed);
+        self.toasts.update(|t| t.push(Toast { id, kind, text: text.into() }));
+        let toasts = self.toasts;
+        set_timeout(move || toasts.update(|t| t.retain(|x| x.id != id)), Duration::from_millis(4500));
+    }
+
+    pub fn confirm(
+        &self,
+        title: impl Into<String>,
+        message: impl Into<String>,
+        label: impl Into<String>,
+        danger: bool,
+        on_confirm: impl Fn() + Send + Sync + 'static,
+    ) {
+        self.confirm.set(Some(Confirm {
+            title: title.into(),
+            message: message.into(),
+            label: label.into(),
+            danger,
+            on_confirm: Callback::new(move |_| on_confirm()),
+        }));
+    }
+
+    /// Re-fetch whatever the current page needs.
+    pub fn reload(&self) {
+        self.force.set(true);
+        self.refresh_tick.update(|t| *t += 1);
+    }
+
+    pub fn soft_reload(&self) {
+        self.refresh_tick.update(|t| *t += 1);
+    }
+
+    pub fn connected(&self) -> bool {
+        self.status.with(|s| s.connected)
+    }
+
+    /// Runs a mutation, toasts its outcome and refreshes the data.
+    pub fn run(&self, fut: impl std::future::Future<Output = Result<String, String>> + 'static) {
+        let store = *self;
+        leptos::task::spawn_local(async move {
+            match fut.await {
+                Ok(message) if !message.is_empty() => store.toast(ToastKind::Ok, message),
+                Ok(_) => {}
+                Err(e) => store.toast(ToastKind::Bad, e),
+            }
+            store.reload();
+        });
+    }
+
+    pub fn running_count(&self) -> usize {
+        self.containers.with(|c| c.iter().filter(|c| c.is_running()).count())
+    }
+
+    pub fn container_action(&self, id: String, action: ContainerAction) {
+        let store = *self;
+        store.busy.update(|b| {
+            b.insert(id.clone());
+        });
+        leptos::task::spawn_local(async move {
+            let result = crate::api::container_action(&id, action).await;
+            store.busy.update(|b| {
+                b.remove(&id);
+            });
+            match result {
+                Ok(()) => {
+                    if action == ContainerAction::Remove {
+                        store.toast(ToastKind::Ok, "Container removed");
+                        if store.drawer.get_untracked().as_deref() == Some(id.as_str()) {
+                            store.drawer.set(None);
+                        }
+                    }
+                }
+                Err(e) => store.toast(ToastKind::Bad, format!("Could not {}: {e}", action_verb(action))),
+            }
+            store.soft_reload();
+        });
+    }
+}
+
+pub fn action_verb(action: ContainerAction) -> &'static str {
+    match action {
+        ContainerAction::Start => "start the container",
+        ContainerAction::Stop => "stop the container",
+        ContainerAction::Restart => "restart the container",
+        ContainerAction::Pause => "pause the container",
+        ContainerAction::Unpause => "resume the container",
+        ContainerAction::Kill => "kill the container",
+        ContainerAction::Remove => "remove the container",
+    }
+}
+
+/// "Rancher Desktop", "Docker Desktop" or plain "Docker Engine".
+pub fn product(info: &EngineInfo) -> &'static str {
+    let os = info.operating_system.to_lowercase();
+    if os.contains("rancher") || info.name.to_lowercase().contains("rancher") {
+        "Rancher Desktop"
+    } else if os.contains("docker desktop") || info.name == "docker-desktop" {
+        "Docker Desktop"
+    } else {
+        "Docker Engine"
+    }
+}

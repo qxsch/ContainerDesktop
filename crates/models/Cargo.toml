@@ -1,0 +1,10 @@
+[package]
+name = "cd-models"
+description = "Wire types shared by the ContainerDesktop backend and UI (wasm-safe)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

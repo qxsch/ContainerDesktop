@@ -1,0 +1,16 @@
+[package]
+name = "cd-engine"
+description = "Docker Engine access for ContainerDesktop (contexts, API client, live stats)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cd-models = { path = "../models" }
+bollard = "0.19"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "process"] }
+futures-util = "0.3"
+serde.workspace = true
+serde_json.workspace = true
+anyhow = "1"
+sha2 = "0.10"

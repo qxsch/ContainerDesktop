@@ -1,0 +1,17 @@
+mod api;
+mod app;
+mod charts;
+mod components;
+mod data;
+mod demo;
+mod fmt;
+mod icons;
+mod pages;
+mod store;
+
+use leptos::prelude::*;
+
+fn main() {
+    console_error_panic_hook::set_once();
+    mount_to_body(app::App);
+}

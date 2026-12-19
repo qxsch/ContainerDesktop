@@ -1,0 +1,21 @@
+[package]
+name = "cd-ui"
+description = "Container Desktop UI (Leptos, compiled to WebAssembly)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cd-models = { path = "../crates/models" }
+leptos = { version = "0.8", features = ["csr"] }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = [
+  "Window", "Document", "Element", "HtmlElement", "HtmlInputElement", "Storage",
+  "Navigator", "Clipboard", "MediaQueryList", "DomRect", "Event", "EventTarget",
+  "KeyboardEvent", "MouseEvent", "CssStyleDeclaration", "DomTokenList",
+] }
+serde.workspace = true
+serde_json.workspace = true
+console_error_panic_hook = "0.1"

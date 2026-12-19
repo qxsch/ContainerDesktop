@@ -1,0 +1,61 @@
+/* Page-specific styles. */
+
+.feed {
+  display: grid;
+  gap: 2px;
+}
+.feed-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 6px;
+  border-radius: var(--radius-sm);
+  transition: background 0.12s;
+}
+.feed-item:hover {
+  background: var(--hover);
+}
+.feed-icon {
+  display: inline-grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 9px;
+  background: var(--active);
+  color: var(--text-2);
+  flex: none;
+}
+.feed-icon.ok {
+  background: rgba(52, 211, 153, 0.14);
+  color: var(--ok);
+}
+.feed-icon.bad {
+  background: rgba(248, 113, 113, 0.14);
+  color: var(--bad);
+}
+.feed-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.feed-text b {
+  font-weight: 600;
+  text-transform: capitalize;
+}
+
+button.card {
+  color: inherit;
+  cursor: pointer;
+  width: 100%;
+  transition: border-color 0.15s, background 0.15s;
+}
+button.card:hover {
+  background: var(--panel-2);
+}
+
+.page > .grid + .grid,
+.page > .section-title + .grid {
+  margin-top: 16px;
+}

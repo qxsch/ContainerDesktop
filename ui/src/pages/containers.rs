@@ -1,0 +1,315 @@
+use crate::components::*;
+use crate::fmt;
+use crate::store::*;
+use cd_models::*;
+use leptos::prelude::*;
+use std::collections::{BTreeMap, HashSet};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Filter {
+    All,
+    Running,
+    Stopped,
+}
+
+#[derive(Clone, PartialEq)]
+enum Row {
+    Group { project: String, total: usize, running: usize, collapsed: bool, ids: Vec<String> },
+    Item { c: ContainerSummary, grouped: bool },
+}
+
+fn row_key(row: &Row) -> String {
+    match row {
+        Row::Group { project, total, running, collapsed, .. } => format!("g|{project}|{total}|{running}|{collapsed}"),
+        Row::Item { c, grouped } => format!("c|{}|{}|{}|{grouped}", c.id, c.state, c.status),
+    }
+}
+
+fn matches(c: &ContainerSummary, q: &str) -> bool {
+    if q.is_empty() {
+        return true;
+    }
+    let q = q.to_lowercase();
+    [Some(&c.name), Some(&c.image), c.compose_project.as_ref(), c.compose_service.as_ref(), Some(&c.id)]
+        .into_iter()
+        .flatten()
+        .any(|s| s.to_lowercase().contains(&q))
+}
+
+fn build_rows(containers: &[ContainerSummary], filter: Filter, query: &str, collapsed: &HashSet<String>) -> Vec<Row> {
+    let visible: Vec<&ContainerSummary> = containers
+        .iter()
+        .filter(|c| match filter {
+            Filter::All => true,
+            Filter::Running => c.state == "running" || c.state == "paused" || c.state == "restarting",
+            Filter::Stopped => !(c.state == "running" || c.state == "paused" || c.state == "restarting"),
+        })
+        .filter(|c| matches(c, query))
+        .collect();
+
+    let mut groups: BTreeMap<String, Vec<&ContainerSummary>> = BTreeMap::new();
+    let mut singles: Vec<&ContainerSummary> = Vec::new();
+    for c in visible {
+        match &c.compose_project {
+            Some(p) => groups.entry(p.clone()).or_default().push(c),
+            None => singles.push(c),
+        }
+    }
+
+    let mut rows = Vec::new();
+    for (project, mut members) in groups {
+        members.sort_by(|a, b| a.compose_service.cmp(&b.compose_service).then(a.name.cmp(&b.name)));
+        let is_collapsed = collapsed.contains(&project);
+        rows.push(Row::Group {
+            project: project.clone(),
+            total: members.len(),
+            running: members.iter().filter(|c| c.is_running()).count(),
+            collapsed: is_collapsed,
+            ids: members.iter().map(|c| c.id.clone()).collect(),
+        });
+        if !is_collapsed {
+            rows.extend(members.into_iter().map(|c| Row::Item { c: c.clone(), grouped: true }));
+        }
+    }
+    singles.sort_by(|a, b| b.is_running().cmp(&a.is_running()).then(a.name.cmp(&b.name)));
+    rows.extend(singles.into_iter().map(|c| Row::Item { c: c.clone(), grouped: false }));
+    rows
+}
+
+fn act_btn(store: Store, id: String, icon: &'static str, title: &'static str, action: ContainerAction) -> impl IntoView {
+    view! {
+        <button class="btn ghost icon-only sm" title=title on:click=move |ev| {
+            ev.stop_propagation();
+            store.container_action(id.clone(), action);
+        }><Icon name=icon size=15/></button>
+    }
+}
+
+fn delete_btn(store: Store, id: String, name: String) -> impl IntoView {
+    view! {
+        <button class="btn ghost icon-only sm" title="Delete" on:click=move |ev| {
+            ev.stop_propagation();
+            let id = id.clone();
+            store.confirm(
+                format!("Delete {name}?"),
+                "The container and its writable layer are removed. Named volumes are kept.",
+                "Delete",
+                true,
+                move || store.container_action(id.clone(), ContainerAction::Remove),
+            );
+        }><Icon name="trash" size=15/></button>
+    }
+}
+
+fn render_row(store: Store, row: Row, collapsed: RwSignal<HashSet<String>>) -> AnyView {
+    match row {
+        Row::Group { project, total, running, collapsed: is_collapsed, ids } => {
+            let toggle_project = project.clone();
+            let bulk = move |action: ContainerAction, ids: Vec<String>| {
+                move |ev: leptos::ev::MouseEvent| {
+                    ev.stop_propagation();
+                    for id in &ids {
+                        store.container_action(id.clone(), action);
+                    }
+                }
+            };
+            let remove_ids = ids.clone();
+            let remove_name = project.clone();
+            view! {
+                <tr class="group row clickable" on:click=move |_| collapsed.update(|s| {
+                    if !s.remove(&toggle_project) {
+                        s.insert(toggle_project.clone());
+                    }
+                })>
+                    <td colspan="6">
+                        <div class="row-between">
+                            <span class="cell-main">
+                                <Icon name=if is_collapsed { "chevron-right" } else { "chevron-down" } size=16/>
+                                <Icon name="layers" size=16/>
+                                <strong>{project.clone()}</strong>
+                                <span class="badge accent">"compose"</span>
+                                <span class="faint">{format!("{running} of {total} running")}</span>
+                            </span>
+                            <span class="row-actions pinned">
+                                <button class="btn ghost icon-only sm" title="Start all" on:click=bulk(ContainerAction::Start, ids.clone())><Icon name="play" size=15/></button>
+                                <button class="btn ghost icon-only sm" title="Stop all" on:click=bulk(ContainerAction::Stop, ids.clone())><Icon name="stop" size=15/></button>
+                                <button class="btn ghost icon-only sm" title="Restart all" on:click=bulk(ContainerAction::Restart, ids.clone())><Icon name="restart" size=15/></button>
+                                <button class="btn ghost icon-only sm" title="Delete all" on:click=move |ev| {
+                                    ev.stop_propagation();
+                                    let ids = remove_ids.clone();
+                                    store.confirm(
+                                        format!("Delete {total} containers of {remove_name}?"),
+                                        "Every container of this Compose project is removed. Named volumes are kept.",
+                                        "Delete all",
+                                        true,
+                                        move || {
+                                            for id in &ids {
+                                                store.container_action(id.clone(), ContainerAction::Remove);
+                                            }
+                                        },
+                                    );
+                                }><Icon name="trash" size=15/></button>
+                            </span>
+                        </div>
+                    </td>
+                </tr>
+            }
+            .into_any()
+        }
+        Row::Item { c, grouped } => {
+            let id = c.id.clone();
+            let title = if grouped { container_label(&c) } else { c.name.clone() };
+            let sub = if grouped { c.image.clone() } else { c.compose_project.clone().map(|p| format!("{p} · {}", c.image)).unwrap_or_else(|| c.image.clone()) };
+
+            let id_cpu = id.clone();
+            let cpu = move || {
+                store.stats.with(|m| match m.get(&id_cpu) {
+                    Some(s) => meter_neutral(s.cpu_percent.min(100.0), fmt::percent(s.cpu_percent)).into_any(),
+                    None => view! { <span class="faint">"—"</span> }.into_any(),
+                })
+            };
+            let id_mem = id.clone();
+            let mem = move || {
+                store.stats.with(|m| match m.get(&id_mem) {
+                    Some(s) => {
+                        let peak = m.values().map(|x| x.mem_usage).max().unwrap_or(1).max(1) as f64;
+                        meter_neutral(s.mem_usage as f64 / peak * 100.0, fmt::bytes_iec(s.mem_usage as f64)).into_any()
+                    }
+                    None => view! { <span class="faint">"—"</span> }.into_any(),
+                })
+            };
+
+            let id_busy = id.clone();
+            let busy = move || store.busy.with(|b| b.contains(&id_busy));
+            let state = c.state.clone();
+            let actions = {
+                let id = id.clone();
+                let name = c.name.clone();
+                move || {
+                    if busy() {
+                        return view! { <button class="btn ghost icon-only sm spinning" disabled=true><Icon name="refresh" size=15/></button> }.into_any();
+                    }
+                    match state.as_str() {
+                        "running" | "restarting" => view! {
+                            {act_btn(store, id.clone(), "pause", "Pause", ContainerAction::Pause)}
+                            {act_btn(store, id.clone(), "stop", "Stop", ContainerAction::Stop)}
+                            {act_btn(store, id.clone(), "restart", "Restart", ContainerAction::Restart)}
+                            {delete_btn(store, id.clone(), name.clone())}
+                        }
+                        .into_any(),
+                        "paused" => view! {
+                            {act_btn(store, id.clone(), "play", "Resume", ContainerAction::Unpause)}
+                            {act_btn(store, id.clone(), "stop", "Stop", ContainerAction::Stop)}
+                            {delete_btn(store, id.clone(), name.clone())}
+                        }
+                        .into_any(),
+                        _ => view! {
+                            {act_btn(store, id.clone(), "play", "Start", ContainerAction::Start)}
+                            {delete_btn(store, id.clone(), name.clone())}
+                        }
+                        .into_any(),
+                    }
+                }
+            };
+
+            let open_id = id.clone();
+            view! {
+                <tr class="row clickable" on:click=move |_| store.drawer.set(Some(open_id.clone()))>
+                    <td style=if grouped { "padding-left:44px" } else { "" }>
+                        <div class="cell-main">
+                            <span class=format!("dot {}", c.state)></span>
+                            <span class="names">
+                                <strong>{title}</strong>
+                                <span>{sub}</span>
+                            </span>
+                            {c.is_devcontainer.then(|| view! { <span class="badge accent" title="VS Code dev container"><Icon name="code" size=12/>"dev container"</span> })}
+                        </div>
+                    </td>
+                    <td>
+                        <div style="display:grid;gap:3px;justify-items:start">
+                            {state_badge(&c.state, &c.status)}
+                            <span class="faint" style="font-size:11.5px;white-space:nowrap">{c.status.clone()}</span>
+                        </div>
+                    </td>
+                    <td>{cpu}</td>
+                    <td>{mem}</td>
+                    <td>{port_chips(&c.ports, 2)}</td>
+                    <td class="right"><span class="row-actions">{actions}</span></td>
+                </tr>
+            }
+            .into_any()
+        }
+    }
+}
+
+#[component]
+pub fn Containers() -> impl IntoView {
+    let store = expect_context::<Store>();
+    let filter = RwSignal::new(Filter::All);
+    let query = RwSignal::new(String::new());
+    let collapsed = RwSignal::new(HashSet::<String>::new());
+
+    let rows = Memo::new(move |_| {
+        store.containers.with(|cs| collapsed.with(|col| build_rows(cs, filter.get(), &query.get(), col)))
+    });
+    let counts = move || {
+        store.containers.with(|cs| {
+            let running = cs.iter().filter(|c| c.state == "running" || c.state == "paused" || c.state == "restarting").count();
+            (cs.len(), running)
+        })
+    };
+
+    view! {
+        <div class="page">
+            {page_head(
+                "Containers",
+                move || { let (total, running) = counts(); format!("{running} running · {total} total") },
+                view! {
+                    <div class="input-wrap">
+                        <Icon name="search" size=16/>
+                        <input class="input" placeholder="Search name, image, project…" prop:value=move || query.get() on:input=move |ev| query.set(event_target_value(&ev))/>
+                    </div>
+                    <div class="seg">
+                        <button class=move || if filter.get() == Filter::All { "on" } else { "" } on:click=move |_| filter.set(Filter::All)>"All"<span class="count">{move || counts().0}</span></button>
+                        <button class=move || if filter.get() == Filter::Running { "on" } else { "" } on:click=move |_| filter.set(Filter::Running)>"Running"<span class="count">{move || counts().1}</span></button>
+                        <button class=move || if filter.get() == Filter::Stopped { "on" } else { "" } on:click=move |_| filter.set(Filter::Stopped)>"Stopped"<span class="count">{move || { let (t, r) = counts(); t - r }}</span></button>
+                    </div>
+                },
+            )}
+
+            <div class="table-wrap">
+                {move || {
+                    if !store.containers_loaded.get() && store.connected() {
+                        return skeleton_rows(5).into_any();
+                    }
+                    if store.containers.with(|c| c.is_empty()) {
+                        return empty_state("box", "No containers yet", view! { "Try " <span class="chip">"docker run -d -p 8080:80 nginx"</span> " in a terminal — it shows up here instantly." }).into_any();
+                    }
+                    if rows.with(|r| r.is_empty()) {
+                        return empty_state("search", "No matches", "Nothing fits the current search or filter.").into_any();
+                    }
+                    view! {
+                        <table class="table">
+                            <thead>
+                                <tr>
+                                    <th style="width:34%">"Name"</th>
+                                    <th>"Status"</th>
+                                    <th style="width:170px">"CPU"</th>
+                                    <th style="width:170px">"Memory"</th>
+                                    <th>"Ports"</th>
+                                    <th class="right" style="width:150px">"Actions"</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <For each=move || rows.get() key=row_key let:row>
+                                    {render_row(store, row, collapsed)}
+                                </For>
+                            </tbody>
+                        </table>
+                    }
+                    .into_any()
+                }}
+            </div>
+        </div>
+    }
+}
