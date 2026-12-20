@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 pub const HISTORY_LEN: usize = 120;
+pub const DEFAULT_DRAWER_WIDTH: f64 = 640.0;
+pub const MIN_DRAWER_WIDTH: f64 = 420.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Page {
@@ -16,7 +18,16 @@ pub enum Page {
     Volumes,
     Networks,
     Builds,
+    Kubernetes,
+    Resources,
     Settings,
+}
+
+/// What the file browser dialog is showing (containers use the container drawer instead).
+#[derive(Clone, PartialEq, Debug)]
+pub enum FilesSubject {
+    Volume(String),
+    Image { id: String, name: String },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -134,9 +145,19 @@ pub struct Confirm {
     pub on_confirm: Callback<()>,
 }
 
+#[derive(Clone)]
+pub struct Prompt {
+    pub title: String,
+    pub label: String,
+    pub value: String,
+    pub confirm: String,
+    pub on_submit: Callback<String>,
+}
+
 #[derive(Clone, Copy)]
 pub struct Store {
     pub page: RwSignal<Page>,
+    pub prompt: RwSignal<Option<Prompt>>,
     pub status: RwSignal<EngineStatus>,
     pub containers: RwSignal<Vec<ContainerSummary>>,
     pub containers_loaded: RwSignal<bool>,
@@ -153,6 +174,17 @@ pub struct Store {
     pub toasts: RwSignal<Vec<Toast>>,
     pub confirm: RwSignal<Option<Confirm>>,
     pub drawer: RwSignal<Option<String>>,
+    /// Tab the container drawer should open on ("terminal", "files"), consumed when it opens.
+    pub drawer_tab: RwSignal<Option<&'static str>>,
+    pub drawer_width: RwSignal<f64>,
+    pub files: RwSignal<Option<FilesSubject>>,
+    pub network_detail: RwSignal<Option<String>>,
+    pub network_create: RwSignal<bool>,
+    pub rd: RwSignal<RdStatus>,
+    pub kube: RwSignal<KubeStatus>,
+    pub kube_overview: RwSignal<Option<KubeOverview>>,
+    pub wsl: RwSignal<Option<WslResources>>,
+    pub prefs: RwSignal<AppPrefs>,
     pub theme: RwSignal<Theme>,
     pub accent: RwSignal<usize>,
     pub collapsed: RwSignal<bool>,
@@ -189,11 +221,14 @@ impl Store {
             Some("volumes") => Page::Volumes,
             Some("networks") => Page::Networks,
             Some("builds") => Page::Builds,
+            Some("kubernetes") => Page::Kubernetes,
+            Some("resources") => Page::Resources,
             Some("settings") => Page::Settings,
             _ => Page::Overview,
         };
         Store {
             page: RwSignal::new(page),
+            prompt: RwSignal::new(None),
             status: RwSignal::new(EngineStatus::default()),
             containers: RwSignal::new(Vec::new()),
             containers_loaded: RwSignal::new(false),
@@ -210,6 +245,16 @@ impl Store {
             toasts: RwSignal::new(Vec::new()),
             confirm: RwSignal::new(None),
             drawer: RwSignal::new(None),
+            drawer_tab: RwSignal::new(None),
+            drawer_width: RwSignal::new(load_pref("cd.drawer_w").and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_DRAWER_WIDTH)),
+            files: RwSignal::new(None),
+            network_detail: RwSignal::new(None),
+            network_create: RwSignal::new(false),
+            rd: RwSignal::new(RdStatus::default()),
+            kube: RwSignal::new(KubeStatus::default()),
+            kube_overview: RwSignal::new(None),
+            wsl: RwSignal::new(None),
+            prefs: RwSignal::new(AppPrefs::default()),
             theme: RwSignal::new(theme),
             accent: RwSignal::new(accent.min(ACCENTS.len() - 1)),
             collapsed: RwSignal::new(collapsed),
@@ -229,9 +274,17 @@ impl Store {
             Page::Volumes => "volumes",
             Page::Networks => "networks",
             Page::Builds => "builds",
+            Page::Kubernetes => "kubernetes",
+            Page::Resources => "resources",
             Page::Settings => "settings",
         };
         save_pref("cd.page", key);
+    }
+
+    /// Opens the container drawer, optionally on a specific tab.
+    pub fn open_container(&self, id: String, tab: Option<&'static str>) {
+        self.drawer_tab.set(tab);
+        self.drawer.set(Some(id));
     }
 
     pub fn toast(&self, kind: ToastKind, text: impl Into<String>) {
@@ -255,6 +308,24 @@ impl Store {
             label: label.into(),
             danger,
             on_confirm: Callback::new(move |_| on_confirm()),
+        }));
+    }
+
+    /// Asks for a line of text (new folder name, replica count, …).
+    pub fn prompt(
+        &self,
+        title: impl Into<String>,
+        label: impl Into<String>,
+        value: impl Into<String>,
+        confirm: impl Into<String>,
+        on_submit: impl Fn(String) + Send + Sync + 'static,
+    ) {
+        self.prompt.set(Some(Prompt {
+            title: title.into(),
+            label: label.into(),
+            value: value.into(),
+            confirm: confirm.into(),
+            on_submit: Callback::new(on_submit),
         }));
     }
 

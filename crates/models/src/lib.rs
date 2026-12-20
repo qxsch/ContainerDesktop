@@ -269,7 +269,17 @@ pub mod events {
     pub const ENGINE_EVENT: &str = "cd://engine-event";
     pub const CHANGED: &str = "cd://changed";
     pub const LOGS: &str = "cd://logs";
+    pub const EXEC: &str = "cd://exec";
+    pub const KUBE: &str = "cd://kube";
+    pub const RD: &str = "cd://rd";
 }
+
+mod fs;
+mod net;
+mod system;
+pub use fs::*;
+pub use net::*;
+pub use system::*;
 
 pub fn short_id(id: &str) -> String {
     id.trim_start_matches("sha256:").chars().take(12).collect()

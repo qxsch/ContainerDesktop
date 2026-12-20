@@ -52,7 +52,7 @@ fn builder_card(store: Store, b: BuilderInfo) -> AnyView {
                         </div>
                         <div style="display:flex;flex-wrap:wrap;gap:6px">
                             {if n.platforms.is_empty() { view! { <span class="faint">"Platforms are reported once the builder is running."</span> }.into_any() } else {
-                                n.platforms.iter().map(|p| view! { <span class="chip">{p.clone()}</span> }).collect_view().into_any()
+                                n.platforms.iter().map(|p| platform_chip(p)).collect_view().into_any()
                             }}
                         </div>
                     </div>

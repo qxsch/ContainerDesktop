@@ -123,6 +123,27 @@ pub fn Settings() -> impl IntoView {
             </div>
 
             <div class="card" style="margin-top:16px">
+                <div class="card-head"><h3>"Desktop app"</h3><span class="hint">"tray icon and window behaviour"</span></div>
+                <div class="row-between">
+                    <span class="names"><strong>"Keep running in the tray when the window is closed"</strong><span class="faint">"The tray icon shows the engine state and has Open and Quit. Turn this off to quit when the window closes."</span></span>
+                    <button
+                        class=move || if store.prefs.with(|p| p.close_to_tray) { "switch on" } else { "switch" }
+                        title="Close to tray"
+                        on:click=move |_| {
+                            let mut prefs = store.prefs.get_untracked();
+                            prefs.close_to_tray = !prefs.close_to_tray;
+                            store.prefs.set(prefs.clone());
+                            leptos::task::spawn_local(async move {
+                                if let Err(e) = api::set_prefs(&prefs).await {
+                                    store.toast(ToastKind::Bad, e);
+                                }
+                            });
+                        }
+                    ></button>
+                </div>
+            </div>
+
+            <div class="card" style="margin-top:16px">
                 <div class="row-between">
                     <div class="cell-main"><span inner_html=crate::icons::LOGO></span><span class="names"><strong>"Container Desktop"</strong><span class="faint">{format!("v{} · Apache-2.0 · built with Rust, Tauri and Leptos", env!("CARGO_PKG_VERSION"))}</span></span></div>
                 </div>

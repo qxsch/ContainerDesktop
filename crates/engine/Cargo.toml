@@ -8,9 +8,16 @@ license.workspace = true
 [dependencies]
 cd-models = { path = "../models" }
 bollard = "0.19"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "process"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "process", "fs", "io-util"] }
 futures-util = "0.3"
 serde.workspace = true
 serde_json.workspace = true
 anyhow = "1"
 sha2 = "0.10"
+tar = "0.4.47"
+flate2 = "1.1.11"
+base64 = "0.23.1"
+bytes = "1.12.2"
+serde_yaml = "0.9.34"
+sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "system-proxy"] }

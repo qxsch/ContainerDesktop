@@ -1,0 +1,337 @@
+//! Resources page: Rancher Desktop control, VM size and the `.wslconfig` limits.
+
+use crate::api;
+use crate::components::*;
+use crate::fmt;
+use crate::store::*;
+use cd_models::*;
+use leptos::prelude::*;
+
+const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+
+fn rd_badge(phase: RdPhase) -> impl IntoView {
+    match phase {
+        RdPhase::Running => view! { <span class="badge ok">"Running"</span> }.into_any(),
+        RdPhase::Starting => view! { <span class="badge info">"Starting…"</span> }.into_any(),
+        RdPhase::Stopping => view! { <span class="badge warn">"Stopping…"</span> }.into_any(),
+        RdPhase::Stopped => view! { <span class="badge">"Stopped"</span> }.into_any(),
+        RdPhase::NotInstalled => view! { <span class="badge bad">"Not installed"</span> }.into_any(),
+        RdPhase::Unknown => view! { <span class="badge">"Unknown"</span> }.into_any(),
+    }
+}
+
+#[component]
+pub fn Resources() -> impl IntoView {
+    view! {
+        <div class="page">
+            {page_head("Resources", "Engine control, memory and CPU limits, disks", ())}
+            <div class="stack">
+                <RancherCard/>
+                <UsageCard/>
+                <WslCard/>
+                <DisksCard/>
+            </div>
+        </div>
+    }
+}
+
+#[component]
+fn RancherCard() -> impl IntoView {
+    let store = expect_context::<Store>();
+    let busy = move || store.rd.with(|r| r.busy.is_some() || matches!(r.phase, RdPhase::Starting | RdPhase::Stopping));
+
+    view! {
+        <div class="card rd-card">
+            <div class="row-between">
+                <div class="cell-main">
+                    <span class="rd-logo"><Icon name="power" size=22/></span>
+                    <span class="names">
+                        <strong>"Rancher Desktop"</strong>
+                        <span class="faint">{move || store.rd.with(|r| {
+                            if !r.installed { return "Not found on this PC".to_string(); }
+                            let engine = r.container_engine.clone().filter(|e| !e.is_empty()).map(|e| format!(" · engine {e}")).unwrap_or_default();
+                            let version = if r.version.is_empty() { String::new() } else { format!("v{}", r.version.trim_start_matches('v')) };
+                            format!("{version}{engine}")
+                        })}</span>
+                    </span>
+                </div>
+                <div class="rd-actions">
+                    {move || rd_badge(store.rd.with(|r| r.phase))}
+                    {move || {
+                        let rd = store.rd.get();
+                        match rd.phase {
+                            RdPhase::Stopped | RdPhase::Unknown if rd.installed => view! {
+                                <button class="btn primary" disabled=busy on:click=move |_| start_rancher(store)><Icon name="play" size=15/>"Start"</button>
+                            }.into_any(),
+                            RdPhase::Running | RdPhase::Starting => view! {
+                                <button class="btn" disabled=busy on:click=move |_| {
+                                    store.confirm(
+                                        "Stop Rancher Desktop?",
+                                        "The container engine shuts down and every running container stops. Containers with a restart policy come back when you start it again.",
+                                        "Stop",
+                                        true,
+                                        move || {
+                                            store.toast(ToastKind::Info, "Stopping Rancher Desktop…");
+                                            leptos::task::spawn_local(async move {
+                                                if let Err(e) = api::rd_stop().await {
+                                                    store.toast(ToastKind::Bad, e);
+                                                }
+                                            });
+                                        },
+                                    );
+                                }><Icon name="stop" size=15/>"Stop"</button>
+                            }.into_any(),
+                            RdPhase::NotInstalled => view! {
+                                <button class="btn" on:click=move |_| { leptos::task::spawn_local(async move { let _ = api::open_url("https://rancherdesktop.io").await; }); }><Icon name="external" size=15/>"Get Rancher Desktop"</button>
+                            }.into_any(),
+                            _ => ().into_any(),
+                        }
+                    }}
+                </div>
+            </div>
+            {move || store.rd.with(|r| r.busy.clone()).map(|text| view! { <div class="rd-note"><span class="spinning"><Icon name="refresh" size=14/></span>{text}</div> })}
+            {move || store.rd.with(|r| r.last_error.clone()).map(|e| view! { <div class="form-error" style="margin-top:12px">{e}</div> })}
+            {move || {
+                let rd = store.rd.get();
+                match rd.container_engine.as_deref() {
+                    Some(engine) if !engine.is_empty() && engine != "moby" => Some(view! {
+                        <div class="rd-note warn"><Icon name="alert" size=15/>"Rancher Desktop is using the containerd engine. Container Desktop needs the Docker-compatible one: open Rancher Desktop, go to Preferences, Container Engine, and choose dockerd (moby)."</div>
+                    }),
+                    _ => None,
+                }
+            }}
+        </div>
+    }
+}
+
+#[component]
+fn UsageCard() -> impl IntoView {
+    let store = expect_context::<Store>();
+    view! {
+        <div class="card">
+            <div class="card-head"><h3>"Engine VM"</h3><span class="hint">"what the Linux VM offers to containers"</span></div>
+            {move || {
+                let Some(info) = store.status.with(|s| s.info.clone()).filter(|_| store.connected()) else {
+                    return view! { <p class="muted">"Connect to an engine to see live numbers."</p> }.into_any();
+                };
+                let wsl = store.wsl.get();
+                let (host_cpus, host_mem) = wsl.as_ref().map(|w| (w.host_cpus, w.host_memory)).unwrap_or((0, 0));
+                let (cpu_used, mem_used) = store.stats.with(|s| (s.values().map(|c| c.cpu_percent).sum::<f64>(), s.values().map(|c| c.mem_usage).sum::<u64>()));
+                let cpu_pct = if info.ncpu > 0 { cpu_used / (info.ncpu as f64 * 100.0) * 100.0 } else { 0.0 };
+                let mem_pct = if info.mem_total > 0 { mem_used as f64 / info.mem_total as f64 * 100.0 } else { 0.0 };
+                view! {
+                    <div class="usage-grid">
+                        <div>
+                            <div class="row-between"><span class="cell-main"><Icon name="cpu" size=16/>"CPU"</span><span class="muted">{format!("{} of {} host CPUs", info.ncpu, if host_cpus > 0 { host_cpus.to_string() } else { "?".to_string() })}</span></div>
+                            {meter_neutral(cpu_pct, format!("{:.0}%", cpu_pct.min(100.0)))}
+                            <span class="faint" style="font-size:12px">{format!("Containers use {:.1} of {} cores", cpu_used / 100.0, info.ncpu)}</span>
+                        </div>
+                        <div>
+                            <div class="row-between"><span class="cell-main"><Icon name="memory" size=16/>"Memory"</span><span class="muted">{format!("{} of {} host memory", fmt::bytes_iec(info.mem_total as f64), if host_mem > 0 { fmt::bytes_iec(host_mem as f64) } else { "?".to_string() })}</span></div>
+                            {meter_neutral(mem_pct, format!("{:.0}%", mem_pct.min(100.0)))}
+                            <span class="faint" style="font-size:12px">{format!("Containers use {} of {}", fmt::bytes_iec(mem_used as f64), fmt::bytes_iec(info.mem_total as f64))}</span>
+                        </div>
+                    </div>
+                }.into_any()
+            }}
+        </div>
+    }
+}
+
+/// Slider with an "automatic" switch; `auto` means the key is left out of `.wslconfig`.
+#[allow(clippy::too_many_arguments)]
+fn limit_row(
+    icon: &'static str,
+    title: &'static str,
+    hint: &'static str,
+    auto: RwSignal<bool>,
+    value: RwSignal<f64>,
+    (min, max, step): (f64, f64, f64),
+    unit: &'static str,
+    auto_label: String,
+) -> impl IntoView {
+    view! {
+        <div class="limit-row">
+            <div class="limit-head">
+                <span class="names"><strong class="cell-main"><Icon name=icon size=16/>{title}</strong><span class="faint">{hint}</span></span>
+                <label class="auto-toggle">
+                    <span class="faint">{format!("Automatic ({auto_label})")}</span>
+                    <button class=move || if auto.get() { "switch on" } else { "switch" } on:click=move |_| auto.update(|a| *a = !*a)></button>
+                </label>
+            </div>
+            <div class="limit-slider">
+                <input type="range" min=min.to_string() max=max.to_string() step=step.to_string()
+                    prop:value=move || value.get().to_string()
+                    disabled=move || auto.get()
+                    on:input=move |ev| { if let Ok(v) = event_target_value(&ev).parse::<f64>() { value.set(v); } }/>
+                <span class=move || if auto.get() { "limit-value off" } else { "limit-value" }>{move || if auto.get() { "auto".to_string() } else if step < 1.0 { format!("{:.1} {unit}", value.get()) } else { format!("{:.0} {unit}", value.get()) }}</span>
+            </div>
+        </div>
+    }
+}
+
+#[component]
+fn WslCard() -> impl IntoView {
+    let store = expect_context::<Store>();
+
+    let mem_auto = RwSignal::new(true);
+    let mem = RwSignal::new(4.0);
+    let cpu_auto = RwSignal::new(true);
+    let cpu = RwSignal::new(2.0);
+    let swap_auto = RwSignal::new(true);
+    let swap = RwSignal::new(0.0);
+    let reclaim = RwSignal::new(String::new());
+    let sparse = RwSignal::new(String::new());
+    let synced = RwSignal::new(false);
+    let working = RwSignal::new(false);
+
+    // Only changes when the host numbers do, so a periodic refresh never rebuilds the sliders mid-drag.
+    let host = Memo::new(move |_| store.wsl.with(|w| w.as_ref().map(|r| (r.host_cpus, r.host_memory)).unwrap_or((0, 0))));
+    let loaded = Memo::new(move |_| store.wsl.with(|w| w.is_some()));
+
+    Effect::new(move |_| {
+        let Some(res) = store.wsl.get() else { return };
+        if synced.get_untracked() {
+            return;
+        }
+        let s = &res.settings;
+        let host_gb = (res.host_memory as f64 / GIB).max(1.0);
+        mem_auto.set(s.memory_mb.is_none());
+        mem.set(s.memory_mb.map(|m| m as f64 / 1024.0).unwrap_or((host_gb / 2.0).floor().max(2.0)));
+        cpu_auto.set(s.processors.is_none());
+        cpu.set(s.processors.map(|p| p as f64).unwrap_or(res.host_cpus.max(1) as f64));
+        swap_auto.set(s.swap_mb.is_none());
+        swap.set(s.swap_mb.map(|m| m as f64 / 1024.0).unwrap_or((host_gb / 4.0).floor()));
+        reclaim.set(s.auto_memory_reclaim.clone().unwrap_or_default());
+        sparse.set(match s.sparse_vhd {
+            Some(true) => "on".to_string(),
+            Some(false) => "off".to_string(),
+            None => String::new(),
+        });
+        synced.set(true);
+    });
+
+    let current = move || WslSettings {
+        memory_mb: (!mem_auto.get()).then(|| (mem.get() * 1024.0).round() as u64),
+        processors: (!cpu_auto.get()).then(|| cpu.get().round() as u32),
+        swap_mb: (!swap_auto.get()).then(|| (swap.get() * 1024.0).round() as u64),
+        auto_memory_reclaim: Some(reclaim.get()).filter(|r| !r.is_empty()),
+        sparse_vhd: match sparse.get().as_str() {
+            "on" => Some(true),
+            "off" => Some(false),
+            _ => None,
+        },
+    };
+    let changed = Memo::new(move |_| store.wsl.with(|w| w.as_ref().map(|r| r.settings != current()).unwrap_or(false)));
+
+    let save = move |restart: bool| {
+        let settings = current();
+        working.set(true);
+        leptos::task::spawn_local(async move {
+            let result = if restart { api::wsl_apply(&settings).await } else { api::wsl_save(&settings).await };
+            match result {
+                Ok(()) if restart => store.toast(ToastKind::Info, "Saved. Restarting the engine to apply the limits…"),
+                Ok(()) => store.toast(ToastKind::Ok, "Saved to .wslconfig. The limits apply the next time WSL restarts."),
+                Err(e) => store.toast(ToastKind::Bad, e),
+            }
+            synced.set(false);
+            working.set(false);
+            store.reload();
+        });
+    };
+
+    view! {
+        <div class="card">
+            <div class="card-head">
+                <h3>"Memory and CPU limits"</h3>
+                <span class="hint">{move || store.wsl.with(|w| w.as_ref().map(|r| format!("{} · WSL {}", r.config_path, r.wsl_version)).unwrap_or_default())}</span>
+            </div>
+            {move || {
+                if !loaded.get() {
+                    return skeleton_rows(4).into_any();
+                }
+                view! {
+                    <p class="muted" style="margin-bottom:6px">"Rancher Desktop runs in one WSL 2 VM. These limits are written to your .wslconfig and shared by every WSL distribution on this PC."</p>
+                    {move || {
+                        let (host_cpus, host_mem) = host.get();
+                        let host_gb = (host_mem as f64 / GIB).floor().max(2.0);
+                        view! {
+                            {limit_row("memory", "Memory", "Upper bound for the whole VM", mem_auto, mem, (1.0, host_gb, 0.5), "GB", format!("{} GB", (host_gb / 2.0).floor()))}
+                            {limit_row("cpu", "Processors", "Logical CPUs the VM can use", cpu_auto, cpu, (1.0, host_cpus.max(1) as f64, 1.0), "CPUs", format!("all {host_cpus}"))}
+                            {limit_row("disk", "Swap", "Disk space used when memory runs out", swap_auto, swap, (0.0, (host_gb / 2.0).max(1.0), 0.5), "GB", format!("{} GB", (host_gb / 4.0).floor()))}
+                        }
+                    }}
+                    <div class="limit-row">
+                        <div class="limit-head">
+                            <span class="names"><strong class="cell-main"><Icon name="gauge" size=16/>"Give memory back to Windows"</strong><span class="faint">"Lets WSL return unused memory instead of holding on to it"</span></span>
+                            <select class="input" prop:value=move || reclaim.get() on:change=move |ev| reclaim.set(event_target_value(&ev))>
+                                <option value="">"WSL default"</option>
+                                <option value="gradual">"Gradual (recommended)"</option>
+                                <option value="dropcache">"Drop cache"</option>
+                                <option value="disabled">"Off"</option>
+                            </select>
+                        </div>
+                    </div>
+                    <div class="limit-row">
+                        <div class="limit-head">
+                            <span class="names"><strong class="cell-main"><Icon name="disk" size=16/>"Sparse virtual disks"</strong><span class="faint">"New disks shrink automatically when files are deleted"</span></span>
+                            <select class="input" prop:value=move || sparse.get() on:change=move |ev| sparse.set(event_target_value(&ev))>
+                                <option value="">"WSL default"</option>
+                                <option value="on">"On"</option>
+                                <option value="off">"Off"</option>
+                            </select>
+                        </div>
+                    </div>
+                    <div class="limit-foot">
+                        <span class="faint">{move || if changed.get() { "Unsaved changes" } else { "Matches your .wslconfig" }}</span>
+                        <span style="display:inline-flex;gap:10px">
+                            <button class="btn" disabled=move || working.get() || !changed.get() on:click=move |_| save(false)><Icon name="save" size=15/>"Save"</button>
+                            <button class="btn primary" disabled=move || working.get() || !changed.get() on:click=move |_| {
+                                store.confirm(
+                                    "Apply and restart the engine?",
+                                    "Rancher Desktop and every WSL distribution shut down so the new limits take effect. Running containers stop and restart automatically only if they have a restart policy.",
+                                    "Save and restart",
+                                    true,
+                                    move || save(true),
+                                );
+                            }><Icon name="restart" size=15/>"Save and restart engine"</button>
+                        </span>
+                    </div>
+                }.into_any()
+            }}
+        </div>
+    }
+}
+
+#[component]
+fn DisksCard() -> impl IntoView {
+    let store = expect_context::<Store>();
+    view! {
+        <div class="card">
+            <div class="card-head"><h3>"Virtual disks"</h3><span class="hint">"WSL disk images on this PC"</span></div>
+            {move || match store.wsl.get() {
+                None => skeleton_rows(2).into_any(),
+                Some(w) if w.disks.is_empty() => view! { <p class="muted">"No Rancher Desktop disk images were found."</p> }.into_any(),
+                Some(w) => view! {
+                    <div style="display:grid;gap:8px">
+                        {w.disks.into_iter().map(|d| {
+                            let reveal = d.path.clone();
+                            view! {
+                                <div class="card row-between" style="padding:10px 14px">
+                                    <span class="names"><strong>{d.name.clone()}</strong><span class="mono faint" style="font-size:12px">{d.path.clone()}</span></span>
+                                    <span class="cell-main">
+                                        <span class="chip tone-slate">{fmt::bytes_iec(d.size as f64)}</span>
+                                        <button class="btn ghost icon-only sm" title="Show in Explorer" on:click=move |_| {
+                                            let path = reveal.clone();
+                                            leptos::task::spawn_local(async move { let _ = api::reveal_path(&path).await; });
+                                        }><Icon name="folder" size=15/></button>
+                                    </span>
+                                </div>
+                            }
+                        }).collect_view()}
+                    </div>
+                }.into_any(),
+            }}
+        </div>
+    }
+}

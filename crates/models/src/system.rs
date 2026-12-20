@@ -1,0 +1,344 @@
+//! Kubernetes (opt-in k3s cluster), terminal sessions, Rancher Desktop control, WSL resources
+//! and app preferences.
+
+use serde::{Deserialize, Serialize};
+
+// ----- terminal -----
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct ExecOutput {
+    pub session: String,
+    /// Raw terminal bytes, base64 encoded.
+    pub data: String,
+    pub ended: bool,
+    pub exit_code: Option<i64>,
+}
+
+// ----- Kubernetes -----
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum KubeState {
+    /// No cluster container exists.
+    #[default]
+    Absent,
+    Stopped,
+    Starting,
+    Running,
+    Error,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct KubeStatus {
+    pub state: KubeState,
+    pub version: String,
+    pub image: String,
+    pub api_endpoint: String,
+    pub ingress_http: String,
+    pub node_ready: bool,
+    pub kubeconfig_path: String,
+    pub kubeconfig_written: bool,
+    pub kubeconfig_merged: bool,
+    pub context_name: String,
+    pub data_volume: bool,
+    pub image_present: bool,
+    /// Human readable step while the cluster is being created or started.
+    pub progress: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct KubeNode {
+    pub name: String,
+    pub ready: bool,
+    pub roles: String,
+    pub version: String,
+    pub cpu: String,
+    pub memory: String,
+    pub internal_ip: String,
+    pub created: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct KubePod {
+    pub namespace: String,
+    pub name: String,
+    pub ready: String,
+    pub phase: String,
+    pub restarts: u32,
+    pub node: String,
+    pub ip: String,
+    pub created: String,
+    pub containers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct KubeDeployment {
+    pub namespace: String,
+    pub name: String,
+    pub desired: u32,
+    pub ready: u32,
+    pub available: u32,
+    pub images: Vec<String>,
+    pub created: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct KubeService {
+    pub namespace: String,
+    pub name: String,
+    pub kind: String,
+    pub cluster_ip: String,
+    pub ports: String,
+    pub node_ports: Vec<u16>,
+    pub created: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct KubeOverview {
+    pub nodes: Vec<KubeNode>,
+    pub namespaces: Vec<String>,
+    pub pods: Vec<KubePod>,
+    pub deployments: Vec<KubeDeployment>,
+    pub services: Vec<KubeService>,
+}
+
+// ----- k3s releases -----
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum KubeReleaseSource {
+    /// The list compiled into the app, used when the release feed was never reachable.
+    #[default]
+    BuiltIn,
+    /// Downloaded from the k3s release channel feed just now.
+    Online,
+    /// An earlier download, kept on disk.
+    Cached,
+}
+
+/// Which k3s versions can be installed. Tags are Docker image tags such as `v1.37.4-k3s1`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct KubeReleases {
+    /// The newest release of the k3s stable channel.
+    pub recommended: String,
+    /// Offered for new clusters: the newest release of the most recent minor versions, newest first.
+    pub offered: Vec<String>,
+    /// The newest release of every minor version the feed knows, newest first. Used for upgrades.
+    pub latest_per_minor: Vec<String>,
+    pub source: KubeReleaseSource,
+    /// Unix seconds of the download the list comes from.
+    pub fetched_at: Option<i64>,
+    /// Why the release feed could not be read, when it could not.
+    pub error: Option<String>,
+}
+
+/// A k3s release such as `v1.37.4-k3s1` (image tag) or `v1.37.4+k3s1` (release name).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct K3sVersion {
+    pub major: u32,
+    pub minor: u32,
+    pub patch: u32,
+    pub build: u32,
+}
+
+impl K3sVersion {
+    /// Parses a release name or image tag. Release candidates and other pre-releases are rejected.
+    pub fn parse(text: &str) -> Option<Self> {
+        let text = text.trim().strip_prefix('v')?;
+        let (core, build) = text.rsplit_once("k3s")?;
+        let core = core.strip_suffix('-').or_else(|| core.strip_suffix('+'))?;
+        let mut parts = core.split('.').map(|p| p.parse::<u32>().ok());
+        let (major, minor, patch) = (parts.next()??, parts.next()??, parts.next()??);
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(K3sVersion { major, minor, patch, build: build.parse().ok()? })
+    }
+
+    /// The Docker image tag, for example `v1.37.4-k3s1`.
+    pub fn tag(&self) -> String {
+        format!("v{}.{}.{}-k3s{}", self.major, self.minor, self.patch, self.build)
+    }
+
+    /// Short form for people, for example `1.37.4`.
+    pub fn display(&self) -> String {
+        if self.build > 1 {
+            format!("{}.{}.{} (k3s{})", self.major, self.minor, self.patch, self.build)
+        } else {
+            format!("{}.{}.{}", self.major, self.minor, self.patch)
+        }
+    }
+
+    pub fn same_minor(&self, other: &K3sVersion) -> bool {
+        self.major == other.major && self.minor == other.minor
+    }
+}
+
+/// Short form of a tag for people; falls back to the tag itself.
+pub fn k3s_display(tag: &str) -> String {
+    K3sVersion::parse(tag).map(|v| v.display()).unwrap_or_else(|| tag.to_string())
+}
+
+/// Whether a cluster on `current` may move to `target`. Kubernetes supports upgrading one minor
+/// version at a time and never downgrading.
+pub fn kube_check_upgrade(current: &str, target: &str) -> Result<(), String> {
+    let cur = K3sVersion::parse(current).ok_or_else(|| format!("unknown cluster version {current}"))?;
+    let new = K3sVersion::parse(target).ok_or_else(|| format!("unknown k3s version {target}"))?;
+    if new == cur {
+        return Err(format!("the cluster already runs {}", cur.display()));
+    }
+    if new < cur {
+        return Err(format!("the cluster runs {}; downgrading to {} is not supported", cur.display(), new.display()));
+    }
+    if new.major != cur.major || new.minor > cur.minor + 1 {
+        return Err(format!(
+            "upgrade one minor version at a time: from {} go to {}.{} first",
+            cur.display(),
+            cur.major,
+            cur.minor + 1
+        ));
+    }
+    Ok(())
+}
+
+/// Versions a cluster on `current` can move to directly, newest last: the newest patch of its own
+/// minor version and the newest release of the next minor version.
+pub fn kube_upgrade_targets(current: &str, latest_per_minor: &[String]) -> Vec<String> {
+    let Some(cur) = K3sVersion::parse(current) else { return Vec::new() };
+    let known: Vec<K3sVersion> = latest_per_minor.iter().filter_map(|t| K3sVersion::parse(t)).collect();
+    let newest = |minor: u32| known.iter().filter(|v| v.major == cur.major && v.minor == minor && **v > cur).max().copied();
+    [newest(cur.minor), newest(cur.minor + 1)].into_iter().flatten().map(|v| v.tag()).collect()
+}
+
+// ----- Rancher Desktop -----
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RdPhase {
+    #[default]
+    Unknown,
+    NotInstalled,
+    /// The application is not running.
+    Stopped,
+    Starting,
+    Running,
+    Stopping,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct RdStatus {
+    pub installed: bool,
+    pub path: String,
+    pub version: String,
+    pub phase: RdPhase,
+    pub app_running: bool,
+    /// Raw `vmState` reported by Rancher Desktop, when it answers.
+    pub backend_state: Option<String>,
+    pub container_engine: Option<String>,
+    /// An operation started from this app is still in progress.
+    pub busy: Option<String>,
+    pub last_error: Option<String>,
+}
+
+// ----- WSL resources -----
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct WslSettings {
+    /// Unset means WSL picks (50% of host memory).
+    pub memory_mb: Option<u64>,
+    /// Unset means all logical processors.
+    pub processors: Option<u32>,
+    /// Unset means WSL picks (25% of host memory); `Some(0)` turns swap off.
+    pub swap_mb: Option<u64>,
+    /// `disabled`, `gradual` or `dropcache`.
+    pub auto_memory_reclaim: Option<String>,
+    pub sparse_vhd: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct VmDisk {
+    pub name: String,
+    pub path: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct WslResources {
+    pub config_path: String,
+    pub config_exists: bool,
+    pub settings: WslSettings,
+    pub host_cpus: u32,
+    pub host_memory: u64,
+    pub disks: Vec<VmDisk>,
+    pub wsl_version: String,
+}
+
+// ----- app preferences kept by the shell -----
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AppPrefs {
+    /// Closing the window keeps the app running in the tray.
+    pub close_to_tray: bool,
+}
+
+impl Default for AppPrefs {
+    fn default() -> Self {
+        Self { close_to_tray: true }
+    }
+}
+
+/// The app theme as the native window needs it, so the title bar matches the UI.
+/// Colours are `#rrggbb`, resolved from the stylesheet's tokens.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct WindowTheme {
+    /// `dark`, `light` or `system`.
+    pub mode: String,
+    /// Whether the resolved theme is dark.
+    pub dark: bool,
+    pub caption: String,
+    pub text: String,
+    pub border: String,
+    pub background: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tags(list: &[&str]) -> Vec<String> {
+        list.iter().map(|t| t.to_string()).collect()
+    }
+
+    #[test]
+    fn parses_tags_and_release_names_but_not_prereleases() {
+        let v = K3sVersion::parse("v1.37.4-k3s1").unwrap();
+        assert_eq!(v, K3sVersion { major: 1, minor: 37, patch: 4, build: 1 });
+        assert_eq!(K3sVersion::parse("v1.37.4+k3s1"), Some(v));
+        assert_eq!(K3sVersion::parse("v1.30.14+k3s2").unwrap().tag(), "v1.30.14-k3s2");
+        assert_eq!(K3sVersion::parse("v1.30.14+k3s2").unwrap().display(), "1.30.14 (k3s2)");
+        assert_eq!(K3sVersion::parse("v1.18.2-rc3+k3s1"), None);
+        assert_eq!(K3sVersion::parse("1.37.4-k3s1"), None);
+        assert_eq!(K3sVersion::parse("latest"), None);
+        assert!(K3sVersion::parse("v1.37.10-k3s1") > K3sVersion::parse("v1.37.9-k3s1"));
+    }
+
+    #[test]
+    fn upgrades_move_forward_one_minor_at_a_time() {
+        assert!(kube_check_upgrade("v1.36.8-k3s1", "v1.36.9-k3s1").is_ok());
+        assert!(kube_check_upgrade("v1.36.8-k3s1", "v1.37.4-k3s1").is_ok());
+        assert!(kube_check_upgrade("v1.36.8-k3s1", "v1.36.8-k3s2").is_ok());
+        assert!(kube_check_upgrade("v1.35.12-k3s1", "v1.37.4-k3s1").unwrap_err().contains("1.36 first"));
+        assert!(kube_check_upgrade("v1.37.4-k3s1", "v1.36.8-k3s1").unwrap_err().contains("downgrading"));
+        assert!(kube_check_upgrade("v1.37.4-k3s1", "v1.37.4-k3s1").unwrap_err().contains("already runs"));
+    }
+
+    #[test]
+    fn upgrade_targets_are_the_newest_patch_and_the_next_minor() {
+        let feed = tags(&["v1.38.1-k3s1", "v1.37.5-k3s1", "v1.36.9-k3s1", "v1.35.12-k3s1"]);
+        assert_eq!(kube_upgrade_targets("v1.36.8-k3s1", &feed), tags(&["v1.36.9-k3s1", "v1.37.5-k3s1"]));
+        assert_eq!(kube_upgrade_targets("v1.37.5-k3s1", &feed), tags(&["v1.38.1-k3s1"]));
+        assert!(kube_upgrade_targets("v1.38.1-k3s1", &feed).is_empty());
+        assert!(kube_upgrade_targets("custom", &feed).is_empty());
+    }
+}

@@ -166,7 +166,12 @@ impl Engine {
     pub async fn containers(&self) -> Result<Vec<m::ContainerSummary>> {
         let opts = qp::ListContainersOptionsBuilder::default().all(true).build();
         let list = self.docker.list_containers(Some(opts)).await?;
-        let mut out: Vec<_> = list.into_iter().map(map_container).collect();
+        let mut out: Vec<_> = list
+            .into_iter()
+            // Helper containers of the file browser are an implementation detail.
+            .filter(|c| !c.labels.as_ref().map(|l| l.contains_key(crate::fs::HELPER_LABEL)).unwrap_or(false))
+            .map(map_container)
+            .collect();
         out.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(out)
     }
@@ -394,6 +399,8 @@ impl Engine {
     }
 
     pub async fn remove_volume(&self, name: &str) -> Result<()> {
+        // The file browser may still hold the volume through its helper container.
+        crate::fs::drop_volume_helper(self, name).await;
         let o = qp::RemoveVolumeOptionsBuilder::default().force(false).build();
         self.docker.remove_volume(name, Some(o)).await.map_err(|e| anyhow!("{e}"))
     }

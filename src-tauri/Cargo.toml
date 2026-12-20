@@ -17,8 +17,13 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 cd-models = { path = "../crates/models" }
 cd-engine = { path = "../crates/engine" }
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-opener = "2"
 serde.workspace = true
 serde_json.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+tauri-plugin-single-instance = "2"
+base64 = "0.23"
+
+[target."cfg(windows)".dependencies]
+windows = { version = "0.62", features = ["Win32_Graphics_Dwm", "Win32_Foundation"] }

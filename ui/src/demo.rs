@@ -12,12 +12,12 @@ use std::time::Duration;
 
 type Listener = Box<dyn FnMut(&str)>;
 
-struct Demo {
-    containers: Vec<ContainerSummary>,
+pub(crate) struct Demo {
+    pub(crate) containers: Vec<ContainerSummary>,
     paused: HashSet<String>,
     images: Vec<ImageSummary>,
     volumes: Vec<VolumeSummary>,
-    networks: Vec<NetworkSummary>,
+    pub(crate) networks: Vec<NetworkSummary>,
     cache: Vec<BuildCacheEntry>,
     phase: f64,
     stream_seq: u64,
@@ -30,7 +30,7 @@ thread_local! {
     static DEMO: RefCell<Option<Demo>> = const { RefCell::new(None) };
 }
 
-fn with<R>(f: impl FnOnce(&mut Demo) -> R) -> R {
+pub(crate) fn with<R>(f: impl FnOnce(&mut Demo) -> R) -> R {
     DEMO.with(|d| {
         let mut d = d.borrow_mut();
         let demo = d.get_or_insert_with(Demo::new);
@@ -152,7 +152,7 @@ impl Demo {
     }
 }
 
-fn emit<T: Serialize>(event: &'static str, payload: &T) {
+pub(crate) fn emit<T: Serialize>(event: &'static str, payload: &T) {
     let json = serde_json::to_string(payload).unwrap_or_else(|_| "null".into());
     // Listeners may re-enter the demo, so run them outside the borrow.
     let mut taken = with(|d| d.listeners.remove(event)).unwrap_or_default();
@@ -420,11 +420,11 @@ fn start_logs(timestamps: bool) -> String {
     stream_id
 }
 
-fn ok<T: Serialize>(v: T) -> Result<String, String> {
+pub(crate) fn ok<T: Serialize>(v: T) -> Result<String, String> {
     serde_json::to_string(&v).map_err(|e| e.to_string())
 }
 
-fn arg_str(args: &Value, key: &str) -> String {
+pub(crate) fn arg_str(args: &Value, key: &str) -> String {
     args.get(key).and_then(|v| v.as_str()).unwrap_or_default().to_string()
 }
 
@@ -525,6 +525,6 @@ pub fn handle(cmd: &str, args_json: &str) -> Result<String, String> {
             }
             ok(())
         }
-        other => Err(format!("demo backend: unknown command {other}")),
+        other => crate::demo_extra::handle(other, &args),
     }
 }

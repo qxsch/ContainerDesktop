@@ -10,10 +10,16 @@ The whole stack is Rust: a Tauri 2 shell, a backend crate on [bollard](https://g
 | --- | --- |
 | Overview | Live CPU, memory, network and disk I/O for the whole engine and per container, stacked resource chart, top consumers, storage breakdown, engine activity feed |
 | Containers | Compose projects grouped with bulk start, stop, restart and delete, filters, ports as clickable chips, live stats per row |
-| Container drawer | Overview, streaming logs (search, follow, wrap), per-container stats charts, full config, networks and mounts |
-| Images, volumes, networks | Usage, size and attachment counts, prune and remove with confirmation, Compose project labels |
+| Container drawer | Overview, streaming logs (search, follow, wrap), terminal (xterm.js over `docker exec`), file browser with editing, per-container stats charts, full config, networks and mounts. The drawer is resizable. |
+| Files | Browse and preview files in containers, volumes and images; edit text files in running containers and in volumes; browse an image layer by layer with added, changed and deleted files marked |
+| Images, volumes | Usage, size and attachment counts, prune and remove with confirmation, Compose project labels, load an image into the Kubernetes cluster |
+| Networks | Create (driver, subnet, gateway, IP range, internal, attachable, IPv6, labels), inspect, connect and disconnect containers with alias and fixed IP, prune |
 | Builds and cache | Every buildx builder with driver, BuildKit version and platforms, build cache usage and prune, multi-arch setup tips, unreachable builders flagged |
-| Settings | Engine selection, theme and accent colour, compatibility signals |
+| Kubernetes | Opt-in single-node k3s cluster: enable, start, stop, upgrade, remove completely. Pods, deployments, services and nodes with logs, scale, restart, delete, apply YAML, NodePort links and kubeconfig merge |
+| Resources | Start and stop Rancher Desktop, engine usage, WSL memory, CPU and swap limits (`.wslconfig`), virtual disks |
+| Settings | Engine selection, theme and accent colour (the native title bar follows the theme), close to tray, compatibility signals |
+
+The app lives in the tray: the icon shows whether the engine is running, and closing the window keeps the app running unless you turn that off in Settings.
 
 The UI never needs a Docker Desktop installation. It also runs against mock data (see Demo mode) so you can work on the design without an engine.
 
@@ -32,14 +38,14 @@ flowchart LR
 
 - `crates/models` holds the serde types shared by the backend and the UI, so the wire format is checked by the compiler on both ends.
 - `crates/engine` wraps the Docker API: connection discovery, container and image operations, a stats sampler that fans out to the UI, log streaming, the engine event stream and buildx builder discovery.
-- `src-tauri` exposes the engine as Tauri commands and pushes `cd://stats`, `cd://status`, `cd://engine-event`, `cd://changed` and `cd://logs` events.
+- `src-tauri` exposes the engine as Tauri commands and pushes `cd://stats`, `cd://status`, `cd://engine-event`, `cd://changed`, `cd://logs`, `cd://exec` (terminal output), `cd://kube` and `cd://rd` (Rancher Desktop) events. It also owns the tray icon.
 - `ui` is the Leptos client-side-rendered app, built with Trunk. `ui/src/api.rs` is the only place that touches Tauri, and falls back to `ui/src/demo.rs` when it runs in a plain browser.
 
 CPU percentages follow `docker stats` (per core, so a container can exceed 100%). Host-wide charts divide by the number of CPUs.
 
 ## Requirements
 
-- Windows 11 with [Rancher Desktop](https://rancherdesktop.io/) 1.25 or newer, container engine set to **dockerd (moby)**. Kubernetes can stay disabled.
+- Windows 11 with [Rancher Desktop](https://rancherdesktop.io/) 1.25 or newer, container engine set to **dockerd (moby)**. Rancher Desktop's own Kubernetes can stay disabled; the app brings its own opt-in cluster.
 - Rust stable with the WebAssembly target: `rustup target add wasm32-unknown-unknown`
 - `cargo install tauri-cli trunk`
 
@@ -93,23 +99,40 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\verify-engine.ps1
 
 - VS Code dev containers use the `docker` CLI on your `PATH`, so the Dev Containers extension works unchanged. Dev containers show up in the container list with a "dev container" badge.
 
+## Kubernetes
+
+Kubernetes is off until you enable it on the Kubernetes page. It runs as one k3s container (`cd-k3s`) with one data volume (`cd-k3s-data`), publishes the API on `127.0.0.1:6443`, ingress on `8880`/`8443` and NodePorts `30000-30009`, and writes its kubeconfig to `~\.kube\container-desktop.yaml`. Merging it into `~\.kube\config` is optional; the first merge keeps a backup as `config.cd-backup`. "Remove completely" deletes the container, the volume and the kubeconfig entries, and optionally the k3s images.
+
+### Versions and upgrades
+
+- The version list comes from the [k3s release channel feed](https://update.k3s.io/v1-release/channels), the same feed k3s uses for its own upgrades. It offers the newest release of the three most recent minor versions and recommends the `stable` channel, so new k3s releases show up without an app update.
+- The list is cached for a day in the app cache folder (`%LOCALAPPDATA%\dev.qxsch.containerdesktop\k3s-releases.json`); "Check now" asks the feed again. When the feed cannot be reached, the page uses the last download, or the list built into the app, and says so.
+- The request uses the Windows certificate store and the proxy from `HTTPS_PROXY` or the Windows internet settings. Proxy auto-config (PAC) scripts are not evaluated; in that case the cached or built-in list is used.
+- When a newer version exists, the page offers an upgrade: the newest patch of the cluster's minor version and the newest release of the next minor version. Kubernetes supports upgrading one minor version at a time and no downgrades, and the app enforces both.
+- An upgrade replaces the container on the same data volume, so workloads, volumes, certificates and kubeconfigs are kept. It waits until the node reports the new version. If the new version does not come up, the previous container is restored.
+
+The feed is the only internet request the app itself sends, and only while the Kubernetes page is open. Image pulls, including the k3s image, go through the container engine and its proxy settings.
+
+## Resources and Rancher Desktop
+
+- The Resources page edits the `[wsl2]` section of `%USERPROFILE%\.wslconfig` (memory, processors, swap, `autoMemoryReclaim`, `sparseVhd`) and keeps comments and settings it does not know. The first save keeps a backup as `.wslconfig.cd-backup`. Changes apply after WSL restarts; "Save and restart engine" stops Rancher Desktop, runs `wsl --shutdown` and starts it again.
+- Rancher Desktop is started and stopped with its own `rdctl`. Stopping it stops every container.
+
 ## Repository layout
 
 ```
 crates/models    shared serde types
-crates/engine    Docker Engine API client, stats, logs, events, buildx discovery
-src-tauri        Tauri 2 shell and commands
+crates/engine    Docker Engine API client, stats, logs, events, buildx discovery, files, exec, networks,
+                 k3s cluster and release feed, Rancher Desktop control, .wslconfig
+src-tauri        Tauri 2 shell, commands and tray
 ui               Leptos frontend (components, pages, charts, demo backend, CSS design system)
+ui/assets/xterm  xterm.js 5.5.0 (MIT), vendored
 scripts          engine verification
 ```
 
 ## Not built yet
 
-- Terminal into a container (exec with xterm.js)
-- Kubernetes page for a disposable cluster (kind or k3d), opt-in and fully removable
-- Resource limits page for WSL2 (`.wslconfig`: CPUs, memory, swap)
-- Starting and stopping Rancher Desktop from the app
-- Tray icon and launch at login
+- Launch at login
 - Alternative engine backends
 
 ## License

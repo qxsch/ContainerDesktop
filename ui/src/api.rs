@@ -189,3 +189,150 @@ pub async fn open_url(url: &str) -> Result<(), String> {
     }
     call("open_url", &A { url }).await
 }
+
+// ----- file browser -----
+
+pub async fn image_layers(id: &str) -> Result<ImageLayers, String> {
+    call("image_layers", &Id { id }).await
+}
+pub async fn fs_list(target: &FsTarget, path: &str) -> Result<FsListing, String> {
+    call("fs_list", &serde_json::json!({ "target": target, "path": path })).await
+}
+pub async fn fs_read(target: &FsTarget, path: &str) -> Result<FsFile, String> {
+    call("fs_read", &serde_json::json!({ "target": target, "path": path })).await
+}
+pub async fn fs_write(target: &FsTarget, path: &str, text: &str) -> Result<(), String> {
+    call("fs_write", &serde_json::json!({ "target": target, "path": path, "text": text })).await
+}
+pub async fn fs_upload(target: &FsTarget, dir: &str, name: &str, base64: &str) -> Result<(), String> {
+    call("fs_upload", &serde_json::json!({ "target": target, "dir": dir, "name": name, "base64": base64 })).await
+}
+pub async fn fs_mkdir(target: &FsTarget, path: &str) -> Result<(), String> {
+    call("fs_mkdir", &serde_json::json!({ "target": target, "path": path })).await
+}
+pub async fn fs_delete(target: &FsTarget, path: &str) -> Result<(), String> {
+    call("fs_delete", &serde_json::json!({ "target": target, "path": path })).await
+}
+pub async fn fs_rename(target: &FsTarget, from: &str, to: &str) -> Result<(), String> {
+    call("fs_rename", &serde_json::json!({ "target": target, "from": from, "to": to })).await
+}
+pub async fn fs_download(target: &FsTarget, path: &str) -> Result<String, String> {
+    call("fs_download", &serde_json::json!({ "target": target, "path": path })).await
+}
+pub async fn fs_close(target: &FsTarget) -> Result<(), String> {
+    call("fs_close", &serde_json::json!({ "target": target })).await
+}
+pub async fn reveal_path(path: &str) -> Result<(), String> {
+    call("reveal_path", &serde_json::json!({ "path": path })).await
+}
+
+// ----- terminal -----
+
+pub async fn exec_start(id: &str, cols: u32, rows: u32) -> Result<String, String> {
+    call("exec_start", &serde_json::json!({ "id": id, "cols": cols, "rows": rows })).await
+}
+pub async fn exec_write(session: &str, data: &str) -> Result<(), String> {
+    call("exec_write", &serde_json::json!({ "session": session, "data": data })).await
+}
+pub async fn exec_resize(session: &str, cols: u32, rows: u32) -> Result<(), String> {
+    call("exec_resize", &serde_json::json!({ "session": session, "cols": cols, "rows": rows })).await
+}
+pub async fn exec_stop(session: &str) -> Result<(), String> {
+    call("exec_stop", &serde_json::json!({ "session": session })).await
+}
+
+// ----- networks -----
+
+pub async fn create_network(request: &NetworkCreate) -> Result<String, String> {
+    call("create_network", &serde_json::json!({ "request": request })).await
+}
+pub async fn inspect_network(id: &str) -> Result<NetworkDetail, String> {
+    call("inspect_network", &Id { id }).await
+}
+pub async fn connect_network(network: &str, container: &str, aliases: &[String], ipv4: &str) -> Result<(), String> {
+    call("connect_network", &serde_json::json!({ "network": network, "container": container, "aliases": aliases, "ipv4": ipv4 })).await
+}
+pub async fn disconnect_network(network: &str, container: &str, force: bool) -> Result<(), String> {
+    call("disconnect_network", &serde_json::json!({ "network": network, "container": container, "force": force })).await
+}
+pub async fn prune_networks() -> Result<PruneResult, String> {
+    call("prune_networks", &NoArgs {}).await
+}
+
+// ----- Kubernetes -----
+
+pub async fn kube_status() -> Result<KubeStatus, String> {
+    call("kube_status", &NoArgs {}).await
+}
+pub async fn kube_enable(version: &str) -> Result<(), String> {
+    call("kube_enable", &serde_json::json!({ "version": version })).await
+}
+pub async fn kube_releases(refresh: bool) -> Result<KubeReleases, String> {
+    call("kube_releases", &serde_json::json!({ "refresh": refresh })).await
+}
+pub async fn window_theme(theme: &WindowTheme) -> Result<(), String> {
+    call("window_theme", &serde_json::json!({ "theme": theme })).await
+}
+pub async fn kube_upgrade(version: &str) -> Result<(), String> {
+    call("kube_upgrade", &serde_json::json!({ "version": version })).await
+}
+pub async fn kube_start() -> Result<(), String> {
+    call("kube_start", &NoArgs {}).await
+}
+pub async fn kube_stop() -> Result<(), String> {
+    call("kube_stop", &NoArgs {}).await
+}
+pub async fn kube_disable(remove_images: bool) -> Result<(), String> {
+    call("kube_disable", &serde_json::json!({ "remove_images": remove_images })).await
+}
+pub async fn kube_overview() -> Result<KubeOverview, String> {
+    call("kube_overview", &NoArgs {}).await
+}
+pub async fn kube_delete(kind: &str, namespace: &str, name: &str) -> Result<(), String> {
+    call("kube_delete", &serde_json::json!({ "kind": kind, "namespace": namespace, "name": name })).await
+}
+pub async fn kube_restart(namespace: &str, name: &str) -> Result<(), String> {
+    call("kube_restart", &serde_json::json!({ "namespace": namespace, "name": name })).await
+}
+pub async fn kube_scale(namespace: &str, name: &str, replicas: u32) -> Result<(), String> {
+    call("kube_scale", &serde_json::json!({ "namespace": namespace, "name": name, "replicas": replicas })).await
+}
+pub async fn kube_pod_logs(namespace: &str, pod: &str, tail: u32) -> Result<String, String> {
+    call("kube_pod_logs", &serde_json::json!({ "namespace": namespace, "pod": pod, "tail": tail })).await
+}
+pub async fn kube_apply(yaml: &str) -> Result<String, String> {
+    call("kube_apply", &serde_json::json!({ "yaml": yaml })).await
+}
+pub async fn kube_load_image(image: &str) -> Result<String, String> {
+    call("kube_load_image", &serde_json::json!({ "image": image })).await
+}
+pub async fn kube_kubeconfig(merge: bool, make_current: bool) -> Result<(), String> {
+    call("kube_kubeconfig", &serde_json::json!({ "merge": merge, "make_current": make_current })).await
+}
+
+// ----- Rancher Desktop, WSL resources, preferences -----
+
+pub async fn rd_status() -> Result<RdStatus, String> {
+    call("rd_status", &NoArgs {}).await
+}
+pub async fn rd_start() -> Result<(), String> {
+    call("rd_start", &NoArgs {}).await
+}
+pub async fn rd_stop() -> Result<(), String> {
+    call("rd_stop", &NoArgs {}).await
+}
+pub async fn wsl_resources() -> Result<WslResources, String> {
+    call("wsl_resources", &NoArgs {}).await
+}
+pub async fn wsl_save(settings: &WslSettings) -> Result<(), String> {
+    call("wsl_save", &serde_json::json!({ "settings": settings })).await
+}
+pub async fn wsl_apply(settings: &WslSettings) -> Result<(), String> {
+    call("wsl_apply", &serde_json::json!({ "settings": settings })).await
+}
+pub async fn get_prefs() -> Result<AppPrefs, String> {
+    call("get_prefs", &NoArgs {}).await
+}
+pub async fn set_prefs(prefs: &AppPrefs) -> Result<(), String> {
+    call("set_prefs", &serde_json::json!({ "prefs": prefs })).await
+}

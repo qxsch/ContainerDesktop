@@ -16,6 +16,36 @@ thread_local! {
     static LAST_DISK: Cell<f64> = const { Cell::new(0.0) };
     static LOG_SINKS: RefCell<HashMap<String, Rc<dyn Fn(LogBatch)>>> = RefCell::new(HashMap::new());
     static LOG_PENDING: RefCell<HashMap<String, Vec<LogBatch>>> = RefCell::new(HashMap::new());
+    static EXEC_SINKS: RefCell<HashMap<String, Rc<dyn Fn(ExecOutput)>>> = RefCell::new(HashMap::new());
+    static EXEC_PENDING: RefCell<HashMap<String, Vec<ExecOutput>>> = RefCell::new(HashMap::new());
+}
+
+/// Routes a terminal session to `sink`, replaying output that arrived before the subscription.
+pub fn subscribe_exec(session: &str, sink: Rc<dyn Fn(ExecOutput)>) {
+    let backlog = EXEC_PENDING.with(|p| p.borrow_mut().remove(session)).unwrap_or_default();
+    for out in backlog {
+        sink(out);
+    }
+    EXEC_SINKS.with(|s| s.borrow_mut().insert(session.to_string(), sink));
+}
+
+pub fn unsubscribe_exec(session: &str) {
+    EXEC_SINKS.with(|s| s.borrow_mut().remove(session));
+    EXEC_PENDING.with(|p| p.borrow_mut().remove(session));
+}
+
+fn route_exec(out: ExecOutput) {
+    let sink = EXEC_SINKS.with(|s| s.borrow().get(&out.session).cloned());
+    match sink {
+        Some(sink) => sink(out),
+        None => EXEC_PENDING.with(|p| {
+            let mut pending = p.borrow_mut();
+            if pending.len() > 16 {
+                pending.clear();
+            }
+            pending.entry(out.session.clone()).or_default().push(out);
+        }),
+    }
 }
 
 /// Routes a log stream to `sink`, replaying batches that arrived before the subscription.
@@ -68,6 +98,19 @@ pub fn init(store: Store) {
     });
 
     api::listen::<LogBatch>(events::LOGS, route_log);
+    api::listen::<ExecOutput>(events::EXEC, route_exec);
+    api::listen::<RdStatus>(events::RD, move |status| {
+        let was_running = store.rd.with_untracked(|r| r.phase) == RdPhase::Running;
+        let now_running = status.phase == RdPhase::Running;
+        store.rd.set(status);
+        if was_running != now_running {
+            store.soft_reload();
+        }
+    });
+    api::listen::<KubeStatus>(events::KUBE, move |status| {
+        store.kube.set(status);
+        store.soft_reload();
+    });
 
     let pending = Rc::new(Cell::new(false));
     api::listen::<()>(events::CHANGED, move |_| {
@@ -88,6 +131,12 @@ pub fn init(store: Store) {
     leptos::task::spawn_local(async move {
         if let Ok(status) = api::engine_status().await {
             store.status.set(status);
+        }
+        if let Ok(prefs) = api::get_prefs().await {
+            store.prefs.set(prefs);
+        }
+        if let Ok(rd) = api::rd_status().await {
+            store.rd.set(rd);
         }
         let pref = store.context_pref.get_untracked();
         if pref != "auto" {
@@ -123,6 +172,17 @@ async fn refresh(store: Store, page: Page, force: bool) {
             store.contexts.set(ctx);
         }
     }
+    // Rancher Desktop answers without a connected engine, which is when the banner needs it.
+    if !store.connected() || matches!(page, Page::Resources | Page::Settings) {
+        if let Ok(rd) = api::rd_status().await {
+            store.rd.set(rd);
+        }
+    }
+    if page == Page::Resources {
+        if let Ok(res) = api::wsl_resources().await {
+            store.wsl.set(Some(res));
+        }
+    }
     if !store.connected() {
         return;
     }
@@ -136,6 +196,11 @@ async fn refresh(store: Store, page: Page, force: bool) {
     }
     store.containers_loaded.set(true);
 
+    if page != Page::Kubernetes {
+        if let Ok(status) = api::kube_status().await {
+            store.kube.set(status);
+        }
+    }
     let wants_disk = matches!(page, Page::Overview | Page::Volumes | Page::Builds);
     let stale = fmt::now_ms() - LAST_DISK.with(|d| d.get()) > 8000.0;
     if wants_disk && (force || stale || store.disk.get_untracked().is_none()) {
@@ -160,6 +225,24 @@ async fn refresh(store: Store, page: Page, force: bool) {
         Page::Builds | Page::Settings => {
             if let Ok(b) = api::list_builders().await {
                 store.builders.set(Some(b));
+            }
+        }
+        Page::Kubernetes => {
+            if let Ok(status) = api::kube_status().await {
+                let running = status.state == KubeState::Running;
+                store.kube.set(status);
+                if running {
+                    match api::kube_overview().await {
+                        Ok(o) => store.kube_overview.set(Some(o)),
+                        Err(_) => store.kube_overview.set(None),
+                    }
+                } else {
+                    store.kube_overview.set(None);
+                }
+            }
+            // The Images dialog can push to the cluster, so keep the image list fresh too.
+            if let Ok(l) = api::list_images().await {
+                store.images.set(l);
             }
         }
         _ => {}

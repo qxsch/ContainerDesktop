@@ -311,6 +311,42 @@
   box-shadow: var(--shadow);
   animation: slide-in 0.28s var(--ease);
 }
+.drawer.dragging {
+  user-select: none;
+}
+.drawer-resize {
+  position: absolute;
+  left: -5px;
+  top: 0;
+  bottom: 0;
+  width: 11px;
+  cursor: col-resize;
+  z-index: 3;
+  touch-action: none;
+}
+.drawer-resize::after {
+  content: "";
+  position: absolute;
+  left: 4px;
+  top: 50%;
+  width: 3px;
+  height: 56px;
+  margin-top: -28px;
+  border-radius: 3px;
+  background: var(--border-strong);
+  opacity: 0;
+  transition: opacity 0.15s, background 0.15s, height 0.15s var(--ease), margin-top 0.15s var(--ease);
+}
+.drawer:hover .drawer-resize::after {
+  opacity: 0.7;
+}
+.drawer-resize:hover::after,
+.drawer.dragging .drawer-resize::after {
+  opacity: 1;
+  background: var(--accent);
+  height: 84px;
+  margin-top: -42px;
+}
 .drawer-head {
   display: flex;
   align-items: center;

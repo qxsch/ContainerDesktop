@@ -94,6 +94,13 @@ pub fn Sidebar() -> impl IntoView {
         format!("{}/{}", store.running_count(), total)
     });
     let images = Signal::derive(move || store.status.with(|s| s.info.as_ref().map(|i| i.images).unwrap_or(0)).to_string());
+    let kube_badge = Signal::derive(move || {
+        store.kube.with(|k| match k.state {
+            KubeState::Running => "on".to_string(),
+            KubeState::Starting => "…".to_string(),
+            _ => String::new(),
+        })
+    });
 
     let (engine_title, engine_sub) = (
         Signal::derive(move || {
@@ -126,7 +133,9 @@ pub fn Sidebar() -> impl IntoView {
                 {nav_item(store, Page::Networks, "network", "Networks", None)}
                 <div class="nav-label">"Build"</div>
                 {nav_item(store, Page::Builds, "hammer", "Builds & cache", None)}
+                {nav_item(store, Page::Kubernetes, "kube", "Kubernetes", Some(kube_badge))}
                 <div class="nav-label">"System"</div>
+                {nav_item(store, Page::Resources, "gauge", "Resources", None)}
                 {nav_item(store, Page::Settings, "sliders", "Settings", None)}
             </nav>
             <div class="sidebar-foot">
@@ -238,24 +247,103 @@ pub fn ConfirmModal() -> impl IntoView {
 }
 
 #[component]
+pub fn PromptModal() -> impl IntoView {
+    let store = expect_context::<Store>();
+    move || {
+        store.prompt.get().map(|p| {
+            let value = RwSignal::new(p.value.clone());
+            let on_submit = p.on_submit;
+            let submit = move || {
+                let text = value.get_untracked();
+                if text.trim().is_empty() {
+                    return;
+                }
+                store.prompt.set(None);
+                on_submit.run(text.trim().to_string());
+            };
+            let input = NodeRef::<leptos::html::Input>::new();
+            Effect::new(move |_| {
+                if let Some(el) = input.get() {
+                    let _ = el.focus();
+                    el.select();
+                }
+            });
+            view! {
+                <div class="modal-wrap" on:click=move |_| store.prompt.set(None)>
+                    <div class="modal" on:click=|ev| ev.stop_propagation()>
+                        <h3>{p.title.clone()}</h3>
+                        <label class="field-label">{p.label.clone()}</label>
+                        <input
+                            class="input"
+                            style="width:100%"
+                            node_ref=input
+                            prop:value=move || value.get()
+                            on:input=move |ev| value.set(event_target_value(&ev))
+                            on:keydown=move |ev| {
+                                if ev.key() == "Enter" {
+                                    submit();
+                                }
+                            }
+                        />
+                        <div class="modal-actions">
+                            <button class="btn" on:click=move |_| store.prompt.set(None)>"Cancel"</button>
+                            <button class="btn primary" on:click=move |_| submit()>{p.confirm.clone()}</button>
+                        </div>
+                    </div>
+                </div>
+            }
+        })
+    }
+}
+
+#[component]
 pub fn EngineBanner() -> impl IntoView {
     let store = expect_context::<Store>();
     move || {
         let status = store.status.get();
         (!status.connected).then(|| {
+            let rd = store.rd.get();
             let detail = status.error.clone().unwrap_or_else(|| "Looking for a running container engine…".to_string());
+            let starting = matches!(rd.phase, RdPhase::Starting | RdPhase::Stopping) || rd.busy.is_some();
+            let can_start = rd.installed && rd.phase == RdPhase::Stopped;
+            let hint = if rd.installed {
+                match rd.phase {
+                    RdPhase::Starting => " Rancher Desktop is starting up; this view connects automatically.",
+                    RdPhase::Stopping => " Rancher Desktop is shutting down.",
+                    RdPhase::Stopped => " Rancher Desktop is installed but not running.",
+                    _ => " Start Rancher Desktop (or another Docker-compatible engine) and this view connects automatically.",
+                }
+            } else {
+                " Start Rancher Desktop (or another Docker-compatible engine) and this view connects automatically."
+            };
             view! {
                 <div class="banner">
                     <Icon name="alert" size=22/>
                     <div class="banner-body">
                         <strong>"No container engine is reachable"</strong>
-                        <span>{detail}" Start Rancher Desktop (or another Docker-compatible engine) and this view connects automatically."</span>
+                        <span>{detail}{hint}</span>
                     </div>
-                    <button class="btn" on:click=move |_| store.go(Page::Settings)>"Engine settings"</button>
+                    {can_start.then(|| view! {
+                        <button class="btn primary" on:click=move |_| start_rancher(store)><Icon name="power" size=15/>"Start Rancher Desktop"</button>
+                    })}
+                    {starting.then(|| view! { <span class="badge info">"Working…"</span> })}
+                    <button class="btn" on:click=move |_| store.go(Page::Resources)>"Engine & resources"</button>
                 </div>
             }
         })
     }
+}
+
+pub fn start_rancher(store: Store) {
+    store.toast(ToastKind::Info, "Starting Rancher Desktop…");
+    leptos::task::spawn_local(async move {
+        if let Err(e) = crate::api::rd_start().await {
+            store.toast(ToastKind::Bad, e);
+        }
+        if let Ok(rd) = crate::api::rd_status().await {
+            store.rd.set(rd);
+        }
+    });
 }
 
 // ---------------------------------------------------------------- helpers shared by pages
@@ -293,6 +381,28 @@ pub fn state_badge(state: &str, status: &str) -> impl IntoView {
     view! { <span class=class><span class=format!("dot {state}") style="width:7px;height:7px;animation:none"></span>{text}</span> }
 }
 
+pub fn platform_chip(platform: &str) -> impl IntoView {
+    let (os, arch) = platform.split_once('/').unwrap_or(("", platform));
+    let base = arch.split('/').next().unwrap_or(arch);
+    let tone = match base {
+        "amd64" | "x86_64" => "tone-blue",
+        "arm64" | "aarch64" => "tone-violet",
+        "arm" => "tone-amber",
+        "riscv64" => "tone-pink",
+        "ppc64le" | "s390x" => "tone-green",
+        "386" => "tone-orange",
+        _ => "tone-slate",
+    };
+    let os = os.to_string();
+    let arch = arch.to_string();
+    view! {
+        <span class=format!("chip {tone}")>
+            {(!os.is_empty()).then(|| view! { <span class="chip-k">{os.clone()}</span> })}
+            <span>{arch}</span>
+        </span>
+    }
+}
+
 pub fn port_chips(ports: &[PortMapping], max: usize) -> impl IntoView {
     let published: Vec<PortMapping> = {
         let mut seen = std::collections::HashSet::new();
@@ -325,7 +435,7 @@ pub fn port_chips(ports: &[PortMapping], max: usize) -> impl IntoView {
     view! {
         <span style="display:inline-flex;gap:6px;flex-wrap:wrap">
             {chips}
-            {(extra > 0).then(|| view! { <span class="chip">{format!("+{extra}")}</span> })}
+            {(extra > 0).then(|| view! { <span class="chip tone-slate">{format!("+{extra}")}</span> })}
         </span>
     }
 }

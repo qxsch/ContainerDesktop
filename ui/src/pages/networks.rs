@@ -17,6 +17,18 @@ pub fn Networks() -> impl IntoView {
         list
     });
 
+    let prune = move |_| {
+        store.confirm(
+            "Remove unused networks?",
+            "Every custom network that no container is attached to is deleted. The built-in networks are never touched.",
+            "Remove unused",
+            true,
+            move || {
+                store.run(async move { api::prune_networks().await.map(|r| format!("Networks removed: {}", r.deleted)) });
+            },
+        );
+    };
+
     view! {
         <div class="page">
             {page_head(
@@ -27,6 +39,8 @@ pub fn Networks() -> impl IntoView {
                         <Icon name="search" size=16/>
                         <input class="input" placeholder="Search networks…" prop:value=move || query.get() on:input=move |ev| query.set(event_target_value(&ev))/>
                     </div>
+                    <button class="btn" on:click=prune><Icon name="trash" size=15/>"Prune unused"</button>
+                    <button class="btn primary" on:click=move |_| store.network_create.set(true)><Icon name="plus" size=15/>"Create network"</button>
                 },
             )}
             <div class="table-wrap">
@@ -44,11 +58,13 @@ pub fn Networks() -> impl IntoView {
                                 <For each=move || rows.get() key=|n| format!("{}|{}", n.id, n.containers) let:network>
                                     {
                                         let id = network.id.clone();
+                                        let open_id = network.id.clone();
+                                        let inspect_id = network.id.clone();
                                         let name = network.name.clone();
                                         let label = network.name.clone();
                                         let builtin = network.builtin;
                                         view! {
-                                            <tr class="row">
+                                            <tr class="row clickable" on:click=move |_| store.network_detail.set(Some(open_id.clone()))>
                                                 <td>
                                                     <div class="cell-main">
                                                         <Icon name="network" size=18/>
@@ -62,8 +78,13 @@ pub fn Networks() -> impl IntoView {
                                                 <td class="mono" style="font-size:12px">{if network.gateway.is_empty() { "—".to_string() } else { network.gateway.clone() }}</td>
                                                 <td class="num">{network.containers}</td>
                                                 <td class="right"><span class="row-actions">
+                                                    <button class="btn ghost icon-only sm" title="Inspect and connect containers" on:click=move |ev| {
+                                                        ev.stop_propagation();
+                                                        store.network_detail.set(Some(inspect_id.clone()));
+                                                    }><Icon name="eye" size=15/></button>
                                                     {(!builtin).then(|| view! {
-                                                        <button class="btn ghost icon-only sm" title="Delete" on:click=move |_| {
+                                                        <button class="btn ghost icon-only sm" title="Delete" on:click=move |ev| {
+                                                            ev.stop_propagation();
                                                             let id = id.clone();
                                                             store.confirm(
                                                                 format!("Delete network {label}?"),

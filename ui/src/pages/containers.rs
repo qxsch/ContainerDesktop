@@ -85,6 +85,15 @@ fn act_btn(store: Store, id: String, icon: &'static str, title: &'static str, ac
     }
 }
 
+fn tab_btn(store: Store, id: String, icon: &'static str, title: &'static str, tab: &'static str) -> impl IntoView {
+    view! {
+        <button class="btn ghost icon-only sm" title=title on:click=move |ev| {
+            ev.stop_propagation();
+            store.open_container(id.clone(), Some(tab));
+        }><Icon name=icon size=15/></button>
+    }
+}
+
 fn delete_btn(store: Store, id: String, name: String) -> impl IntoView {
     view! {
         <button class="btn ghost icon-only sm" title="Delete" on:click=move |ev| {
@@ -191,6 +200,8 @@ fn render_row(store: Store, row: Row, collapsed: RwSignal<HashSet<String>>) -> A
                     }
                     match state.as_str() {
                         "running" | "restarting" => view! {
+                            {tab_btn(store, id.clone(), "terminal", "Open a terminal", "terminal")}
+                            {tab_btn(store, id.clone(), "folder", "Browse files", "files")}
                             {act_btn(store, id.clone(), "pause", "Pause", ContainerAction::Pause)}
                             {act_btn(store, id.clone(), "stop", "Stop", ContainerAction::Stop)}
                             {act_btn(store, id.clone(), "restart", "Restart", ContainerAction::Restart)}
@@ -198,12 +209,14 @@ fn render_row(store: Store, row: Row, collapsed: RwSignal<HashSet<String>>) -> A
                         }
                         .into_any(),
                         "paused" => view! {
+                            {tab_btn(store, id.clone(), "folder", "Browse files", "files")}
                             {act_btn(store, id.clone(), "play", "Resume", ContainerAction::Unpause)}
                             {act_btn(store, id.clone(), "stop", "Stop", ContainerAction::Stop)}
                             {delete_btn(store, id.clone(), name.clone())}
                         }
                         .into_any(),
                         _ => view! {
+                            {tab_btn(store, id.clone(), "folder", "Browse files", "files")}
                             {act_btn(store, id.clone(), "play", "Start", ContainerAction::Start)}
                             {delete_btn(store, id.clone(), name.clone())}
                         }

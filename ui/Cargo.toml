@@ -14,8 +14,10 @@ js-sys = "0.3"
 web-sys = { version = "0.3", features = [
   "Window", "Document", "Element", "HtmlElement", "HtmlInputElement", "Storage",
   "Navigator", "Clipboard", "MediaQueryList", "DomRect", "Event", "EventTarget",
-  "KeyboardEvent", "MouseEvent", "CssStyleDeclaration", "DomTokenList",
+  "KeyboardEvent", "MouseEvent", "PointerEvent", "CssStyleDeclaration", "DomTokenList",
+  "File", "FileList", "Blob", "DragEvent", "DataTransfer", "HtmlTextAreaElement",
 ] }
 serde.workspace = true
 serde_json.workspace = true
 console_error_panic_hook = "0.1"
+base64 = "0.23"

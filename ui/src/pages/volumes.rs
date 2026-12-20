@@ -70,6 +70,7 @@ pub fn Volumes() -> impl IntoView {
                                     {
                                         let name = volume.name.clone();
                                         let del_name = volume.name.clone();
+                                        let browse_name = volume.name.clone();
                                         let in_use = volume.ref_count.unwrap_or(0) > 0;
                                         view! {
                                             <tr class="row">
@@ -84,6 +85,7 @@ pub fn Volumes() -> impl IntoView {
                                                 <td>{if in_use { view! { <span class="badge ok">{fmt::count(volume.ref_count.unwrap_or(0) as u64, "container")}</span> }.into_any() } else { view! { <span class="badge warn">"Unused"</span> }.into_any() }}</td>
                                                 <td class="muted">{fmt::ago_iso(&volume.created)}</td>
                                                 <td class="right"><span class="row-actions">
+                                                    <button class="btn ghost icon-only sm" title="Browse files" on:click=move |_| store.files.set(Some(FilesSubject::Volume(browse_name.clone())))><Icon name="folder" size=15/></button>
                                                     <button class="btn ghost icon-only sm" title="Delete" on:click=move |_| {
                                                         let del_name = del_name.clone();
                                                         store.confirm(

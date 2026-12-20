@@ -96,6 +96,9 @@ pub fn Images() -> impl IntoView {
                                     {
                                         let (name, extra) = display_name(&image);
                                         let id = image.id.clone();
+                                        let browse_id = image.id.clone();
+                                        let browse_name = name.clone();
+                                        let kube_image = image.repo_tags.first().cloned();
                                         let in_use = image.in_use;
                                         let label = name.clone();
                                         view! {
@@ -109,11 +112,19 @@ pub fn Images() -> impl IntoView {
                                                         {image.dangling.then(|| view! { <span class="badge warn">"dangling"</span> })}
                                                     </div>
                                                 </td>
-                                                <td><span class="chip">{short_id(&image.id)}</span></td>
+                                                <td><span class="chip tone-violet">{short_id(&image.id)}</span></td>
                                                 <td class="num">{fmt::bytes_si(image.size as f64)}</td>
                                                 <td class="muted">{fmt::ago_unix(image.created)}</td>
                                                 <td>{if in_use > 0 { view! { <span class="badge ok">{format!("{}", fmt::count(in_use as u64, "container"))}</span> }.into_any() } else { view! { <span class="faint">"Unused"</span> }.into_any() }}</td>
                                                 <td class="right"><span class="row-actions">
+                                                    {kube_image.map(|reference| view! {
+                                                        <button class="btn ghost icon-only sm" title="Load into the Kubernetes cluster" disabled=move || store.kube.with(|k| k.state != KubeState::Running) on:click=move |_| {
+                                                            let reference = reference.clone();
+                                                            store.toast(ToastKind::Info, format!("Loading {reference} into the cluster…"));
+                                                            store.run(async move { api::kube_load_image(&reference).await.map(|_| format!("{reference} is available in the cluster")) });
+                                                        }><Icon name="kube" size=15/></button>
+                                                    })}
+                                                    <button class="btn ghost icon-only sm" title="Browse files and layers" on:click=move |_| store.files.set(Some(FilesSubject::Image { id: browse_id.clone(), name: browse_name.clone() }))><Icon name="folder" size=15/></button>
                                                     <button class="btn ghost icon-only sm" title="Delete" on:click=move |_| {
                                                         let id = id.clone();
                                                         let force = in_use > 0;

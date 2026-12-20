@@ -4,6 +4,7 @@ mod charts;
 mod components;
 mod data;
 mod demo;
+mod demo_extra;
 mod fmt;
 mod icons;
 mod pages;
