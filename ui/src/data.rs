@@ -119,6 +119,23 @@ pub fn init(store: Store) {
         store.soft_reload();
     });
 
+    // The installer helper starts the app with how the update went; say it once.
+    let told = Rc::new(Cell::new(false));
+    let on_update = Rc::new(move |status: UpdateStatus| {
+        if let Some(outcome) = status.outcome.as_ref().filter(|_| !told.replace(true)) {
+            store.toast(if outcome.ok { ToastKind::Ok } else { ToastKind::Bad }, outcome.message.clone());
+        }
+        store.update.set(status);
+    });
+    let apply = on_update.clone();
+    api::listen::<UpdateStatus>(events::UPDATE, move |status| apply(status));
+    api::listen::<()>(events::UPDATE_PROMPT, move |_| store.update_open.set(true));
+    leptos::task::spawn_local(async move {
+        if let Ok(status) = api::update_status().await {
+            on_update(status);
+        }
+    });
+
     let pending = Rc::new(Cell::new(false));
     api::listen::<()>(events::CHANGED, move |_| {
         if store.stats_paused.get_untracked() {

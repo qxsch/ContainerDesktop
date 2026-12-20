@@ -194,6 +194,10 @@ pub struct Store {
     pub refresh_tick: RwSignal<u64>,
     pub force: RwSignal<bool>,
     pub context_pref: RwSignal<String>,
+    pub update: RwSignal<UpdateStatus>,
+    pub update_open: RwSignal<bool>,
+    /// The check whose update the user put off with "Later"; the next check shows it again.
+    pub update_later: RwSignal<Option<i64>>,
 }
 
 fn storage() -> Option<web_sys::Storage> {
@@ -265,6 +269,9 @@ impl Store {
             refresh_tick: RwSignal::new(0),
             force: RwSignal::new(false),
             context_pref: RwSignal::new(load_pref("cd.context").unwrap_or_else(|| "auto".to_string())),
+            update: RwSignal::new(UpdateStatus::default()),
+            update_open: RwSignal::new(false),
+            update_later: RwSignal::new(None),
         }
     }
 

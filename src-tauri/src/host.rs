@@ -197,6 +197,7 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&open, &status, &PredefinedMenuItem::separator(app)?, &quit])?;
     *app.state::<AppState>().tray_status.lock().unwrap() = Some(status);
+    *app.state::<AppState>().tray_menu.lock().unwrap() = Some(menu.clone());
 
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .tooltip("Container Desktop")
@@ -204,6 +205,10 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
             "open" => show_main_window(app),
+            "update" => {
+                show_main_window(app);
+                let _ = app.emit(events::UPDATE_PROMPT, ());
+            }
             "quit" => app.exit(0),
             _ => {}
         })
@@ -217,6 +222,30 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     }
     builder.build(app)?;
     Ok(())
+}
+
+/// Shows "Update to version …" under the engine status while an update is available.
+pub fn tray_update(app: &AppHandle, version: Option<&str>) {
+    let state = app.state::<AppState>();
+    let Some(menu) = state.tray_menu.lock().unwrap().clone() else { return };
+    let mut slot = state.tray_update.lock().unwrap();
+    match (version, slot.as_ref()) {
+        (Some(version), Some(item)) => {
+            let _ = item.set_text(format!("Update to version {version}…"));
+        }
+        (Some(version), None) => {
+            if let Ok(item) = MenuItem::with_id(app, "update", format!("Update to version {version}…"), true, None::<&str>) {
+                if menu.insert(&item, 2).is_ok() {
+                    *slot = Some(item);
+                }
+            }
+        }
+        (None, Some(item)) => {
+            let _ = menu.remove(item);
+            *slot = None;
+        }
+        (None, None) => {}
+    }
 }
 
 fn set_tray_text(app: &AppHandle, line: &str) {

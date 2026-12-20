@@ -11,4 +11,5 @@ pub mod overview;
 pub mod resources;
 pub mod settings;
 pub mod terminal;
+pub mod update;
 pub mod volumes;

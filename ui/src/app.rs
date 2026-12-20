@@ -2,7 +2,7 @@ use crate::components::*;
 use crate::data;
 use crate::pages::{
     builds::Builds, containers::Containers, dialogs::FilesDialog, drawer::ContainerDrawer, images::Images, kubernetes::Kubernetes, net_dialogs::NetworkDialogs,
-    networks::Networks, overview::Overview, resources::Resources, settings::Settings, volumes::Volumes,
+    networks::Networks, overview::Overview, resources::Resources, settings::Settings, update::{UpdateBanner, UpdateDialog}, volumes::Volumes,
 };
 use crate::store::*;
 use cd_models::WindowTheme;
@@ -93,6 +93,10 @@ pub fn App() -> impl IntoView {
             store.prompt.set(None);
         } else if store.confirm.get_untracked().is_some() {
             store.confirm.set(None);
+        } else if store.update_open.get_untracked() {
+            if !store.update.with_untracked(|s| s.installing()) {
+                store.update_open.set(false);
+            }
         } else if store.network_create.get_untracked() {
             store.network_create.set(false);
         } else if store.network_detail.get_untracked().is_some() {
@@ -109,6 +113,7 @@ pub fn App() -> impl IntoView {
             <Sidebar/>
             <main class="main">
                 <EngineBanner/>
+                <UpdateBanner/>
                 {move || match store.page.get() {
                     Page::Overview => view! { <Overview/> }.into_any(),
                     Page::Containers => view! { <Containers/> }.into_any(),
@@ -125,6 +130,7 @@ pub fn App() -> impl IntoView {
             <ContainerDrawer/>
             <FilesDialog/>
             <NetworkDialogs/>
+            <UpdateDialog/>
             <ConfirmModal/>
             <PromptModal/>
             <Toasts/>
