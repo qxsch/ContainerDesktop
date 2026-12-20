@@ -470,10 +470,12 @@ pub fn action_verb(action: ContainerAction) -> &'static str {
     }
 }
 
-/// "Rancher Desktop", "Docker Desktop" or plain "Docker Engine".
+/// "Container Desktop" (the full edition's own backend), "Rancher Desktop", "Docker Desktop" or plain "Docker Engine".
 pub fn product(info: &EngineInfo) -> &'static str {
     let os = info.operating_system.to_lowercase();
-    if os.contains("rancher") || info.name.to_lowercase().contains("rancher") {
+    if os.contains("container desktop backend") || info.name == "container-desktop" {
+        "Container Desktop"
+    } else if os.contains("rancher") || info.name.to_lowercase().contains("rancher") {
         "Rancher Desktop"
     } else if os.contains("docker desktop") || info.name == "docker-desktop" {
         "Docker Desktop"

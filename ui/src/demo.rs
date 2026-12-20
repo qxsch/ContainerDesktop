@@ -247,7 +247,7 @@ fn info() -> EngineInfo {
         os: "linux".into(),
         arch: "x86_64".into(),
         kernel: "6.6.87.2-microsoft-standard-WSL2".into(),
-        operating_system: "Rancher Desktop WSL Distribution (containerized)".into(),
+        operating_system: if crate::demo_extra::demo_full() { "Container Desktop Backend (Alpine Linux 3.25, Docker 29.10.2)" } else { "Rancher Desktop WSL Distribution (containerized)" }.into(),
         ncpu: 16,
         mem_total: 33_600_000_000,
         containers: total,

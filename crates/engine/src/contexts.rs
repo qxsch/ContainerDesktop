@@ -123,3 +123,22 @@ pub fn endpoint_for(name: &str) -> Option<String> {
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
+
+/// Creates or updates a Docker context for an engine endpoint, the way `docker context create` does.
+/// Returns whether the context file changed.
+pub fn write_context(name: &str, description: &str, endpoint: &str) -> std::io::Result<bool> {
+    let hash = hex(&Sha256::digest(name.as_bytes()));
+    let dir = config_dir().join("contexts").join("meta").join(hash);
+    let path = dir.join("meta.json");
+    let meta = serde_json::json!({
+        "Name": name,
+        "Metadata": { "Description": description },
+        "Endpoints": { "docker": { "Host": endpoint, "SkipTLSVerify": false } },
+    });
+    if std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).as_ref() == Some(&meta) {
+        return Ok(false);
+    }
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(&path, serde_json::to_string(&meta).map_err(std::io::Error::other)?)?;
+    Ok(true)
+}

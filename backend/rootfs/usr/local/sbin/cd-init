@@ -1,0 +1,157 @@
+#!/bin/sh
+# Container Desktop backend init. Container Desktop starts it with
+#
+#   wsl.exe -d container-desktop --exec /usr/local/sbin/cd-init
+#
+# and keeps that process running for as long as the engine should run: WSL stops an idle distribution,
+# so this process is what keeps it, and the engine, alive.
+#
+# It prepares the WSL 2 VM for containers, starts dockerd, prints "cd-init: READY" once the engine answers
+# and then waits. Started again while the engine already runs, it only prints READY and waits. SIGTERM,
+# or cd-stop, stops the engine cleanly and ends the script. Every line it prints starts with "cd-init:".
+#
+# Before READY it also tells Container Desktop how to reach the engine: "cd-init: vsock <port> <vm id>" when
+# the engine's socket is offered on a Hyper-V socket (the fast way, in the guest done by socat), and
+# "cd-init: networking <mode>" for the WSL networking mode.
+
+RUN_DIR=/run/container-desktop
+PID_FILE=$RUN_DIR/dockerd.pid
+VSOCK_PID_FILE=$RUN_DIR/vsock.pid
+VSOCK_PORT=17220
+SOCKET=/var/run/docker.sock
+LOG=/var/log/dockerd.log
+READY_TIMEOUT=90
+
+say() { echo "cd-init: $*"; }
+
+# A pid file can be stale, and `kill -0 ""` would test the whole process group, so check for a value first.
+engine_pid() {
+  pid=$(cat "$PID_FILE" 2>/dev/null)
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && echo "$pid"
+}
+
+vsock_pid() {
+  pid=$(cat "$VSOCK_PID_FILE" 2>/dev/null)
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && echo "$pid"
+}
+
+# Offers the engine socket to the Windows host on a Hyper-V socket. Each connection is a stream of its own, and
+# the end of one reaches the other side at once. The long -t keeps socat from cutting off the answer of a client
+# that has closed only its input (docker run -i); it ends when the other side closes.
+start_vsock() {
+  [ -n "$(vsock_pid)" ] && return 0
+  vm_id=$(wslinfo --vm-id 2>/dev/null)
+  [ -n "$vm_id" ] || return 1
+  socat -t 31536000 "VSOCK-LISTEN:$VSOCK_PORT,fork,reuseaddr" "UNIX-CONNECT:$SOCKET" > /var/log/vsock-relay.log 2>&1 &
+  echo $! > "$VSOCK_PID_FILE"
+  sleep 0.3
+  [ -n "$(vsock_pid)" ] || return 1
+  say "vsock $VSOCK_PORT $vm_id"
+}
+
+stop_vsock() {
+  pid=$(vsock_pid)
+  [ -n "$pid" ] && kill "$pid" 2>/dev/null
+  rm -f "$VSOCK_PID_FILE"
+}
+
+mkdir -p "$RUN_DIR" /var/run /var/lib/docker
+
+# The app needs the networking mode to decide whether host.docker.internal can work (see below).
+mode=$(wslinfo --networking-mode 2>/dev/null || echo nat)
+say "networking $mode"
+
+# ---- already running? ----
+if [ -n "$(engine_pid)" ]; then
+  say "the engine is already running"
+  start_vsock
+  say READY
+  trap 'stop_vsock; exit 0' TERM INT HUP
+  while [ -n "$(engine_pid)" ]; do sleep 1; done
+  stop_vsock
+  say "the engine stopped"
+  exit 0
+fi
+
+# ---- kernel facilities containers need ----
+say "preparing the VM"
+mountpoint -q /sys/fs/cgroup || mount -t cgroup2 none /sys/fs/cgroup 2>/dev/null
+if [ -r /sys/fs/cgroup/cgroup.controllers ]; then
+  for controller in $(cat /sys/fs/cgroup/cgroup.controllers); do
+    echo "+$controller" > /sys/fs/cgroup/cgroup.subtree_control 2>/dev/null
+  done
+fi
+mountpoint -q /proc/sys/fs/binfmt_misc || mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc 2>/dev/null
+# Containers started with bind mounts need the root mount to propagate.
+mount --make-rshared / 2>/dev/null
+
+# ---- emulators for other CPU architectures (docker run --platform, buildx multi-platform) ----
+platforms=""
+for emulator in /usr/bin/qemu-*; do
+  [ -e "$emulator" ] || continue
+  arch=${emulator#/usr/bin/qemu-}
+  case $arch in aarch64) arch=arm64 ;; i386) arch=386 ;; esac
+  platforms="$platforms${platforms:+,}$arch"
+done
+if [ -n "$platforms" ] && [ -x /usr/local/libexec/container-desktop/binfmt ]; then
+  say "registering emulators ($platforms)"
+  /usr/local/libexec/container-desktop/binfmt --install "$platforms" > /var/log/binfmt.log 2>&1 \
+    || say "could not register every emulator, see /var/log/binfmt.log"
+fi
+
+# ---- host.docker.internal: with WSL's default NAT networking the Windows host is the VM's gateway ----
+gateway_args=""
+if [ "$mode" = "nat" ]; then
+  gateway=$(ip route show default 2>/dev/null | awk '{ print $3; exit }')
+  [ -n "$gateway" ] && gateway_args="--host-gateway-ip=$gateway"
+fi
+
+# ---- the engine ----
+[ -f "$LOG" ] && mv -f "$LOG" "$LOG.1"
+rm -f "$SOCKET" "$PID_FILE"
+say "starting the engine"
+# shellcheck disable=SC2086
+dockerd --host="unix://$SOCKET" --pidfile="$PID_FILE" --data-root=/var/lib/docker --log-level=warn $gateway_args > "$LOG" 2>&1 &
+DOCKERD=$!
+
+stopping=""
+on_signal() {
+  stopping=1
+  kill -TERM "$DOCKERD" 2>/dev/null
+}
+trap on_signal TERM INT HUP
+
+waited=0
+until docker -H "unix://$SOCKET" info > /dev/null 2>&1; do
+  if ! kill -0 "$DOCKERD" 2>/dev/null; then
+    wait "$DOCKERD"
+    say "ERROR the engine exited while starting (exit code $?), see $LOG"
+    exit 1
+  fi
+  if [ -n "$stopping" ]; then break; fi
+  waited=$((waited + 1))
+  if [ "$waited" -gt $((READY_TIMEOUT * 2)) ]; then
+    say "ERROR the engine did not answer within $READY_TIMEOUT seconds, see $LOG"
+    kill -TERM "$DOCKERD" 2>/dev/null
+    exit 1
+  fi
+  sleep 0.5
+done
+if [ -z "$stopping" ]; then
+  start_vsock
+  say READY
+fi
+
+# wait returns early when a trapped signal arrives, so keep waiting until dockerd is really gone.
+while kill -0 "$DOCKERD" 2>/dev/null; do
+  wait "$DOCKERD"
+done
+wait "$DOCKERD" 2>/dev/null
+code=$?
+stop_vsock
+if [ -n "$stopping" ] || [ "$code" -eq 0 ]; then
+  say "the engine stopped"
+  exit 0
+fi
+say "ERROR the engine stopped (exit code $code), see $LOG"
+exit "$code"

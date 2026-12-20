@@ -208,16 +208,30 @@ impl Extra {
             releases_checked: now_s() - 7 * 60,
             deps: Vec::new(),
             svcs: Vec::new(),
-            rd: RdStatus {
-                installed: true,
-                path: "C:\\Program Files\\Rancher Desktop\\resources\\resources\\win32\\bin\\rdctl.exe".into(),
-                version: "1.25.0".into(),
-                phase: RdPhase::Running,
-                app_running: true,
-                backend_state: Some("STARTED".into()),
-                container_engine: Some("moby".into()),
-                busy: None,
-                last_error: None,
+            rd: if demo_full() {
+                RdStatus {
+                    kind: BackendKind::Bundled,
+                    installed: true,
+                    path: "C:\\Users\\demo\\AppData\\Local\\dev.qxsch.containerdesktop\\wsl\\container-desktop".into(),
+                    version: "Docker 29.10.2".into(),
+                    phase: RdPhase::Running,
+                    app_running: true,
+                    backend_state: Some("Running".into()),
+                    container_engine: Some("moby".into()),
+                    distro_present: true,
+                    ..RdStatus::default()
+                }
+            } else {
+                RdStatus {
+                    installed: true,
+                    path: "C:\\Program Files\\Rancher Desktop\\resources\\resources\\win32\\bin\\rdctl.exe".into(),
+                    version: "1.25.0".into(),
+                    phase: RdPhase::Running,
+                    app_running: true,
+                    backend_state: Some("STARTED".into()),
+                    container_engine: Some("moby".into()),
+                    ..RdStatus::default()
+                }
             },
             wsl: WslResources {
                 config_path: "C:\\Users\\demo\\.wslconfig".into(),
@@ -225,10 +239,14 @@ impl Extra {
                 settings: WslSettings { memory_mb: Some(16384), processors: Some(8), swap_mb: None, auto_memory_reclaim: Some("gradual".into()), sparse_vhd: Some(true) },
                 host_cpus: 16,
                 host_memory: 64 * 1024 * 1024 * 1024,
-                disks: vec![
-                    VmDisk { name: "rancher-desktop".into(), path: "C:\\Users\\demo\\AppData\\Local\\rancher-desktop\\distro\\ext4.vhdx".into(), size: 3_900_000_000 },
-                    VmDisk { name: "rancher-desktop-data".into(), path: "C:\\Users\\demo\\AppData\\Local\\rancher-desktop\\distro-data\\ext4.vhdx".into(), size: 21_400_000_000 },
-                ],
+                disks: if demo_full() {
+                    vec![VmDisk { name: "container-desktop".into(), path: "C:\\Users\\demo\\AppData\\Local\\dev.qxsch.containerdesktop\\wsl\\container-desktop\\ext4.vhdx".into(), size: 7_300_000_000 }]
+                } else {
+                    vec![
+                        VmDisk { name: "rancher-desktop".into(), path: "C:\\Users\\demo\\AppData\\Local\\rancher-desktop\\distro\\ext4.vhdx".into(), size: 3_900_000_000 },
+                        VmDisk { name: "rancher-desktop-data".into(), path: "C:\\Users\\demo\\AppData\\Local\\rancher-desktop\\distro-data\\ext4.vhdx".into(), size: 21_400_000_000 },
+                    ]
+                },
                 wsl_version: "2.5.9.0".into(),
             },
             prefs: AppPrefs::default(),
@@ -923,6 +941,17 @@ fn kube_command(cmd: &str, args: &Value) -> Result<String, String> {
 
 // ------------------------------------------------------------------ Rancher Desktop and WSL
 
+/// `?edition=full` in the address plays the full edition, with its own backend, instead of the UI-only one.
+pub fn demo_full() -> bool {
+    let location = web_sys::window().and_then(|w| js_sys::Reflect::get(&w, &"location".into()).ok());
+    let search = location.and_then(|l| js_sys::Reflect::get(&l, &"search".into()).ok()).and_then(|s| s.as_string()).unwrap_or_default();
+    search.contains("edition=full")
+}
+
+fn rd_engine_name() -> &'static str {
+    if demo_full() { "the built-in backend" } else { "Rancher Desktop" }
+}
+
 fn rd_publish(f: impl FnOnce(&mut RdStatus)) {
     let status = x(|e| {
         f(&mut e.rd);
@@ -1228,7 +1257,7 @@ pub fn handle(cmd: &str, args: &Value) -> Result<String, String> {
         "rd_start" => {
             rd_publish(|r| {
                 r.phase = RdPhase::Starting;
-                r.busy = Some("Starting Rancher Desktop…".into());
+                r.busy = Some(format!("Starting {}…", rd_engine_name()));
             });
             rd_after(2200, |r| {
                 r.phase = RdPhase::Running;
@@ -1240,11 +1269,34 @@ pub fn handle(cmd: &str, args: &Value) -> Result<String, String> {
         "rd_stop" => {
             rd_publish(|r| {
                 r.phase = RdPhase::Stopping;
-                r.busy = Some("Shutting down Rancher Desktop…".into());
+                r.busy = Some(format!("Shutting down {}…", rd_engine_name()));
             });
             rd_after(1800, |r| {
                 r.phase = RdPhase::Stopped;
                 r.app_running = false;
+                r.busy = None;
+            });
+            ok(())
+        }
+        "wsl_install" => {
+            rd_publish(|r| r.busy = Some("Installing WSL…".into()));
+            rd_after(2500, |r| {
+                r.needs_wsl = false;
+                r.installed = true;
+                r.phase = RdPhase::Stopped;
+                r.busy = None;
+            });
+            ok(())
+        }
+        "backend_reset" => {
+            rd_publish(|r| {
+                r.phase = RdPhase::Stopping;
+                r.busy = Some("Removing the backend's WSL distribution…".into());
+            });
+            rd_after(2000, |r| {
+                r.phase = RdPhase::Stopped;
+                r.app_running = false;
+                r.distro_present = false;
                 r.busy = None;
             });
             ok(())
@@ -1259,7 +1311,7 @@ pub fn handle(cmd: &str, args: &Value) -> Result<String, String> {
             }
             x(|e| e.wsl.settings = settings);
             if cmd == "wsl_apply" {
-                rd_cycle("Shutting down WSL to apply the new limits…", "Restarting Rancher Desktop…");
+                rd_cycle("Shutting down WSL to apply the new limits…", if demo_full() { "Restarting the built-in backend…" } else { "Restarting Rancher Desktop…" });
             }
             ok(())
         }

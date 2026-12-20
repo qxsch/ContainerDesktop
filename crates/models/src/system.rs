@@ -218,6 +218,7 @@ pub fn kube_upgrade_targets(current: &str, latest_per_minor: &[String]) -> Vec<S
 pub enum RdPhase {
     #[default]
     Unknown,
+    /// Rancher Desktop is missing; for the bundled backend, WSL is missing.
     NotInstalled,
     /// The application is not running.
     Stopped,
@@ -226,8 +227,21 @@ pub enum RdPhase {
     Stopping,
 }
 
+/// Which engine host the app controls.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BackendKind {
+    /// Rancher Desktop (or another engine the user runs), started and stopped through `rdctl`.
+    #[default]
+    Rancher,
+    /// The backend that the full installer ships: a WSL 2 distribution the app manages itself.
+    Bundled,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct RdStatus {
+    #[serde(default)]
+    pub kind: BackendKind,
     pub installed: bool,
     pub path: String,
     pub version: String,
@@ -239,6 +253,12 @@ pub struct RdStatus {
     /// An operation started from this app is still in progress.
     pub busy: Option<String>,
     pub last_error: Option<String>,
+    /// Bundled backend: WSL itself is not installed on this PC.
+    #[serde(default)]
+    pub needs_wsl: bool,
+    /// Bundled backend: the `container-desktop` WSL distribution exists, with the images and volumes in it.
+    #[serde(default)]
+    pub distro_present: bool,
 }
 
 // ----- WSL resources -----

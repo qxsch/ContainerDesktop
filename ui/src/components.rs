@@ -666,7 +666,19 @@ pub fn EngineBanner() -> impl IntoView {
             let detail = status.error.clone().unwrap_or_else(|| "Looking for a running container engine…".to_string());
             let starting = matches!(rd.phase, RdPhase::Starting | RdPhase::Stopping) || rd.busy.is_some();
             let can_start = rd.installed && rd.phase == RdPhase::Stopped;
-            let hint = if rd.installed {
+            let bundled = rd.kind == BackendKind::Bundled;
+            let hint = if bundled {
+                if rd.needs_wsl {
+                    " WSL 2, which the built-in backend runs in, is not installed. Open Engine & resources to install it."
+                } else {
+                    match rd.phase {
+                        RdPhase::Starting => " The built-in backend is starting up; this view connects automatically.",
+                        RdPhase::Stopping => " The built-in backend is shutting down.",
+                        RdPhase::Stopped => " The built-in backend is not running.",
+                        _ => " Start the built-in backend and this view connects automatically.",
+                    }
+                }
+            } else if rd.installed {
                 match rd.phase {
                     RdPhase::Starting => " Rancher Desktop is starting up; this view connects automatically.",
                     RdPhase::Stopping => " Rancher Desktop is shutting down.",
@@ -676,6 +688,7 @@ pub fn EngineBanner() -> impl IntoView {
             } else {
                 " Start Rancher Desktop (or another Docker-compatible engine) and this view connects automatically."
             };
+            let start_label = if bundled { "Start backend" } else { "Start Rancher Desktop" };
             view! {
                 <div class="banner">
                     <Icon name="alert" size=22/>
@@ -684,7 +697,7 @@ pub fn EngineBanner() -> impl IntoView {
                         <span>{detail}{hint}</span>
                     </div>
                     {can_start.then(|| view! {
-                        <button class="btn primary" on:click=move |_| start_rancher(store)><Icon name="power" size=15/>"Start Rancher Desktop"</button>
+                        <button class="btn primary" on:click=move |_| start_engine(store)><Icon name="power" size=15/>{start_label}</button>
                     })}
                     {starting.then(|| view! { <span class="badge info">"Working…"</span> })}
                     <button class="btn" on:click=move |_| store.go(Page::Resources)>"Engine & resources"</button>
@@ -694,8 +707,10 @@ pub fn EngineBanner() -> impl IntoView {
     }
 }
 
-pub fn start_rancher(store: Store) {
-    store.toast(ToastKind::Info, "Starting Rancher Desktop…");
+/// Starts Rancher Desktop, or the built-in backend in the full edition.
+pub fn start_engine(store: Store) {
+    let name = if store.rd.with_untracked(|r| r.kind == BackendKind::Bundled) { "the built-in backend" } else { "Rancher Desktop" };
+    store.toast(ToastKind::Info, format!("Starting {name}…"));
     leptos::task::spawn_local(async move {
         if let Err(e) = crate::api::rd_start().await {
             store.toast(ToastKind::Bad, e);

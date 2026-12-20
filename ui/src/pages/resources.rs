@@ -1,4 +1,4 @@
-//! Resources page: Rancher Desktop control, VM size and the `.wslconfig` limits.
+//! Resources page: engine control (Rancher Desktop, or the full edition's own backend), VM size and the `.wslconfig` limits.
 
 use crate::api;
 use crate::components::*;
@@ -20,17 +20,154 @@ fn rd_badge(phase: RdPhase) -> impl IntoView {
     }
 }
 
+/// The engine host as it starts a sentence.
+fn engine_host(store: Store) -> &'static str {
+    if store.rd.with_untracked(|r| r.kind == BackendKind::Bundled) {
+        "The built-in backend"
+    } else {
+        "Rancher Desktop"
+    }
+}
+
 #[component]
 pub fn Resources() -> impl IntoView {
+    let store = expect_context::<Store>();
     view! {
         <div class="page">
             {page_head("Resources", "Engine control, memory and CPU limits, disks", ())}
             <div class="stack">
-                <RancherCard/>
+                {move || match store.rd.with(|r| r.kind) {
+                    BackendKind::Bundled => view! { <BundledCard/> }.into_any(),
+                    BackendKind::Rancher => view! { <RancherCard/> }.into_any(),
+                }}
                 <UsageCard/>
                 <WslCard/>
                 <DisksCard/>
             </div>
+        </div>
+    }
+}
+
+/// The full edition's own engine: a WSL 2 distribution the app imports, starts and stops.
+#[component]
+fn BundledCard() -> impl IntoView {
+    let store = expect_context::<Store>();
+    let busy = move || store.rd.with(|r| r.busy.is_some() || matches!(r.phase, RdPhase::Starting | RdPhase::Stopping));
+
+    let install_wsl = move |_| {
+        store.confirm(
+            "Install WSL?",
+            "The built-in backend runs in WSL 2. Windows asks for permission, then installs the Windows Subsystem for Linux, which can take a few minutes. Windows may ask you to restart afterwards.",
+            "Install WSL",
+            false,
+            move || {
+                store.toast(ToastKind::Info, "Installing WSL…");
+                leptos::task::spawn_local(async move {
+                    match api::wsl_install().await {
+                        Ok(()) => store.toast(ToastKind::Ok, "WSL is installed."),
+                        Err(e) => store.toast(ToastKind::Bad, e),
+                    }
+                    if let Ok(rd) = api::rd_status().await {
+                        store.rd.set(rd);
+                    }
+                });
+            },
+        );
+    };
+    let stop = move |_| {
+        store.confirm(
+            "Stop the backend?",
+            "The container engine shuts down and every running container stops. Containers with a restart policy come back when you start it again. Images, containers and volumes are kept.",
+            "Stop",
+            true,
+            move || {
+                store.toast(ToastKind::Info, "Stopping the backend…");
+                leptos::task::spawn_local(async move {
+                    if let Err(e) = api::rd_stop().await {
+                        store.toast(ToastKind::Bad, e);
+                    }
+                });
+            },
+        );
+    };
+    let reset = move |_| {
+        store.confirm(
+            "Reset the backend?",
+            "This stops the engine and deletes the backend's WSL distribution, including every image, container, volume and build cache in it. The next start sets up a fresh one. Your Windows files are not touched.",
+            "Reset backend",
+            true,
+            move || {
+                store.toast(ToastKind::Info, "Resetting the backend…");
+                leptos::task::spawn_local(async move {
+                    match api::backend_reset().await {
+                        Ok(()) => store.toast(ToastKind::Ok, "The backend was reset."),
+                        Err(e) => store.toast(ToastKind::Bad, e),
+                    }
+                    if let Ok(rd) = api::rd_status().await {
+                        store.rd.set(rd);
+                    }
+                    store.reload();
+                });
+            },
+        );
+    };
+
+    view! {
+        <div class="card rd-card">
+            <div class="row-between">
+                <div class="cell-main">
+                    <span class="rd-logo"><Icon name="power" size=22/></span>
+                    <span class="names">
+                        <strong>"Container Desktop backend"</strong>
+                        <span class="faint">{move || store.rd.with(|r| {
+                            if r.needs_wsl { return "WSL 2 is not installed on this PC".to_string(); }
+                            if r.version.is_empty() { "Built-in WSL 2 distribution".to_string() } else { format!("{} · built-in WSL 2 distribution", r.version) }
+                        })}</span>
+                    </span>
+                </div>
+                <div class="rd-actions">
+                    {move || if store.rd.with(|r| r.needs_wsl) {
+                        view! { <span class="badge bad">"WSL missing"</span> }.into_any()
+                    } else {
+                        rd_badge(store.rd.with(|r| r.phase)).into_any()
+                    }}
+                    {move || {
+                        let rd = store.rd.get();
+                        if rd.needs_wsl {
+                            return view! {
+                                <button class="btn primary" disabled=busy on:click=install_wsl><Icon name="download" size=15/>"Install WSL"</button>
+                            }.into_any();
+                        }
+                        let reset_button = (rd.distro_present && rd.phase != RdPhase::Starting).then(|| view! {
+                            <button class="btn danger" disabled=busy on:click=reset><Icon name="trash" size=15/>"Reset"</button>
+                        });
+                        match rd.phase {
+                            RdPhase::Stopped | RdPhase::Unknown => view! {
+                                {reset_button}
+                                <button class="btn primary" disabled=busy on:click=move |_| start_engine(store)><Icon name="play" size=15/>"Start"</button>
+                            }.into_any(),
+                            RdPhase::Running | RdPhase::Starting => view! {
+                                {reset_button}
+                                <button class="btn" disabled=busy on:click=stop><Icon name="stop" size=15/>"Stop"</button>
+                            }.into_any(),
+                            _ => ().into_any(),
+                        }
+                    }}
+                </div>
+            </div>
+            {move || store.rd.with(|r| r.busy.clone()).map(|text| view! { <div class="rd-note"><span class="spinning"><Icon name="refresh" size=14/></span>{text}</div> })}
+            {move || store.rd.with(|r| r.last_error.clone()).map(|e| view! { <div class="form-error" style="margin-top:12px">{e}</div> })}
+            {move || {
+                let rd = store.rd.get();
+                if rd.needs_wsl || rd.busy.is_some() {
+                    return None;
+                }
+                Some(if rd.distro_present {
+                    view! { <div class="rd-note"><Icon name="info" size=14/>{format!("Images, containers and volumes live in {}. Reset removes them.", rd.path)}</div> }.into_any()
+                } else {
+                    view! { <div class="rd-note"><Icon name="info" size=14/>"The first start sets the backend up: it imports its Linux distribution, which takes a minute or so, and then starts Docker."</div> }.into_any()
+                })
+            }}
         </div>
     }
 }
@@ -61,7 +198,7 @@ fn RancherCard() -> impl IntoView {
                         let rd = store.rd.get();
                         match rd.phase {
                             RdPhase::Stopped | RdPhase::Unknown if rd.installed => view! {
-                                <button class="btn primary" disabled=busy on:click=move |_| start_rancher(store)><Icon name="play" size=15/>"Start"</button>
+                                <button class="btn primary" disabled=busy on:click=move |_| start_engine(store)><Icon name="play" size=15/>"Start"</button>
                             }.into_any(),
                             RdPhase::Running | RdPhase::Starting => view! {
                                 <button class="btn" disabled=busy on:click=move |_| {
@@ -251,7 +388,7 @@ fn WslCard() -> impl IntoView {
                     return skeleton_rows(4).into_any();
                 }
                 view! {
-                    <p class="muted" style="margin-bottom:6px">"Rancher Desktop runs in one WSL 2 VM. These limits are written to your .wslconfig and shared by every WSL distribution on this PC."</p>
+                    <p class="muted" style="margin-bottom:6px">{format!("{} runs in one WSL 2 VM. These limits are written to your .wslconfig and shared by every WSL distribution on this PC.", engine_host(store))}</p>
                     {move || {
                         let (host_cpus, host_mem) = host.get();
                         let host_gb = (host_mem as f64 / GIB).floor().max(2.0);
@@ -289,7 +426,7 @@ fn WslCard() -> impl IntoView {
                             <button class="btn primary" disabled=move || working.get() || !changed.get() on:click=move |_| {
                                 store.confirm(
                                     "Apply and restart the engine?",
-                                    "Rancher Desktop and every WSL distribution shut down so the new limits take effect. Running containers stop and restart automatically only if they have a restart policy.",
+                                    format!("{} and every WSL distribution shut down so the new limits take effect. Running containers stop and restart automatically only if they have a restart policy.", engine_host(store)),
                                     "Save and restart",
                                     true,
                                     move || save(true),
@@ -311,7 +448,7 @@ fn DisksCard() -> impl IntoView {
             <div class="card-head"><h3>"Virtual disks"</h3><span class="hint">"WSL disk images on this PC"</span></div>
             {move || match store.wsl.get() {
                 None => skeleton_rows(2).into_any(),
-                Some(w) if w.disks.is_empty() => view! { <p class="muted">"No Rancher Desktop disk images were found."</p> }.into_any(),
+                Some(w) if w.disks.is_empty() => view! { <p class="muted">"No WSL disk images of the container engine were found."</p> }.into_any(),
                 Some(w) => view! {
                     <div style="display:grid;gap:8px">
                         {w.disks.into_iter().map(|d| {

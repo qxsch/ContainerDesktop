@@ -1,7 +1,7 @@
-//! Rancher Desktop control, WSL resources, app preferences and the tray icon.
+//! Engine host control (Rancher Desktop, or the bundled backend of the full edition), WSL resources, app preferences and the tray icon.
 
 use crate::{err, AppState};
-use cd_engine::{rancher, wsl};
+use cd_engine::{backend, rancher, wsl};
 use cd_models::{events, AppPrefs, EngineStatus, RdStatus, StatsSnapshot, WindowTheme, WslResources, WslSettings};
 use std::path::PathBuf;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
@@ -12,27 +12,56 @@ use tauri::{AppHandle, State, Wry};
 
 const TRAY_ID: &str = "main";
 
-// ----- Rancher Desktop -----
+// ----- engine host: Rancher Desktop or the bundled backend -----
+
+async fn host_status(connected: bool) -> RdStatus {
+    if backend::is_bundled() {
+        backend::status(connected).await
+    } else {
+        rancher::status(connected).await
+    }
+}
 
 fn publish_rd(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let connected = app.state::<AppState>().manager.status().connected;
-        let _ = app.emit(events::RD, rancher::status(connected).await);
+        let _ = app.emit(events::RD, host_status(connected).await);
     });
+}
+
+/// The bundled backend reports changes of its own, for example when the engine stops by itself.
+pub fn watch_backend(app: &AppHandle) {
+    if backend::is_bundled() {
+        let app = app.clone();
+        backend::on_change(move || publish_rd(&app));
+    }
+}
+
+/// Starts the bundled backend (full edition) when the app starts.
+pub fn autostart_backend() {
+    if backend::is_bundled() {
+        tauri::async_runtime::spawn(async {
+            let _ = backend::start().await;
+        });
+    }
 }
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn rd_status(state: State<'_, AppState>) -> Result<RdStatus, String> {
-    Ok(rancher::status(state.manager.status().connected).await)
+    Ok(host_status(state.manager.status().connected).await)
 }
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn rd_start(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let manager = state.manager.clone();
     tauri::async_runtime::spawn(async move {
-        let notify = app.clone();
-        let _ = rancher::start(move || publish_rd(&notify), move || manager.status().connected).await;
+        if backend::is_bundled() {
+            let _ = backend::start().await;
+        } else {
+            let notify = app.clone();
+            let _ = rancher::start(move || publish_rd(&notify), move || manager.status().connected).await;
+        }
     });
     Ok(())
 }
@@ -40,8 +69,36 @@ pub async fn rd_start(app: AppHandle, state: State<'_, AppState>) -> Result<(), 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn rd_stop(app: AppHandle) -> Result<(), String> {
     tauri::async_runtime::spawn(async move {
-        let notify = app.clone();
-        let _ = rancher::stop(move || publish_rd(&notify)).await;
+        if backend::is_bundled() {
+            let _ = backend::stop().await;
+        } else {
+            let notify = app.clone();
+            let _ = rancher::stop(move || publish_rd(&notify)).await;
+        }
+    });
+    Ok(())
+}
+
+/// Installs WSL itself (bundled backend). Windows asks for consent.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn wsl_install() -> Result<(), String> {
+    if !backend::is_bundled() {
+        return Err("this edition does not manage WSL".to_string());
+    }
+    tauri::async_runtime::spawn(async {
+        let _ = backend::install_wsl().await;
+    });
+    Ok(())
+}
+
+/// Deletes the bundled backend's WSL distribution with all its images, containers and volumes.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn backend_reset() -> Result<(), String> {
+    if !backend::is_bundled() {
+        return Err("this edition has no bundled backend".to_string());
+    }
+    tauri::async_runtime::spawn(async {
+        let _ = backend::reset().await;
     });
     Ok(())
 }
@@ -58,14 +115,18 @@ pub fn wsl_save(settings: WslSettings) -> Result<(), String> {
     wsl::save(&settings).map_err(err)
 }
 
-/// Saves the settings, then restarts Rancher Desktop with a WSL shutdown so they take effect.
+/// Saves the settings, then restarts the engine host with a WSL shutdown so they take effect.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn wsl_apply(app: AppHandle, state: State<'_, AppState>, settings: WslSettings) -> Result<(), String> {
     wsl::save(&settings).map_err(err)?;
     let manager = state.manager.clone();
     tauri::async_runtime::spawn(async move {
-        let notify = app.clone();
-        let _ = rancher::restart_with_wsl_shutdown(move || publish_rd(&notify), move || manager.status().connected).await;
+        if backend::is_bundled() {
+            let _ = backend::restart_with_wsl_shutdown().await;
+        } else {
+            let notify = app.clone();
+            let _ = rancher::restart_with_wsl_shutdown(move || publish_rd(&notify), move || manager.status().connected).await;
+        }
     });
     Ok(())
 }

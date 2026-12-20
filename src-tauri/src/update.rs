@@ -21,7 +21,7 @@ const CHECK_EVERY: Duration = Duration::from_secs(22 * 3600);
 const MAX_JITTER_SECS: u64 = 7200;
 /// Waiting for the next check wakes up this often, so time the PC spent asleep counts too.
 const WAIT_STEP: Duration = Duration::from_secs(600);
-const MAX_INSTALLER_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_INSTALLER_BYTES: u64 = 1024 * 1024 * 1024;
 /// The helper starts the app again with this argument and msiexec's exit code.
 const RESULT_ARG: &str = "--update-result";
 const CANCELLED: &str = "cancelled";
@@ -63,9 +63,28 @@ struct Release {
     checksum_url: String,
 }
 
+/// Which installer this installation updates to. The two editions share one release.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Edition {
+    /// The app alone, for an engine that is installed separately (`-uionly`, or no tag in older releases).
+    UiOnly,
+    /// The app with its own WSL backend (`-full`).
+    Full,
+}
+
+impl Edition {
+    fn current() -> Edition {
+        if cd_engine::backend::is_bundled() {
+            Edition::Full
+        } else {
+            Edition::UiOnly
+        }
+    }
+}
+
 /// Reads GitHub's latest release. `None` when it is nothing to install, for example while the
 /// release workflow is still building the MSI.
-fn parse_release(json: &str) -> Result<Option<Release>, String> {
+fn parse_release(json: &str, edition: Edition) -> Result<Option<Release>, String> {
     let gh: GhRelease = serde_json::from_str(json).map_err(|e| format!("GitHub sent an unexpected answer ({e})"))?;
     if gh.draft || gh.prerelease {
         return Ok(None);
@@ -73,7 +92,7 @@ fn parse_release(json: &str) -> Result<Option<Release>, String> {
     let Ok(version) = Version::parse(gh.tag_name.trim_start_matches('v')) else {
         return Ok(None);
     };
-    let Some(msi) = gh.assets.iter().find(|a| is_installer_name(&a.name)) else {
+    let Some(msi) = gh.assets.iter().find(|a| is_installer_name(&a.name, edition)) else {
         return Ok(None);
     };
     let checksum_name = format!("{}.sha256", msi.name);
@@ -97,11 +116,15 @@ fn parse_release(json: &str) -> Result<Option<Release>, String> {
     }))
 }
 
-/// `ContainerDesktop-<version>-x64.msi`, made of characters that are safe in a file name.
-fn is_installer_name(name: &str) -> bool {
+/// `ContainerDesktop-<version>-uionly-x64.msi` (or, in older releases, `ContainerDesktop-<version>-x64.msi`) for the
+/// UI-only edition and `ContainerDesktop-<version>-full-x64.msi` for the full one, made of characters that are
+/// safe in a file name.
+fn is_installer_name(name: &str, edition: Edition) -> bool {
     let lower = name.to_ascii_lowercase();
+    let full = lower.ends_with("-full-x64.msi");
     lower.starts_with("containerdesktop-")
         && lower.ends_with("-x64.msi")
+        && full == (edition == Edition::Full)
         && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
 }
 
@@ -206,7 +229,7 @@ async fn latest() -> Result<Option<Release>, String> {
     if !status.is_success() {
         return Err(format!("GitHub answered {status}"));
     }
-    parse_release(&response.text().await.map_err(unreachable)?)
+    parse_release(&response.text().await.map_err(unreachable)?, Edition::current())
 }
 
 /// Downloads the MSI next to `dir` and checks its size and SHA-256 against the release.
@@ -472,10 +495,15 @@ pub async fn install(app: AppHandle) -> Result<(), String> {
             }
         })
         .await?;
+        updater.update(&app, |s| s.phase = UpdatePhase::Installing);
+        // The installer replaces files the backend's tools are started from, and the app has to close quickly
+        // for it: stop the containers and the engine first.
+        if cd_engine::backend::is_bundled() {
+            let _ = cd_engine::backend::stop().await;
+        }
         launch_installer(&msi).inspect_err(|_| {
             let _ = std::fs::remove_file(&msi);
         })?;
-        updater.update(&app, |s| s.phase = UpdatePhase::Installing);
         Ok(())
     }
     .await;
@@ -520,7 +548,7 @@ mod tests {
     #[test]
     fn reads_a_release_with_an_installer_and_its_checksum() {
         let json = release_json("v0.6.0", &["ContainerDesktop-0.6.0-x64.msi", "ContainerDesktop-0.6.0-x64.msi.sha256"]);
-        let release = parse_release(&json).unwrap().unwrap();
+        let release = parse_release(&json, Edition::UiOnly).unwrap().unwrap();
         assert_eq!(release.version, Version::new(0, 6, 0));
         assert_eq!(release.info.version, "0.6.0");
         assert_eq!(release.info.title, "Container Desktop v0.6.0");
@@ -532,27 +560,52 @@ mod tests {
     #[test]
     fn skips_releases_that_cannot_be_installed_yet() {
         // Published, but the release workflow has not attached the MSI and its checksum yet.
-        assert!(parse_release(&release_json("v0.6.0", &[])).unwrap().is_none());
-        assert!(parse_release(&release_json("v0.6.0", &["ContainerDesktop-0.6.0-x64.msi"])).unwrap().is_none());
-        assert!(parse_release(&release_json("nightly", &["ContainerDesktop-0.6.0-x64.msi", "ContainerDesktop-0.6.0-x64.msi.sha256"])).unwrap().is_none());
+        assert!(parse_release(&release_json("v0.6.0", &[]), Edition::UiOnly).unwrap().is_none());
+        assert!(parse_release(&release_json("v0.6.0", &["ContainerDesktop-0.6.0-x64.msi"]), Edition::UiOnly).unwrap().is_none());
+        assert!(parse_release(&release_json("nightly", &["ContainerDesktop-0.6.0-x64.msi", "ContainerDesktop-0.6.0-x64.msi.sha256"]), Edition::UiOnly).unwrap().is_none());
         let draft = release_json("v0.6.0", &["ContainerDesktop-0.6.0-x64.msi", "ContainerDesktop-0.6.0-x64.msi.sha256"]).replace(r#""draft":false"#, r#""draft":true"#);
-        assert!(parse_release(&draft).unwrap().is_none());
-        assert!(parse_release("<html>").is_err());
+        assert!(parse_release(&draft, Edition::UiOnly).unwrap().is_none());
+        assert!(parse_release("<html>", Edition::UiOnly).is_err());
     }
 
     #[test]
     fn only_plain_installer_names_count() {
-        assert!(is_installer_name("ContainerDesktop-1.2.3-x64.msi"));
-        assert!(is_installer_name("ContainerDesktop-1.2.3-4-x64.msi"));
-        assert!(!is_installer_name("ContainerDesktop-1.2.3-arm64.msi"));
-        assert!(!is_installer_name("..\\ContainerDesktop-1.2.3-x64.msi"));
-        assert!(!is_installer_name("ContainerDesktop-1 & calc-x64.msi"));
+        let ui = |name| is_installer_name(name, Edition::UiOnly);
+        assert!(ui("ContainerDesktop-1.2.3-x64.msi"));
+        assert!(ui("ContainerDesktop-1.2.3-4-x64.msi"));
+        assert!(ui("ContainerDesktop-1.2.3-uionly-x64.msi"));
+        assert!(!ui("ContainerDesktop-1.2.3-arm64.msi"));
+        assert!(!ui("..\\ContainerDesktop-1.2.3-x64.msi"));
+        assert!(!ui("ContainerDesktop-1 & calc-x64.msi"));
+        assert!(!is_installer_name("ContainerDesktop-1 & calc-full-x64.msi", Edition::Full));
+    }
+
+    #[test]
+    fn each_edition_updates_to_its_own_installer() {
+        let assets = [
+            "ContainerDesktop-0.7.0-uionly-x64.msi",
+            "ContainerDesktop-0.7.0-uionly-x64.msi.sha256",
+            "ContainerDesktop-0.7.0-full-x64.msi",
+            "ContainerDesktop-0.7.0-full-x64.msi.sha256",
+        ];
+        let json = release_json("v0.7.0", &assets);
+        let ui = parse_release(&json, Edition::UiOnly).unwrap().unwrap();
+        let full = parse_release(&json, Edition::Full).unwrap().unwrap();
+        assert_eq!(ui.msi_name, "ContainerDesktop-0.7.0-uionly-x64.msi");
+        assert!(ui.checksum_url.ends_with("-uionly-x64.msi.sha256"));
+        assert_eq!(full.msi_name, "ContainerDesktop-0.7.0-full-x64.msi");
+        assert!(full.checksum_url.ends_with("-full-x64.msi.sha256"));
+
+        // A release that has no full installer (yet, or any more) offers the full edition nothing.
+        let ui_only = release_json("v0.6.0", &["ContainerDesktop-0.6.0-x64.msi", "ContainerDesktop-0.6.0-x64.msi.sha256"]);
+        assert!(parse_release(&ui_only, Edition::Full).unwrap().is_none());
+        assert!(parse_release(&ui_only, Edition::UiOnly).unwrap().is_some());
     }
 
     #[test]
     fn offers_only_newer_versions() {
         let json = release_json("v0.10.0", &["ContainerDesktop-0.10.0-x64.msi", "ContainerDesktop-0.10.0-x64.msi.sha256"]);
-        let release = || parse_release(&json).unwrap();
+        let release = || parse_release(&json, Edition::UiOnly).unwrap();
         assert!(newer(&Version::new(0, 9, 9), release()).is_some());
         assert!(newer(&Version::new(0, 10, 0), release()).is_none());
         assert!(newer(&Version::new(1, 0, 0), release()).is_none());
@@ -611,7 +664,7 @@ mod tests {
             .text()
             .await
             .unwrap();
-        let release = parse_release(&json).unwrap().expect("v0.5.0 has an installer");
+        let release = parse_release(&json, Edition::UiOnly).unwrap().expect("v0.5.0 has an installer");
         let dir = std::env::temp_dir().join(format!("cd-update-test-{}", std::process::id()));
         let mut calls = 0;
         let msi = fetch_installer(&release, &dir, &AtomicBool::new(false), |_, _| calls += 1).await.unwrap();
