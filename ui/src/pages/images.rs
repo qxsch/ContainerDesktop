@@ -47,6 +47,11 @@ pub fn Images() -> impl IntoView {
     });
     let summary = move || store.images.with(|l| format!("{} images · {}", l.len(), fmt::bytes_si(l.iter().map(|i| i.size).sum::<u64>() as f64)));
     let unused_count = move || store.images.with(|l| l.iter().filter(|i| i.in_use == 0).count());
+    // Memos, so the table (and a column drag) is only rebuilt when it switches between loading, empty and filled.
+    let loading = Memo::new(move |_| !store.images_loaded.get() && store.connected());
+    let no_rows = Memo::new(move |_| rows.with(|r| r.is_empty()));
+    // Preferred and minimum widths: image (also takes any spare room), ID, size, created, used by, actions.
+    let cols = ColumnSizes::new(&[(320.0, 160.0), (140.0, 134.0), (100.0, 80.0), (130.0, 100.0), (140.0, 112.0), (120.0, 120.0)]);
 
     let prune = move |all_unused: bool| {
         let (title, text, label) = if all_unused {
@@ -62,7 +67,7 @@ pub fn Images() -> impl IntoView {
     };
 
     view! {
-        <div class="page">
+        <div class="page fill">
             {page_head(
                 "Images",
                 summary,
@@ -80,17 +85,25 @@ pub fn Images() -> impl IntoView {
                     <button class="btn danger" on:click=move |_| prune(true)><Icon name="trash" size=15/>"Prune unused"</button>
                 },
             )}
-            <div class="table-wrap">
+            <div class="table-wrap" node_ref=cols.wrap()>
                 {move || {
-                    if !store.images_loaded.get() && store.connected() {
+                    if loading.get() {
                         return skeleton_rows(5).into_any();
                     }
-                    if rows.with(|r| r.is_empty()) {
+                    if no_rows.get() {
                         return empty_state("layers", "No images", "Pull one with docker pull, or build with docker buildx build.").into_any();
                     }
                     view! {
-                        <table class="table">
-                            <thead><tr><th style="width:42%">"Image"</th><th>"ID"</th><th>"Size"</th><th>"Created"</th><th>"Used by"</th><th class="right">"Actions"</th></tr></thead>
+                        <table class=cols.table_class() style=cols.table_style()>
+                            {cols.colgroup()}
+                            <thead><tr>
+                                <th>"Image"{cols.handle(0)}</th>
+                                <th>"ID"{cols.handle(1)}</th>
+                                <th>"Size"{cols.handle(2)}</th>
+                                <th>"Created"{cols.handle(3)}</th>
+                                <th>"Used by"{cols.handle(4)}</th>
+                                <th class="right">"Actions"</th>
+                            </tr></thead>
                             <tbody>
                                 <For each=move || rows.get() key=|i| format!("{}|{}|{}", i.id, i.repo_tags.join(","), i.in_use) let:image>
                                     {
@@ -101,12 +114,13 @@ pub fn Images() -> impl IntoView {
                                         let kube_image = image.repo_tags.first().cloned();
                                         let in_use = image.in_use;
                                         let label = name.clone();
+                                        let full_name = std::iter::once(name.clone()).chain(extra.iter().cloned()).collect::<Vec<_>>().join("\n");
                                         view! {
                                             <tr class="row">
                                                 <td>
                                                     <div class="cell-main">
                                                         <Icon name="layers" size=18/>
-                                                        <span class="names"><strong>{name}</strong>
+                                                        <span class="names" title=full_name><strong>{name}</strong>
                                                             {(!extra.is_empty()).then(|| view! { <span>{extra.join(" · ")}</span> })}
                                                         </span>
                                                         {image.dangling.then(|| view! { <span class="badge warn">"dangling"</span> })}
