@@ -21,7 +21,7 @@ The whole stack is Rust: a Tauri 2 shell, a backend crate on [bollard](https://g
 
 The app lives in the tray: the icon shows whether the engine is running, and closing the window keeps the app running unless you turn that off in Settings. While the window is hidden in the tray the app stops sampling live statistics (turn that off in Settings if you want the tray tooltip to keep updating); they resume as soon as the window is shown again.
 
-The container, image, volume and network tables fit the window: columns shrink towards a minimum before the table scrolls sideways, and long names are cut off with the full name on hover. Drag a column edge in the header to resize it (double-click it to fit the window again); the table then scrolls inside its box, with the header pinned. Column widths reset when you switch pages.
+The container, image, volume and network tables fit the window: columns shrink towards a minimum before the table scrolls sideways, and long names are cut off with the full name on hover. Drag a column edge in the header to resize it (double-click it to fit the window again); the table then scrolls inside its box, with the header pinned. Column widths reset when you switch pages. To delete several containers, images or volumes at once, tick their boxes (Shift-click ticks a range, the header box ticks everything listed, a compose project's box ticks all its containers) and choose Delete in the bar at the bottom; one confirmation lists them all.
 
 The UI never needs a Docker Desktop installation. It also runs against mock data (see Demo mode) so you can work on the design without an engine.
 
@@ -86,9 +86,9 @@ Rancher Desktop is a prerequisite and is not bundled. The wizard artwork is gene
 
 ### Updates
 
-The app looks for a newer [release](https://github.com/qxsch/ContainerDesktop/releases) a few seconds after it starts, then every 22 hours plus a random delay of up to two hours (time asleep counts). It ignores drafts and pre-releases, and offers a release only once the release workflow has attached its MSI and checksum.
+The app looks for a newer [release](https://github.com/qxsch/ContainerDesktop/releases) a few seconds after it starts, then every 22 hours plus a random delay of up to two hours (time asleep counts). It ignores drafts and pre-releases, and offers a release only once the release workflow has attached its MSI and checksum. If GitHub can't be reached, the check fails silently: the app keeps what it last knew and asks again at the next scheduled time.
 
-When there is a newer version, the window shows a banner whose What's new button opens the release notes, the tray menu gets an "Update to version X…" entry, and Windows shows a notification with Update now and What's new buttons. The notification uses the Start menu shortcut that the MSI creates for the app's name and icon, and a new one replaces the last. "Check for updates" in Settings asks again at any time.
+When there is a newer version, the window shows a banner whose What's new button opens the release notes, the tray menu gets an "Update to version X…" entry, and Windows shows a notification with Update now and What's new buttons. The notification uses the Start menu shortcut that the MSI creates for the app's name and icon, and a new one replaces the last. "Check for updates" in Settings asks again at any time and restarts the schedule; when it finds a newer version it shows the banner and the notification the same way.
 
 Nothing is installed until you choose Update now. The app downloads the MSI to `%LOCALAPPDATA%\dev.qxsch.containerdesktop\updates`, checks its size and SHA-256 against the release, and closes while Windows Installer runs with a progress bar after the UAC prompt. A hidden helper waits for the installer, deletes the downloaded MSI and starts the app again, which then reports the result. Versions up to 0.5.1 have no updater; install a newer MSI over them once.
 

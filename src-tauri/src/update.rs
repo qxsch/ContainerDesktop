@@ -321,6 +321,8 @@ pub struct Updater {
     /// A check or an update is running.
     busy: AtomicBool,
     cancel: AtomicBool,
+    /// When the scheduler checks next.
+    next: Mutex<SystemTime>,
 }
 
 impl Updater {
@@ -333,6 +335,7 @@ impl Updater {
             release: Mutex::new(None),
             busy: AtomicBool::new(false),
             cancel: AtomicBool::new(false),
+            next: Mutex::new(SystemTime::now() + FIRST_CHECK_AFTER),
         }
     }
 
@@ -368,56 +371,48 @@ pub fn sweep(app: &AppHandle) {
     }
 }
 
-/// Asks GitHub for the latest release and reports whether it is an update. Scheduled checks
-/// also tell Windows, so the update shows up while the window is in the tray.
-async fn check(app: &AppHandle, notify: bool) {
+/// Asks GitHub for the latest release and, once it has the answer, shows whether there is an
+/// update: in the window, the tray menu and a Windows notification. A check that cannot get the
+/// answer changes nothing the user sees. Every check, scheduled or asked for and whether it works
+/// or not, restarts the wait for the next scheduled one.
+async fn check(app: &AppHandle) {
     let updater = app.state::<Updater>();
+    // Also when the check is skipped below, so the scheduler waits instead of trying again at once.
+    *updater.next.lock().unwrap() = SystemTime::now() + check_interval(random());
     if updater.busy.swap(true, Ordering::SeqCst) {
         return;
     }
-    updater.update(app, |s| s.phase = UpdatePhase::Checking);
-    let result = latest().await;
-    let found = match &result {
-        Ok(release) => {
-            let found = newer(&updater.current, release.clone());
-            *updater.release.lock().unwrap() = found.clone();
-            Some(found.map(|r| r.info))
+    if let Ok(release) = latest().await {
+        let found = newer(&updater.current, release);
+        *updater.release.lock().unwrap() = found.clone();
+        let available = found.map(|r| r.info);
+        let version = available.as_ref().map(|r| r.version.clone());
+        updater.update(app, |s| {
+            s.checked = Some(now());
+            s.available = available;
+        });
+        host::tray_update(app, version.as_deref());
+        match version {
+            Some(version) => toast::show_update(app, &version, &updater.current.to_string()),
+            None => toast::clear_update(app),
         }
-        Err(_) => None,
-    };
-    updater.update(app, |s| {
-        s.phase = UpdatePhase::Idle;
-        s.checked = Some(now());
-        match (&result, found) {
-            (Err(e), _) => s.check_error = Some(e.clone()),
-            (Ok(_), available) => {
-                s.check_error = None;
-                s.available = available.flatten();
-            }
-        }
-    });
-    updater.busy.store(false, Ordering::SeqCst);
-    let (version, current) = {
-        let status = updater.status.lock().unwrap();
-        (status.available.as_ref().map(|r| r.version.clone()), status.current.clone())
-    };
-    host::tray_update(app, version.as_deref());
-    match (&result, version) {
-        (Ok(_), Some(version)) if notify => toast::show_update(app, &version, &current),
-        (Ok(_), None) => toast::clear_update(app),
-        _ => {}
     }
+    updater.busy.store(false, Ordering::SeqCst);
 }
 
-/// Checks shortly after the app starts, then every 22 to 24 hours.
+/// Checks shortly after the app starts, then every 22 to 24 hours after the last check. The wait
+/// is re-read at least every few minutes, so a check asked for by hand moves the next one.
 pub fn schedule(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(FIRST_CHECK_AFTER).await;
         loop {
-            check(&app, true).await;
-            let due = SystemTime::now() + check_interval(random());
-            while let Ok(left) = due.duration_since(SystemTime::now()) {
-                tokio::time::sleep(left.min(WAIT_STEP)).await;
+            check(&app).await;
+            loop {
+                let due = *app.state::<Updater>().next.lock().unwrap();
+                match due.duration_since(SystemTime::now()) {
+                    Ok(left) if !left.is_zero() => tokio::time::sleep(left.min(WAIT_STEP)).await,
+                    _ => break,
+                }
             }
         }
     });
@@ -430,7 +425,7 @@ pub fn update_status(updater: State<'_, Updater>) -> UpdateStatus {
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn update_check(app: AppHandle) -> Result<UpdateStatus, String> {
-    check(&app, false).await;
+    check(&app).await;
     Ok(app.state::<Updater>().status.lock().unwrap().clone())
 }
 

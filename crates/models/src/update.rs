@@ -21,7 +21,6 @@ pub struct UpdateRelease {
 pub enum UpdatePhase {
     #[default]
     Idle,
-    Checking,
     Downloading,
     Verifying,
     /// The installer has started and the app is about to close.
@@ -40,13 +39,13 @@ pub struct UpdateStatus {
     /// The running version.
     pub current: String,
     pub available: Option<UpdateRelease>,
-    /// When the last check finished (unix seconds), whether it worked or not.
+    /// When the last check that got an answer from GitHub finished (unix seconds). A check that
+    /// does not get one changes nothing here.
     pub checked: Option<i64>,
     pub phase: UpdatePhase,
     /// Bytes of the installer downloaded so far, and its size.
     pub received: u64,
     pub total: u64,
-    pub check_error: Option<String>,
     pub install_error: Option<String>,
     pub outcome: Option<UpdateOutcome>,
 }

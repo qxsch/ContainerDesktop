@@ -2,7 +2,40 @@ use crate::api;
 use crate::components::*;
 use crate::fmt;
 use crate::store::*;
+use cd_models::VolumeSummary;
 use leptos::prelude::*;
+
+/// Asks once, then deletes the volumes one after another and reports once.
+fn delete_volumes(store: Store, picked: Vec<VolumeSummary>) {
+    let n = picked.len();
+    if n == 0 {
+        return;
+    }
+    let used = picked.iter().filter(|v| v.ref_count.unwrap_or(0) > 0).count();
+    let title = if n == 1 { format!("Delete volume {}?", picked[0].name) } else { format!("Delete {n} volumes?") };
+    let mut message = if n == 1 {
+        "The volume and all of its data are removed. This cannot be undone.".to_string()
+    } else {
+        "The volumes and all of their data are removed. This cannot be undone.".to_string()
+    };
+    match (n, used) {
+        (_, 0) => {}
+        (1, _) => message.push_str(" A container still uses it: delete the container first, or the engine keeps the volume."),
+        (_, 1) => message.push_str(" A container still uses one of them, which the engine keeps until that container is deleted."),
+        (_, u) => message.push_str(&format!(" Containers still use {u} of them, which the engine keeps until those containers are deleted.")),
+    }
+    let names = picked.iter().map(|v| v.name.clone()).collect();
+    store.confirm_list(title, message, names, if n == 1 { "Delete".to_string() } else { format!("Delete {n}") }, true, move || {
+        let jobs = picked
+            .iter()
+            .map(|v| {
+                let name = v.name.clone();
+                (v.name.clone(), v.name.clone(), job(async move { api::remove_volume(&name).await }))
+            })
+            .collect();
+        store.delete_many("volume", jobs);
+    });
+}
 
 #[component]
 pub fn Volumes() -> impl IntoView {
@@ -31,6 +64,11 @@ pub fn Volumes() -> impl IntoView {
     let no_rows = Memo::new(move |_| rows.with(|r| r.is_empty()));
     // Preferred and minimum widths: name (also takes any spare room), driver, size, status, created, actions.
     let cols = ColumnSizes::new(&[(360.0, 160.0), (100.0, 80.0), (100.0, 80.0), (140.0, 112.0), (130.0, 100.0), (96.0, 96.0)]);
+    let selection = Selection::new(move || rows.with(|r| r.iter().map(|v| v.name.clone()).collect()));
+    let delete_selected = move || {
+        let names = selection.keys();
+        delete_volumes(store, rows.with_untracked(|r| names.iter().filter_map(|n| r.iter().find(|v| &v.name == n).cloned()).collect()));
+    };
 
     let prune = move |_| {
         store.confirm(
@@ -71,7 +109,7 @@ pub fn Volumes() -> impl IntoView {
                         <table class=cols.table_class() style=cols.table_style()>
                             {cols.colgroup()}
                             <thead><tr>
-                                <th>"Name"{cols.handle(0)}</th>
+                                <th>{tick_box(move || selection.tick_all(), "Select all listed volumes".to_string(), move |_| selection.toggle_all())}"Name"{cols.handle(0)}</th>
                                 <th>"Driver"{cols.handle(1)}</th>
                                 <th>"Size"{cols.handle(2)}</th>
                                 <th>"Status"{cols.handle(3)}</th>
@@ -82,13 +120,28 @@ pub fn Volumes() -> impl IntoView {
                                 <For each=move || rows.get() key=|v| format!("{}|{:?}|{:?}", v.name, v.size, v.ref_count) let:volume>
                                     {
                                         let name = volume.name.clone();
-                                        let del_name = volume.name.clone();
                                         let browse_name = volume.name.clone();
                                         let in_use = volume.ref_count.unwrap_or(0) > 0;
+                                        let (row_name, tick_name, click_name) = (volume.name.clone(), volume.name.clone(), volume.name.clone());
+                                        let row_class = move || {
+                                            if store.busy.with(|b| b.contains(&row_name)) {
+                                                "row busy"
+                                            } else if selection.has(&row_name) {
+                                                "row selected"
+                                            } else {
+                                                "row"
+                                            }
+                                        };
+                                        let delete_one = volume.clone();
                                         view! {
-                                            <tr class="row">
+                                            <tr class=row_class>
                                                 <td>
                                                     <div class="cell-main">
+                                                        {tick_box(
+                                                            move || if selection.has(&tick_name) { Tick::All } else { Tick::None },
+                                                            format!("Select {name}"),
+                                                            move |shift| selection.click(&click_name, shift),
+                                                        )}
                                                         <Icon name="database" size=18/>
                                                         <span class="names" title=name.clone()><strong>{name.clone()}</strong>{volume.compose_project.clone().map(|p| view! { <span>{format!("compose · {p}")}</span> })}</span>
                                                     </div>
@@ -99,19 +152,7 @@ pub fn Volumes() -> impl IntoView {
                                                 <td class="muted">{fmt::ago_iso(&volume.created)}</td>
                                                 <td class="right"><span class="row-actions">
                                                     <button class="btn ghost icon-only sm" title="Browse files" on:click=move |_| store.files.set(Some(FilesSubject::Volume(browse_name.clone())))><Icon name="folder" size=15/></button>
-                                                    <button class="btn ghost icon-only sm" title="Delete" on:click=move |_| {
-                                                        let del_name = del_name.clone();
-                                                        store.confirm(
-                                                            format!("Delete volume {name}?"),
-                                                            "The volume and all of its data are removed. This cannot be undone.",
-                                                            "Delete",
-                                                            true,
-                                                            move || {
-                                                                let n = del_name.clone();
-                                                                store.run(async move { api::remove_volume(&n).await.map(|_| "Volume deleted".to_string()) });
-                                                            },
-                                                        );
-                                                    }><Icon name="trash" size=15/></button>
+                                                    <button class="btn ghost icon-only sm" title="Delete" on:click=move |_| delete_volumes(store, vec![delete_one.clone()])><Icon name="trash" size=15/></button>
                                                 </span></td>
                                             </tr>
                                         }
@@ -122,6 +163,7 @@ pub fn Volumes() -> impl IntoView {
                     }.into_any()
                 }}
             </div>
+            {bulk_bar(selection, "volume", delete_selected)}
         </div>
     }
 }

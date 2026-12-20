@@ -23,26 +23,27 @@ pub fn install(store: Store) {
     });
 }
 
-pub fn check_now(store: Store) {
+/// Checks now. An answer shows up like a scheduled check's: the banner and the Windows
+/// notification for an update, a toast when there is none. No answer changes nothing.
+pub fn check_now(store: Store, checking: RwSignal<bool>) {
+    let before = store.update.with_untracked(|s| s.checked);
+    checking.set(true);
     leptos::task::spawn_local(async move {
-        match api::update_check().await {
-            // Another check was already running; its result arrives as an event.
-            Ok(status) if status.phase == UpdatePhase::Checking => {}
-            Ok(status) => {
-                if let Some(e) = &status.check_error {
-                    store.toast(ToastKind::Bad, format!("Could not check for updates: {e}"));
-                } else if status.available.is_some() {
-                    store.update_open.set(true);
-                } else {
+        if let Ok(status) = api::update_check().await {
+            // Unchanged when the check got no answer, or when another check was already running
+            // (its answer arrives as an event).
+            if status.checked != before {
+                if status.available.is_none() {
                     store.toast(ToastKind::Ok, format!("Container Desktop {} is the latest version", status.current));
                 }
                 store.update.set(status);
             }
-            Err(e) => store.toast(ToastKind::Bad, e),
         }
+        checking.try_set(false);
     });
 }
 
+/// Hides the banner until the next check that gets an answer.
 fn later(store: Store) {
     store.update_later.set(store.update.with_untracked(|s| s.checked));
     store.update_open.set(false);
@@ -222,32 +223,37 @@ pub fn UpdateDialog() -> impl IntoView {
 #[component]
 pub fn UpdateSettings() -> impl IntoView {
     let store = expect_context::<Store>();
+    let checking = RwSignal::new(false);
     let open = move |_| store.update_open.set(true);
-    let check = move |_| check_now(store);
+    let check = move |_| check_now(store, checking);
+    let check_button = move || {
+        if checking.get() {
+            view! { <button class="btn spinning" disabled=true><Icon name="refresh" size=15/>"Checking…"</button> }.into_any()
+        } else {
+            view! { <button class="btn" on:click=check><Icon name="refresh" size=15/>"Check for updates"</button> }.into_any()
+        }
+    };
     move || {
         let s = store.update.get();
-        let check_button = |label: &'static str| view! { <button class="btn" on:click=check><Icon name="refresh" size=15/>{label}</button> }.into_any();
+        let checked = s.checked.map(|at| format!("checked {}", fmt::ago_unix(at)));
         let (title, detail, action) = if s.installing() {
             let version = s.available.as_ref().map(|r| r.version.clone()).unwrap_or_default();
             (format!("Updating to {version}"), progress_line(&s), view! { <button class="btn" on:click=open>"Show progress"</button> }.into_any())
         } else if let Some(r) = &s.available {
+            let released = (!r.published.is_empty()).then(|| format!("Released {}", fmt::ago_iso(&r.published)));
             (
                 format!("Version {} is available", r.version),
-                if r.published.is_empty() { String::new() } else { format!("Released {}", fmt::ago_iso(&r.published)) },
-                view! { <button class="btn primary" on:click=open><Icon name="download" size=15/>"Update…"</button> }.into_any(),
+                [released, checked].into_iter().flatten().collect::<Vec<_>>().join(" · "),
+                view! {
+                    {check_button}
+                    <button class="btn primary" on:click=open><Icon name="download" size=15/>"Update…"</button>
+                }
+                .into_any(),
             )
-        } else if s.phase == UpdatePhase::Checking {
-            (
-                "Checking for updates…".to_string(),
-                String::new(),
-                view! { <button class="btn spinning" disabled=true><Icon name="refresh" size=15/>"Check for updates"</button> }.into_any(),
-            )
-        } else if let Some(e) = &s.check_error {
-            ("Could not check for updates".to_string(), e.clone(), check_button("Try again"))
         } else if let Some(at) = s.checked {
-            ("Up to date".to_string(), format!("Checked {}", fmt::ago_unix(at)), check_button("Check for updates"))
+            ("Up to date".to_string(), format!("Checked {}", fmt::ago_unix(at)), check_button.into_any())
         } else {
-            ("Updates".to_string(), "Checked at startup and about once a day".to_string(), check_button("Check for updates"))
+            ("Updates".to_string(), "Checked at startup and about once a day".to_string(), check_button.into_any())
         };
         let tip = detail.clone();
         view! {
