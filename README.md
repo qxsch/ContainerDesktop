@@ -9,11 +9,11 @@ The whole stack is Rust: a Tauri 2 shell, a backend crate on [bollard](https://g
 | Area | Features |
 | --- | --- |
 | Overview | Live CPU, memory, network and disk I/O for the whole engine and per container, stacked resource chart, top consumers, storage breakdown, engine activity feed |
-| Containers | Compose projects grouped with bulk start, stop, restart and delete, filters, ports as clickable chips, live stats per row |
+| Containers | Compose projects grouped with bulk start, stop, restart and delete, filters, ports as clickable chips, live stats per row, and a New container dialog (ports, volumes and Windows folders, environment, network, restart policy, limits; a missing image is pulled with progress) |
 | Container drawer | Overview, streaming logs (search, follow, wrap), terminal (xterm.js over `docker exec`), file browser with editing, per-container stats charts, full config, networks and mounts. The drawer is resizable. |
 | Files | Browse and preview files in containers, volumes and images; edit text files in running containers and in volumes; browse an image layer by layer with added, changed and deleted files marked |
-| Images, volumes | Usage, size and attachment counts, prune and remove with confirmation, Compose project labels, load an image into the Kubernetes cluster |
-| Networks | Create (driver, subnet, gateway, IP range, internal, attachable, IPv6, labels), inspect, connect and disconnect containers with alias and fixed IP, prune |
+| Images, volumes | Usage, size and attachment counts, prune and remove with confirmation, Compose project labels, load an image into the Kubernetes cluster, run a container from an image in one click, create volumes |
+| Networks | Create (driver, subnet, gateway, IP range, internal, attachable, IPv6, labels), inspect, connect and disconnect containers with alias and fixed IP, prune, opt-in Azure site-to-site VPN per network |
 | Builds and cache | Every buildx builder with driver, BuildKit version and platforms, build cache usage and prune, multi-arch setup tips, unreachable builders flagged |
 | Kubernetes | Opt-in single-node k3s cluster: enable, start, stop, upgrade, remove completely. Pods, deployments, services and nodes with logs, scale, restart, delete, apply YAML, NodePort links and kubeconfig merge |
 | Resources | Start and stop Rancher Desktop, engine usage, WSL memory, CPU and swap limits (`.wslconfig`), virtual disks |
@@ -128,6 +128,42 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\verify-engine.ps1
 
 - VS Code dev containers use the `docker` CLI on your `PATH`, so the Dev Containers extension works unchanged. Dev containers show up in the container list with a "dev container" badge.
 
+## Creating containers and volumes
+
+The Containers page has a **New container** button (it is also in the empty state). The Images page has a **Run** action on every tagged image that opens the same dialog with the image filled in, and the Volumes page has **New volume**.
+
+- The image field suggests the images on this machine and says whether the image is already here or has to be pulled first. A missing image is pulled before the container is created, with a progress bar for bytes and layers. If you close the dialog meanwhile, the container is still created when the pull is done.
+- Ports, volumes and folders, and environment variables are rows you add. Leave the host port empty for a random one; a host address such as `127.0.0.1` keeps the port to this machine.
+- A **Folder** mount takes a Windows path such as `C:\Users\you\project` and mounts it through `/mnt/c/...`, the view of the disk that the Rancher Desktop engine has. A **Volume** mount picks an existing volume, or creates one on the spot with "+ New volume…".
+- "More options" holds the entrypoint, working directory, user, memory and CPU limits, labels and "Pull the newest image first". The command is split like a shell does, so `sh -c 'echo hello'` works.
+- "Keep a terminal open" is `docker run -it`, and "Remove it when it stops" is `--rm` (it cannot be combined with a restart policy).
+- When the container is created but cannot start (for example because the host port is taken), it is removed again, so the next try can use the same name. Untick "Start it right after creating it" to only create it.
+
+The New volume dialog takes an optional name (the engine picks one when it is empty), a driver, driver options and labels.
+
+## Azure site-to-site networks
+
+A Docker network can be joined to an Azure virtual network over a site-to-site VPN, so containers reach private Azure resources (private endpoints, VMs, databases) at their private addresses. It is opt-in per network: tick **Azure** when you create a network, or use the Azure column on the Networks page. Nothing runs until you connect a network.
+
+- **Sign-in.** Container Desktop signs in through [Az PowerShell](https://learn.microsoft.com/powershell/azure/install-azure-powershell): PowerShell 7 with the Az module (only `Az.Accounts` is used), then `Connect-AzAccount`. The app asks the module for short-lived Azure Resource Manager tokens of the context you pick, never sees credentials and leaves your default context untouched. The dialog shows the commands when something is missing.
+- **Gateway.** It joins an existing route-based VPN gateway (any SKU, Basic included). Policy-based gateways are not supported, and it never creates Azure infrastructure.
+- **What it creates in Azure.** Only this machine's local network gateway and one connection to the gateway you chose, both tagged `ContainerDesktop`. Disconnecting a network removes its subnet from the local network gateway; disconnecting the last one offers to delete the connection and the local network gateway as well.
+- **What it runs here.** One privileged container, `cd-s2s`, in the engine's host network namespace, with one IKEv2 connection per gateway. The WSL kernel has no ESP support, so strongSwan's userspace IPsec carries the traffic through a TUN device, only for the subnets of the connected Docker networks and the Azure ranges you list. The image `container-desktop/s2s` is built on first use (it pulls `debian:trixie-slim` and installs strongSwan from the Debian mirrors), and the pre-shared keys live in the container's environment. Removing the last connection removes the container and its image.
+- **DNS.** Docker has no DNS setting per network, so containers get their DNS servers when they are created, for example the inbound endpoint of an Azure DNS Private Resolver so that private endpoints resolve to private addresses. The dialog shows copy-ready snippets for `docker run --dns`, `compose.yaml` and `devcontainer.json`. Containers that already run keep their DNS until they are recreated.
+
+### Behind a corporate NAT
+
+Azure answers IKE only from the public address that the local network gateway holds, and a local network gateway holds exactly one address, not a range. When the network picks the public address of every new connection from a pool, only the connections that happen to leave from the registered address get an answer, so the tunnel retries on its own, but only when Azure does not answer at all:
+
+- After about 8 seconds without any answer the tunnel starts over from a new local port, which is a new connection for the NAT, up to three times (four attempts in total). The Networks page keeps showing the attempt. After the last one it stops with "gave up" and the tunnel container keeps running.
+- With a pool of 8 addresses and one of them registered, each attempt has a 1 in 8 chance, so four attempts connect about 41% of the time. **Try again** starts another round of attempts, and **Detect** shows the address Azure sees right now. A machine with a fixed public address connects on the first attempt.
+- Azure answering without accepting the tunnel (a wrong pre-shared key, or address ranges that differ from Azure's) is not retried. The page says "stuck" and the logs of `cd-s2s` tell why.
+- A tunnel that was up and drops gets 188 seconds of patience on its last connection before the NAT is asked for another address, because an outage is not a rejection.
+
+### Limits
+
+- One supervisor watches the whole tunnel. With several gateways the tunnel counts as up when any connection is up, so a gateway that never answers is not retried separately, and a restart (Try again, or changing a network) restarts every connection.
+
 ## Kubernetes
 
 Kubernetes is off until you enable it on the Kubernetes page. It runs as one k3s container (`cd-k3s`) with one data volume (`cd-k3s-data`), publishes the API on `127.0.0.1:6443`, ingress on `8880`/`8443` and NodePorts `30000-30009`, and writes its kubeconfig to `~\.kube\container-desktop.yaml`. Merging it into `~\.kube\config` is optional; the first merge keeps a backup as `config.cd-backup`. "Remove completely" deletes the container, the volume and the kubeconfig entries, and optionally the k3s images.
@@ -152,7 +188,8 @@ The feed is the only internet request the app itself sends, and only while the K
 ```
 crates/models    shared serde types
 crates/engine    Docker Engine API client, stats, logs, events, buildx discovery, files, exec, networks,
-                 k3s cluster and release feed, Rancher Desktop control, .wslconfig
+                 container and volume creation, Azure site-to-site tunnel, k3s cluster and release feed,
+                 Rancher Desktop control, .wslconfig
 src-tauri        Tauri 2 shell, commands, tray, updater and notifications
 ui               Leptos frontend (components, pages, charts, demo backend, CSS design system)
 ui/assets/xterm  xterm.js 5.5.0 (MIT), vendored

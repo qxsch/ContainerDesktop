@@ -398,6 +398,27 @@ impl Engine {
         self.docker.remove_network(id).await.map_err(|e| anyhow!("{e}"))
     }
 
+    /// Volume names without their sizes, which is quick even when the volumes are big.
+    pub async fn volumes(&self) -> Result<Vec<m::VolumeSummary>> {
+        let listed = self.docker.list_volumes(None::<qp::ListVolumesOptions>).await?;
+        let mut list: Vec<m::VolumeSummary> = listed
+            .volumes
+            .unwrap_or_default()
+            .into_iter()
+            .map(|v| m::VolumeSummary {
+                compose_project: v.labels.get(COMPOSE_PROJECT).cloned(),
+                name: v.name,
+                driver: v.driver,
+                mountpoint: v.mountpoint,
+                created: v.created_at.unwrap_or_default(),
+                size: None,
+                ref_count: None,
+            })
+            .collect();
+        list.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(list)
+    }
+
     pub async fn remove_volume(&self, name: &str) -> Result<()> {
         // The file browser may still hold the volume through its helper container.
         crate::fs::drop_volume_helper(self, name).await;

@@ -1,7 +1,9 @@
+pub mod azure;
 pub mod backend;
 pub mod builders;
 pub mod client;
 pub mod contexts;
+pub mod create;
 pub mod events;
 pub mod exec;
 pub mod fs;
@@ -11,6 +13,7 @@ pub mod logs;
 pub mod manager;
 pub mod networks;
 pub mod rancher;
+pub mod s2s;
 pub mod stats;
 pub mod wsl;
 

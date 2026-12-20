@@ -166,6 +166,12 @@ pub struct Prompt {
     pub on_submit: Callback<String>,
 }
 
+/// Opens the New volume dialog. A dialog that asks for a volume gets the name of the one made.
+#[derive(Clone, Default)]
+pub struct VolumeTarget {
+    pub on_created: Option<Callback<String>>,
+}
+
 #[derive(Clone, Copy)]
 pub struct Store {
     pub page: RwSignal<Page>,
@@ -192,6 +198,15 @@ pub struct Store {
     pub files: RwSignal<Option<FilesSubject>>,
     pub network_detail: RwSignal<Option<String>>,
     pub network_create: RwSignal<bool>,
+    /// The New container dialog, holding the image it starts from (empty for none).
+    pub container_create: RwSignal<Option<String>>,
+    pub volume_create: RwSignal<Option<VolumeTarget>>,
+    /// How far the image pull of the container being created has come.
+    pub pull: RwSignal<Option<PullProgress>>,
+    /// Azure site-to-site connections of Docker networks.
+    pub s2s: RwSignal<S2sStatus>,
+    /// The network whose Azure dialog (connect, or manage when connected) is open.
+    pub azure_network: RwSignal<Option<String>>,
     pub rd: RwSignal<RdStatus>,
     pub kube: RwSignal<KubeStatus>,
     pub kube_overview: RwSignal<Option<KubeOverview>>,
@@ -268,6 +283,11 @@ impl Store {
             files: RwSignal::new(None),
             network_detail: RwSignal::new(None),
             network_create: RwSignal::new(false),
+            container_create: RwSignal::new(None),
+            volume_create: RwSignal::new(None),
+            pull: RwSignal::new(None),
+            s2s: RwSignal::new(S2sStatus::default()),
+            azure_network: RwSignal::new(None),
             rd: RwSignal::new(RdStatus::default()),
             kube: RwSignal::new(KubeStatus::default()),
             kube_overview: RwSignal::new(None),
@@ -314,6 +334,14 @@ impl Store {
         self.toasts.update(|t| t.push(Toast { id, kind, text: text.into() }));
         let toasts = self.toasts;
         set_timeout(move || toasts.update(|t| t.retain(|x| x.id != id)), Duration::from_millis(4500));
+    }
+
+    /// Closes the New container dialog. A request that is still pulling its image goes on without it.
+    pub fn close_container_dialog(&self) {
+        if self.pull.with_untracked(|p| p.as_ref().is_some_and(|p| !p.done)) {
+            self.toast(ToastKind::Info, "Still pulling the image. The container is created when it is done.");
+        }
+        self.container_create.set(None);
     }
 
     pub fn confirm(

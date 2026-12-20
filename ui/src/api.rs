@@ -40,7 +40,7 @@ pub async fn call<A: Serialize, T: DeserializeOwned>(cmd: &str, args: &A) -> Res
             .and_then(|s| s.as_string())
             .unwrap_or_else(|| "null".to_string())
     } else {
-        crate::demo::handle(cmd, &args_json)?
+        crate::demo::handle_async(cmd, &args_json).await?
     };
     serde_json::from_str(&result_json).map_err(|e| format!("{cmd}: unexpected response ({e})"))
 }
@@ -241,6 +241,19 @@ pub async fn exec_stop(session: &str) -> Result<(), String> {
     call("exec_stop", &serde_json::json!({ "session": session })).await
 }
 
+// ----- creating containers and volumes -----
+
+pub async fn list_volumes() -> Result<Vec<VolumeSummary>, String> {
+    call("list_volumes", &NoArgs {}).await
+}
+pub async fn create_volume(request: &VolumeCreate) -> Result<String, String> {
+    call("create_volume", &serde_json::json!({ "request": request })).await
+}
+/// Pulls the image first when the engine does not have it; `events::PULL` tells how far that is.
+pub async fn create_container(request: &ContainerCreate) -> Result<ContainerCreated, String> {
+    call("create_container", &serde_json::json!({ "request": request })).await
+}
+
 // ----- networks -----
 
 pub async fn create_network(request: &NetworkCreate) -> Result<String, String> {
@@ -257,6 +270,39 @@ pub async fn disconnect_network(network: &str, container: &str, force: bool) -> 
 }
 pub async fn prune_networks() -> Result<PruneResult, String> {
     call("prune_networks", &NoArgs {}).await
+}
+
+// ----- Azure site-to-site -----
+
+pub async fn az_contexts() -> Result<AzContexts, String> {
+    call("az_contexts", &NoArgs {}).await
+}
+pub async fn az_open_shell(install: bool) -> Result<(), String> {
+    call("az_open_shell", &serde_json::json!({ "install": install })).await
+}
+pub async fn az_subscriptions(context: &str) -> Result<Vec<AzSubscription>, String> {
+    call("az_subscriptions", &serde_json::json!({ "context": context })).await
+}
+pub async fn az_hubs(context: &str, subscription_id: &str) -> Result<Vec<AzHub>, String> {
+    call("az_hubs", &serde_json::json!({ "context": context, "subscription_id": subscription_id })).await
+}
+pub async fn s2s_public_ip() -> Result<S2sPublicIp, String> {
+    call("s2s_public_ip", &NoArgs {}).await
+}
+pub async fn s2s_status() -> Result<S2sStatus, String> {
+    call("s2s_status", &NoArgs {}).await
+}
+pub async fn s2s_connect(request: &S2sRequest) -> Result<(), String> {
+    call("s2s_connect", &serde_json::json!({ "request": request })).await
+}
+pub async fn s2s_update(update: &S2sUpdate) -> Result<(), String> {
+    call("s2s_update", &serde_json::json!({ "update": update })).await
+}
+pub async fn s2s_restart() -> Result<(), String> {
+    call("s2s_restart", &NoArgs {}).await
+}
+pub async fn s2s_disconnect(network: &str, update_azure: bool) -> Result<(), String> {
+    call("s2s_disconnect", &serde_json::json!({ "network": network, "update_azure": update_azure })).await
 }
 
 // ----- Kubernetes -----

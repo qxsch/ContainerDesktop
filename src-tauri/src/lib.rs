@@ -1,6 +1,8 @@
 //! Tauri shell: wires the engine layer to the UI through commands and events.
 
+mod azure;
 mod cluster;
+mod create;
 mod files;
 mod host;
 mod toast;
@@ -314,11 +316,24 @@ pub fn run() {
             files::exec_write,
             files::exec_resize,
             files::exec_stop,
+            create::list_volumes,
+            create::create_volume,
+            create::create_container,
             cluster::create_network,
             cluster::inspect_network,
             cluster::connect_network,
             cluster::disconnect_network,
             cluster::prune_networks,
+            azure::az_contexts,
+            azure::az_open_shell,
+            azure::az_subscriptions,
+            azure::az_hubs,
+            azure::s2s_public_ip,
+            azure::s2s_status,
+            azure::s2s_connect,
+            azure::s2s_update,
+            azure::s2s_restart,
+            azure::s2s_disconnect,
             cluster::kube_status,
             cluster::kube_releases,
             cluster::kube_upgrade,
