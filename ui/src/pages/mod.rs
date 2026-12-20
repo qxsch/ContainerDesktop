@@ -1,0 +1,14 @@
+pub mod builds;
+pub mod containers;
+pub mod dialogs;
+pub mod drawer;
+pub mod files;
+pub mod images;
+pub mod kubernetes;
+pub mod net_dialogs;
+pub mod networks;
+pub mod overview;
+pub mod resources;
+pub mod settings;
+pub mod terminal;
+pub mod volumes;

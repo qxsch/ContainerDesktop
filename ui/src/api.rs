@@ -1,0 +1,338 @@
+//! Bridge to the Tauri backend. Outside Tauri (plain browser) it falls back to the built-in
+//! demo backend, which is handy for design work and screenshots.
+
+use cd_models::*;
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use wasm_bindgen::prelude::*;
+
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_namespace = ["window", "__TAURI__", "core"], js_name = invoke, catch)]
+    async fn tauri_invoke(cmd: &str, args: JsValue) -> Result<JsValue, JsValue>;
+
+    #[wasm_bindgen(js_namespace = ["window", "__TAURI__", "event"], js_name = listen, catch)]
+    async fn tauri_listen(event: &str, handler: &Closure<dyn FnMut(JsValue)>) -> Result<JsValue, JsValue>;
+}
+
+pub fn is_tauri() -> bool {
+    web_sys::window()
+        .map(|w| js_sys::Reflect::has(&w, &JsValue::from_str("__TAURI__")).unwrap_or(false))
+        .unwrap_or(false)
+}
+
+fn js_error(e: JsValue) -> String {
+    e.as_string()
+        .or_else(|| js_sys::JSON::stringify(&e).ok().and_then(|s| s.as_string()))
+        .unwrap_or_else(|| "unknown error".to_string())
+}
+
+#[derive(Serialize)]
+pub struct NoArgs {}
+
+pub async fn call<A: Serialize, T: DeserializeOwned>(cmd: &str, args: &A) -> Result<T, String> {
+    let args_json = serde_json::to_string(args).map_err(|e| e.to_string())?;
+    let result_json = if is_tauri() {
+        let js_args = js_sys::JSON::parse(&args_json).map_err(|_| "invalid arguments".to_string())?;
+        let value = tauri_invoke(cmd, js_args).await.map_err(js_error)?;
+        js_sys::JSON::stringify(&value)
+            .ok()
+            .and_then(|s| s.as_string())
+            .unwrap_or_else(|| "null".to_string())
+    } else {
+        crate::demo::handle(cmd, &args_json)?
+    };
+    serde_json::from_str(&result_json).map_err(|e| format!("{cmd}: unexpected response ({e})"))
+}
+
+/// Subscribes to a backend event for the lifetime of the app.
+pub fn listen<T: DeserializeOwned + 'static>(event: &'static str, mut handler: impl FnMut(T) + 'static) {
+    if !is_tauri() {
+        crate::demo::listen(event, handler);
+        return;
+    }
+    let callback = Closure::<dyn FnMut(JsValue)>::new(move |ev: JsValue| {
+        let payload = js_sys::Reflect::get(&ev, &JsValue::from_str("payload")).unwrap_or(JsValue::NULL);
+        if let Some(json) = js_sys::JSON::stringify(&payload).ok().and_then(|s| s.as_string()) {
+            if let Ok(value) = serde_json::from_str::<T>(&json) {
+                handler(value);
+            }
+        }
+    });
+    leptos::task::spawn_local(async move {
+        let _ = tauri_listen(event, &callback).await;
+        callback.forget();
+    });
+}
+
+// ----- typed commands -----
+
+/// Copies text via the async clipboard API (web-sys gates it behind an unstable flag, so go through JS).
+pub fn copy_text(text: &str) {
+    use wasm_bindgen::JsCast;
+    let Some(window) = web_sys::window() else { return };
+    let clipboard = js_sys::Reflect::get(&window.navigator(), &JsValue::from_str("clipboard")).unwrap_or(JsValue::UNDEFINED);
+    if clipboard.is_undefined() {
+        return;
+    }
+    if let Ok(func) = js_sys::Reflect::get(&clipboard, &JsValue::from_str("writeText")).and_then(|f| f.dyn_into::<js_sys::Function>()) {
+        let _ = func.call1(&clipboard, &JsValue::from_str(text));
+    }
+}
+
+#[derive(Serialize)]
+struct Id<'a> {
+    id: &'a str,
+}
+
+pub async fn engine_status() -> Result<EngineStatus, String> {
+    call("engine_status", &NoArgs {}).await
+}
+pub async fn engine_info() -> Result<EngineInfo, String> {
+    call("engine_info", &NoArgs {}).await
+}
+pub async fn list_contexts() -> Result<Vec<ContextInfo>, String> {
+    call("list_contexts", &NoArgs {}).await
+}
+pub async fn select_context(name: &str) -> Result<(), String> {
+    #[derive(Serialize)]
+    struct A<'a> {
+        name: &'a str,
+    }
+    call("select_context", &A { name }).await
+}
+pub async fn list_containers() -> Result<Vec<ContainerSummary>, String> {
+    call("list_containers", &NoArgs {}).await
+}
+pub async fn inspect_container(id: &str) -> Result<ContainerDetail, String> {
+    call("inspect_container", &Id { id }).await
+}
+pub async fn container_action(id: &str, action: ContainerAction) -> Result<(), String> {
+    #[derive(Serialize)]
+    struct A<'a> {
+        id: &'a str,
+        action: ContainerAction,
+    }
+    call("container_action", &A { id, action }).await
+}
+pub async fn list_images() -> Result<Vec<ImageSummary>, String> {
+    call("list_images", &NoArgs {}).await
+}
+pub async fn remove_image(id: &str, force: bool) -> Result<(), String> {
+    #[derive(Serialize)]
+    struct A<'a> {
+        id: &'a str,
+        force: bool,
+    }
+    call("remove_image", &A { id, force }).await
+}
+pub async fn prune_images(all_unused: bool) -> Result<PruneResult, String> {
+    #[derive(Serialize)]
+    struct A {
+        all_unused: bool,
+    }
+    call("prune_images", &A { all_unused }).await
+}
+pub async fn list_networks() -> Result<Vec<NetworkSummary>, String> {
+    call("list_networks", &NoArgs {}).await
+}
+pub async fn remove_network(id: &str) -> Result<(), String> {
+    call("remove_network", &Id { id }).await
+}
+pub async fn disk_usage() -> Result<DiskUsage, String> {
+    call("disk_usage", &NoArgs {}).await
+}
+pub async fn remove_volume(name: &str) -> Result<(), String> {
+    #[derive(Serialize)]
+    struct A<'a> {
+        name: &'a str,
+    }
+    call("remove_volume", &A { name }).await
+}
+pub async fn prune_volumes(all: bool) -> Result<PruneResult, String> {
+    #[derive(Serialize)]
+    struct A {
+        all: bool,
+    }
+    call("prune_volumes", &A { all }).await
+}
+pub async fn prune_build_cache(all: bool) -> Result<PruneResult, String> {
+    #[derive(Serialize)]
+    struct A {
+        all: bool,
+    }
+    call("prune_build_cache", &A { all }).await
+}
+pub async fn list_builders() -> Result<BuildersReport, String> {
+    call("list_builders", &NoArgs {}).await
+}
+pub async fn start_logs(id: &str, tail: Option<u32>, timestamps: bool) -> Result<String, String> {
+    #[derive(Serialize)]
+    struct A<'a> {
+        id: &'a str,
+        tail: Option<u32>,
+        timestamps: bool,
+    }
+    call("start_logs", &A { id, tail, timestamps }).await
+}
+pub async fn stop_logs(stream_id: &str) -> Result<(), String> {
+    #[derive(Serialize)]
+    struct A<'a> {
+        stream_id: &'a str,
+    }
+    call("stop_logs", &A { stream_id }).await
+}
+pub async fn open_url(url: &str) -> Result<(), String> {
+    #[derive(Serialize)]
+    struct A<'a> {
+        url: &'a str,
+    }
+    call("open_url", &A { url }).await
+}
+
+// ----- file browser -----
+
+pub async fn image_layers(id: &str) -> Result<ImageLayers, String> {
+    call("image_layers", &Id { id }).await
+}
+pub async fn fs_list(target: &FsTarget, path: &str) -> Result<FsListing, String> {
+    call("fs_list", &serde_json::json!({ "target": target, "path": path })).await
+}
+pub async fn fs_read(target: &FsTarget, path: &str) -> Result<FsFile, String> {
+    call("fs_read", &serde_json::json!({ "target": target, "path": path })).await
+}
+pub async fn fs_write(target: &FsTarget, path: &str, text: &str) -> Result<(), String> {
+    call("fs_write", &serde_json::json!({ "target": target, "path": path, "text": text })).await
+}
+pub async fn fs_upload(target: &FsTarget, dir: &str, name: &str, base64: &str) -> Result<(), String> {
+    call("fs_upload", &serde_json::json!({ "target": target, "dir": dir, "name": name, "base64": base64 })).await
+}
+pub async fn fs_mkdir(target: &FsTarget, path: &str) -> Result<(), String> {
+    call("fs_mkdir", &serde_json::json!({ "target": target, "path": path })).await
+}
+pub async fn fs_delete(target: &FsTarget, path: &str) -> Result<(), String> {
+    call("fs_delete", &serde_json::json!({ "target": target, "path": path })).await
+}
+pub async fn fs_rename(target: &FsTarget, from: &str, to: &str) -> Result<(), String> {
+    call("fs_rename", &serde_json::json!({ "target": target, "from": from, "to": to })).await
+}
+pub async fn fs_download(target: &FsTarget, path: &str) -> Result<String, String> {
+    call("fs_download", &serde_json::json!({ "target": target, "path": path })).await
+}
+pub async fn fs_close(target: &FsTarget) -> Result<(), String> {
+    call("fs_close", &serde_json::json!({ "target": target })).await
+}
+pub async fn reveal_path(path: &str) -> Result<(), String> {
+    call("reveal_path", &serde_json::json!({ "path": path })).await
+}
+
+// ----- terminal -----
+
+pub async fn exec_start(id: &str, cols: u32, rows: u32) -> Result<String, String> {
+    call("exec_start", &serde_json::json!({ "id": id, "cols": cols, "rows": rows })).await
+}
+pub async fn exec_write(session: &str, data: &str) -> Result<(), String> {
+    call("exec_write", &serde_json::json!({ "session": session, "data": data })).await
+}
+pub async fn exec_resize(session: &str, cols: u32, rows: u32) -> Result<(), String> {
+    call("exec_resize", &serde_json::json!({ "session": session, "cols": cols, "rows": rows })).await
+}
+pub async fn exec_stop(session: &str) -> Result<(), String> {
+    call("exec_stop", &serde_json::json!({ "session": session })).await
+}
+
+// ----- networks -----
+
+pub async fn create_network(request: &NetworkCreate) -> Result<String, String> {
+    call("create_network", &serde_json::json!({ "request": request })).await
+}
+pub async fn inspect_network(id: &str) -> Result<NetworkDetail, String> {
+    call("inspect_network", &Id { id }).await
+}
+pub async fn connect_network(network: &str, container: &str, aliases: &[String], ipv4: &str) -> Result<(), String> {
+    call("connect_network", &serde_json::json!({ "network": network, "container": container, "aliases": aliases, "ipv4": ipv4 })).await
+}
+pub async fn disconnect_network(network: &str, container: &str, force: bool) -> Result<(), String> {
+    call("disconnect_network", &serde_json::json!({ "network": network, "container": container, "force": force })).await
+}
+pub async fn prune_networks() -> Result<PruneResult, String> {
+    call("prune_networks", &NoArgs {}).await
+}
+
+// ----- Kubernetes -----
+
+pub async fn kube_status() -> Result<KubeStatus, String> {
+    call("kube_status", &NoArgs {}).await
+}
+pub async fn kube_enable(version: &str) -> Result<(), String> {
+    call("kube_enable", &serde_json::json!({ "version": version })).await
+}
+pub async fn kube_releases(refresh: bool) -> Result<KubeReleases, String> {
+    call("kube_releases", &serde_json::json!({ "refresh": refresh })).await
+}
+pub async fn window_theme(theme: &WindowTheme) -> Result<(), String> {
+    call("window_theme", &serde_json::json!({ "theme": theme })).await
+}
+pub async fn kube_upgrade(version: &str) -> Result<(), String> {
+    call("kube_upgrade", &serde_json::json!({ "version": version })).await
+}
+pub async fn kube_start() -> Result<(), String> {
+    call("kube_start", &NoArgs {}).await
+}
+pub async fn kube_stop() -> Result<(), String> {
+    call("kube_stop", &NoArgs {}).await
+}
+pub async fn kube_disable(remove_images: bool) -> Result<(), String> {
+    call("kube_disable", &serde_json::json!({ "remove_images": remove_images })).await
+}
+pub async fn kube_overview() -> Result<KubeOverview, String> {
+    call("kube_overview", &NoArgs {}).await
+}
+pub async fn kube_delete(kind: &str, namespace: &str, name: &str) -> Result<(), String> {
+    call("kube_delete", &serde_json::json!({ "kind": kind, "namespace": namespace, "name": name })).await
+}
+pub async fn kube_restart(namespace: &str, name: &str) -> Result<(), String> {
+    call("kube_restart", &serde_json::json!({ "namespace": namespace, "name": name })).await
+}
+pub async fn kube_scale(namespace: &str, name: &str, replicas: u32) -> Result<(), String> {
+    call("kube_scale", &serde_json::json!({ "namespace": namespace, "name": name, "replicas": replicas })).await
+}
+pub async fn kube_pod_logs(namespace: &str, pod: &str, tail: u32) -> Result<String, String> {
+    call("kube_pod_logs", &serde_json::json!({ "namespace": namespace, "pod": pod, "tail": tail })).await
+}
+pub async fn kube_apply(yaml: &str) -> Result<String, String> {
+    call("kube_apply", &serde_json::json!({ "yaml": yaml })).await
+}
+pub async fn kube_load_image(image: &str) -> Result<String, String> {
+    call("kube_load_image", &serde_json::json!({ "image": image })).await
+}
+pub async fn kube_kubeconfig(merge: bool, make_current: bool) -> Result<(), String> {
+    call("kube_kubeconfig", &serde_json::json!({ "merge": merge, "make_current": make_current })).await
+}
+
+// ----- Rancher Desktop, WSL resources, preferences -----
+
+pub async fn rd_status() -> Result<RdStatus, String> {
+    call("rd_status", &NoArgs {}).await
+}
+pub async fn rd_start() -> Result<(), String> {
+    call("rd_start", &NoArgs {}).await
+}
+pub async fn rd_stop() -> Result<(), String> {
+    call("rd_stop", &NoArgs {}).await
+}
+pub async fn wsl_resources() -> Result<WslResources, String> {
+    call("wsl_resources", &NoArgs {}).await
+}
+pub async fn wsl_save(settings: &WslSettings) -> Result<(), String> {
+    call("wsl_save", &serde_json::json!({ "settings": settings })).await
+}
+pub async fn wsl_apply(settings: &WslSettings) -> Result<(), String> {
+    call("wsl_apply", &serde_json::json!({ "settings": settings })).await
+}
+pub async fn get_prefs() -> Result<AppPrefs, String> {
+    call("get_prefs", &NoArgs {}).await
+}
+pub async fn set_prefs(prefs: &AppPrefs) -> Result<(), String> {
+    call("set_prefs", &serde_json::json!({ "prefs": prefs })).await
+}

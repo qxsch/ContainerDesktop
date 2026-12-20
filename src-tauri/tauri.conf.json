@@ -1,0 +1,58 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Container Desktop",
+  "identifier": "dev.qxsch.containerdesktop",
+  "build": {
+    "beforeDevCommand": { "script": "trunk serve", "cwd": "../ui" },
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": { "script": "trunk build --release", "cwd": "../ui" },
+    "frontendDist": "../ui/dist"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "main",
+        "title": "Container Desktop",
+        "width": 1360,
+        "height": 880,
+        "minWidth": 1020,
+        "minHeight": 640,
+        "center": true,
+        "theme": "Dark",
+        "backgroundColor": "#0a0e16"
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["msi"],
+    "publisher": "qxsch",
+    "homepage": "https://github.com/qxsch/ContainerDesktop",
+    "license": "Apache-2.0",
+    "category": "DeveloperTool",
+    "shortDescription": "Fast, open-source desktop for containers on Rancher Desktop",
+    "longDescription": "Container Desktop is a fast, open-source desktop for containers, images, volumes, networks and an optional Kubernetes cluster, running on Rancher Desktop with the dockerd (moby) engine.",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "windows": {
+      "allowDowngrades": false,
+      "wix": {
+        "upgradeCode": "5e6a1ee7-20c7-5b52-8460-dc4cce3bb3b8",
+        "language": { "en-US": { "localePath": "installer/en-US.wxl" } },
+        "bannerPath": "installer/banner.bmp",
+        "dialogImagePath": "installer/dialog.bmp",
+        "fragmentPaths": ["installer/extras.wxs"],
+        "componentGroupRefs": ["CdInstallerExtras"]
+      }
+    }
+  }
+}

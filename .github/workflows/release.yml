@@ -1,0 +1,111 @@
+name: Release
+
+# Push a semantic version tag to ship it:
+#
+#   git tag v1.0.0
+#   git push origin v1.0.0
+#
+# The tag sets the app version (Cargo.toml [workspace.package]), so the MSI, the exe and Settings
+# all show 1.0.0, and the MSI is published on a GitHub release named after the tag. A numeric
+# pre-release such as v1.0.0-1 becomes a pre-release.
+#
+# Run the workflow by hand with a version for a dry run: it builds the MSI as a workflow artifact
+# and publishes nothing.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to build, for example 1.0.0 (dry run, nothing is published)
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    name: Windows MSI
+    runs-on: windows-latest
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # Fails fast, before any build, when the tag is not a version an MSI can carry.
+      - name: Version from the tag
+        id: version
+        shell: pwsh
+        run: ./scripts/set-version.ps1 -Tag $env:RELEASE_TAG
+
+      - uses: ./.github/actions/setup-windows
+
+      # Cargo.lock still records the old version of the workspace crates, so --locked cannot be
+      # used from here on; the dependencies themselves stay pinned by the lock file.
+      - name: Tests
+        run: cargo test
+
+      - name: Build the MSI
+        run: cargo tauri build --ci
+
+      - name: Name the MSI and its checksum
+        id: msi
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $built = @(Get-ChildItem target/release/bundle/msi/*.msi)
+          if ($built.Count -ne 1) { throw "Expected one MSI, found: $($built.Name -join ', ')" }
+          $out = New-Item -ItemType Directory -Force dist-release
+          $name = "ContainerDesktop-$env:VERSION-x64.msi"
+          $msi = Join-Path $out $name
+          Copy-Item $built[0].FullName $msi
+          $hash = (Get-FileHash $msi -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $name" | Out-File -FilePath "$msi.sha256" -Encoding ascii -NoNewline
+          Write-Host "$name ($([math]::Round((Get-Item $msi).Length / 1MB, 2)) MiB) sha256 $hash"
+          "name=$name" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "sha256=$hash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.msi.outputs.name }}
+          path: dist-release/*
+          if-no-files-found: error
+
+      - name: Publish the GitHub release
+        if: github.event_name == 'push'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ steps.version.outputs.version }}
+          PRERELEASE: ${{ steps.version.outputs.prerelease }}
+          MSI: ${{ steps.msi.outputs.name }}
+          SHA256: ${{ steps.msi.outputs.sha256 }}
+        run: |
+          $files = @(Get-ChildItem dist-release | ForEach-Object FullName)
+          gh release view $env:RELEASE_TAG *> $null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "Release $env:RELEASE_TAG exists, replacing its files"
+            gh release upload $env:RELEASE_TAG @files --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            exit 0
+          }
+          $notes = @(
+            '## Install'
+            ''
+            "1. Install [Rancher Desktop](https://rancherdesktop.io) and pick the **dockerd (moby)** container engine in its settings."
+            "2. Download **$env:MSI** below and run it. An older Container Desktop is upgraded in place, and a running one is closed first."
+            ''
+            'The installer is not code-signed yet. If SmartScreen warns, choose **More info**, then **Run anyway**.'
+            ''
+            "SHA-256 ``$env:SHA256``"
+          ) -join "`n"
+          $flags = @('--verify-tag', '--title', "Container Desktop $env:VERSION", '--notes', $notes, '--generate-notes')
+          if ($env:PRERELEASE -eq 'true') { $flags += '--prerelease' }
+          gh release create $env:RELEASE_TAG @files @flags
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

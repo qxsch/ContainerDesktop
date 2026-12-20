@@ -1,0 +1,11 @@
+[build]
+target = "index.html"
+dist = "dist"
+
+[serve]
+addresses = ["127.0.0.1"]
+port = 1420
+open = false
+# WebView2 otherwise reuses a cached index.html that names a wasm file from an older build,
+# and the app starts as a blank window.
+headers = { "Cache-Control" = "no-cache" }

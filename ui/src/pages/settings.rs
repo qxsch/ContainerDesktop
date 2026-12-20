@@ -1,0 +1,166 @@
+use crate::api;
+use crate::components::*;
+use crate::fmt;
+use crate::store::*;
+use leptos::prelude::*;
+
+fn select_engine(store: Store, name: String) {
+    store.context_pref.set(name.clone());
+    save_pref("cd.context", &name);
+    store.run(async move {
+        api::select_context(&name).await.map(|_| format!("Using {}", if name == "auto" { "automatic engine detection" } else { name.as_str() }))
+    });
+}
+
+fn save_prefs(store: Store, change: impl FnOnce(&mut cd_models::AppPrefs)) {
+    let mut prefs = store.prefs.get_untracked();
+    change(&mut prefs);
+    store.prefs.set(prefs.clone());
+    leptos::task::spawn_local(async move {
+        if let Err(e) = api::set_prefs(&prefs).await {
+            store.toast(ToastKind::Bad, e);
+        }
+    });
+}
+
+#[component]
+pub fn Settings() -> impl IntoView {
+    let store = expect_context::<Store>();
+
+    view! {
+        <div class="page">
+            {page_head("Settings", "Engine connection and appearance", ())}
+
+            <div class="grid cols-2">
+                <div class="card">
+                    <div class="card-head"><h3>"Container engine"</h3>
+                        <span class=move || if store.connected() { "badge ok" } else { "badge bad" }>{move || if store.connected() { "Connected" } else { "Offline" }}</span>
+                    </div>
+                    {move || store.status.with(|s| match &s.info {
+                        Some(i) if s.connected => view! {
+                            <dl class="kv">
+                                <dt>"Product"</dt><dd>{product(i)}</dd>
+                                <dt>"Engine"</dt><dd>{format!("Docker {} (API {})", i.server_version, i.api_version)}</dd>
+                                <dt>"Platform"</dt><dd>{format!("{}/{}", i.os, i.arch)}</dd>
+                                <dt>"Kernel"</dt><dd>{i.kernel.clone()}</dd>
+                                <dt>"Resources"</dt><dd>{format!("{} CPUs · {}", i.ncpu, fmt::bytes_iec(i.mem_total as f64))}</dd>
+                                <dt>"Image store"</dt><dd>{format!("{} ({})", if i.containerd_store { "containerd" } else { "classic" }, i.storage_driver)}</dd>
+                                <dt>"Context"</dt><dd>{s.context.clone()}</dd>
+                                <dt>"Endpoint"</dt><dd class="mono" style="font-size:12px">{s.endpoint.clone()}</dd>
+                            </dl>
+                        }.into_any(),
+                        _ => view! {
+                            <p class="muted">{s.error.clone().unwrap_or_else(|| "No engine is reachable right now.".to_string())}</p>
+                        }.into_any(),
+                    })}
+                </div>
+
+                <div class="card">
+                    <div class="card-head"><h3>"Engine selection"</h3><span class="hint">"docker contexts"</span></div>
+                    <div style="display:grid;gap:8px">
+                        {move || {
+                            let pref = store.context_pref.get();
+                            let auto = pref == "auto";
+                            let auto_row = view! {
+                                <button class="card row-between" style=format!("padding:10px 14px;text-align:left;{}", if auto { "border-color:var(--accent)" } else { "" }) on:click=move |_| select_engine(store, "auto".to_string())>
+                                    <span class="cell-main"><Icon name="plug" size=18/><span class="names"><strong>"Automatic"</strong><span class="faint">"Follows the docker CLI context and falls back to any running engine"</span></span></span>
+                                    {auto.then(|| view! { <span class="badge accent">"selected"</span> })}
+                                </button>
+                            };
+                            let rows = store.contexts.get().into_iter().map(|c| {
+                                let selected = pref == c.name;
+                                let name = c.name.clone();
+                                view! {
+                                    <button class="card row-between" style=format!("padding:10px 14px;text-align:left;{}", if selected { "border-color:var(--accent)" } else { "" }) on:click=move |_| select_engine(store, name.clone())>
+                                        <span class="cell-main"><Icon name="box" size=18/><span class="names"><strong>{c.name.clone()}</strong><span class="mono">{c.endpoint.clone()}</span></span></span>
+                                        <span style="display:inline-flex;gap:6px">
+                                            {c.current.then(|| view! { <span class="badge">"CLI default"</span> })}
+                                            {selected.then(|| view! { <span class="badge accent">"selected"</span> })}
+                                        </span>
+                                    </button>
+                                }
+                            }).collect_view();
+                            view! { {auto_row}{rows} }
+                        }}
+                    </div>
+                </div>
+            </div>
+
+            <div class="grid cols-2" style="margin-top:16px">
+                <div class="card">
+                    <div class="card-head"><h3>"Appearance"</h3></div>
+                    <div style="display:grid;gap:20px">
+                        <div class="row-between">
+                            <span>"Theme"</span>
+                            <div class="seg">
+                                {[(Theme::Dark, "Dark", "moon"), (Theme::Light, "Light", "sun"), (Theme::System, "System", "sliders")].into_iter().map(|(t, label, icon)| view! {
+                                    <button class=move || if store.theme.get() == t { "on" } else { "" } on:click=move |_| set_theme(store, t)><Icon name=icon size=14/>{label}</button>
+                                }).collect_view()}
+                            </div>
+                        </div>
+                        <div>
+                            <div style="margin-bottom:10px">"Accent"</div>
+                            <div class="swatches">
+                                {ACCENTS.iter().enumerate().map(|(i, a)| view! {
+                                    <button
+                                        class=move || if store.accent.get() == i { "swatch on" } else { "swatch" }
+                                        title=a.name
+                                        style=format!("background:linear-gradient(135deg,{},{})", a.a, a.b)
+                                        on:click=move |_| set_accent(store, i)
+                                    ></button>
+                                }).collect_view()}
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="card">
+                    <div class="card-head"><h3>"Compatibility"</h3></div>
+                    <div style="display:grid;gap:12px">
+                        <div class="row-between"><span class="cell-main"><Icon name="plug" size=16/>"Docker Engine API"</span>
+                            {move || if store.connected() { view! { <span class="badge ok">"connected"</span> }.into_any() } else { view! { <span class="badge bad">"offline"</span> }.into_any() }}
+                        </div>
+                        <div class="row-between"><span class="cell-main"><Icon name="hammer" size=16/>"docker buildx"</span>
+                            {move || match store.builders.get() {
+                                Some(r) if r.available => view! { <span class="badge ok">{format!("{} builder(s)", r.builders.len())}</span> }.into_any(),
+                                Some(_) => view! { <span class="badge warn">"docker CLI not found"</span> }.into_any(),
+                                None => view! { <span class="badge">"checking…"</span> }.into_any(),
+                            }}
+                        </div>
+                        <div class="row-between"><span class="cell-main"><Icon name="code" size=16/>"VS Code dev containers"</span><span class="badge info">"use the docker CLI and context"</span></div>
+                        <p class="muted" style="font-size:12.5px">"Container Desktop talks to the engine through the standard Docker API, so containers started from the docker CLI, Compose or dev containers show up here."</p>
+                    </div>
+                </div>
+            </div>
+
+            <div class="card" style="margin-top:16px">
+                <div class="card-head"><h3>"Desktop app"</h3><span class="hint">"tray icon and window behaviour"</span></div>
+                <div class="stack">
+                    <div class="row-between">
+                        <span class="names"><strong>"Keep running in the tray when the window is closed"</strong><span class="faint">"The tray icon shows the engine state and has Open and Quit. Turn this off to quit when the window closes."</span></span>
+                        <button
+                            class=move || if store.prefs.with(|p| p.close_to_tray) { "switch on" } else { "switch" }
+                            title="Close to tray"
+                            on:click=move |_| save_prefs(store, |p| p.close_to_tray = !p.close_to_tray)
+                        ></button>
+                    </div>
+                    <div class="row-between">
+                        <span class="names"><strong>"Pause live statistics while in the tray"</strong><span class="faint">"CPU, memory, network and disk metrics and the periodic refresh stop while the window is hidden in the tray, and resume when you open it."</span></span>
+                        <button
+                            class=move || if store.prefs.with(|p| p.close_to_tray && p.pause_stats_in_tray) { "switch on" } else { "switch" }
+                            title="Pause live statistics in the tray"
+                            disabled=move || !store.prefs.with(|p| p.close_to_tray)
+                            on:click=move |_| save_prefs(store, |p| p.pause_stats_in_tray = !p.pause_stats_in_tray)
+                        ></button>
+                    </div>
+                </div>
+            </div>
+
+            <div class="card" style="margin-top:16px">
+                <div class="row-between">
+                    <div class="cell-main"><span inner_html=crate::icons::LOGO></span><span class="names"><strong>"Container Desktop"</strong><span class="faint">{format!("v{} · Apache-2.0", env!("CARGO_PKG_VERSION"))}</span></span></div>
+                </div>
+            </div>
+        </div>
+    }
+}

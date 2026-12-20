@@ -1,0 +1,7 @@
+/target
+/ui/dist
+/src-tauri/gen
+/src-tauri/target
+node_modules
+*.log
+.env

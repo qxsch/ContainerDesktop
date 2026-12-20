@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Extras for the Container Desktop MSI on top of Tauri's WiX template. -->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Fragment>
+    <!-- Container Desktop keeps running in the notification area when its window is closed.
+         Close it quietly before its files are replaced or removed, so neither an interactive nor a
+         silent (msiexec /qn, Intune) install stops on a "files in use" prompt or needs a reboot.
+         The finish page offers to start it again. -->
+    <SetProperty Id="WixQuietExec64CmdLine" Value="&quot;[System64Folder]taskkill.exe&quot; /F /IM containerdesktop.exe" Before="CdCloseRunningApp" Sequence="both" />
+    <CustomAction Id="CdCloseRunningApp" BinaryKey="WixCA" DllEntry="WixQuietExec64" Execute="immediate" Return="ignore" />
+    <InstallUISequence>
+      <Custom Action="CdCloseRunningApp" Before="ExecuteAction" />
+    </InstallUISequence>
+    <InstallExecuteSequence>
+      <Custom Action="CdCloseRunningApp" Before="InstallValidate" />
+    </InstallExecuteSequence>
+
+    <!-- The finish page reads right for a new install or upgrade and for a removal. -->
+    <Property Id="CDEXITTITLE" Value="!(loc.CdExitTitleInstalled)" />
+    <Property Id="CDEXITTEXT" Value="!(loc.CdExitInstalled)" />
+    <SetProperty Id="CDEXITTITLE" Value="!(loc.CdExitTitleMaintenance)" After="CostFinalize" Sequence="ui">Installed</SetProperty>
+    <SetProperty Id="CDEXITTEXT" Value="!(loc.CdExitMaintenance)" After="CostFinalize" Sequence="ui">Installed</SetProperty>
+
+    <Property Id="ARPCOMMENTS" Value="!(loc.CdArpComments)" />
+
+    <ComponentGroup Id="CdInstallerExtras" />
+  </Fragment>
+</Wix>

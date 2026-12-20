@@ -1,0 +1,330 @@
+//! Tauri shell: wires the engine layer to the UI through commands and events.
+
+mod cluster;
+mod files;
+mod host;
+
+use cd_engine::exec::Terminal;
+use cd_engine::{builders, contexts, logs, Engine, EngineManager};
+use cd_models::{
+    events, AppPrefs, BuildersReport, ContainerAction, ContainerDetail, ContainerSummary, ContextInfo,
+    DiskUsage, EngineEvent, EngineInfo, EngineStatus, ImageSummary, LogBatch, NetworkSummary,
+    PruneResult, StatsSnapshot,
+};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tauri::{AppHandle, State};
+use tauri::Emitter as _;
+use tauri::Manager as _;
+use tauri_plugin_opener::OpenerExt;
+use tokio::task::JoinHandle;
+
+struct AppState {
+    manager: Arc<EngineManager>,
+    log_streams: Mutex<HashMap<String, JoinHandle<()>>>,
+    next_stream: AtomicU64,
+    terminals: Mutex<HashMap<String, Arc<Terminal>>>,
+    prefs: Mutex<AppPrefs>,
+    tray_status: Mutex<Option<tauri::menu::MenuItem<tauri::Wry>>>,
+}
+
+impl AppState {
+    fn engine(&self) -> Result<Engine, String> {
+        self.manager
+            .engine()
+            .ok_or_else(|| "The container engine is not connected".to_string())
+    }
+}
+
+fn err<E: std::fmt::Display>(e: E) -> String {
+    e.to_string()
+}
+
+struct TauriEmitter(AppHandle);
+
+impl cd_engine::Emitter for TauriEmitter {
+    fn status(&self, status: &EngineStatus) {
+        let _ = self.0.emit(events::STATUS, status);
+        host::tray_for_status(&self.0, status);
+    }
+    fn stats(&self, snapshot: &StatsSnapshot) {
+        let _ = self.0.emit(events::STATS, snapshot);
+        host::tray_for_stats(&self.0, snapshot);
+    }
+    fn event(&self, event: &EngineEvent) {
+        let _ = self.0.emit(events::ENGINE_EVENT, event);
+    }
+    fn changed(&self) {
+        let _ = self.0.emit(events::CHANGED, ());
+    }
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn engine_status(state: State<'_, AppState>) -> EngineStatus {
+    state.manager.status()
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn list_contexts() -> Vec<ContextInfo> {
+    contexts::list_contexts()
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn selected_context(state: State<'_, AppState>) -> String {
+    state.manager.context()
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn select_context(state: State<'_, AppState>, name: String) {
+    state.manager.select(name);
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn engine_info(state: State<'_, AppState>) -> Result<EngineInfo, String> {
+    state.engine()?.info().await.map_err(err)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn list_containers(state: State<'_, AppState>) -> Result<Vec<ContainerSummary>, String> {
+    state.engine()?.containers().await.map_err(err)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn inspect_container(state: State<'_, AppState>, id: String) -> Result<ContainerDetail, String> {
+    state.engine()?.inspect(&id).await.map_err(err)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn container_action(
+    state: State<'_, AppState>,
+    id: String,
+    action: ContainerAction,
+) -> Result<(), String> {
+    state.engine()?.action(&id, action).await.map_err(err)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn list_images(state: State<'_, AppState>) -> Result<Vec<ImageSummary>, String> {
+    state.engine()?.images().await.map_err(err)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn remove_image(state: State<'_, AppState>, id: String, force: bool) -> Result<(), String> {
+    state.engine()?.remove_image(&id, force).await.map_err(err)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn prune_images(state: State<'_, AppState>, all_unused: bool) -> Result<PruneResult, String> {
+    state.engine()?.prune_images(all_unused).await.map_err(err)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn list_networks(state: State<'_, AppState>) -> Result<Vec<NetworkSummary>, String> {
+    state.engine()?.networks().await.map_err(err)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn remove_network(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state.engine()?.remove_network(&id).await.map_err(err)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn disk_usage(state: State<'_, AppState>) -> Result<DiskUsage, String> {
+    state.engine()?.disk_usage().await.map_err(err)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn remove_volume(state: State<'_, AppState>, name: String) -> Result<(), String> {
+    state.engine()?.remove_volume(&name).await.map_err(err)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn prune_volumes(state: State<'_, AppState>, all: bool) -> Result<PruneResult, String> {
+    state.engine()?.prune_volumes(all).await.map_err(err)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn prune_build_cache(state: State<'_, AppState>, all: bool) -> Result<PruneResult, String> {
+    state.engine()?.prune_build_cache(all).await.map_err(err)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn list_builders(state: State<'_, AppState>) -> Result<BuildersReport, String> {
+    let context = state
+        .manager
+        .status()
+        .context
+        .clone();
+    let context = if context.is_empty() { contexts::DEFAULT_CONTEXT.to_string() } else { context };
+    Ok(builders::list(&context).await)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn start_logs(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    tail: Option<u32>,
+    timestamps: bool,
+) -> Result<String, String> {
+    let engine = state.engine()?;
+    let stream_id = format!("log-{}", state.next_stream.fetch_add(1, Ordering::Relaxed));
+    let handle = logs::spawn(engine, id, stream_id.clone(), tail, timestamps, move |batch: LogBatch| {
+        let _ = app.emit(events::LOGS, batch);
+    });
+    state.log_streams.lock().unwrap().insert(stream_id.clone(), handle);
+    Ok(stream_id)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn stop_logs(state: State<'_, AppState>, stream_id: String) {
+    if let Some(handle) = state.log_streams.lock().unwrap().remove(&stream_id) {
+        handle.abort();
+    }
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn open_url(app: AppHandle, url: String) -> Result<(), String> {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err("only http(s) links can be opened".to_string());
+    }
+    app.opener().open_url(url, None::<&str>).map_err(err)
+}
+
+fn cleanup(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    state.terminals.lock().unwrap().clear();
+    cd_engine::fs::clear_image_cache();
+    if let Some(engine) = state.manager.engine() {
+        tauri::async_runtime::block_on(async {
+            let _ = tokio::time::timeout(Duration::from_secs(4), cd_engine::fs::sweep_helpers(&engine, Duration::ZERO)).await;
+        });
+    }
+}
+
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| host::show_main_window(app)))
+        .plugin(tauri_plugin_opener::init())
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let to_tray = window.app_handle().state::<AppState>().prefs.lock().unwrap().close_to_tray;
+                if to_tray {
+                    api.prevent_close();
+                    let _ = window.hide();
+                    host::sync_stats(window.app_handle(), true);
+                }
+            }
+        })
+        .setup(|app| {
+            let manager = EngineManager::new(contexts::AUTO.to_string());
+            let prefs = host::load_prefs(app.handle());
+            app.manage(AppState {
+                manager: manager.clone(),
+                log_streams: Mutex::new(HashMap::new()),
+                next_stream: AtomicU64::new(1),
+                terminals: Mutex::new(HashMap::new()),
+                prefs: Mutex::new(prefs),
+                tray_status: Mutex::new(None),
+            });
+            host::setup_tray(app.handle())?;
+            if let (Some(window), Some(theme)) = (app.get_webview_window("main"), host::load_window_theme(app.handle())) {
+                host::apply_window_theme(&window, &theme);
+            }
+            cd_engine::fs::clear_image_cache();
+
+            let emitter: Arc<dyn cd_engine::Emitter> = Arc::new(TauriEmitter(app.handle().clone()));
+            tauri::async_runtime::spawn(manager.clone().run(emitter));
+
+            // Hidden volume helpers left behind by an earlier run go on the first sweep,
+            // later sweeps only remove helpers nobody has used for ten minutes.
+            tauri::async_runtime::spawn(async move {
+                let mut first = true;
+                loop {
+                    tokio::time::sleep(Duration::from_secs(if first { 5 } else { 120 })).await;
+                    if let Some(engine) = manager.engine() {
+                        let idle = if first { Duration::ZERO } else { Duration::from_secs(600) };
+                        cd_engine::fs::sweep_helpers(&engine, idle).await;
+                        first = false;
+                    }
+                }
+            });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            engine_status,
+            list_contexts,
+            selected_context,
+            select_context,
+            engine_info,
+            list_containers,
+            inspect_container,
+            container_action,
+            list_images,
+            remove_image,
+            prune_images,
+            list_networks,
+            remove_network,
+            disk_usage,
+            remove_volume,
+            prune_volumes,
+            prune_build_cache,
+            list_builders,
+            start_logs,
+            stop_logs,
+            open_url,
+            files::image_layers,
+            files::fs_list,
+            files::fs_read,
+            files::fs_write,
+            files::fs_upload,
+            files::fs_mkdir,
+            files::fs_delete,
+            files::fs_rename,
+            files::fs_download,
+            files::fs_close,
+            files::reveal_path,
+            files::exec_start,
+            files::exec_write,
+            files::exec_resize,
+            files::exec_stop,
+            cluster::create_network,
+            cluster::inspect_network,
+            cluster::connect_network,
+            cluster::disconnect_network,
+            cluster::prune_networks,
+            cluster::kube_status,
+            cluster::kube_releases,
+            cluster::kube_upgrade,
+            cluster::kube_enable,
+            cluster::kube_start,
+            cluster::kube_stop,
+            cluster::kube_disable,
+            cluster::kube_overview,
+            cluster::kube_delete,
+            cluster::kube_restart,
+            cluster::kube_scale,
+            cluster::kube_pod_logs,
+            cluster::kube_apply,
+            cluster::kube_load_image,
+            cluster::kube_kubeconfig,
+            host::rd_status,
+            host::rd_start,
+            host::rd_stop,
+            host::wsl_resources,
+            host::wsl_save,
+            host::wsl_apply,
+            host::get_prefs,
+            host::set_prefs,
+            host::window_theme,
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building Container Desktop")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                cleanup(app);
+            }
+        });
+}

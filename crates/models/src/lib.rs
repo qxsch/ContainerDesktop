@@ -1,0 +1,288 @@
+//! Wire types shared by the backend and the UI. Keep this crate wasm-safe (serde only).
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct ContextInfo {
+    pub name: String,
+    pub endpoint: String,
+    pub description: String,
+    pub current: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct EngineInfo {
+    pub context: String,
+    pub endpoint: String,
+    pub name: String,
+    pub server_version: String,
+    pub api_version: String,
+    pub os: String,
+    pub arch: String,
+    pub kernel: String,
+    pub operating_system: String,
+    pub ncpu: u32,
+    pub mem_total: u64,
+    pub containers: u32,
+    pub running: u32,
+    pub paused: u32,
+    pub stopped: u32,
+    pub images: u32,
+    pub storage_driver: String,
+    pub containerd_store: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct EngineStatus {
+    pub connected: bool,
+    pub context: String,
+    pub endpoint: String,
+    pub error: Option<String>,
+    pub info: Option<EngineInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct PortMapping {
+    pub ip: String,
+    pub private_port: u16,
+    pub public_port: Option<u16>,
+    pub proto: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct ContainerSummary {
+    pub id: String,
+    pub name: String,
+    pub image: String,
+    pub image_id: String,
+    pub command: String,
+    pub created: i64,
+    pub state: String,
+    pub status: String,
+    pub ports: Vec<PortMapping>,
+    pub compose_project: Option<String>,
+    pub compose_service: Option<String>,
+    pub is_devcontainer: bool,
+}
+
+impl ContainerSummary {
+    pub fn is_running(&self) -> bool {
+        self.state == "running"
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct MountInfo {
+    pub kind: String,
+    pub source: String,
+    pub destination: String,
+    pub read_write: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct NetworkAttachment {
+    pub network: String,
+    pub ip: String,
+    pub gateway: String,
+    pub mac: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct ContainerDetail {
+    pub id: String,
+    pub name: String,
+    pub image: String,
+    pub created: String,
+    pub started_at: String,
+    pub state: String,
+    pub restart_count: i64,
+    pub restart_policy: String,
+    pub entrypoint: String,
+    pub command: String,
+    pub working_dir: String,
+    pub user: String,
+    pub hostname: String,
+    pub env: Vec<String>,
+    pub ports: Vec<PortMapping>,
+    pub mounts: Vec<MountInfo>,
+    pub networks: Vec<NetworkAttachment>,
+    pub labels: BTreeMap<String, String>,
+    pub memory_limit: u64,
+    pub nano_cpus: i64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ContainerAction {
+    Start,
+    Stop,
+    Restart,
+    Pause,
+    Unpause,
+    Kill,
+    Remove,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct ContainerStats {
+    pub id: String,
+    pub cpu_percent: f64,
+    pub mem_usage: u64,
+    pub mem_limit: u64,
+    pub net_rx_bps: f64,
+    pub net_tx_bps: f64,
+    pub blk_read_bps: f64,
+    pub blk_write_bps: f64,
+    pub pids: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct StatsSnapshot {
+    pub ts_ms: i64,
+    pub containers: Vec<ContainerStats>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct ImageSummary {
+    pub id: String,
+    pub repo_tags: Vec<String>,
+    pub size: u64,
+    pub created: i64,
+    pub in_use: u32,
+    pub dangling: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct VolumeSummary {
+    pub name: String,
+    pub driver: String,
+    pub mountpoint: String,
+    pub created: String,
+    pub size: Option<u64>,
+    pub ref_count: Option<i64>,
+    pub compose_project: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct NetworkSummary {
+    pub id: String,
+    pub name: String,
+    pub driver: String,
+    pub scope: String,
+    pub internal: bool,
+    pub subnet: String,
+    pub gateway: String,
+    pub containers: u32,
+    pub created: String,
+    pub builtin: bool,
+    pub compose_project: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct DiskSection {
+    pub count: u32,
+    pub active: u32,
+    pub size: u64,
+    pub reclaimable: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct BuildCacheEntry {
+    pub id: String,
+    pub description: String,
+    pub kind: String,
+    pub size: u64,
+    pub last_used: Option<String>,
+    pub in_use: bool,
+    pub shared: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct DiskUsage {
+    pub images: DiskSection,
+    pub containers: DiskSection,
+    pub volumes: DiskSection,
+    pub build_cache: DiskSection,
+    pub volume_list: Vec<VolumeSummary>,
+    pub build_cache_entries: Vec<BuildCacheEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct BuilderNode {
+    pub name: String,
+    pub endpoint: String,
+    pub status: String,
+    pub buildkit: String,
+    pub platforms: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct BuilderInfo {
+    pub name: String,
+    pub driver: String,
+    pub current: bool,
+    pub nodes: Vec<BuilderNode>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct BuildersReport {
+    pub available: bool,
+    pub error: Option<String>,
+    pub builders: Vec<BuilderInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct EngineEvent {
+    pub ts: i64,
+    pub kind: String,
+    pub action: String,
+    pub id: String,
+    pub name: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct LogLine {
+    pub ts: Option<String>,
+    pub text: String,
+    pub stderr: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct LogBatch {
+    pub stream_id: String,
+    pub lines: Vec<LogLine>,
+    pub ended: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct PruneResult {
+    pub reclaimed: u64,
+    pub deleted: u32,
+}
+
+/// Names of the backend → UI events.
+pub mod events {
+    pub const STATS: &str = "cd://stats";
+    pub const STATUS: &str = "cd://status";
+    pub const ENGINE_EVENT: &str = "cd://engine-event";
+    pub const CHANGED: &str = "cd://changed";
+    pub const LOGS: &str = "cd://logs";
+    pub const EXEC: &str = "cd://exec";
+    pub const KUBE: &str = "cd://kube";
+    pub const RD: &str = "cd://rd";
+    /// `true` while live statistics are paused because the window is in the tray.
+    pub const STATS_PAUSED: &str = "cd://stats-paused";
+}
+
+mod fs;
+mod net;
+mod system;
+pub use fs::*;
+pub use net::*;
+pub use system::*;
+
+pub fn short_id(id: &str) -> String {
+    id.trim_start_matches("sha256:").chars().take(12).collect()
+}

@@ -1,0 +1,207 @@
+/* Design tokens, reset and typography. */
+
+:root {
+  --font: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, "Inter", sans-serif;
+  --font-display: "Segoe UI Variable Display", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  --mono: "Cascadia Mono", "Cascadia Code", "JetBrains Mono", Consolas, ui-monospace, monospace;
+
+  --radius: 16px;
+  --radius-md: 12px;
+  --radius-sm: 9px;
+  --radius-xs: 6px;
+
+  --accent: #22d3ee;
+  --accent-2: #7c5cff;
+  --accent-rgb: 34, 211, 238;
+  --accent-2-rgb: 124, 92, 255;
+
+  --ok: #34d399;
+  --warn: #fbbf24;
+  --bad: #f87171;
+  --info: #60a5fa;
+  --muted-state: #64748b;
+
+  --chart-1: #22d3ee;
+  --chart-2: #7c5cff;
+  --chart-3: #f472b6;
+  --chart-4: #fbbf24;
+  --chart-5: #34d399;
+  --chart-6: #fb923c;
+  --chart-7: #60a5fa;
+  --chart-other: #64748b;
+
+  --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  color-scheme: dark;
+}
+
+:root[data-theme="dark"] {
+  --bg: #080c13;
+  --bg-2: #0b1019;
+  --panel: #0f1623;
+  --panel-2: #131c2c;
+  --panel-3: #19243a;
+  --hover: rgba(148, 163, 184, 0.07);
+  --active: rgba(148, 163, 184, 0.12);
+  --border: rgba(148, 163, 184, 0.11);
+  --border-strong: rgba(148, 163, 184, 0.22);
+  --text: #e8edf6;
+  --text-2: #98a4ba;
+  --text-3: #66738c;
+  --shadow: 0 14px 40px rgba(0, 0, 0, 0.38);
+  --shadow-sm: 0 4px 14px rgba(0, 0, 0, 0.25);
+  --glass: rgba(12, 18, 29, 0.72);
+  /* Solid colours for the native window frame: the sidebar's glass over --bg. */
+  --titlebar: #0b101a;
+  --titlebar-border: #1b2231;
+  --grid: rgba(148, 163, 184, 0.1);
+  --code-bg: #0a0f19;
+  color-scheme: dark;
+}
+
+:root[data-theme="light"] {
+  --bg: #eef2f8;
+  --bg-2: #e8edf5;
+  --panel: #ffffff;
+  --panel-2: #f6f8fc;
+  --panel-3: #edf1f8;
+  --hover: rgba(15, 23, 42, 0.045);
+  --active: rgba(15, 23, 42, 0.08);
+  --border: rgba(15, 23, 42, 0.09);
+  --border-strong: rgba(15, 23, 42, 0.18);
+  --text: #101828;
+  --text-2: #4b5870;
+  --text-3: #7a869c;
+  --shadow: 0 14px 40px rgba(30, 41, 80, 0.12);
+  --shadow-sm: 0 3px 12px rgba(30, 41, 80, 0.08);
+  --glass: rgba(255, 255, 255, 0.78);
+  --titlebar: #fbfcfd;
+  --titlebar-border: #d8dee8;
+  --grid: rgba(15, 23, 42, 0.09);
+  --code-bg: #f3f6fb;
+  --muted-state: #94a3b8;
+  color-scheme: light;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  height: 100%;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font);
+  font-size: 13.5px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+  user-select: none;
+}
+
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  background:
+    radial-gradient(900px 520px at 8% -8%, rgba(var(--accent-rgb), 0.10), transparent 60%),
+    radial-gradient(800px 520px at 100% 0%, rgba(var(--accent-2-rgb), 0.09), transparent 55%);
+  z-index: 0;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+h1,
+h2,
+h3,
+h4,
+p {
+  margin: 0;
+}
+
+a {
+  color: inherit;
+}
+
+code,
+pre,
+.mono {
+  font-family: var(--mono);
+}
+
+::selection {
+  background: rgba(var(--accent-rgb), 0.35);
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 10px;
+  border: 3px solid transparent;
+  background-clip: content-box;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--text-3);
+  background-clip: content-box;
+  border: 3px solid transparent;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.selectable,
+.selectable * {
+  user-select: text;
+}
+
+.icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  line-height: 0;
+}
+.icon svg {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+@keyframes fade-in {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes slide-in {
+  from { transform: translateX(24px); opacity: 0; }
+  to { transform: none; opacity: 1; }
+}
+@keyframes pulse-ring {
+  0% { box-shadow: 0 0 0 0 rgba(52, 211, 153, 0.55); }
+  100% { box-shadow: 0 0 0 7px rgba(52, 211, 153, 0); }
+}
+@keyframes shimmer {
+  0% { background-position: -200% 0; }
+  100% { background-position: 200% 0; }
+}
+@keyframes spin {
+  to { transform: rotate(360deg); }
+}
