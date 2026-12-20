@@ -155,6 +155,31 @@ pub struct Confirm {
     pub label: String,
     pub danger: bool,
     pub on_confirm: Callback<()>,
+    /// Ways to do it, one of them picked in the dialog. When there are any, the picked one's label, danger
+    /// and action replace the ones above.
+    pub choices: Vec<Choice>,
+}
+
+/// One way to carry out what a [`Confirm`] asks about.
+#[derive(Clone)]
+pub struct Choice {
+    pub title: String,
+    pub detail: String,
+    pub label: String,
+    pub danger: bool,
+    pub on_confirm: Callback<()>,
+}
+
+impl Choice {
+    pub fn new(
+        title: impl Into<String>,
+        detail: impl Into<String>,
+        label: impl Into<String>,
+        danger: bool,
+        on_confirm: impl Fn() + Send + Sync + 'static,
+    ) -> Choice {
+        Choice { title: title.into(), detail: detail.into(), label: label.into(), danger, on_confirm: Callback::new(move |_| on_confirm()) }
+    }
 }
 
 #[derive(Clone)]
@@ -372,6 +397,21 @@ impl Store {
             label: label.into(),
             danger,
             on_confirm: Callback::new(move |_| on_confirm()),
+            choices: Vec::new(),
+        }));
+    }
+
+    /// Asks which of several ways to carry something out; the first choice is picked to begin with.
+    pub fn choose(&self, title: impl Into<String>, message: impl Into<String>, choices: Vec<Choice>) {
+        let Some(first) = choices.first().cloned() else { return };
+        self.confirm.set(Some(Confirm {
+            title: title.into(),
+            message: message.into(),
+            items: Vec::new(),
+            label: first.label,
+            danger: first.danger,
+            on_confirm: first.on_confirm,
+            choices,
         }));
     }
 

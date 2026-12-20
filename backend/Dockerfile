@@ -28,8 +28,9 @@ ARG BINFMT_PLATFORMS
 # iptables and ip6tables: container networking and published ports. socat: offers the engine socket to Windows on
 # a Hyper-V socket. netcat-openbsd: the fallback when that is not possible, `nc -N -U` run through wsl.exe (it
 # passes on a closed input, as `docker run -i` needs, and ends as soon as the engine closes the connection).
-# git and openssh-client: `docker build` from a Git URL. ca-certificates: image pulls.
-RUN apk add --no-cache ca-certificates iptables ip6tables socat netcat-openbsd git openssh-client-default xz pigz
+# git and openssh-client: `docker build` from a Git URL. ca-certificates: image pulls. e2fsprogs: formats and, after
+# an unclean shutdown, repairs the data disk.
+RUN apk add --no-cache ca-certificates iptables ip6tables socat netcat-openbsd git openssh-client-default xz pigz e2fsprogs
 
 COPY --from=engine /engine/ /usr/local/bin/
 
@@ -49,7 +50,7 @@ COPY rootfs/ /
 # A checkout with CRLF line endings would break the scripts' shebang lines, so normalise them here too.
 RUN find /etc/wsl.conf /etc/docker /usr/local/sbin -type f -exec sed -i 's/\r$//' {} + \
  && chmod 0755 /usr/local/sbin/cd-init /usr/local/sbin/cd-stop \
- && mkdir -p /var/lib/docker /var/log /run/container-desktop \
+ && mkdir -p /var/lib/docker /var/log /run/container-desktop /data \
  && printf 'NAME="Container Desktop Backend"\nID=container-desktop\nID_LIKE=alpine\nVERSION_ID=%s\nPRETTY_NAME="Container Desktop Backend (Alpine Linux %s, Docker %s)"\nHOME_URL="https://github.com/qxsch/ContainerDesktop"\n' \
       "${ALPINE_VERSION}" "${ALPINE_VERSION}" "${DOCKER_VERSION}" > /etc/os-release \
  && printf '%s\n' "${DOCKER_VERSION}" > /etc/container-desktop-engine-version

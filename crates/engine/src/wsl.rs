@@ -240,6 +240,10 @@ fn disks() -> Vec<VmDisk> {
     if let Some(size) = std::fs::metadata(&own).ok().map(|m| m.len()) {
         disks.push(VmDisk { name: crate::backend::DISTRO.to_string(), path: own.to_string_lossy().to_string(), size });
     }
+    let data = crate::backend::data_disk_path();
+    if let Some(size) = std::fs::metadata(&data).ok().map(|m| m.len()) {
+        disks.push(VmDisk { name: format!("{}-data", crate::backend::DISTRO), path: data.to_string_lossy().to_string(), size });
+    }
     disks
 }
 

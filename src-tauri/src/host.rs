@@ -91,14 +91,15 @@ pub async fn wsl_install() -> Result<(), String> {
     Ok(())
 }
 
-/// Deletes the bundled backend's WSL distribution with all its images, containers and volumes.
+/// Resets the bundled backend: `everything` deletes the WSL distribution and the data disk with all images, containers
+/// and volumes; otherwise only the system is replaced and the backend started again, keeping the data disk.
 #[tauri::command(rename_all = "snake_case")]
-pub async fn backend_reset() -> Result<(), String> {
+pub async fn backend_reset(everything: bool) -> Result<(), String> {
     if !backend::is_bundled() {
         return Err("this edition has no bundled backend".to_string());
     }
-    tauri::async_runtime::spawn(async {
-        let _ = backend::reset().await;
+    tauri::async_runtime::spawn(async move {
+        let _ = backend::reset(everything).await;
     });
     Ok(())
 }

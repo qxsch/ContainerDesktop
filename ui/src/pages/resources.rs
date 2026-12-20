@@ -91,24 +91,39 @@ fn BundledCard() -> impl IntoView {
         );
     };
     let reset = move |_| {
-        store.confirm(
+        let run = move |everything: bool| {
+            store.toast(ToastKind::Info, if everything { "Resetting the backend…" } else { "Resetting the backend's system…" });
+            leptos::task::spawn_local(async move {
+                match api::backend_reset(everything).await {
+                    Ok(()) if everything => store.toast(ToastKind::Ok, "The backend was reset."),
+                    Ok(()) => store.toast(ToastKind::Ok, "The backend's system is being replaced; it starts again with your data."),
+                    Err(e) => store.toast(ToastKind::Bad, e),
+                }
+                if let Ok(rd) = api::rd_status().await {
+                    store.rd.set(rd);
+                }
+                store.reload();
+            });
+        };
+        store.choose(
             "Reset the backend?",
-            "This stops the engine and deletes the backend's WSL distribution, including every image, container, volume and build cache in it. The next start sets up a fresh one. Your Windows files are not touched.",
-            "Reset backend",
-            true,
-            move || {
-                store.toast(ToastKind::Info, "Resetting the backend…");
-                leptos::task::spawn_local(async move {
-                    match api::backend_reset().await {
-                        Ok(()) => store.toast(ToastKind::Ok, "The backend was reset."),
-                        Err(e) => store.toast(ToastKind::Bad, e),
-                    }
-                    if let Ok(rd) = api::rd_status().await {
-                        store.rd.set(rd);
-                    }
-                    store.reload();
-                });
-            },
+            "Both stop the engine first. Your Windows files are not touched.",
+            vec![
+                Choice::new(
+                    "System only reset",
+                    "Replaces the backend's Linux system with a fresh copy from this installation, then starts it again. Images, containers, volumes, the build cache and your engine settings stay on the data disk. Use this when the engine misbehaves.",
+                    "Reset system",
+                    false,
+                    move || run(false),
+                ),
+                Choice::new(
+                    "Full reset",
+                    "Deletes the system and the data disk: every image, container, volume and build cache, and your engine settings. The next start sets up an empty backend.",
+                    "Reset everything",
+                    true,
+                    move || run(true),
+                ),
+            ],
         );
     };
 
@@ -163,9 +178,9 @@ fn BundledCard() -> impl IntoView {
                     return None;
                 }
                 Some(if rd.distro_present {
-                    view! { <div class="rd-note"><Icon name="info" size=14/>{format!("Images, containers and volumes live in {}. Reset removes them.", rd.path)}</div> }.into_any()
+                    view! { <div class="rd-note"><Icon name="info" size=14/>{format!("Images, containers, volumes and engine settings live on the data disk {}. Updates and a system only reset keep them; a full reset removes them.", rd.path)}</div> }.into_any()
                 } else {
-                    view! { <div class="rd-note"><Icon name="info" size=14/>"The first start sets the backend up: it imports its Linux distribution, which takes a minute or so, and then starts Docker."</div> }.into_any()
+                    view! { <div class="rd-note"><Icon name="info" size=14/>"The first start sets the backend up: it imports its Linux distribution and creates its data disk, which takes a minute or so, and then starts Docker."</div> }.into_any()
                 })
             }}
         </div>
@@ -454,7 +469,7 @@ fn DisksCard() -> impl IntoView {
                         {w.disks.into_iter().map(|d| {
                             let reveal = d.path.clone();
                             view! {
-                                <div class="card row-between" style="padding:10px 14px">
+                                <div class="card row-between disk-row" style="padding:10px 14px">
                                     <span class="names"><strong>{d.name.clone()}</strong><span class="mono faint" style="font-size:12px">{d.path.clone()}</span></span>
                                     <span class="cell-main">
                                         <span class="chip tone-slate">{fmt::bytes_iec(d.size as f64)}</span>

@@ -2,21 +2,14 @@
 
 use anyhow::{anyhow, Result};
 use std::path::Path;
-use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::Command;
 
-/// The WSL distribution that holds the engine, its images and its volumes.
+/// The WSL distribution with the engine. It holds only the system; the engine's data is on the data disk.
 pub const DISTRO: &str = "container-desktop";
 
 /// Distributions of other engines. They share the WSL VM's network with this one, so only one runs at a time.
 pub const OTHER_ENGINES: [(&str, &str); 2] = [("rancher-desktop", "Rancher Desktop"), ("docker-desktop", "Docker Desktop")];
-
-/// Files and folders of the root file system that an update of the backend must leave alone.
-const KEEP_ON_UPDATE: [&str; 15] = [
-    "dev", "proc", "sys", "run", "tmp", "root", "var/lib/docker", "var/run", "etc/hostname", "etc/hosts", "etc/mtab",
-    "etc/resolv.conf", "etc/passwd", "etc/shadow", "etc/docker/daemon.json",
-];
 
 fn wsl() -> Command {
     let mut cmd = Command::new("wsl.exe");
@@ -32,7 +25,7 @@ fn decode(bytes: &[u8]) -> String {
 }
 
 /// Runs `wsl.exe` with `args`; returns its exit code and what it printed.
-async fn run(args: &[&str], timeout: Duration) -> Result<(i32, String)> {
+pub(super) async fn run(args: &[&str], timeout: Duration) -> Result<(i32, String)> {
     let name = args.first().copied().unwrap_or("");
     let output = tokio::time::timeout(timeout, wsl().args(args).output())
         .await
@@ -112,27 +105,6 @@ pub async fn exec(name: &str, args: &[&str], timeout: Duration) -> Result<(i32, 
     let mut text = String::from_utf8_lossy(&output.stdout).to_string();
     text.push_str(&String::from_utf8_lossy(&output.stderr));
     Ok((output.status.code().unwrap_or(-1), text.trim().to_string()))
-}
-
-/// Replaces the distribution's system files with a newer root file system, keeping the engine's
-/// data, the daemon configuration and the files WSL manages. The distribution must be stopped.
-pub async fn update_system(name: &str, rootfs: &Path) -> Result<()> {
-    let tarball = std::fs::File::open(rootfs).map_err(|e| anyhow!("could not open {}: {e}", rootfs.display()))?;
-    let mut cmd = wsl();
-    cmd.args(["-d", name, "--user", "root", "--exec", "tar", "-xzf", "-", "-C", "/"]);
-    for keep in KEEP_ON_UPDATE {
-        cmd.arg(format!("--exclude={keep}"));
-    }
-    cmd.stdin(Stdio::from(tarball));
-    let output = tokio::time::timeout(Duration::from_secs(600), cmd.output())
-        .await
-        .map_err(|_| anyhow!("updating the backend timed out"))??;
-    if output.status.success() {
-        Ok(())
-    } else {
-        let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
-        Err(anyhow!("updating the backend failed: {}", text.trim()))
-    }
 }
 
 #[cfg(test)]

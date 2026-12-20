@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Full edition only: the app together with its own WSL 2 backend. tauri.full.conf.json adds this fragment, the
+     backend files (backend\, bin\, licenses\) and en-US.full.wxl to the UI-only installer. -->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Fragment>
+    <!-- The backend runs in WSL 2, which needs Windows 10 version 2004 (build 19041) or later. VersionNT and WindowsBuild
+         report Windows 8.1 on later versions, so the build number comes from the registry. -->
+    <Property Id="CDWINDOWSBUILD">
+      <RegistrySearch Id="CdWindowsBuild" Root="HKLM" Key="SOFTWARE\Microsoft\Windows NT\CurrentVersion" Name="CurrentBuildNumber" Type="raw" />
+    </Property>
+    <Condition Message="!(loc.CdNeedsWindowsForWsl2)">Installed OR (CDWINDOWSBUILD AND CDWINDOWSBUILD &gt;= 19041)</Condition>
+
+    <!-- docker, docker compose, docker buildx and the credential helper in every new console. Appended, so a docker
+         that is already on PATH keeps working; uninstalling removes the entry again. -->
+    <DirectoryRef Id="INSTALLDIR">
+      <Component Id="CdCliOnPath" Guid="B3F8B2D8-E6D3-4A0B-A33C-11B73A45FDA5">
+        <RegistryValue Root="HKLM" Key="Software\qxsch\Container Desktop" Name="CliOnPath" Type="integer" Value="1" KeyPath="yes" />
+        <Environment Id="CdCliPath" Name="PATH" Value="[INSTALLDIR]bin" Part="last" Action="set" System="yes" Permanent="no" />
+      </Component>
+    </DirectoryRef>
+
+    <ComponentGroup Id="CdFullEdition">
+      <ComponentRef Id="CdCliOnPath" />
+    </ComponentGroup>
+  </Fragment>
+</Wix>

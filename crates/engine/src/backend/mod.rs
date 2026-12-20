@@ -1,7 +1,12 @@
 //! The backend of the full edition: a WSL 2 distribution (Alpine with Docker Engine, BuildKit, Compose and
 //! emulators for other CPU architectures) that this app imports, starts, updates and stops itself.
 //!
-//! * [`distro`] drives `wsl.exe`: import, update, terminate, unregister.
+//! It lives on two disks. The `container-desktop` distribution holds only the system and is replaced whole when
+//! the app brings a newer one; [`datadisk`] (`data.vhdx`) holds images, containers, volumes, the build cache and
+//! the engine's settings, and outlives every update.
+//!
+//! * [`distro`] drives `wsl.exe`: import, terminate, unregister.
+//! * [`datadisk`] creates, attaches and formats the data disk.
 //! * [`relay`] serves the engine on the Windows pipe `\\.\pipe\docker_engine`, so the `docker` CLI,
 //!   `compose`, `buildx` and this app reach it the way they reach Docker Desktop.
 //! * [`proxy`] and [`paths`] let bind mounts with Windows paths work through that pipe.
@@ -9,6 +14,7 @@
 //!
 //! The edition is detected at run time: the full installer carries `backend\manifest.json` next to the app.
 
+pub mod datadisk;
 pub mod distro;
 #[cfg(windows)]
 pub mod hvsock;
@@ -114,9 +120,14 @@ fn data_dir() -> PathBuf {
     env_dir("LOCALAPPDATA").unwrap_or_else(std::env::temp_dir).join(APP_DIR).join("wsl")
 }
 
-/// Where WSL keeps the distribution's disk image.
+/// Where WSL keeps the distribution's disk image, the system disk.
 pub fn distro_dir() -> PathBuf {
     data_dir().join(DISTRO)
+}
+
+/// The data disk with the engine's images, containers, volumes and settings.
+pub fn data_disk_path() -> PathBuf {
+    data_dir().join("data.vhdx")
 }
 
 fn state_path() -> PathBuf {
@@ -309,7 +320,7 @@ struct Keepalive {
 /// Runs `cd-init` in the distribution and keeps that process: WSL stops a distribution without one.
 fn spawn_keepalive() -> Result<Keepalive> {
     let mut cmd = Command::new("wsl.exe");
-    cmd.args(["-d", DISTRO, "--user", "root", "--exec", INIT])
+    cmd.args(["-d", DISTRO, "--user", "root", "--exec", INIT, "--data-disk", datadisk::LABEL])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -447,7 +458,8 @@ async fn stop_guest() {
     let _ = distro::terminate(DISTRO).await;
 }
 
-/// Creates the distribution on the first start and brings it up to date after an update of the app.
+/// Creates the distribution on the first start and replaces it whole after an update of the app. It holds only the
+/// system, so nothing of the user's is lost: that is on the data disk.
 async fn prepare_distro(pkg: &Package) -> Result<()> {
     let mut state = load_state();
     let registered = distro::is_registered(DISTRO).await;
@@ -458,12 +470,13 @@ async fn prepare_distro(pkg: &Package) -> Result<()> {
     if registered {
         set_text("Updating the backend…");
         stop_guest().await;
-        distro::update_system(DISTRO, &pkg.rootfs()).await?;
-        let _ = distro::terminate(DISTRO).await;
+        distro::unregister(DISTRO).await?;
+    } else if data_disk_path().exists() {
+        set_text("Setting up the backend's system…");
     } else {
         set_text("Setting up the backend (first start only)…");
-        distro::import(DISTRO, &distro_dir(), &pkg.rootfs()).await?;
     }
+    distro::import(DISTRO, &distro_dir(), &pkg.rootfs()).await?;
     state.rootfs_sha256 = pkg.manifest.sha256.to_ascii_lowercase();
     save_state(&state)
 }
@@ -492,6 +505,9 @@ async fn start_inner(pkg: &Package) -> Result<()> {
     }
 
     prepare_distro(pkg).await?;
+    let disk = data_disk_path();
+    set_text(if disk.exists() { "Attaching the data disk…" } else { "Creating the data disk (first start only)…" });
+    datadisk::prepare(&disk).await?;
 
     set_text("Starting the engine…");
     let keepalive = spawn_keepalive()?;
@@ -551,6 +567,8 @@ async fn stop_inner() {
             task.abort();
         }
     }
+    // Detached while the engine is off, so the data disk can be backed up, moved or replaced.
+    datadisk::detach(&data_disk_path()).await;
 }
 
 // ----- operations -----
@@ -580,9 +598,12 @@ pub async fn restart_with_wsl_shutdown() -> Result<()> {
     start().await
 }
 
-/// Deletes the distribution with every image, container and volume in it.
-pub async fn reset() -> Result<()> {
-    run_op(Op::Stopping, "Removing the backend and its data…", || async {
+/// Resets the backend. `everything` deletes the distribution and the data disk, with every image, container and
+/// volume. Otherwise only the system is replaced: the distribution is deleted and the backend started again, which
+/// imports it afresh from this installation, while the data disk and all on it stay.
+pub async fn reset(everything: bool) -> Result<()> {
+    let text = if everything { "Removing the backend and its data…" } else { "Removing the backend's system…" };
+    run_op(Op::Stopping, text, || async {
         stop_inner().await;
         if distro::is_registered(DISTRO).await {
             distro::unregister(DISTRO).await?;
@@ -591,11 +612,20 @@ pub async fn reset() -> Result<()> {
         if dir.exists() {
             std::fs::remove_dir_all(&dir).map_err(|e| anyhow!("could not delete {}: {e}", dir.display()))?;
         }
+        let disk = data_disk_path();
+        if everything && disk.exists() {
+            std::fs::remove_file(&disk).map_err(|e| anyhow!("could not delete {}: {e}", disk.display()))?;
+        }
         let mut state = load_state();
         state.rootfs_sha256.clear();
         save_state(&state)
     })
-    .await
+    .await?;
+    if everything {
+        Ok(())
+    } else {
+        start().await
+    }
 }
 
 /// Installs WSL itself (without a Linux distribution). Windows asks for the administrator's consent.
@@ -647,6 +677,7 @@ pub fn shutdown_blocking() {
         let _ = child.kill();
     }
     let _ = wsl().args(["--terminate", DISTRO]).output();
+    let _ = wsl().arg("--unmount").arg(data_disk_path()).output();
 }
 
 // ----- status -----
@@ -678,7 +709,7 @@ pub async fn status(engine_connected: bool) -> RdStatus {
     RdStatus {
         kind: BackendKind::Bundled,
         installed: wsl_present,
-        path: distro_dir().to_string_lossy().to_string(),
+        path: data_disk_path().to_string_lossy().to_string(),
         version: package.map(|p| format!("Docker {}", p.manifest.docker)).unwrap_or_default(),
         phase: derive_phase(wsl_present, op.as_ref().map(|(o, _)| *o), alive, engine_connected),
         app_running: alive,

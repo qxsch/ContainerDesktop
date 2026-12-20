@@ -212,7 +212,7 @@ impl Extra {
                 RdStatus {
                     kind: BackendKind::Bundled,
                     installed: true,
-                    path: "C:\\Users\\demo\\AppData\\Local\\dev.qxsch.containerdesktop\\wsl\\container-desktop".into(),
+                    path: "C:\\Users\\demo\\AppData\\Local\\dev.qxsch.containerdesktop\\wsl\\data.vhdx".into(),
                     version: "Docker 29.10.2".into(),
                     phase: RdPhase::Running,
                     app_running: true,
@@ -240,7 +240,10 @@ impl Extra {
                 host_cpus: 16,
                 host_memory: 64 * 1024 * 1024 * 1024,
                 disks: if demo_full() {
-                    vec![VmDisk { name: "container-desktop".into(), path: "C:\\Users\\demo\\AppData\\Local\\dev.qxsch.containerdesktop\\wsl\\container-desktop\\ext4.vhdx".into(), size: 7_300_000_000 }]
+                    vec![
+                        VmDisk { name: "container-desktop".into(), path: "C:\\Users\\demo\\AppData\\Local\\dev.qxsch.containerdesktop\\wsl\\container-desktop\\ext4.vhdx".into(), size: 1_100_000_000 },
+                        VmDisk { name: "container-desktop-data".into(), path: "C:\\Users\\demo\\AppData\\Local\\dev.qxsch.containerdesktop\\wsl\\data.vhdx".into(), size: 18_700_000_000 },
+                    ]
                 } else {
                     vec![
                         VmDisk { name: "rancher-desktop".into(), path: "C:\\Users\\demo\\AppData\\Local\\rancher-desktop\\distro\\ext4.vhdx".into(), size: 3_900_000_000 },
@@ -1290,16 +1293,30 @@ pub fn handle(cmd: &str, args: &Value) -> Result<String, String> {
             ok(())
         }
         "backend_reset" => {
-            rd_publish(|r| {
+            let everything = args.get("everything").and_then(Value::as_bool).unwrap_or(true);
+            rd_publish(move |r| {
                 r.phase = RdPhase::Stopping;
-                r.busy = Some("Removing the backend's WSL distribution…".into());
+                r.busy = Some(if everything { "Removing the backend and its data…" } else { "Removing the backend's system…" }.into());
             });
-            rd_after(2000, |r| {
-                r.phase = RdPhase::Stopped;
-                r.app_running = false;
-                r.distro_present = false;
-                r.busy = None;
-            });
+            if everything {
+                rd_after(2000, |r| {
+                    r.phase = RdPhase::Stopped;
+                    r.app_running = false;
+                    r.distro_present = false;
+                    r.busy = None;
+                });
+            } else {
+                rd_after(1500, |r| {
+                    r.phase = RdPhase::Starting;
+                    r.app_running = false;
+                    r.busy = Some("Setting up the backend's system…".into());
+                });
+                rd_after(4000, |r| {
+                    r.phase = RdPhase::Running;
+                    r.app_running = true;
+                    r.busy = None;
+                });
+            }
             ok(())
         }
         "wsl_resources" => ok(x(|e| e.wsl.clone())),

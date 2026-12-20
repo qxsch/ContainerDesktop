@@ -27,6 +27,7 @@ The backend is a root file system that the app imports as the `container-desktop
 | Git | GPL-2.0 | https://git-scm.com |
 | OpenSSH client | BSD | https://www.openssh.com |
 | iptables | GPL-2.0 | https://www.netfilter.org |
+| e2fsprogs (`mkfs.ext4`, `e2fsck`) | GPL-2.0, LGPL-2.0 (libraries), MIT (libuuid) | https://e2fsprogs.sourceforge.net |
 | ca-certificates (Mozilla CA bundle) | MPL-2.0 | https://curl.se/docs/caextract.html |
 | xz, pigz | 0BSD / public domain, zlib | https://tukaani.org/xz/, https://zlib.net/pigz/ |
 

@@ -581,7 +581,15 @@ pub fn ConfirmModal() -> impl IntoView {
     let store = expect_context::<Store>();
     move || {
         store.confirm.get().map(|c| {
-            let on_confirm = c.on_confirm;
+            let picked = RwSignal::new(0usize);
+            let choices = StoredValue::new(c.choices.clone());
+            let fallback = StoredValue::new((c.label.clone(), c.danger, c.on_confirm));
+            // The label, danger and action of the button: those of the picked choice, if the dialog offers any.
+            let current = move || {
+                choices
+                    .with_value(|list| list.get(picked.get()).map(|ch| (ch.label.clone(), ch.danger, ch.on_confirm)))
+                    .unwrap_or_else(|| fallback.get_value())
+            };
             view! {
                 <div class="modal-wrap" on:click=move |_| store.confirm.set(None)>
                     <div class="modal" on:click=|ev| ev.stop_propagation()>
@@ -592,12 +600,26 @@ pub fn ConfirmModal() -> impl IntoView {
                                 {c.items.iter().map(|name| view! { <li title=name.clone()>{name.clone()}</li> }).collect_view()}
                             </ul>
                         })}
+                        {(!c.choices.is_empty()).then(|| view! {
+                            <div class="choice-list" role="radiogroup">
+                                {c.choices.iter().enumerate().map(|(i, ch)| view! {
+                                    <label class="choice" class:on=move || picked.get() == i class:danger=ch.danger>
+                                        <input type="radio" name="confirm-choice" prop:checked=move || picked.get() == i on:change=move |_| picked.set(i)/>
+                                        <span class="names">
+                                            <strong>{ch.title.clone()}</strong>
+                                            <span class="faint">{ch.detail.clone()}</span>
+                                        </span>
+                                    </label>
+                                }).collect_view()}
+                            </div>
+                        })}
                         <div class="modal-actions">
                             <button class="btn" on:click=move |_| store.confirm.set(None)>"Cancel"</button>
-                            <button class=if c.danger { "btn danger" } else { "btn primary" } on:click=move |_| {
+                            <button class=move || if current().1 { "btn danger" } else { "btn primary" } on:click=move |_| {
+                                let (_, _, run) = current();
                                 store.confirm.set(None);
-                                on_confirm.run(());
-                            }>{c.label.clone()}</button>
+                                run.run(());
+                            }>{move || current().0}</button>
                         </div>
                     </div>
                 </div>

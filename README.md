@@ -1,6 +1,15 @@
 # Container Desktop
 
-An open-source desktop UI for your local container engine, built to feel like Docker Desktop without the account prompts and without any AI assistant. It runs on top of [Rancher Desktop](https://rancherdesktop.io/) (moby/dockerd) and talks to the standard Docker Engine API, so everything that works with Docker Desktop keeps working: `docker`, `docker compose`, `docker buildx`, VS Code dev containers, Testcontainers.
+An open-source desktop UI for your local container engine, built to feel like Docker Desktop without the account prompts and without any AI assistant. It talks to the standard Docker Engine API (moby/dockerd), so everything that works with Docker Desktop keeps working: `docker`, `docker compose`, `docker buildx`, VS Code dev containers, Testcontainers.
+
+It comes in two editions, built from the same code:
+
+| Edition | Installer | Engine |
+| --- | --- | --- |
+| UI only | `ContainerDesktop-<version>-uionly-x64.msi` (about 5 MB) | One you install yourself: [Rancher Desktop](https://rancherdesktop.io/) with dockerd (moby), or Docker Desktop |
+| Full | `ContainerDesktop-<version>-full-x64.msi` (about 160 MB) | Its own: Docker Engine in a WSL 2 distribution, with the `docker` CLI, Compose, buildx and multi-platform builds. Nothing else to install. |
+
+Both install to the same place and share the upgrade code, so installing the other edition's MSI switches editions in place.
 
 The whole stack is Rust: a Tauri 2 shell, a backend crate on [bollard](https://github.com/fussybeaver/bollard), and a [Leptos](https://leptos.dev/) frontend compiled to WebAssembly.
 
@@ -16,7 +25,7 @@ The whole stack is Rust: a Tauri 2 shell, a backend crate on [bollard](https://g
 | Networks | Create (driver, subnet, gateway, IP range, internal, attachable, IPv6, labels), inspect, connect and disconnect containers with alias and fixed IP, prune, opt-in Azure site-to-site VPN per network |
 | Builds and cache | Every buildx builder with driver, BuildKit version and platforms, build cache usage and prune, multi-arch setup tips, unreachable builders flagged |
 | Kubernetes | Opt-in single-node k3s cluster: enable, start, stop, upgrade, remove completely. Pods, deployments, services and nodes with logs, scale, restart, delete, apply YAML, NodePort links and kubeconfig merge |
-| Resources | Start and stop Rancher Desktop, engine usage, WSL memory, CPU and swap limits (`.wslconfig`), virtual disks |
+| Resources | Start and stop the engine (Rancher Desktop, or the full edition's own backend with a system only or full reset), engine usage, WSL memory, CPU and swap limits (`.wslconfig`), virtual disks |
 | Settings | Engine selection, theme and accent colour (the native title bar follows the theme), close to tray, pause live statistics while in the tray, compatibility signals |
 
 The app lives in the tray: the icon shows whether the engine is running, and closing the window keeps the app running unless you turn that off in Settings. While the window is hidden in the tray the app stops sampling live statistics (turn that off in Settings if you want the tray tooltip to keep updating); they resume as soon as the window is shown again.
@@ -32,6 +41,8 @@ flowchart LR
     UI["ui/ (Leptos, WASM)"] -- "invoke + events" --> Shell["src-tauri/ (Tauri 2)"]
     Shell --> Engine["crates/engine (bollard)"]
     Engine -- "named pipe / WSL socket" --> RD["Rancher Desktop dockerd"]
+    Engine -- "\\.\pipe\docker_engine (full edition)" --> Relay["relay"]
+    Relay -- "Hyper-V socket" --> Own["container-desktop WSL distro: dockerd"]
     Engine -- "spawns" --> CLI["docker buildx ls"]
     UI --- Models["crates/models (shared wire types)"]
     Shell --- Models
@@ -45,10 +56,21 @@ flowchart LR
 
 CPU percentages follow `docker stats` (per core, so a container can exceed 100%). Host-wide charts divide by the number of CPUs.
 
+### The full edition's backend
+
+The full edition is detected at run time: its installer carries `backend\manifest.json` next to the app. The engine lives in `crates/engine/src/backend`, the guest side in `backend\`.
+
+- **Distribution.** `backend\Dockerfile` builds a small Alpine root file system with Docker's static engine (dockerd, containerd, runc), BuildKit, QEMU user emulation for arm64, arm, riscv64, ppc64le and s390x, and `cd-init`, which starts everything. On first start the app imports it as the `container-desktop` WSL distribution. Versions and checksums are pinned in `backend\versions.json`.
+- **Two disks.** The system disk (`%LOCALAPPDATA%\dev.qxsch.containerdesktop\wsl\container-desktop\ext4.vhdx`) holds only what the installer ships and is replaced on every update, so updates never carry old system files along. Images, containers, volumes, build cache and `/etc/docker/daemon.json` live on the data disk `wsl\data.vhdx`: a dynamic VHDX (up to 1 TiB, it grows as needed) formatted as ext4 with the label `cd-engine-data`, attached with `wsl --mount --vhd --bare` and mounted over `/var/lib/docker` and `/etc/docker`. It is detached whenever the engine stops, so you can back it up or swap it by copying the file. Neither disk needs administrator rights.
+- **Engine socket.** A relay in the app serves `\\.\pipe\docker_engine` on Windows and forwards it to dockerd over a Hyper-V socket. On the way it rewrites Windows bind paths: `C:\x`, `c:/x`, `\\?\C:\x`, and `\\wsl$\container-desktop\x` or `\\wsl.localhost\...` become the Linux paths the engine can see (`/mnt/c/x`, `/x`), in `-v` binds and in `--mount`.
+- **CLI.** The installer puts `docker.exe` (with the Windows credential helper) in `<install>\bin` and adds that folder to the system `PATH`, so every new console finds it. Compose and buildx are in `<install>\bin\cli-plugins`, which the app registers in `cliPluginsExtraDirs` of `~\.docker\config.json`. On the first start the app also creates the Docker context `container-desktop` and makes it current; a later `docker context use` of yours is kept.
+- **Networking.** Published ports reach Windows `localhost` through WSL. `host.docker.internal` resolves to the Windows host's address on the WSL network (NAT mode), so containers reach Windows services that listen on all interfaces; services that listen on `127.0.0.1` only are not reachable that way.
+
 ## Requirements
 
-- Windows 11 with [Rancher Desktop](https://rancherdesktop.io/) 1.25 or newer, container engine set to **dockerd (moby)**. Rancher Desktop's own Kubernetes can stay disabled; the app brings its own opt-in cluster.
-- Rust stable with the WebAssembly target: `rustup target add wasm32-unknown-unknown`
+- UI-only edition: Windows 11 with [Rancher Desktop](https://rancherdesktop.io/) 1.25 or newer, container engine set to **dockerd (moby)**. Rancher Desktop's own Kubernetes can stay disabled; the app brings its own opt-in cluster.
+- Full edition: Windows 10 2004 (build 19041) or newer with WSL 2 from the Microsoft Store (`wsl --update`); the installer refuses older Windows builds, and the app offers to install WSL when it is missing. The Windows 10 inbox WSL lacks `wsl --mount`, which the data disk needs.
+- To build: Rust stable with the WebAssembly target: `rustup target add wasm32-unknown-unknown`
 - `cargo install tauri-cli trunk`
 
 Rancher Desktop does not need to be on `PATH` for the app itself: the backend looks for the `docker` CLI on `PATH` first and then in the Rancher Desktop and Docker Desktop install locations.
@@ -76,13 +98,23 @@ Open http://127.0.0.1:1420 in a browser. Without the Tauri bridge the UI uses th
 cargo tauri build
 ```
 
-Produces a Windows MSI under `target\release\bundle\msi`. It installs per machine with the usual wizard, and:
+Produces the UI-only MSI under `target\release\bundle\msi`. The full edition needs the backend in `backend\dist` first (a Docker engine with buildx on the build machine, any edition of this app will do):
 
-- closes a running Container Desktop before it copies files, and offers to launch the app when it finishes;
-- upgrades an older version in place (the upgrade code stays the same) and refuses to downgrade;
-- adds Start menu and desktop shortcuts, and registers in Apps and Features.
+```powershell
+pwsh -File backend\build-rootfs.ps1          # backend\dist\backend: root file system and manifest
+pwsh -File scripts\fetch-cli-tools.ps1       # backend\dist\bin: docker.exe, Compose, buildx, credential helper (checksums verified)
+cargo tauri build --config src-tauri\tauri.full.conf.json
+```
 
-Rancher Desktop is a prerequisite and is not bundled. The wizard artwork is generated by `src-tauri\installer\make-art.ps1` (Windows PowerShell 5.1), and the extra WiX parts and texts live in `src-tauri\installer`. The MSI is not code-signed, so Windows SmartScreen may warn on first run.
+Both MSIs install per machine with the usual wizard, and:
+
+- close a running Container Desktop before they copy files, and offer to launch the app when they finish;
+- upgrade an older version in place (the upgrade code stays the same) and refuse to downgrade;
+- add Start menu and desktop shortcuts, and register in Apps and Features.
+
+The full MSI also installs the backend and the CLI next to the app, adds `<install>\bin` to the system `PATH` (removed again on uninstall) and refuses Windows builds older than 19041. For a development build of the full edition without installing, set `CD_BACKEND_DIR` to `backend\dist\backend` and `CD_CLI_DIR` to `backend\dist\bin` before `cargo tauri dev`. Uninstalling leaves the WSL distribution and the data disk in `%LOCALAPPDATA%\dev.qxsch.containerdesktop\wsl`; a full reset on the Resources page removes them first.
+
+The UI-only edition does not bundle an engine. The wizard artwork is generated by `src-tauri\installer\make-art.ps1` (Windows PowerShell 5.1), and the extra WiX parts and texts live in `src-tauri\installer` (`full.wxs` and `en-US.full.wxl` for the full edition). The MSIs are not code-signed, so Windows SmartScreen may warn on first run.
 
 ### Updates
 
@@ -90,24 +122,24 @@ The app looks for a newer [release](https://github.com/qxsch/ContainerDesktop/re
 
 When there is a newer version, the window shows a banner whose What's new button opens the release notes, the tray menu gets an "Update to version X…" entry, and Windows shows a notification with Update now and What's new buttons. The notification uses the Start menu shortcut that the MSI creates for the app's name and icon, and a new one replaces the last. "Check for updates" in Settings asks again at any time and restarts the schedule; when it finds a newer version it shows the banner and the notification the same way.
 
-Nothing is installed until you choose Update now. The app downloads the MSI to `%LOCALAPPDATA%\dev.qxsch.containerdesktop\updates`, checks its size and SHA-256 against the release, and closes while Windows Installer runs with a progress bar after the UAC prompt. A hidden helper waits for the installer, deletes the downloaded MSI and starts the app again, which then reports the result. Versions up to 0.5.1 have no updater; install a newer MSI over them once.
+Nothing is installed until you choose Update now. Each edition updates to the installer of its own edition (`-uionly-` or `-full-` in the file name). The app downloads the MSI to `%LOCALAPPDATA%\dev.qxsch.containerdesktop\updates`, checks its size and SHA-256 against the release, and closes while Windows Installer runs with a progress bar after the UAC prompt. A hidden helper waits for the installer, deletes the downloaded MSI and starts the app again, which then reports the result. In the full edition, the first start after an update replaces the system disk and keeps the data disk, so images, containers and volumes stay. Versions up to 0.5.1 have no updater; install a newer MSI over them once.
 
 ## CI and releases
 
-Two workflows run on Windows runners, sharing the toolchain setup in `.github\actions\setup-windows`:
+Two workflows run on Windows runners, sharing the toolchain setup in `.github\actions\setup-windows`; the full edition's root file system is built on Linux runners:
 
-- `ci.yml` runs on pull requests and on pushes to `main`: the tests and a check that the UI crate compiles for WebAssembly. It builds nothing to ship.
-- `release.yml` ships a version, and only when you publish a GitHub release. Create a release for a semantic version tag (GitHub creates the tag if it does not exist) and the workflow builds the MSI and attaches it, with a SHA-256 checksum, to that release:
+- `ci.yml` runs on pull requests and on pushes to `main`: the tests, a check that the UI crate compiles for WebAssembly, and a build of the backend's root file system with a check of its contents. It builds nothing to ship.
+- `release.yml` ships a version, and only when you publish a GitHub release. Create a release for a semantic version tag (GitHub creates the tag if it does not exist) and the workflow builds both MSIs and attaches them, each with a SHA-256 checksum, to that release (`ContainerDesktop-1.0.0-uionly-x64.msi`, `ContainerDesktop-1.0.0-full-x64.msi`):
 
   ```powershell
   gh release create v1.0.0 --generate-notes
   ```
 
-  Pushing a tag on its own does nothing. The tag sets the app version for the exe, the Settings page and the MSI, so there is no version to edit by hand. `scripts\set-version.ps1` validates the tag first: `vMAJOR.MINOR.PATCH` with an optional numeric pre-release (`v1.0.0-1`). Windows Installer limits major and minor to 255 and patch to 65535. Run the workflow manually with a version for a dry run that uploads the MSI as a workflow artifact and touches no release.
+  Pushing a tag on its own does nothing. The tag sets the app version for the exe, the Settings page and the MSI, so there is no version to edit by hand. `scripts\set-version.ps1` validates the tag first: `vMAJOR.MINOR.PATCH` with an optional numeric pre-release (`v1.0.0-1`). Windows Installer limits major and minor to 255 and patch to 65535. Run the workflow manually with a version for a dry run that uploads the MSIs as workflow artifacts and touches no release.
 
 ## Verify the engine
 
-`scripts\verify-engine.ps1` checks that the engine behind the UI is a drop-in for Docker Desktop: CLI, buildx, Compose, port publishing, `host.docker.internal`, Windows bind mounts in both directions, an image build, a Compose project, multi-platform support and the VS Code Dev Containers extension. It removes everything it creates.
+`scripts\verify-engine.ps1` checks that the engine behind the UI is a drop-in for Docker Desktop: CLI, buildx, Compose, port publishing, `host.docker.internal`, Windows bind mounts in both directions, an image build, a Compose project, multi-platform support, the VS Code Dev Containers extension and `docker` on `PATH`. It works with both editions and removes everything it creates.
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\verify-engine.ps1
@@ -178,10 +210,11 @@ Kubernetes is off until you enable it on the Kubernetes page. It runs as one k3s
 
 The feed is the only internet request the app itself sends, and only while the Kubernetes page is open. Image pulls, including the k3s image, go through the container engine and its proxy settings.
 
-## Resources and Rancher Desktop
+## Resources and the engine
 
-- The Resources page edits the `[wsl2]` section of `%USERPROFILE%\.wslconfig` (memory, processors, swap, `autoMemoryReclaim`, `sparseVhd`) and keeps comments and settings it does not know. The first save keeps a backup as `.wslconfig.cd-backup`. Changes apply after WSL restarts; "Save and restart engine" stops Rancher Desktop, runs `wsl --shutdown` and starts it again.
+- The Resources page edits the `[wsl2]` section of `%USERPROFILE%\.wslconfig` (memory, processors, swap, `autoMemoryReclaim`, `sparseVhd`) and keeps comments and settings it does not know. The first save keeps a backup as `.wslconfig.cd-backup`. Changes apply after WSL restarts; "Save and restart engine" stops the engine, runs `wsl --shutdown` and starts it again.
 - Rancher Desktop is started and stopped with its own `rdctl`. Stopping it stops every container.
+- The full edition starts its backend with the app and shows its state, disks and versions on the Resources page. Reset asks which kind: **System only reset** replaces the system disk and starts the engine again, keeping images, containers, volumes and `daemon.json` (the fix for a broken system); **Full reset** also deletes the data disk, and with it everything the engine stored.
 
 ## Repository layout
 
@@ -189,18 +222,21 @@ The feed is the only internet request the app itself sends, and only while the K
 crates/models    shared serde types
 crates/engine    Docker Engine API client, stats, logs, events, buildx discovery, files, exec, networks,
                  container and volume creation, Azure site-to-site tunnel, k3s cluster and release feed,
-                 Rancher Desktop control, .wslconfig
-src-tauri        Tauri 2 shell, commands, tray, updater and notifications
+                 Rancher Desktop control, .wslconfig, the full edition's backend (backend/: WSL distro,
+                 data disk, pipe relay, path rewrite, CLI setup)
+src-tauri        Tauri 2 shell, commands, tray, updater and notifications; tauri.full.conf.json and
+                 installer/full.wxs make the full edition's MSI
+backend          the full edition's engine: Dockerfile, guest scripts (rootfs/), pinned versions, build script
 ui               Leptos frontend (components, pages, charts, demo backend, CSS design system)
 ui/assets/xterm  xterm.js 5.5.0 (MIT), vendored
-scripts          engine verification, release version from a tag
+scripts          engine verification, release version from a tag, CLI download for the full edition
 .github          CI and release workflows, shared Windows toolchain setup
 ```
 
 ## Not built yet
 
 - Launch at login
-- Alternative engine backends
+- Full edition: `host.docker.internal` for Windows services that listen on `127.0.0.1` only, and in WSL's mirrored networking mode
 
 ## License
 

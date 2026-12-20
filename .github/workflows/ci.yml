@@ -31,3 +31,28 @@ jobs:
 
       - name: Check the UI (wasm)
         run: cargo check -p cd-ui --target wasm32-unknown-unknown --locked
+
+  # The full edition's backend: builds the root file system and checks that what the app relies on
+  # (cd-init, the engine, the data disk tools, the emulators) is in it.
+  rootfs:
+    name: Backend root file system
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the guest scripts
+        run: sh -n backend/rootfs/usr/local/sbin/cd-init && sh -n backend/rootfs/usr/local/sbin/cd-stop
+
+      - name: Build the root file system
+        shell: pwsh
+        run: ./backend/build-rootfs.ps1 -Output backend/dist/backend
+
+      - name: Check its contents
+        shell: bash
+        run: |
+          tar -tzf backend/dist/backend/container-desktop-rootfs.tar.gz > files.txt
+          for f in usr/local/sbin/cd-init usr/local/sbin/cd-stop usr/local/bin/dockerd usr/local/bin/containerd \
+                   usr/local/bin/docker sbin/mkfs.ext4 usr/bin/socat usr/bin/qemu-aarch64 etc/wsl.conf etc/docker/daemon.json; do
+            grep -qx "\(\./\)\?$f" files.txt || { echo "missing: $f"; exit 1; }
+          done
+          cat backend/dist/backend/manifest.json
