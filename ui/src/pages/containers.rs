@@ -1,3 +1,4 @@
+use crate::api;
 use crate::components::*;
 use crate::fmt;
 use crate::store::*;
@@ -76,6 +77,48 @@ fn build_rows(containers: &[ContainerSummary], filter: Filter, query: &str, coll
     rows
 }
 
+/// Every container the table lists, top to bottom, also those in collapsed groups.
+fn listed_ids(containers: &[ContainerSummary], filter: Filter, query: &str) -> Vec<String> {
+    build_rows(containers, filter, query, &HashSet::new())
+        .into_iter()
+        .filter_map(|row| match row {
+            Row::Item { c, .. } => Some(c.id),
+            Row::Group { .. } => None,
+        })
+        .collect()
+}
+
+/// What the confirmation says about running containers among those to delete.
+fn running_note(n: usize, running: usize) -> String {
+    match (n, running) {
+        (_, 0) => String::new(),
+        (1, _) => " It is running and is stopped first.".to_string(),
+        (n, r) if n == r => " They are running and are stopped first.".to_string(),
+        (_, 1) => " One of them is running and is stopped first.".to_string(),
+        (_, r) => format!(" {r} of them are running and are stopped first."),
+    }
+}
+
+/// Asks once, then deletes the containers one after another and reports once.
+fn delete_containers(store: Store, picked: Vec<ContainerSummary>, title: String, message: &str) {
+    if picked.is_empty() {
+        return;
+    }
+    let n = picked.len();
+    let message = format!("{message}{}", running_note(n, picked.iter().filter(|c| c.is_running()).count()));
+    let names = picked.iter().map(|c| c.name.clone()).collect();
+    store.confirm_list(title, message, names, if n == 1 { "Delete".to_string() } else { format!("Delete {n}") }, true, move || {
+        let jobs = picked
+            .iter()
+            .map(|c| {
+                let id = c.id.clone();
+                (c.id.clone(), c.name.clone(), job(async move { api::container_action(&id, ContainerAction::Remove).await }))
+            })
+            .collect();
+        store.delete_many("container", jobs);
+    });
+}
+
 fn act_btn(store: Store, id: String, icon: &'static str, title: &'static str, action: ContainerAction) -> impl IntoView {
     view! {
         <button class="btn ghost icon-only sm" title=title on:click=move |ev| {
@@ -110,7 +153,7 @@ fn delete_btn(store: Store, id: String, name: String) -> impl IntoView {
     }
 }
 
-fn render_row(store: Store, row: Row, collapsed: RwSignal<HashSet<String>>) -> AnyView {
+fn render_row(store: Store, row: Row, collapsed: RwSignal<HashSet<String>>, selection: Selection) -> AnyView {
     match row {
         Row::Group { project, total, running, collapsed: is_collapsed, ids } => {
             let toggle_project = project.clone();
@@ -124,6 +167,7 @@ fn render_row(store: Store, row: Row, collapsed: RwSignal<HashSet<String>>) -> A
             };
             let remove_ids = ids.clone();
             let remove_name = project.clone();
+            let (tick_ids, toggle_ids) = (ids.clone(), ids.clone());
             view! {
                 <tr class="group row clickable" on:click=move |_| collapsed.update(|s| {
                     if !s.remove(&toggle_project) {
@@ -133,6 +177,7 @@ fn render_row(store: Store, row: Row, collapsed: RwSignal<HashSet<String>>) -> A
                     <td colspan="6">
                         <div class="row-between">
                             <span class="cell-main">
+                                {tick_box(move || selection.tick_of(&tick_ids), format!("Select every container of {project}"), move |_| selection.toggle(&toggle_ids))}
                                 <Icon name=if is_collapsed { "chevron-right" } else { "chevron-down" } size=16/>
                                 <Icon name="layers" size=16/>
                                 <strong>{project.clone()}</strong>
@@ -145,17 +190,12 @@ fn render_row(store: Store, row: Row, collapsed: RwSignal<HashSet<String>>) -> A
                                 <button class="btn ghost icon-only sm" title="Restart all" on:click=bulk(ContainerAction::Restart, ids.clone())><Icon name="restart" size=15/></button>
                                 <button class="btn ghost icon-only sm" title="Delete all" on:click=move |ev| {
                                     ev.stop_propagation();
-                                    let ids = remove_ids.clone();
-                                    store.confirm(
+                                    let picked = store.containers.with_untracked(|cs| cs.iter().filter(|c| remove_ids.contains(&c.id)).cloned().collect());
+                                    delete_containers(
+                                        store,
+                                        picked,
                                         format!("Delete {total} containers of {remove_name}?"),
                                         "Every container of this Compose project is removed. Named volumes are kept.",
-                                        "Delete all",
-                                        true,
-                                        move || {
-                                            for id in &ids {
-                                                store.container_action(id.clone(), ContainerAction::Remove);
-                                            }
-                                        },
                                     );
                                 }><Icon name="trash" size=15/></button>
                             </span>
@@ -227,10 +267,18 @@ fn render_row(store: Store, row: Row, collapsed: RwSignal<HashSet<String>>) -> A
 
             let open_id = id.clone();
             let full_name = format!("{title}\n{sub}");
+            let (row_id, tick_id, click_id) = (id.clone(), id.clone(), id.clone());
+            let row_class = move || if selection.has(&row_id) { "row clickable selected" } else { "row clickable" };
             view! {
-                <tr class="row clickable" on:click=move |_| store.drawer.set(Some(open_id.clone()))>
-                    <td style=if grouped { "padding-left:44px" } else { "" }>
+                <tr class=row_class on:click=move |_| store.drawer.set(Some(open_id.clone()))>
+                    <td>
                         <div class="cell-main">
+                            {tick_box(
+                                move || if selection.has(&tick_id) { Tick::All } else { Tick::None },
+                                format!("Select {}", c.name),
+                                move |shift| selection.click(&click_id, shift),
+                            )}
+                            {grouped.then(|| view! { <span class="tree-indent"></span> })}
                             <span class=format!("dot {}", c.state)></span>
                             <span class="names" title=full_name>
                                 <strong>{title}</strong>
@@ -280,6 +328,18 @@ pub fn Containers() -> impl IntoView {
     // Preferred and minimum widths: name (also takes any spare room), status, CPU, memory, ports, and
     // the actions (six buttons for a running container).
     let cols = ColumnSizes::new(&[(300.0, 160.0), (160.0, 118.0), (150.0, 120.0), (150.0, 120.0), (140.0, 112.0), (216.0, 216.0)]);
+    let selection = Selection::new(move || store.containers.with(|cs| listed_ids(cs, filter.get(), &query.get())));
+    let delete_selected = move || {
+        let ids = selection.keys();
+        let picked: Vec<ContainerSummary> = store.containers.with_untracked(|cs| ids.iter().filter_map(|id| cs.iter().find(|c| &c.id == id).cloned()).collect());
+        let n = picked.len();
+        let (title, message) = if n == 1 {
+            (format!("Delete {}?", picked[0].name), "The container and its writable layer are removed. Named volumes are kept.")
+        } else {
+            (format!("Delete {n} containers?"), "The containers and their writable layers are removed. Named volumes are kept.")
+        };
+        delete_containers(store, picked, title, message);
+    };
 
     view! {
         <div class="page fill">
@@ -315,7 +375,7 @@ pub fn Containers() -> impl IntoView {
                             {cols.colgroup()}
                             <thead>
                                 <tr>
-                                    <th>"Name"{cols.handle(0)}</th>
+                                    <th>{tick_box(move || selection.tick_all(), "Select all listed containers".to_string(), move |_| selection.toggle_all())}"Name"{cols.handle(0)}</th>
                                     <th>"Status"{cols.handle(1)}</th>
                                     <th>"CPU"{cols.handle(2)}</th>
                                     <th>"Memory"{cols.handle(3)}</th>
@@ -325,7 +385,7 @@ pub fn Containers() -> impl IntoView {
                             </thead>
                             <tbody>
                                 <For each=move || rows.get() key=row_key let:row>
-                                    {render_row(store, row, collapsed)}
+                                    {render_row(store, row, collapsed, selection)}
                                 </For>
                             </tbody>
                         </table>
@@ -333,6 +393,7 @@ pub fn Containers() -> impl IntoView {
                     .into_any()
                 }}
             </div>
+            {bulk_bar(selection, "container", delete_selected)}
         </div>
     }
 }

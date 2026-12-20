@@ -1,14 +1,24 @@
 //! Global application state, shared through Leptos context.
 
+use crate::fmt;
 use cd_models::*;
 use leptos::prelude::*;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 pub const HISTORY_LEN: usize = 120;
 pub const DEFAULT_DRAWER_WIDTH: f64 = 640.0;
 pub const MIN_DRAWER_WIDTH: f64 = 420.0;
+
+/// One deletion of [`Store::delete_many`], started only when its turn comes.
+pub type Job = Pin<Box<dyn Future<Output = Result<(), String>>>>;
+
+pub fn job(f: impl Future<Output = Result<(), String>> + 'static) -> Job {
+    Box::pin(f)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Page {
@@ -140,6 +150,8 @@ pub struct Toast {
 pub struct Confirm {
     pub title: String,
     pub message: String,
+    /// Names of the things an action applies to, listed under the message.
+    pub items: Vec<String>,
     pub label: String,
     pub danger: bool,
     pub on_confirm: Callback<()>,
@@ -312,13 +324,63 @@ impl Store {
         danger: bool,
         on_confirm: impl Fn() + Send + Sync + 'static,
     ) {
+        self.confirm_list(title, message, Vec::new(), label, danger, on_confirm);
+    }
+
+    /// Like [`Store::confirm`], listing the names of everything the action applies to.
+    pub fn confirm_list(
+        &self,
+        title: impl Into<String>,
+        message: impl Into<String>,
+        items: Vec<String>,
+        label: impl Into<String>,
+        danger: bool,
+        on_confirm: impl Fn() + Send + Sync + 'static,
+    ) {
         self.confirm.set(Some(Confirm {
             title: title.into(),
             message: message.into(),
+            items,
             label: label.into(),
             danger,
             on_confirm: Callback::new(move |_| on_confirm()),
         }));
+    }
+
+    /// Deletes several things one after another, marking each busy until it is done, then reports
+    /// once: how many went, and why the first that could not be deleted stayed. `jobs` holds the
+    /// busy key, the name to report and the deletion of each.
+    pub fn delete_many(&self, noun: &'static str, jobs: Vec<(String, String, Job)>) {
+        let store = *self;
+        let total = jobs.len();
+        store.busy.update(|b| b.extend(jobs.iter().map(|j| j.0.clone())));
+        leptos::task::spawn_local(async move {
+            let mut failed: Vec<(String, String)> = Vec::new();
+            for (key, name, job) in jobs {
+                let result = job.await;
+                store.busy.update(|b| {
+                    b.remove(&key);
+                });
+                match result {
+                    Ok(()) => {
+                        if store.drawer.get_untracked().as_deref() == Some(key.as_str()) {
+                            store.drawer.set(None);
+                        }
+                    }
+                    Err(e) => failed.push((name, e)),
+                }
+            }
+            let deleted = total - failed.len();
+            match failed.split_first() {
+                None => store.toast(ToastKind::Ok, format!("Deleted {}", fmt::count(deleted as u64, noun))),
+                Some(((name, e), rest)) => {
+                    let more = if rest.is_empty() { String::new() } else { format!(" ({} more could not be deleted)", rest.len()) };
+                    let head = if deleted == 0 { String::new() } else { format!("Deleted {deleted} of {total}. ") };
+                    store.toast(ToastKind::Bad, format!("{head}Could not delete {name}: {e}{more}"));
+                }
+            }
+            store.reload();
+        });
     }
 
     /// Asks for a line of text (new folder name, replica count, …).

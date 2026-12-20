@@ -233,6 +233,179 @@ impl ColumnSizes {
     }
 }
 
+/// Whether a checkbox is ticked, or partly for one that stands for several rows.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tick {
+    None,
+    Some,
+    All,
+}
+
+fn tick_of(ticked: usize, total: usize) -> Tick {
+    match ticked {
+        0 => Tick::None,
+        n if n >= total => Tick::All,
+        _ => Tick::Some,
+    }
+}
+
+/// The rows of a table ticked to act on together, keyed by ID or name.
+///
+/// Only rows the table lists can stay ticked: a row that is deleted, or hidden by the search or a
+/// filter, drops out, so an action never reaches rows the user cannot see. Nothing is stored: the
+/// selection is gone when the page is left.
+#[derive(Clone, Copy)]
+pub struct Selection {
+    keys: RwSignal<std::collections::HashSet<String>>,
+    /// Every row the table lists, top to bottom, for "select all" and Shift ranges.
+    order: Memo<Vec<String>>,
+    /// The row clicked last, where a Shift-click range starts.
+    anchor: RwSignal<Option<String>>,
+}
+
+impl Selection {
+    pub fn new(order: impl Fn() -> Vec<String> + Send + Sync + 'static) -> Self {
+        let order = Memo::new(move |_| order());
+        let keys = RwSignal::new(std::collections::HashSet::<String>::new());
+        Effect::new(move |_| {
+            order.with(|listed| {
+                let listed: std::collections::HashSet<&String> = listed.iter().collect();
+                if keys.with_untracked(|k| k.iter().any(|key| !listed.contains(key))) {
+                    keys.update(|k| k.retain(|key| listed.contains(key)));
+                }
+            });
+        });
+        Self { keys, order, anchor: RwSignal::new(None) }
+    }
+
+    pub fn has(self, key: &str) -> bool {
+        self.keys.with(|k| k.contains(key))
+    }
+
+    pub fn count(self) -> usize {
+        self.keys.with(|k| k.len())
+    }
+
+    pub fn clear(self) {
+        self.keys.set(Default::default());
+        self.anchor.set(None);
+    }
+
+    /// The ticked rows in table order.
+    pub fn keys(self) -> Vec<String> {
+        self.keys.with_untracked(|k| self.order.with_untracked(|o| o.iter().filter(|key| k.contains(*key)).cloned().collect()))
+    }
+
+    fn set(self, keys: &[String], on: bool) {
+        self.keys.update(|k| {
+            for key in keys {
+                if on {
+                    k.insert(key.clone());
+                } else {
+                    k.remove(key);
+                }
+            }
+        });
+    }
+
+    /// Ticks or unticks a row. With Shift, every row from the one clicked last gets the same state.
+    pub fn click(self, key: &str, shift: bool) {
+        let on = !self.keys.with_untracked(|k| k.contains(key));
+        let range = shift
+            .then(|| self.anchor.get_untracked())
+            .flatten()
+            .and_then(|from| {
+                self.order.with_untracked(|o| {
+                    let a = o.iter().position(|k| *k == from)?;
+                    let b = o.iter().position(|k| k == key)?;
+                    Some(o[a.min(b)..=a.max(b)].to_vec())
+                })
+            });
+        self.set(&range.unwrap_or_else(|| vec![key.to_string()]), on);
+        self.anchor.set(Some(key.to_string()));
+    }
+
+    /// How many of `keys`, the rows of a group, are ticked.
+    pub fn tick_of(self, keys: &[String]) -> Tick {
+        self.keys.with(|k| tick_of(keys.iter().filter(|key| k.contains(*key)).count(), keys.len()))
+    }
+
+    /// Ticks every row of a group, or unticks them all when they already are.
+    pub fn toggle(self, keys: &[String]) {
+        let on = self.tick_of(keys) != Tick::All;
+        self.set(keys, on);
+    }
+
+    pub fn tick_all(self) -> Tick {
+        let total = self.order.with(|o| o.len());
+        if total == 0 {
+            return Tick::None;
+        }
+        tick_of(self.count(), total)
+    }
+
+    pub fn toggle_all(self) {
+        let all = self.order.get_untracked();
+        self.toggle(&all);
+    }
+}
+
+/// A checkbox the app draws itself, so it matches the theme and can show "partly".
+pub fn tick_box(state: impl Fn() -> Tick + Send + Sync + 'static, label: String, on_click: impl Fn(bool) + Send + Sync + 'static) -> impl IntoView {
+    let state = Signal::derive(state);
+    let on_click = Callback::new(move |shift: bool| on_click(shift));
+    let class = move || match state.get() {
+        Tick::All => "tick on",
+        Tick::Some => "tick some",
+        Tick::None => "tick",
+    };
+    let checked = move || match state.get() {
+        Tick::All => "true",
+        Tick::Some => "mixed",
+        Tick::None => "false",
+    };
+    view! {
+        <span
+            class=class
+            role="checkbox"
+            aria-checked=checked
+            aria-label=label.clone()
+            title=label
+            tabindex="0"
+            // Shift-click ranges, without selecting the text in between.
+            on:mousedown=|ev| if ev.shift_key() { ev.prevent_default() }
+            on:click=move |ev| {
+                ev.stop_propagation();
+                on_click.run(ev.shift_key());
+            }
+            on:keydown=move |ev| {
+                if ev.key() == " " || ev.key() == "Enter" {
+                    ev.prevent_default();
+                    ev.stop_propagation();
+                    on_click.run(ev.shift_key());
+                }
+            }
+        ></span>
+    }
+}
+
+/// The bar that floats over the bottom of the page while rows are ticked.
+pub fn bulk_bar(selection: Selection, noun: &'static str, on_delete: impl Fn() + Send + Sync + 'static) -> impl IntoView {
+    let on_delete = Callback::new(move |_: ()| on_delete());
+    move || {
+        let n = selection.count();
+        (n > 0).then(|| {
+            view! {
+                <div class="bulk-bar" role="toolbar" aria-label="Selected rows">
+                    <span class="bulk-count"><strong>{n}</strong>{format!(" {} selected", if n == 1 { noun.to_string() } else { format!("{noun}s") })}</span>
+                    <button class="btn ghost sm" on:click=move |_| selection.clear()>"Clear"</button>
+                    <button class="btn danger sm" on:click=move |_| on_delete.run(())><Icon name="trash" size=15/>{format!("Delete {n}")}</button>
+                </div>
+            }
+        })
+    }
+}
+
 #[component]
 pub fn Kpi(
     icon: &'static str,
@@ -414,6 +587,11 @@ pub fn ConfirmModal() -> impl IntoView {
                     <div class="modal" on:click=|ev| ev.stop_propagation()>
                         <h3>{c.title.clone()}</h3>
                         <p>{c.message.clone()}</p>
+                        {(!c.items.is_empty()).then(|| view! {
+                            <ul class="confirm-items">
+                                {c.items.iter().map(|name| view! { <li title=name.clone()>{name.clone()}</li> }).collect_view()}
+                            </ul>
+                        })}
                         <div class="modal-actions">
                             <button class="btn" on:click=move |_| store.confirm.set(None)>"Cancel"</button>
                             <button class=if c.danger { "btn danger" } else { "btn primary" } on:click=move |_| {
