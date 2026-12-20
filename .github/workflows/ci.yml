@@ -32,8 +32,9 @@ jobs:
       - name: Check the UI (wasm)
         run: cargo check -p cd-ui --target wasm32-unknown-unknown --locked
 
-  # The full edition's backend: builds the system disk. The Dockerfile itself checks that what the app
-  # relies on (cd-init, the engine, the data disk tools, the emulators) is in the root file system.
+  # The full edition's backend: builds the system disk, its notices and its source code. The Dockerfile itself
+  # checks that what the app relies on (cd-init, the engine, the data disk tools, the emulators) is in the root
+  # file system.
   rootfs:
     name: Backend system disk
     runs-on: ubuntu-latest
@@ -41,11 +42,14 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Check the guest scripts
-        run: sh -n backend/rootfs/usr/local/sbin/cd-init && sh -n backend/rootfs/usr/local/sbin/cd-stop
+        run: |
+          sh -n backend/rootfs/usr/local/sbin/cd-init
+          sh -n backend/rootfs/usr/local/sbin/cd-stop
+          sh -n backend/third-party.sh
 
       - name: Build the system disk
         shell: pwsh
-        run: ./backend/build-rootfs.ps1 -Output backend/dist/backend
+        run: ./backend/build-rootfs.ps1 -Output backend/dist/backend -Sources "$env:RUNNER_TEMP/system-sources.tar"
 
       - name: Check the manifest and the disk
         shell: bash
@@ -57,3 +61,21 @@ jobs:
           echo "$(jq -r .sha256 manifest.json)  $disk" | sha256sum -c -
           sig=$(gzip -dc "$disk" | head -c 8 || true)
           [ "$sig" = vhdxfile ] || { echo "$disk is not a gzipped VHDX"; exit 1; }
+
+      - name: Check the notices and the source code
+        shell: bash
+        run: |
+          notices=backend/dist/licenses/system
+          for f in packages.txt versions.txt moby/NOTICE docker-cli/NOTICE containerd/NOTICE runc/NOTICE tini/LICENSE qemu/COPYING; do
+            [ -s "$notices/$f" ] || { echo "missing notice $f"; exit 1; }
+          done
+          cat "$notices/versions.txt"
+          mkdir "$RUNNER_TEMP/sources"
+          tar -xf "$RUNNER_TEMP/system-sources.tar" -C "$RUNNER_TEMP/sources"
+          (cd "$RUNNER_TEMP/sources" && sha256sum --quiet -c SHA256SUMS)
+          # One Alpine source package for every origin in packages.txt, and the emulators' QEMU and binfmt.
+          origins=$(grep -v '^#' "$notices/packages.txt" | tail -n +2 | cut -f3 | sort -u | wc -l)
+          packages=$(ls "$RUNNER_TEMP/sources/alpine" | grep -c '\.src\.tar\.gz$')
+          echo "$packages source packages for $origins origins"
+          [ "$origins" -eq "$packages" ] || exit 1
+          ls "$RUNNER_TEMP/sources/qemu"/qemu-*.tar.xz "$RUNNER_TEMP/sources/qemu"/binfmt-*.tar.gz

@@ -74,6 +74,16 @@ stop_vsock() {
   rm -f "$VSOCK_PID_FILE"
 }
 
+# Takes the kernel's registrations of this distribution's emulators back (see "emulators" below).
+release_emulators() {
+  for emulator in /usr/bin/qemu-*; do
+    registration=/proc/sys/fs/binfmt_misc/${emulator#/usr/bin/}
+    if [ -f "$registration" ] && grep -qx "interpreter $emulator" "$registration"; then
+      echo -1 > "$registration" 2>/dev/null
+    fi
+  done
+}
+
 # Mounts the data disk, found by its label, and binds the folders in DATA_DIRS to it. A folder the disk does not
 # have yet starts as a copy of the system's (the default daemon.json, for one). A disk that does not mount is
 # checked and repaired once.
@@ -134,6 +144,7 @@ if [ -n "$(engine_pid)" ]; then
   trap 'stop_vsock; exit 0' TERM INT HUP
   while [ -n "$(engine_pid)" ]; do sleep 1; done
   stop_vsock
+  release_emulators
   say "the engine stopped"
   exit 0
 fi
@@ -158,20 +169,22 @@ fi
 
 # ---- emulators for other CPU architectures (docker run --platform, buildx multi-platform) ----
 # The emulators come from tonistiigi/binfmt, built to expect the kernel to pass on argv[0] (binfmt flag P). Its installer
-# only asks for that flag when QEMU_PRESERVE_ARGV0 is set, as it is in its own image. Registrations last until WSL
-# shuts down, so one of ours made without the flag is replaced; other distributions' registrations are left alone.
+# only asks for that flag when QEMU_PRESERVE_ARGV0 is set, as it is in its own image. With flag F the kernel opens the
+# emulator once, when it is registered, and keeps that file until the registration goes, which is when WSL shuts
+# down. A registration this distribution made before its system disk was replaced (an update, a reset) while WSL ran
+# on still points at the old disk, and every emulated program then fails with an I/O error. So the registrations of
+# these emulators are made afresh at every start and taken back when the engine stops; other distributions'
+# registrations are left alone.
 platforms=""
 for emulator in /usr/bin/qemu-*; do
   [ -e "$emulator" ] || continue
-  registration=/proc/sys/fs/binfmt_misc/${emulator#/usr/bin/}
-  if [ -f "$registration" ] && grep -qx "interpreter $emulator" "$registration" && ! grep -q '^flags:.*P' "$registration"; then
-    echo -1 > "$registration" 2>/dev/null
-  fi
   arch=${emulator#/usr/bin/qemu-}
   case $arch in aarch64) arch=arm64 ;; i386) arch=386 ;; esac
   platforms="$platforms${platforms:+,}$arch"
 done
 if [ -n "$platforms" ] && [ -x /usr/local/libexec/container-desktop/binfmt ]; then
+  release_emulators
+  trap release_emulators EXIT
   say "registering emulators ($platforms)"
   QEMU_PRESERVE_ARGV0=1 /usr/local/libexec/container-desktop/binfmt --install "$platforms" > /var/log/binfmt.log 2>&1 \
     || say "could not register every emulator, see /var/log/binfmt.log"

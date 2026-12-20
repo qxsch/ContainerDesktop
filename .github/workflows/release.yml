@@ -6,6 +6,9 @@ name: Release
 #
 #   ContainerDesktop-1.0.0-x64-ui.msi    the app alone, for Rancher Desktop or Docker Desktop
 #   ContainerDesktop-1.0.0-x64-full.msi  the app with its own engine in WSL 2 and the docker CLI
+#   ContainerDesktop-1.0.0-system-sources.tar
+#                                        the source code of the full edition's system disk (Alpine's
+#                                        source packages, QEMU), as its GPL parts require
 #
 # The in-app updater picks the installer of its own edition by these names. Updaters before 0.8.0
 # take the first ContainerDesktop-*-x64.msi of a release, which neither name matches, so they never
@@ -35,23 +38,54 @@ concurrency:
 
 jobs:
   # The full edition's engine: a system disk with Alpine and Docker, built with buildx, which the
-  # Windows runners do not have for Linux images.
+  # Windows runners do not have for Linux images. Also its third-party notices, which the full MSI
+  # ships in licenses\system, and its source code, which the release carries next to the MSIs.
   rootfs:
     name: Backend system disk
     runs-on: ubuntu-latest
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.version }}
     steps:
       - uses: actions/checkout@v4
 
+      - name: Version from the tag
+        id: version
+        shell: pwsh
+        run: ./scripts/set-version.ps1 -Tag $env:RELEASE_TAG
+
       - name: Build the system disk
         shell: pwsh
-        run: ./backend/build-rootfs.ps1 -Output backend/dist/backend
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $sources = "dist-release/ContainerDesktop-$env:VERSION-system-sources.tar"
+          ./backend/build-rootfs.ps1 -Output backend/dist/backend -Sources $sources
+          $hash = (Get-FileHash $sources -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $(Split-Path -Leaf $sources)" | Out-File -FilePath "$sources.sha256" -Encoding ascii -NoNewline
 
+      # Holds backend/ (the disk and its manifest) and licenses/system/.
       - uses: actions/upload-artifact@v4
         with:
           name: backend-rootfs
-          path: backend/dist/backend/*
+          path: |
+            backend/dist/backend/
+            backend/dist/licenses/system/
           if-no-files-found: error
           retention-days: 7
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: system-sources
+          path: dist-release/*
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Attach the source code to the release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release upload "$RELEASE_TAG" dist-release/* --clobber
 
   windows:
     name: Windows MSI (${{ matrix.edition }})
@@ -86,13 +120,14 @@ jobs:
         if: matrix.edition == 'ui'
         run: cargo test
 
-      # tauri.full.conf.json bundles backend\dist: the system disk and, from versions.json with
-      # verified checksums, docker.exe with the Compose and buildx plugins.
+      # tauri.full.conf.json bundles backend\dist: the system disk with its notices and, from
+      # versions.json with verified checksums, docker.exe with the Compose and buildx plugins and
+      # their license files.
       - uses: actions/download-artifact@v4
         if: matrix.edition == 'full'
         with:
           name: backend-rootfs
-          path: backend/dist/backend
+          path: backend/dist
 
       - name: Download the docker CLI
         if: matrix.edition == 'full'
