@@ -1,5 +1,6 @@
 {
   "alpine": "3.25",
+  "systemDiskGiB": 8,
   "docker": {
     "version": "29.10.2",
     "windowsZipSha256": "3438bfa948dbdc580c02d2f8679589a3ff18876192ee5ec999275b27a67b54bf",

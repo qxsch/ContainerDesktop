@@ -259,6 +259,100 @@ pub struct RdStatus {
     /// Bundled backend: the `container-desktop` WSL distribution exists, with the images and volumes in it.
     #[serde(default)]
     pub distro_present: bool,
+    /// Bundled backend: the data disk, once it exists.
+    #[serde(default)]
+    pub data_disk: Option<DataDisk>,
+}
+
+/// How close the bundled backend's data disk is to its limit, or the Windows drive under it to full.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DiskLevel {
+    #[default]
+    Ok,
+    /// Worth knowing: 80% of the limit used, or the Windows drive has less space left than the disk may still take.
+    Notice,
+    /// Act soon: 90% of the limit used or less than 5 GiB left on the disk, or less than 10 GiB on the Windows drive.
+    Warn,
+}
+
+/// What a data disk warning is about: raising the limit helps with the first, only freeing space with the second.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DiskCause {
+    DataDisk,
+    WindowsDrive,
+}
+
+/// The data disk of the bundled backend: a dynamic VHDX that grows up to `limit` bytes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct DataDisk {
+    pub path: String,
+    /// The size the disk can grow to (its virtual size).
+    pub limit: u64,
+    /// The space its file takes on the Windows drive now.
+    pub file_size: u64,
+    /// Bytes in use and still free in its file system, known while the engine runs (and kept after it stops).
+    pub used: Option<u64>,
+    pub available: Option<u64>,
+    /// Free space on the Windows drive that holds the disk.
+    pub host_free: Option<u64>,
+    #[serde(default)]
+    pub level: DiskLevel,
+    /// Why `level` is not `Ok`, in a sentence.
+    pub reason: Option<String>,
+    pub cause: Option<DiskCause>,
+}
+
+const GIB: u64 = 1 << 30;
+
+impl DataDisk {
+    /// Rates how full the disk and the Windows drive are, see [`DiskLevel`].
+    pub fn assess(&mut self) {
+        let mut found: (DiskLevel, Option<(String, DiskCause)>) = (DiskLevel::Ok, None);
+        let mut raise = |to: DiskLevel, why: String, cause: DiskCause| {
+            if to > found.0 {
+                found = (to, Some((why, cause)));
+            }
+        };
+        if let (Some(used), Some(available)) = (self.used, self.available) {
+            let total = used + available;
+            let percent = if total == 0 { 0 } else { used * 100 / total };
+            let why = format!("The data disk is {percent}% full: {} left of its {} limit.", gib(available), gib(self.limit));
+            if percent >= 90 || available < 5 * GIB {
+                raise(DiskLevel::Warn, why, DiskCause::DataDisk);
+            } else if percent >= 80 {
+                raise(DiskLevel::Notice, why, DiskCause::DataDisk);
+            }
+        }
+        if let Some(free) = self.host_free {
+            let headroom = self.limit.saturating_sub(self.file_size);
+            if free < 10 * GIB {
+                raise(DiskLevel::Warn, format!("Only {} are left on the Windows drive with the data disk.", gib(free)), DiskCause::WindowsDrive);
+            } else if free < headroom {
+                raise(
+                    DiskLevel::Notice,
+                    format!("The Windows drive has {} free, less than the {} the data disk may still grow by.", gib(free), gib(headroom)),
+                    DiskCause::WindowsDrive,
+                );
+            }
+        }
+        self.level = found.0;
+        (self.reason, self.cause) = match found.1 {
+            Some((why, cause)) => (Some(why), Some(cause)),
+            None => (None, None),
+        };
+    }
+}
+
+/// `12.3 GiB`, the way the disk warnings show sizes.
+pub fn gib(bytes: u64) -> String {
+    let value = (bytes as f64 / GIB as f64 * 10.0).round() / 10.0;
+    if value >= 100.0 || value.fract() == 0.0 {
+        format!("{value:.0} GiB")
+    } else {
+        format!("{value:.1} GiB")
+    }
 }
 
 // ----- WSL resources -----
@@ -369,5 +463,54 @@ mod tests {
         assert_eq!(kube_upgrade_targets("v1.37.5-k3s1", &feed), tags(&["v1.38.1-k3s1"]));
         assert!(kube_upgrade_targets("v1.38.1-k3s1", &feed).is_empty());
         assert!(kube_upgrade_targets("custom", &feed).is_empty());
+    }
+
+    #[test]
+    fn rates_how_full_the_data_disk_and_the_windows_drive_are() {
+        let rate = |used: u64, available: u64, file_size: u64, host_free: u64| {
+            let mut disk = DataDisk {
+                limit: 64 * GIB,
+                file_size: file_size * GIB,
+                used: Some(used * GIB),
+                available: Some(available * GIB),
+                host_free: Some(host_free * GIB),
+                ..Default::default()
+            };
+            disk.assess();
+            (disk.level, disk.reason.unwrap_or_default())
+        };
+        let cause = |used: u64, available: u64, host_free: u64| {
+            let mut disk = DataDisk { limit: 64 * GIB, file_size: (used + 1) * GIB, used: Some(used * GIB), available: Some(available * GIB), host_free: Some(host_free * GIB), ..Default::default() };
+            disk.assess();
+            disk.cause
+        };
+        assert_eq!(cause(10, 53, 400), None);
+        assert_eq!(cause(57, 6, 400), Some(DiskCause::DataDisk));
+        assert_eq!(cause(10, 53, 8), Some(DiskCause::WindowsDrive));
+        assert_eq!(rate(10, 53, 11, 400).0, DiskLevel::Ok);
+        assert_eq!(rate(51, 12, 52, 400), (DiskLevel::Notice, "The data disk is 80% full: 12 GiB left of its 64 GiB limit.".into()));
+        assert_eq!(rate(57, 6, 58, 400).0, DiskLevel::Warn);
+        // A big limit, but less than 5 GiB left: a warning even below 90%.
+        let mut big = DataDisk { limit: 64 * GIB, used: Some(30 * GIB), available: Some(4 * GIB), ..Default::default() };
+        big.assess();
+        assert_eq!(big.level, DiskLevel::Warn);
+        // The Windows drive: less free than the disk may still grow by, then less than 10 GiB.
+        assert_eq!(rate(10, 53, 11, 40), (DiskLevel::Notice, "The Windows drive has 40 GiB free, less than the 53 GiB the data disk may still grow by.".into()));
+        assert_eq!(rate(10, 53, 11, 8), (DiskLevel::Warn, "Only 8 GiB are left on the Windows drive with the data disk.".into()));
+        // The first pressing reason is the one shown.
+        assert_eq!(rate(58, 5, 59, 8).0, DiskLevel::Warn);
+        assert!(rate(58, 5, 59, 8).1.starts_with("The data disk is 92% full"));
+        // Stopped since the app started: only the file and the drive are known.
+        let mut stopped = DataDisk { limit: 64 * GIB, file_size: 3 * GIB, host_free: Some(300 * GIB), ..Default::default() };
+        stopped.assess();
+        assert_eq!(stopped.level, DiskLevel::Ok);
+    }
+
+    #[test]
+    fn shows_sizes_in_gib() {
+        assert_eq!(gib(64 * GIB), "64 GiB");
+        assert_eq!(gib(GIB + GIB / 2), "1.5 GiB");
+        assert_eq!(gib(64 * GIB - 1), "64 GiB");
+        assert_eq!(gib(250 * GIB + GIB / 3), "250 GiB");
     }
 }

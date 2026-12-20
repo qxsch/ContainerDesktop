@@ -1,14 +1,15 @@
 <#
 .SYNOPSIS
-  Builds the Container Desktop backend: the root file system that the full installer ships.
+  Builds the Container Desktop backend: the system disk that the full installer ships.
 
 .DESCRIPTION
-  Builds backend\Dockerfile with `docker buildx`, exports its "rootfs" stage as a tarball, compresses it
-  and writes a manifest next to it. The installer carries both files, and the app imports the tarball as
-  the "container-desktop" WSL distribution on first start. Versions come from backend\versions.json.
+  Builds backend\Dockerfile with `docker buildx` and exports its "systemdisk" stage: the root file system
+  as an ext4 file system on a dynamic VHDX of systemDiskGiB GiB. It compresses the disk and writes a
+  manifest next to it. The installer carries both files, and the app registers the disk as the
+  "container-desktop" WSL distribution on first start. Versions come from backend\versions.json.
 
-  Needs a Docker engine on the build machine (Linux, or Docker or Rancher Desktop on Windows) and
-  runs under Windows PowerShell 5.1 and PowerShell 7.
+  Needs a Docker engine on the build machine (Linux, or a Docker engine on Windows) and runs under
+  Windows PowerShell 5.1 and PowerShell 7.
 
 .EXAMPLE
   pwsh -File backend\build-rootfs.ps1 -Output backend\dist\backend
@@ -22,7 +23,8 @@ $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 if (-not $Output) { $Output = Join-Path $here 'dist\backend' }
 
 $versions = Get-Content (Join-Path $here 'versions.json') -Raw | ConvertFrom-Json
-$name = 'container-desktop-rootfs.tar.gz'
+$disk = 'container-desktop-system.vhdx'
+$name = "$disk.gz"
 
 if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
   $rd = Join-Path $env:ProgramFiles 'Rancher Desktop\resources\resources\win32\bin'
@@ -32,26 +34,32 @@ if (-not (Get-Command docker -ErrorAction SilentlyContinue)) { throw 'docker is 
 
 New-Item -ItemType Directory -Force $Output | Out-Null
 $Output = (Resolve-Path $Output).Path
-$tar = Join-Path $Output 'rootfs.tar'
+$build = Join-Path $Output 'build'
 $gz = Join-Path $Output $name
+if (Test-Path $build) { Remove-Item -Recurse -Force $build }
+# What an older version of this script wrote.
+Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $Output 'container-desktop-rootfs.tar.gz')
 
 $buildArgs = @(
   'buildx', 'build', $here,
-  '--target', 'rootfs',
+  '--target', 'systemdisk',
   '--platform', 'linux/amd64',
   '--build-arg', "ALPINE_VERSION=$($versions.alpine)",
+  '--build-arg', "SYSTEM_DISK_GIB=$($versions.systemDiskGiB)",
   '--build-arg', "BINFMT_IMAGE=$($versions.binfmt.image)",
   '--build-arg', "BINFMT_PLATFORMS=$($versions.binfmt.platforms)",
   '--build-arg', "DOCKER_VERSION=$($versions.docker.version)",
   '--build-arg', "DOCKER_LINUX_SHA256=$($versions.docker.linuxTgzSha256)",
-  '--output', "type=tar,dest=$tar"
+  '--output', "type=local,dest=$build"
 )
-Write-Host "Building the backend (Alpine $($versions.alpine), Docker $($versions.docker.version))"
+Write-Host "Building the backend (Alpine $($versions.alpine), Docker $($versions.docker.version), $($versions.systemDiskGiB) GiB system disk)"
 & docker @buildArgs
 if ($LASTEXITCODE -ne 0) { throw "docker buildx build failed with exit code $LASTEXITCODE" }
+$vhdx = Join-Path $build $disk
+if (-not (Test-Path $vhdx)) { throw "the build did not produce $disk" }
 
 Write-Host 'Compressing'
-$in = [IO.File]::OpenRead($tar)
+$in = [IO.File]::OpenRead($vhdx)
 try {
   $out = [IO.File]::Create($gz)
   try {
@@ -61,18 +69,20 @@ try {
   finally { $out.Dispose() }
 }
 finally { $in.Dispose() }
-Remove-Item $tar
+$diskBytes = (Get-Item $vhdx).Length
+Remove-Item -Recurse -Force $build
 
 $hash = (Get-FileHash $gz -Algorithm SHA256).Hash.ToLowerInvariant()
 $manifest = [ordered]@{
-  format = 1
-  rootfs = $name
-  sha256 = $hash
-  size   = (Get-Item $gz).Length
-  docker = $versions.docker.version
-  alpine = $versions.alpine
+  format        = 2
+  system        = $name
+  sha256        = $hash
+  size          = (Get-Item $gz).Length
+  systemDiskGiB = $versions.systemDiskGiB
+  docker        = $versions.docker.version
+  alpine        = $versions.alpine
 }
 $manifestPath = Join-Path $Output 'manifest.json'
 [IO.File]::WriteAllText($manifestPath, (($manifest | ConvertTo-Json) + "`n"), (New-Object Text.UTF8Encoding($false)))
 
-Write-Host ("{0} ({1:N1} MiB) sha256 {2}" -f $name, ((Get-Item $gz).Length / 1MB), $hash)
+Write-Host ("{0} ({1:N1} MiB, {2:N1} MiB unpacked) sha256 {3}" -f $name, ((Get-Item $gz).Length / 1MB), ($diskBytes / 1MB), $hash)

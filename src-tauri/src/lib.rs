@@ -354,6 +354,7 @@ pub fn run() {
             host::rd_stop,
             host::wsl_install,
             host::backend_reset,
+            host::backend_grow_data_disk,
             host::wsl_resources,
             host::wsl_save,
             host::wsl_apply,

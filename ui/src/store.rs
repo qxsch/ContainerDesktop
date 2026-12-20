@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 pub const HISTORY_LEN: usize = 120;
@@ -146,6 +147,11 @@ pub struct Toast {
     pub text: String,
 }
 
+/// What a dialog runs when it is confirmed. A plain closure, not a reactive `Callback`: a dialog is opened from an
+/// event handler, which runs in the owner of the view holding the button, so a `Callback` made there is disposed as
+/// soon as that view re-renders (a status refresh while the dialog is open) and confirming would panic.
+pub type Action<T = ()> = Arc<dyn Fn(T) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct Confirm {
     pub title: String,
@@ -154,7 +160,7 @@ pub struct Confirm {
     pub items: Vec<String>,
     pub label: String,
     pub danger: bool,
-    pub on_confirm: Callback<()>,
+    pub on_confirm: Action,
     /// Ways to do it, one of them picked in the dialog. When there are any, the picked one's label, danger
     /// and action replace the ones above.
     pub choices: Vec<Choice>,
@@ -167,7 +173,7 @@ pub struct Choice {
     pub detail: String,
     pub label: String,
     pub danger: bool,
-    pub on_confirm: Callback<()>,
+    pub on_confirm: Action,
 }
 
 impl Choice {
@@ -178,7 +184,7 @@ impl Choice {
         danger: bool,
         on_confirm: impl Fn() + Send + Sync + 'static,
     ) -> Choice {
-        Choice { title: title.into(), detail: detail.into(), label: label.into(), danger, on_confirm: Callback::new(move |_| on_confirm()) }
+        Choice { title: title.into(), detail: detail.into(), label: label.into(), danger, on_confirm: Arc::new(move |_| on_confirm()) }
     }
 }
 
@@ -188,7 +194,7 @@ pub struct Prompt {
     pub label: String,
     pub value: String,
     pub confirm: String,
-    pub on_submit: Callback<String>,
+    pub on_submit: Action<String>,
 }
 
 /// Opens the New volume dialog. A dialog that asks for a volume gets the name of the one made.
@@ -250,6 +256,10 @@ pub struct Store {
     pub update_open: RwSignal<bool>,
     /// The check whose update the user put off with "Later"; the next check shows it again.
     pub update_later: RwSignal<Option<i64>>,
+    /// Full edition: the dialog that raises the data disk's limit is open.
+    pub disk_grow: RwSignal<bool>,
+    /// The data disk warning the user closed; a different one shows again.
+    pub disk_warning_hidden: RwSignal<Option<String>>,
 }
 
 fn storage() -> Option<web_sys::Storage> {
@@ -329,6 +339,8 @@ impl Store {
             update: RwSignal::new(UpdateStatus::default()),
             update_open: RwSignal::new(false),
             update_later: RwSignal::new(None),
+            disk_grow: RwSignal::new(false),
+            disk_warning_hidden: RwSignal::new(None),
         }
     }
 
@@ -396,7 +408,7 @@ impl Store {
             items,
             label: label.into(),
             danger,
-            on_confirm: Callback::new(move |_| on_confirm()),
+            on_confirm: Arc::new(move |_| on_confirm()),
             choices: Vec::new(),
         }));
     }
@@ -465,7 +477,7 @@ impl Store {
             label: label.into(),
             value: value.into(),
             confirm: confirm.into(),
-            on_submit: Callback::new(on_submit),
+            on_submit: Arc::new(on_submit),
         }));
     }
 

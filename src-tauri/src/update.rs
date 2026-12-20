@@ -66,7 +66,7 @@ struct Release {
 /// Which installer this installation updates to. The two editions share one release.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Edition {
-    /// The app alone, for an engine that is installed separately (`-uionly`, or no tag in older releases).
+    /// The app alone, for an engine that is installed separately (`-ui`, or no tag in releases before 0.8.0).
     UiOnly,
     /// The app with its own WSL backend (`-full`).
     Full,
@@ -116,16 +116,17 @@ fn parse_release(json: &str, edition: Edition) -> Result<Option<Release>, String
     }))
 }
 
-/// `ContainerDesktop-<version>-uionly-x64.msi` (or, in older releases, `ContainerDesktop-<version>-x64.msi`) for the
-/// UI-only edition and `ContainerDesktop-<version>-full-x64.msi` for the full one, made of characters that are
-/// safe in a file name.
+/// `ContainerDesktop-<version>-x64-ui.msi` (or, before 0.8.0, `ContainerDesktop-<version>-x64.msi`) for the UI-only
+/// edition and `ContainerDesktop-<version>-x64-full.msi` for the full one, made of characters that are safe in a file
+/// name. Updaters before 0.8.0 take the first `ContainerDesktop-*-x64.msi` of a release; neither edition's name ends
+/// that way any more, so they cannot pick the full edition by mistake.
 fn is_installer_name(name: &str, edition: Edition) -> bool {
     let lower = name.to_ascii_lowercase();
-    let full = lower.ends_with("-full-x64.msi");
-    lower.starts_with("containerdesktop-")
-        && lower.ends_with("-x64.msi")
-        && full == (edition == Edition::Full)
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
+    let edition_ok = match edition {
+        Edition::UiOnly => lower.ends_with("-x64-ui.msi") || lower.ends_with("-x64.msi"),
+        Edition::Full => lower.ends_with("-x64-full.msi"),
+    };
+    lower.starts_with("containerdesktop-") && edition_ok && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
 }
 
 /// The release, if it is newer than the running version.
@@ -571,30 +572,39 @@ mod tests {
     #[test]
     fn only_plain_installer_names_count() {
         let ui = |name| is_installer_name(name, Edition::UiOnly);
+        let full = |name| is_installer_name(name, Edition::Full);
+        assert!(ui("ContainerDesktop-1.2.3-x64-ui.msi"));
         assert!(ui("ContainerDesktop-1.2.3-x64.msi"));
         assert!(ui("ContainerDesktop-1.2.3-4-x64.msi"));
-        assert!(ui("ContainerDesktop-1.2.3-uionly-x64.msi"));
+        assert!(full("ContainerDesktop-1.2.3-x64-full.msi"));
+        assert!(!ui("ContainerDesktop-1.2.3-x64-full.msi"));
+        assert!(!full("ContainerDesktop-1.2.3-x64-ui.msi"));
+        assert!(!full("ContainerDesktop-1.2.3-x64.msi"));
         assert!(!ui("ContainerDesktop-1.2.3-arm64.msi"));
         assert!(!ui("..\\ContainerDesktop-1.2.3-x64.msi"));
         assert!(!ui("ContainerDesktop-1 & calc-x64.msi"));
-        assert!(!is_installer_name("ContainerDesktop-1 & calc-full-x64.msi", Edition::Full));
+        assert!(!full("ContainerDesktop-1 & calc-x64-full.msi"));
     }
 
     #[test]
     fn each_edition_updates_to_its_own_installer() {
+        // The full installer comes first, as GitHub may list it: each edition still finds its own.
         let assets = [
-            "ContainerDesktop-0.7.0-uionly-x64.msi",
-            "ContainerDesktop-0.7.0-uionly-x64.msi.sha256",
-            "ContainerDesktop-0.7.0-full-x64.msi",
-            "ContainerDesktop-0.7.0-full-x64.msi.sha256",
+            "ContainerDesktop-0.8.0-x64-full.msi",
+            "ContainerDesktop-0.8.0-x64-full.msi.sha256",
+            "ContainerDesktop-0.8.0-x64-ui.msi",
+            "ContainerDesktop-0.8.0-x64-ui.msi.sha256",
         ];
-        let json = release_json("v0.7.0", &assets);
+        let json = release_json("v0.8.0", &assets);
         let ui = parse_release(&json, Edition::UiOnly).unwrap().unwrap();
         let full = parse_release(&json, Edition::Full).unwrap().unwrap();
-        assert_eq!(ui.msi_name, "ContainerDesktop-0.7.0-uionly-x64.msi");
-        assert!(ui.checksum_url.ends_with("-uionly-x64.msi.sha256"));
-        assert_eq!(full.msi_name, "ContainerDesktop-0.7.0-full-x64.msi");
-        assert!(full.checksum_url.ends_with("-full-x64.msi.sha256"));
+        assert_eq!(ui.msi_name, "ContainerDesktop-0.8.0-x64-ui.msi");
+        assert!(ui.checksum_url.ends_with("-x64-ui.msi.sha256"));
+        assert_eq!(full.msi_name, "ContainerDesktop-0.8.0-x64-full.msi");
+        assert!(full.checksum_url.ends_with("-x64-full.msi.sha256"));
+
+        // Updaters before 0.8.0 took the first `ContainerDesktop-*-x64.msi`; neither installer is named that way.
+        assert!(!assets.iter().any(|a| a.to_ascii_lowercase().ends_with("-x64.msi")));
 
         // A release that has no full installer (yet, or any more) offers the full edition nothing.
         let ui_only = release_json("v0.6.0", &["ContainerDesktop-0.6.0-x64.msi", "ContainerDesktop-0.6.0-x64.msi.sha256"]);

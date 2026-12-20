@@ -1,9 +1,10 @@
 //! The backend of the full edition: a WSL 2 distribution (Alpine with Docker Engine, BuildKit, Compose and
 //! emulators for other CPU architectures) that this app imports, starts, updates and stops itself.
 //!
-//! It lives on two disks. The `container-desktop` distribution holds only the system and is replaced whole when
-//! the app brings a newer one; [`datadisk`] (`data.vhdx`) holds images, containers, volumes, the build cache and
-//! the engine's settings, and outlives every update.
+//! It lives on two disks. The `container-desktop` distribution holds only the system: the installer carries it as a
+//! ready-made VHDX of a few GiB, which the app registers in place and replaces whole when it brings a newer one.
+//! [`datadisk`] (`data.vhdx`) holds images, containers, volumes, the build cache and the engine's settings, and
+//! outlives every update; its limit starts at 32 GiB and can be raised at any time.
 //!
 //! * [`distro`] drives `wsl.exe`: import, terminate, unregister.
 //! * [`datadisk`] creates, attaches and formats the data disk.
@@ -24,13 +25,13 @@ pub mod proxy;
 pub mod relay;
 
 use anyhow::{anyhow, Result};
-use cd_models::{BackendKind, RdPhase, RdStatus};
+use cd_models::{BackendKind, DataDisk, DiskLevel, RdPhase, RdStatus};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -46,13 +47,19 @@ const INIT: &str = "/usr/local/sbin/cd-init";
 const STOP: &str = "/usr/local/sbin/cd-stop";
 const READY_TIMEOUT: Duration = Duration::from_secs(150);
 const NEEDS_WSL: &str = "WSL 2 is not installed. Install it first, then start the backend.";
+/// How often a running backend checks how full its data disk is.
+const USAGE_INTERVAL: Duration = Duration::from_secs(120);
 
 // ----- what the installer carries -----
+
+/// The manifest format this app reads: format 1 carried a root file system tarball.
+const FORMAT: u32 = 2;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Manifest {
     pub format: u32,
-    pub rootfs: String,
+    /// The system disk: an ext4 VHDX, compressed with gzip.
+    pub system: String,
     pub sha256: String,
     #[serde(default)]
     pub docker: String,
@@ -71,12 +78,12 @@ impl Package {
     fn load(dir: &Path) -> Option<Package> {
         let text = std::fs::read_to_string(dir.join("manifest.json")).ok()?;
         let manifest: Manifest = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
-        let plain_name = Path::new(&manifest.rootfs).file_name().is_some_and(|n| n == manifest.rootfs.as_str());
-        (manifest.format == 1 && plain_name).then(|| Package { dir: dir.to_path_buf(), manifest })
+        let plain_name = Path::new(&manifest.system).file_name().is_some_and(|n| n == manifest.system.as_str());
+        (manifest.format == FORMAT && plain_name).then(|| Package { dir: dir.to_path_buf(), manifest })
     }
 
-    pub fn rootfs(&self) -> PathBuf {
-        self.dir.join(&self.manifest.rootfs)
+    pub fn system(&self) -> PathBuf {
+        self.dir.join(&self.manifest.system)
     }
 }
 
@@ -125,6 +132,11 @@ pub fn distro_dir() -> PathBuf {
     data_dir().join(DISTRO)
 }
 
+/// The system disk, registered in place: WSL reads and writes it where it is.
+fn system_disk_path() -> PathBuf {
+    distro_dir().join("ext4.vhdx")
+}
+
 /// The data disk with the engine's images, containers, volumes and settings.
 pub fn data_disk_path() -> PathBuf {
     data_dir().join("data.vhdx")
@@ -136,9 +148,9 @@ fn state_path() -> PathBuf {
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq)]
 struct State {
-    /// Checksum of the root file system the distribution was created or last updated from.
+    /// Checksum of the system disk the distribution was created or last updated from.
     #[serde(default)]
-    rootfs_sha256: String,
+    system_sha256: String,
     /// The CLI has been pointed at this backend once, so later choices of the user are left alone.
     #[serde(default)]
     cli_adopted: bool,
@@ -166,6 +178,8 @@ enum Op {
     Starting,
     Stopping,
     Installing,
+    /// Raising the data disk's limit while the engine is off.
+    Resizing,
 }
 
 #[derive(Default)]
@@ -253,6 +267,67 @@ async fn probe() -> (bool, bool) {
     let present = wsl && distro::is_registered(DISTRO).await;
     *PROBE.lock().unwrap() = Some(Probe { at: Instant::now(), wsl, distro: present });
     (wsl, present)
+}
+
+// ----- how full the data disk is -----
+
+/// What is known about the data disk. Reading it takes a `wsl.exe` round trip, so it is kept between status calls;
+/// what the engine last saw stays after it stops.
+#[derive(Default, Clone, Copy)]
+struct DiskFacts {
+    limit: Option<u64>,
+    used: Option<u64>,
+    available: Option<u64>,
+}
+
+static DISK: Mutex<DiskFacts> = Mutex::new(DiskFacts { limit: None, used: None, available: None });
+/// Counts the starts, so that the disk monitor of an earlier run ends.
+static RUN: AtomicU64 = AtomicU64::new(0);
+
+/// The data disk and how full it is, once it exists.
+fn data_disk() -> Option<DataDisk> {
+    let path = data_disk_path();
+    let file_size = std::fs::metadata(&path).ok()?.len();
+    if DISK.lock().unwrap().limit.is_none() && !is_alive() {
+        // Only while no operation runs: an open handle would keep WSL from attaching the disk.
+        if let Ok(_idle) = OPERATION.try_lock() {
+            if let Ok(limit) = datadisk::virtual_size(&path) {
+                DISK.lock().unwrap().limit = Some(limit);
+            }
+        }
+    }
+    let facts = *DISK.lock().unwrap();
+    let mut disk = DataDisk {
+        path: path.to_string_lossy().to_string(),
+        limit: facts.limit.unwrap_or(0),
+        file_size,
+        used: facts.used,
+        available: facts.available,
+        host_free: datadisk::drive_space(&path).map(|(free, _)| free),
+        ..Default::default()
+    };
+    disk.assess();
+    Some(disk)
+}
+
+/// Checks how full the data disk is every [`USAGE_INTERVAL`] while the engine runs, and tells the UI when the
+/// warning level changes.
+fn spawn_disk_monitor() {
+    let run = RUN.fetch_add(1, Ordering::SeqCst) + 1;
+    tokio::spawn(async move {
+        let mut level: Option<DiskLevel> = None;
+        while RUN.load(Ordering::SeqCst) == run && is_alive() {
+            if let Ok(usage) = datadisk::usage().await {
+                *DISK.lock().unwrap() = DiskFacts { limit: Some(usage.device), used: Some(usage.used), available: Some(usage.available) };
+            }
+            let now = data_disk().map(|d| d.level);
+            if now != level {
+                level = now;
+                notify();
+            }
+            tokio::time::sleep(USAGE_INTERVAL).await;
+        }
+    });
 }
 
 // ----- the running backend -----
@@ -434,7 +509,7 @@ async fn wait_for_ping() -> Result<()> {
 // ----- the distribution -----
 
 async fn verify(pkg: &Package) -> Result<()> {
-    let (path, expected) = (pkg.rootfs(), pkg.manifest.sha256.to_ascii_lowercase());
+    let (path, expected) = (pkg.system(), pkg.manifest.sha256.to_ascii_lowercase());
     let actual = tokio::task::spawn_blocking(move || -> std::io::Result<String> {
         let mut file = std::fs::File::open(&path)?;
         let mut hasher = Sha256::new();
@@ -458,26 +533,56 @@ async fn stop_guest() {
     let _ = distro::terminate(DISTRO).await;
 }
 
+/// Checks the system disk the installer carries and unpacks it to `to`.
+async fn unpack(pkg: &Package, to: &Path) -> Result<()> {
+    verify(pkg).await?;
+    let (from, target) = (pkg.system(), to.to_path_buf());
+    let result = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        let mut input = flate2::read::GzDecoder::new(std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(&from)?));
+        let mut output = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&target)?);
+        std::io::copy(&mut input, &mut output)?;
+        output.into_inner().map_err(|e| e.into_error())?.sync_all()
+    })
+    .await?;
+    result.map_err(|e| {
+        let _ = std::fs::remove_file(to);
+        anyhow!("could not unpack the backend's system disk to {}: {e}", to.display())
+    })
+}
+
 /// Creates the distribution on the first start and replaces it whole after an update of the app. It holds only the
 /// system, so nothing of the user's is lost: that is on the data disk.
 async fn prepare_distro(pkg: &Package) -> Result<()> {
     let mut state = load_state();
     let registered = distro::is_registered(DISTRO).await;
-    if registered && state.rootfs_sha256.eq_ignore_ascii_case(&pkg.manifest.sha256) {
+    if registered && state.system_sha256.eq_ignore_ascii_case(&pkg.manifest.sha256) {
         return Ok(());
     }
-    verify(pkg).await?;
+    set_text(if registered {
+        "Updating the backend…"
+    } else if data_disk_path().exists() {
+        "Setting up the backend's system…"
+    } else {
+        "Setting up the backend (first start only)…"
+    });
+    // Unpacked beside the distribution's folder: unregistering deletes that folder with everything in it.
+    std::fs::create_dir_all(data_dir()).map_err(|e| anyhow!("could not create {}: {e}", data_dir().display()))?;
+    let staged = data_dir().join("system.new.vhdx");
+    unpack(pkg, &staged).await?;
     if registered {
-        set_text("Updating the backend…");
         stop_guest().await;
         distro::unregister(DISTRO).await?;
-    } else if data_disk_path().exists() {
-        set_text("Setting up the backend's system…");
-    } else {
-        set_text("Setting up the backend (first start only)…");
     }
-    distro::import(DISTRO, &distro_dir(), &pkg.rootfs()).await?;
-    state.rootfs_sha256 = pkg.manifest.sha256.to_ascii_lowercase();
+    let dir = distro_dir();
+    if dir.exists() {
+        // Left over from an attempt that failed: no distribution uses it.
+        std::fs::remove_dir_all(&dir).map_err(|e| anyhow!("could not delete {}: {e}", dir.display()))?;
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| anyhow!("could not create {}: {e}", dir.display()))?;
+    let disk = system_disk_path();
+    std::fs::rename(&staged, &disk).map_err(|e| anyhow!("could not move the system disk to {}: {e}", disk.display()))?;
+    distro::import_in_place(DISTRO, &disk).await?;
+    state.system_sha256 = pkg.manifest.sha256.to_ascii_lowercase();
     save_state(&state)
 }
 
@@ -542,6 +647,7 @@ async fn start_inner(pkg: &Package) -> Result<()> {
         stop_inner().await;
         return Err(e);
     }
+    spawn_disk_monitor();
 
     // The CLI is pointed at the backend on the very first start only.
     let mut state = load_state();
@@ -616,8 +722,11 @@ pub async fn reset(everything: bool) -> Result<()> {
         if everything && disk.exists() {
             std::fs::remove_file(&disk).map_err(|e| anyhow!("could not delete {}: {e}", disk.display()))?;
         }
+        if everything {
+            *DISK.lock().unwrap() = DiskFacts::default();
+        }
         let mut state = load_state();
-        state.rootfs_sha256.clear();
+        state.system_sha256.clear();
         save_state(&state)
     })
     .await?;
@@ -626,6 +735,48 @@ pub async fn reset(everything: bool) -> Result<()> {
     } else {
         start().await
     }
+}
+
+/// Raises the data disk's limit to `new_size` bytes; it is never lowered. A running engine is stopped for it and
+/// started again, and the disk's file system grows into the new space as it starts.
+pub async fn grow_data_disk(new_size: u64) -> Result<()> {
+    let pkg = locate().ok_or_else(|| anyhow!("this installation has no backend"))?;
+    let (op, text) = if is_alive() {
+        (Op::Starting, "Restarting the engine to raise the data disk's limit…")
+    } else {
+        (Op::Resizing, "Raising the data disk's limit…")
+    };
+    run_op(op, text, || async move {
+        let path = data_disk_path();
+        if !path.exists() {
+            return Err(anyhow!("There is no data disk yet: start the backend once to create it."));
+        }
+        let was_running = is_alive();
+        if was_running {
+            stop_inner().await;
+            set_text("Raising the data disk's limit…");
+        }
+        let old = datadisk::virtual_size(&path).ok();
+        let grown = {
+            let path = path.clone();
+            tokio::task::spawn_blocking(move || datadisk::grow(&path, new_size)).await?
+        };
+        if grown.is_ok() {
+            let mut facts = DISK.lock().unwrap();
+            let limit = datadisk::virtual_size(&path).ok();
+            // The file system takes the new space at the next start; until then, count it as available.
+            if let (Some(old), Some(new), Some(available)) = (old, limit, facts.available) {
+                facts.available = Some(available + new.saturating_sub(old));
+            }
+            facts.limit = limit;
+        }
+        if was_running {
+            set_text("Starting the engine…");
+            start_inner(pkg).await?;
+        }
+        grown
+    })
+    .await
 }
 
 /// Installs WSL itself (without a Linux distribution). Windows asks for the administrator's consent.
@@ -689,7 +840,7 @@ fn derive_phase(wsl_present: bool, op: Option<Op>, alive: bool, engine_connected
     match op {
         Some(Op::Starting) => return RdPhase::Starting,
         Some(Op::Stopping) => return RdPhase::Stopping,
-        Some(Op::Installing) | None => {}
+        Some(Op::Installing | Op::Resizing) | None => {}
     }
     match (alive, engine_connected) {
         (true, true) => RdPhase::Running,
@@ -719,6 +870,7 @@ pub async fn status(engine_connected: bool) -> RdStatus {
         last_error,
         needs_wsl: !wsl_present,
         distro_present,
+        data_disk: data_disk(),
     }
 }
 
@@ -757,14 +909,15 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let write = |text: &str| std::fs::write(dir.join("manifest.json"), text).unwrap();
 
-        write("{\"format\":1,\"rootfs\":\"container-desktop-rootfs.tar.gz\",\"sha256\":\"ab\",\"size\":5,\"docker\":\"29.10.2\",\"alpine\":\"3.25\"}");
+        write("{\"format\":2,\"system\":\"container-desktop-system.vhdx.gz\",\"sha256\":\"ab\",\"size\":5,\"systemDiskGiB\":8,\"docker\":\"29.10.2\",\"alpine\":\"3.25\"}");
         let pkg = Package::load(&dir).unwrap();
         assert_eq!(pkg.manifest.docker, "29.10.2");
-        assert_eq!(pkg.rootfs(), dir.join("container-desktop-rootfs.tar.gz"));
+        assert_eq!(pkg.system(), dir.join("container-desktop-system.vhdx.gz"));
 
-        write("{\"format\":1,\"rootfs\":\"..\\\\evil.tar.gz\",\"sha256\":\"ab\"}");
+        write("{\"format\":2,\"system\":\"..\\\\evil.vhdx.gz\",\"sha256\":\"ab\"}");
         assert!(Package::load(&dir).is_none());
-        write("{\"format\":2,\"rootfs\":\"x.tar.gz\",\"sha256\":\"ab\"}");
+        // Format 1 carried a root file system tarball, which this app no longer imports.
+        write("{\"format\":1,\"rootfs\":\"container-desktop-rootfs.tar.gz\",\"sha256\":\"ab\"}");
         assert!(Package::load(&dir).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }

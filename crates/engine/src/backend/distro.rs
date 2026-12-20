@@ -76,11 +76,16 @@ pub async fn running_other_engines() -> Vec<&'static str> {
         .collect()
 }
 
-/// Creates the distribution from the root file system tarball.
-pub async fn import(name: &str, dir: &Path, rootfs: &Path) -> Result<()> {
-    std::fs::create_dir_all(dir).map_err(|e| anyhow!("could not create {}: {e}", dir.display()))?;
-    let (dir, rootfs) = (dir.to_string_lossy().to_string(), rootfs.to_string_lossy().to_string());
-    run_ok(&["--import", name, &dir, &rootfs, "--version", "2"], Duration::from_secs(600)).await.map(|_| ())
+/// Registers the distribution with `disk`, an ext4 VHDX, which stays where it is. Unregistering deletes the disk
+/// and its folder.
+pub async fn import_in_place(name: &str, disk: &Path) -> Result<()> {
+    let disk = disk.to_string_lossy().to_string();
+    let (code, text) = run(&["--import-in-place", name, &disk], Duration::from_secs(300)).await?;
+    match code {
+        0 => Ok(()),
+        _ if text.contains("Invalid command line option") => Err(anyhow!("This version of WSL is too old for the backend. Update it with: wsl --update")),
+        _ => Err(anyhow!("wsl --import-in-place failed: {}", if text.is_empty() { format!("exit code {code}") } else { text })),
+    }
 }
 
 pub async fn terminate(name: &str) -> Result<()> {

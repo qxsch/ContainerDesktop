@@ -219,6 +219,7 @@ impl Extra {
                     backend_state: Some("Running".into()),
                     container_engine: Some("moby".into()),
                     distro_present: true,
+                    data_disk: Some(demo_data_disk()),
                     ..RdStatus::default()
                 }
             } else {
@@ -241,8 +242,8 @@ impl Extra {
                 host_memory: 64 * 1024 * 1024 * 1024,
                 disks: if demo_full() {
                     vec![
-                        VmDisk { name: "container-desktop".into(), path: "C:\\Users\\demo\\AppData\\Local\\dev.qxsch.containerdesktop\\wsl\\container-desktop\\ext4.vhdx".into(), size: 1_100_000_000 },
-                        VmDisk { name: "container-desktop-data".into(), path: "C:\\Users\\demo\\AppData\\Local\\dev.qxsch.containerdesktop\\wsl\\data.vhdx".into(), size: 18_700_000_000 },
+                        VmDisk { name: "container-desktop".into(), path: "C:\\Users\\demo\\AppData\\Local\\dev.qxsch.containerdesktop\\wsl\\container-desktop\\ext4.vhdx".into(), size: 336_592_896 },
+                        VmDisk { name: "container-desktop-data".into(), path: "C:\\Users\\demo\\AppData\\Local\\dev.qxsch.containerdesktop\\wsl\\data.vhdx".into(), size: 13_400_000_000 },
                     ]
                 } else {
                     vec![
@@ -946,9 +947,30 @@ fn kube_command(cmd: &str, args: &Value) -> Result<String, String> {
 
 /// `?edition=full` in the address plays the full edition, with its own backend, instead of the UI-only one.
 pub fn demo_full() -> bool {
+    demo_query("edition=full")
+}
+
+fn demo_query(wanted: &str) -> bool {
     let location = web_sys::window().and_then(|w| js_sys::Reflect::get(&w, &"location".into()).ok());
     let search = location.and_then(|l| js_sys::Reflect::get(&l, &"search".into()).ok()).and_then(|s| s.as_string()).unwrap_or_default();
-    search.contains("edition=full")
+    search.trim_start_matches('?').split('&').any(|p| p == wanted)
+}
+
+/// The full edition's data disk. `&disk=full` in the address plays one that is nearly full.
+fn demo_data_disk() -> DataDisk {
+    const GIB: u64 = 1 << 30;
+    let full = demo_query("disk=full");
+    let mut disk = DataDisk {
+        path: "C:\\Users\\demo\\AppData\\Local\\dev.qxsch.containerdesktop\\wsl\\data.vhdx".into(),
+        limit: 32 * GIB,
+        file_size: if full { 30 * GIB } else { 13_400_000_000 },
+        used: Some(if full { 28 * GIB } else { 12 * GIB }),
+        available: Some(if full { 3 * GIB } else { 19 * GIB + GIB / 4 }),
+        host_free: Some(212 * GIB),
+        ..Default::default()
+    };
+    disk.assess();
+    disk
 }
 
 fn rd_engine_name() -> &'static str {
@@ -1317,6 +1339,33 @@ pub fn handle(cmd: &str, args: &Value) -> Result<String, String> {
                     r.busy = None;
                 });
             }
+            ok(())
+        }
+        "backend_grow_data_disk" => {
+            let gib = args.get("gib").and_then(Value::as_u64).unwrap_or(0);
+            let current = x(|e| e.rd.data_disk.as_ref().map(|d| d.limit).unwrap_or(0));
+            if gib << 30 <= current {
+                return Err(format!("The limit can only be raised: the data disk's limit is {} already.", cd_models::gib(current)));
+            }
+            let running = x(|e| e.rd.phase == RdPhase::Running);
+            rd_publish(move |r| {
+                if running {
+                    r.phase = RdPhase::Starting;
+                }
+                r.busy = Some(if running { "Restarting the engine to raise the data disk's limit…" } else { "Raising the data disk's limit…" }.into());
+            });
+            rd_after(if running { 3500 } else { 900 }, move |r| {
+                if let Some(disk) = r.data_disk.as_mut() {
+                    let added = (gib << 30).saturating_sub(disk.limit);
+                    disk.limit = gib << 30;
+                    disk.available = disk.available.map(|a| a + added);
+                    disk.assess();
+                }
+                if running {
+                    r.phase = RdPhase::Running;
+                }
+                r.busy = None;
+            });
             ok(())
         }
         "wsl_resources" => ok(x(|e| e.wsl.clone())),

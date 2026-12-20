@@ -15,7 +15,7 @@ They are the unmodified release binaries, verified against the SHA-256 checksums
 
 ## Linux backend (`backend`)
 
-The backend is a root file system that the app imports as the `container-desktop` WSL 2 distribution. It is built by `backend/Dockerfile` from:
+The backend is a system disk (an ext4 file system in a VHDX) that the app registers as the `container-desktop` WSL 2 distribution. It is built by `backend/Dockerfile` from:
 
 | Component | License | Source |
 | --- | --- | --- |
@@ -27,7 +27,7 @@ The backend is a root file system that the app imports as the `container-desktop
 | Git | GPL-2.0 | https://git-scm.com |
 | OpenSSH client | BSD | https://www.openssh.com |
 | iptables | GPL-2.0 | https://www.netfilter.org |
-| e2fsprogs (`mkfs.ext4`, `e2fsck`) | GPL-2.0, LGPL-2.0 (libraries), MIT (libuuid) | https://e2fsprogs.sourceforge.net |
+| e2fsprogs (`mkfs.ext4`, `e2fsck`, `resize2fs`) | GPL-2.0, LGPL-2.0 (libraries), MIT (libuuid) | https://e2fsprogs.sourceforge.net |
 | ca-certificates (Mozilla CA bundle) | MPL-2.0 | https://curl.se/docs/caextract.html |
 | xz, pigz | 0BSD / public domain, zlib | https://tukaani.org/xz/, https://zlib.net/pigz/ |
 

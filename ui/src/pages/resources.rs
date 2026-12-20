@@ -32,16 +32,19 @@ fn engine_host(store: Store) -> &'static str {
 #[component]
 pub fn Resources() -> impl IntoView {
     let store = expect_context::<Store>();
+    let kind = Memo::new(move |_| store.rd.with(|r| r.kind));
+    // The engine's controls sit on top; the full edition's data disk sits with the virtual disks.
     view! {
         <div class="page">
             {page_head("Resources", "Engine control, memory and CPU limits, disks", ())}
             <div class="stack">
-                {move || match store.rd.with(|r| r.kind) {
+                {move || match kind.get() {
                     BackendKind::Bundled => view! { <BundledCard/> }.into_any(),
-                    BackendKind::Rancher => view! { <RancherCard/> }.into_any(),
+                    _ => view! { <RancherCard/> }.into_any(),
                 }}
                 <UsageCard/>
                 <WslCard/>
+                {move || (kind.get() == BackendKind::Bundled).then(|| view! { <DataDiskCard/> })}
                 <DisksCard/>
             </div>
         </div>
@@ -172,18 +175,215 @@ fn BundledCard() -> impl IntoView {
             </div>
             {move || store.rd.with(|r| r.busy.clone()).map(|text| view! { <div class="rd-note"><span class="spinning"><Icon name="refresh" size=14/></span>{text}</div> })}
             {move || store.rd.with(|r| r.last_error.clone()).map(|e| view! { <div class="form-error" style="margin-top:12px">{e}</div> })}
-            {move || {
-                let rd = store.rd.get();
-                if rd.needs_wsl || rd.busy.is_some() {
-                    return None;
-                }
-                Some(if rd.distro_present {
-                    view! { <div class="rd-note"><Icon name="info" size=14/>{format!("Images, containers, volumes and engine settings live on the data disk {}. Updates and a system only reset keep them; a full reset removes them.", rd.path)}</div> }.into_any()
-                } else {
-                    view! { <div class="rd-note"><Icon name="info" size=14/>"The first start sets the backend up: it imports its Linux distribution and creates its data disk, which takes a minute or so, and then starts Docker."</div> }.into_any()
-                })
-            }}
+            {move || store.rd.with(|r| !r.needs_wsl && r.busy.is_none() && !r.distro_present).then(|| view! {
+                <div class="rd-note"><Icon name="info" size=14/>"The first start sets the backend up: it imports its Linux distribution and creates its data disk, which takes a minute or so, and then starts Docker."</div>
+            })}
         </div>
+    }
+}
+
+/// The full edition's data disk, once the backend has one.
+#[component]
+fn DataDiskCard() -> impl IntoView {
+    let store = expect_context::<Store>();
+    let path = Memo::new(move |_| store.rd.with(|r| r.data_disk.as_ref().filter(|_| !r.needs_wsl).map(|d| d.path.clone())));
+    move || {
+        path.get().map(|path| view! {
+            <div class="card rd-card">
+                <DataDiskRow/>
+                <div class="rd-note"><Icon name="info" size=14/>{format!("Images, containers, volumes and engine settings live on the data disk {path}. Updates and a system only reset keep them; a full reset removes them.")}</div>
+            </div>
+        })
+    }
+}
+
+/// The limits the dialog offers: the next few steps above the current one.
+fn limit_presets(limit: u64) -> Vec<u64> {
+    [64u64, 128, 256, 512, 1024, 2048, 4096].into_iter().filter(|g| g << 30 > limit).take(3).collect()
+}
+
+/// The full edition's data disk: how full it is, its limit and the Windows drive it lives on.
+#[component]
+fn DataDiskRow() -> impl IntoView {
+    let store = expect_context::<Store>();
+    move || {
+        let rd = store.rd.get();
+        let disk = rd.data_disk.clone()?;
+        let busy = rd.busy.is_some() || matches!(rd.phase, RdPhase::Starting | RdPhase::Stopping);
+        let fill = match (disk.used, disk.available) {
+            (Some(used), Some(available)) if used + available > 0 => Some((used, available, used as f64 / (used + available) as f64 * 100.0)),
+            _ => None,
+        };
+        let bar = match disk.level {
+            DiskLevel::Warn => "bar bad",
+            DiskLevel::Notice => "bar warn",
+            DiskLevel::Ok => "bar",
+        };
+        let limit = if disk.limit > 0 { format!("limit {}", gib(disk.limit)) } else { "limit unknown".to_string() };
+        let mut facts = vec![format!("The file takes {} on the Windows drive", gib(disk.file_size))];
+        if let Some(free) = disk.host_free {
+            facts.push(format!("{} free there", gib(free)));
+        }
+        let can_grow = disk.limit > 0 && !limit_presets(disk.limit).is_empty();
+        Some(view! {
+            <div class="datadisk">
+                <div class="row-between">
+                    <span class="names">
+                        <strong class="cell-main"><Icon name="disk" size=16/>"Data disk"</strong>
+                        <span class="faint">{match fill {
+                            Some((used, available, _)) => format!("{} used, {} free · {limit}", gib(used), gib(available)),
+                            None => format!("Start the engine to see how full it is · {limit}"),
+                        }}</span>
+                    </span>
+                    {can_grow.then(|| view! {
+                        <button class="btn sm" disabled=busy on:click=move |_| store.disk_grow.set(true)><Icon name="plus" size=14/>"Increase limit…"</button>
+                    })}
+                </div>
+                {fill.map(|(_, _, pct)| view! {
+                    <div class="meter">
+                        <div class=bar><i style=format!("width:{:.1}%", pct.clamp(0.0, 100.0))></i></div>
+                        <span class="val">{format!("{pct:.0}%")}</span>
+                    </div>
+                })}
+                <span class="faint datadisk-facts">{facts.join(" · ")}</span>
+                {disk.reason.clone().filter(|_| disk.level != DiskLevel::Ok).map(|reason| view! {
+                    <div class=if disk.level == DiskLevel::Warn { "rd-note warn" } else { "rd-note" }><Icon name="alert" size=14/>{reason}</div>
+                })}
+            </div>
+        })
+    }
+}
+
+/// Warns on every page when the full edition's data disk, or the Windows drive under it, is nearly full.
+#[component]
+pub fn DataDiskBanner() -> impl IntoView {
+    let store = expect_context::<Store>();
+    let warning = Memo::new(move |_| {
+        store.rd.with(|r| {
+            r.data_disk.as_ref().filter(|d| r.kind == BackendKind::Bundled && d.level == DiskLevel::Warn).map(|d| (d.cause, d.reason.clone().unwrap_or_default()))
+        })
+    });
+    // A closed warning stays closed while its cause lasts, and comes back once it went away and returns.
+    Effect::new(move |_| {
+        if warning.get().is_none() {
+            store.disk_warning_hidden.set(None);
+        }
+    });
+    move || {
+        let (cause, reason) = warning.get()?;
+        let key = format!("{cause:?}");
+        if store.disk_warning_hidden.get().as_deref() == Some(key.as_str()) {
+            return None;
+        }
+        let drive = cause == Some(DiskCause::WindowsDrive);
+        let (title, hint) = if drive {
+            ("The Windows drive is almost full", " Free up space on it, or remove images and build cache you no longer need.")
+        } else {
+            ("The data disk is almost full", " Raise its limit, or remove images, containers and build cache you no longer need.")
+        };
+        Some(view! {
+            <div class="banner">
+                <Icon name="alert" size=22/>
+                <div class="banner-body">
+                    <strong>{title}</strong>
+                    <span>{reason}{hint}</span>
+                </div>
+                {(!drive).then(|| view! {
+                    <button class="btn primary" on:click=move |_| store.disk_grow.set(true)><Icon name="plus" size=15/>"Increase limit…"</button>
+                })}
+                <button class="btn" on:click=move |_| store.go(Page::Resources)>"Engine & resources"</button>
+                <button class="btn ghost icon-only" title="Hide this warning" on:click=move |_| store.disk_warning_hidden.set(Some(key.clone()))><Icon name="x" size=16/></button>
+            </div>
+        })
+    }
+}
+
+/// Raises the full edition's data disk limit. It is never lowered: ext4 could shrink, but only offline and slowly.
+#[component]
+pub fn GrowDiskDialog() -> impl IntoView {
+    let store = expect_context::<Store>();
+    let size = RwSignal::new(String::new());
+    let close = move || store.disk_grow.set(false);
+
+    move || {
+        if !store.disk_grow.get() {
+            return None;
+        }
+        let (disk, running) = store.rd.with_untracked(|r| (r.data_disk.clone(), r.phase == RdPhase::Running));
+        let disk = disk?;
+        let presets = limit_presets(disk.limit);
+        size.set(presets.first().map(|g| g.to_string()).unwrap_or_default());
+        let current = disk.limit;
+        let (host_free, file_size) = (disk.host_free, disk.file_size);
+        let parsed = move || size.get().trim().parse::<u64>().ok().filter(|g| *g > 0 && *g < 1 << 20);
+        let problem = move || match parsed() {
+            None => Some("Enter the new limit in GiB.".to_string()),
+            Some(g) if g << 30 <= current => Some(format!("The new limit has to be above {}.", gib(current))),
+            Some(_) => None,
+        };
+        let short = move || {
+            let g = parsed()?;
+            let free = host_free?;
+            let growth = (g << 30).saturating_sub(file_size);
+            (growth > free).then(|| format!("The Windows drive has only {} free, so the disk cannot fill this limit until you free up space there.", gib(free)))
+        };
+        let submit = move || {
+            let Some(g) = parsed().filter(|_| problem().is_none()) else { return };
+            store.disk_grow.set(false);
+            store.toast(ToastKind::Info, format!("Raising the data disk's limit to {g} GiB…"));
+            leptos::task::spawn_local(async move {
+                if let Err(e) = api::backend_grow_data_disk(g).await {
+                    store.toast(ToastKind::Bad, e);
+                }
+                if let Ok(rd) = api::rd_status().await {
+                    store.rd.set(rd);
+                }
+            });
+        };
+        let used = match (disk.used, disk.available) {
+            (Some(used), Some(available)) => format!("{} used, {} free", gib(used), gib(available)),
+            _ => format!("the file takes {}", gib(disk.file_size)),
+        };
+        Some(view! {
+            <div class="modal-wrap" on:click=move |_| close()>
+                <div class="modal mid narrow" on:click=|ev| ev.stop_propagation()>
+                    <div class="modal-head">
+                        <h3>"Increase the data disk's limit"</h3>
+                        <button class="btn ghost icon-only" title="Close (Esc)" on:click=move |_| close()><Icon name="x" size=18/></button>
+                    </div>
+                    <div class="modal-body pad">
+                        <p class="muted">{format!("The limit is {} now ({used}).", gib(current))}</p>
+                        <div class="field">
+                            <label class="field-label">"New limit"</label>
+                            <div class="grow-sizes">
+                                <div class="seg">
+                                    {presets.into_iter().map(|g| view! {
+                                        <button class=move || if parsed() == Some(g) { "on" } else { "" } on:click=move |_| size.set(g.to_string())>{format!("{g} GiB")}</button>
+                                    }).collect_view()}
+                                </div>
+                                <span class="grow-custom">
+                                    <input class="input" type="number" min="1" step="1" prop:value=move || size.get() on:input=move |ev| size.set(event_target_value(&ev))
+                                        on:keydown=move |ev| if ev.key() == "Enter" { submit() }/>
+                                    <span class="faint">"GiB"</span>
+                                </span>
+                            </div>
+                            <p class="field-hint">"The disk is dynamic: a higher limit takes no space by itself, its file only grows as images, containers and volumes need it. The limit cannot be lowered again."</p>
+                        </div>
+                        {move || short().map(|text| view! { <div class="rd-note warn"><Icon name="alert" size=14/>{text}</div> })}
+                        <div class="rd-note"><Icon name="info" size=14/>{if running {
+                            "The engine restarts for this: running containers stop, and those with a restart policy start again."
+                        } else {
+                            "The disk takes the new limit when the engine starts next."
+                        }}</div>
+                        {move || problem().filter(|_| !size.get().trim().is_empty()).map(|e| view! { <div class="form-error">{e}</div> })}
+                    </div>
+                    <div class="modal-actions pad">
+                        <button class="btn" on:click=move |_| close()>"Cancel"</button>
+                        <button class="btn primary" disabled=move || problem().is_some() on:click=move |_| submit()>"Increase limit"</button>
+                    </div>
+                </div>
+            </div>
+        })
     }
 }
 
@@ -424,16 +624,20 @@ fn WslCard() -> impl IntoView {
                             </select>
                         </div>
                     </div>
-                    <div class="limit-row">
-                        <div class="limit-head">
-                            <span class="names"><strong class="cell-main"><Icon name="disk" size=16/>"Sparse virtual disks"</strong><span class="faint">"New disks shrink automatically when files are deleted"</span></span>
-                            <select class="input" prop:value=move || sparse.get() on:change=move |ev| sparse.set(event_target_value(&ev))>
-                                <option value="">"WSL default"</option>
-                                <option value="on">"On"</option>
-                                <option value="off">"Off"</option>
-                            </select>
+                    // WSL makes only the disks it creates itself sparse; the full edition's disks are Container Desktop's
+                    // own, so there the setting would change nothing of its engine. It is still kept in .wslconfig.
+                    {move || (store.rd.with(|r| r.kind) != BackendKind::Bundled).then(|| view! {
+                        <div class="limit-row">
+                            <div class="limit-head">
+                                <span class="names"><strong class="cell-main"><Icon name="disk" size=16/>"Sparse virtual disks"</strong><span class="faint">"New disks shrink automatically when files are deleted"</span></span>
+                                <select class="input" prop:value=move || sparse.get() on:change=move |ev| sparse.set(event_target_value(&ev))>
+                                    <option value="">"WSL default"</option>
+                                    <option value="on">"On"</option>
+                                    <option value="off">"Off"</option>
+                                </select>
+                            </div>
                         </div>
-                    </div>
+                    })}
                     <div class="limit-foot">
                         <span class="faint">{move || if changed.get() { "Unsaved changes" } else { "Matches your .wslconfig" }}</span>
                         <span style="display:inline-flex;gap:10px">

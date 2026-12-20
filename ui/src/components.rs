@@ -583,11 +583,11 @@ pub fn ConfirmModal() -> impl IntoView {
         store.confirm.get().map(|c| {
             let picked = RwSignal::new(0usize);
             let choices = StoredValue::new(c.choices.clone());
-            let fallback = StoredValue::new((c.label.clone(), c.danger, c.on_confirm));
+            let fallback = StoredValue::new((c.label.clone(), c.danger, c.on_confirm.clone()));
             // The label, danger and action of the button: those of the picked choice, if the dialog offers any.
             let current = move || {
                 choices
-                    .with_value(|list| list.get(picked.get()).map(|ch| (ch.label.clone(), ch.danger, ch.on_confirm)))
+                    .with_value(|list| list.get(picked.get()).map(|ch| (ch.label.clone(), ch.danger, ch.on_confirm.clone())))
                     .unwrap_or_else(|| fallback.get_value())
             };
             view! {
@@ -618,7 +618,7 @@ pub fn ConfirmModal() -> impl IntoView {
                             <button class=move || if current().1 { "btn danger" } else { "btn primary" } on:click=move |_| {
                                 let (_, _, run) = current();
                                 store.confirm.set(None);
-                                run.run(());
+                                run(());
                             }>{move || current().0}</button>
                         </div>
                     </div>
@@ -634,14 +634,15 @@ pub fn PromptModal() -> impl IntoView {
     move || {
         store.prompt.get().map(|p| {
             let value = RwSignal::new(p.value.clone());
-            let on_submit = p.on_submit;
+            let on_submit = StoredValue::new(p.on_submit.clone());
             let submit = move || {
                 let text = value.get_untracked();
                 if text.trim().is_empty() {
                     return;
                 }
+                let run = on_submit.get_value();
                 store.prompt.set(None);
-                on_submit.run(text.trim().to_string());
+                run(text.trim().to_string());
             };
             let input = NodeRef::<leptos::html::Input>::new();
             Effect::new(move |_| {

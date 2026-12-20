@@ -25,4 +25,4 @@ reqwest = { version = "0.13", default-features = false, features = ["native-tls"
 getrandom = "0.4"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock", "Win32_Foundation", "Win32_Security", "Win32_Storage_Vhd", "Win32_System_IO"] }
+windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock", "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_Storage_Vhd", "Win32_System_IO"] }

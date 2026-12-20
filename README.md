@@ -2,16 +2,25 @@
 
 An open-source desktop UI for your local container engine, built to feel like Docker Desktop without the account prompts and without any AI assistant. It talks to the standard Docker Engine API (moby/dockerd), so everything that works with Docker Desktop keeps working: `docker`, `docker compose`, `docker buildx`, VS Code dev containers, Testcontainers.
 
-It comes in two editions, built from the same code:
-
-| Edition | Installer | Engine |
-| --- | --- | --- |
-| UI only | `ContainerDesktop-<version>-uionly-x64.msi` (about 5 MB) | One you install yourself: [Rancher Desktop](https://rancherdesktop.io/) with dockerd (moby), or Docker Desktop |
-| Full | `ContainerDesktop-<version>-full-x64.msi` (about 160 MB) | Its own: Docker Engine in a WSL 2 distribution, with the `docker` CLI, Compose, buildx and multi-platform builds. Nothing else to install. |
-
-Both install to the same place and share the upgrade code, so installing the other edition's MSI switches editions in place.
-
 The whole stack is Rust: a Tauri 2 shell, a backend crate on [bollard](https://github.com/fussybeaver/bollard), and a [Leptos](https://leptos.dev/) frontend compiled to WebAssembly.
+
+## Two editions
+
+Both are built from the same code and look the same. Pick the one that fits where you are:
+
+**Start small: the UI edition.** Already running [Rancher Desktop](https://rancherdesktop.io/) with the dockerd (moby) engine, or Docker Desktop? Install the small UI edition on top of it and keep the engine you have. Container Desktop starts and stops Rancher Desktop for you and shows its WSL limits and disks; installing, updating and configuring the engine stays with you.
+
+**Unified stack: the full edition.** Want one installer and nothing else? The full edition brings the UI and its own engine: Docker Engine in a WSL 2 distribution, with the `docker` CLI, Compose, buildx and multi-platform builds on the `PATH`. The app sets the engine up on first start, keeps images, containers and volumes on their own data disk, and updates engine and UI together.
+
+| | UI edition | Full edition |
+| --- | --- | --- |
+| Installer | `ContainerDesktop-<version>-x64-ui.msi` (about 5 MB) | `ContainerDesktop-<version>-x64-full.msi` (about 160 MB) |
+| Engine | One you install yourself: Rancher Desktop with dockerd (moby), or Docker Desktop | Built in: Docker Engine in WSL 2 |
+| `docker` CLI, Compose, buildx | From your engine | Included, on the system `PATH` |
+| Updates | The app updates itself; the engine updates on its own | App and engine update together |
+| Good for | Trying it next to the setup you already have | One stack for everything, with no other engine to install |
+
+Both install to the same place and share the upgrade code, so installing the other edition's MSI switches editions in place: start with the UI edition and move to the full one whenever you like.
 
 ## What it does
 
@@ -60,8 +69,9 @@ CPU percentages follow `docker stats` (per core, so a container can exceed 100%)
 
 The full edition is detected at run time: its installer carries `backend\manifest.json` next to the app. The engine lives in `crates/engine/src/backend`, the guest side in `backend\`.
 
-- **Distribution.** `backend\Dockerfile` builds a small Alpine root file system with Docker's static engine (dockerd, containerd, runc), BuildKit, QEMU user emulation for arm64, arm, riscv64, ppc64le and s390x, and `cd-init`, which starts everything. On first start the app imports it as the `container-desktop` WSL distribution. Versions and checksums are pinned in `backend\versions.json`.
-- **Two disks.** The system disk (`%LOCALAPPDATA%\dev.qxsch.containerdesktop\wsl\container-desktop\ext4.vhdx`) holds only what the installer ships and is replaced on every update, so updates never carry old system files along. Images, containers, volumes, build cache and `/etc/docker/daemon.json` live on the data disk `wsl\data.vhdx`: a dynamic VHDX (up to 1 TiB, it grows as needed) formatted as ext4 with the label `cd-engine-data`, attached with `wsl --mount --vhd --bare` and mounted over `/var/lib/docker` and `/etc/docker`. It is detached whenever the engine stops, so you can back it up or swap it by copying the file. Neither disk needs administrator rights.
+- **Distribution.** `backend\Dockerfile` builds a small Alpine root file system with Docker's static engine (dockerd, containerd, runc), BuildKit, QEMU user emulation for arm64, arm, riscv64, ppc64le and s390x, and `cd-init`, which starts everything. It writes that file system onto an 8 GiB ext4 system disk, a dynamic VHDX of about 320 MiB (110 MiB compressed in the installer). On first start the app unpacks it and registers it in place as the `container-desktop` WSL distribution (`wsl --import-in-place`), which takes a few seconds. Versions, checksums and the system disk size are pinned in `backend\versions.json`.
+- **Two disks.** The system disk (`%LOCALAPPDATA%\dev.qxsch.containerdesktop\wsl\container-desktop\ext4.vhdx`) holds only what the installer ships and is replaced on every update, so updates never carry old system files along. Images, containers, volumes, build cache and `/etc/docker/daemon.json` live on the data disk `wsl\data.vhdx`: a dynamic VHDX formatted as ext4 with the label `cd-engine-data`, attached with `wsl --mount --vhd --bare` and mounted over `/var/lib/docker` and `/etc/docker`. It is detached whenever the engine stops, so you can back it up or swap it by copying the file. Neither disk needs administrator rights.
+- **Disk space.** The data disk starts with a limit of 32 GiB; the file on Windows grows only as data is written, up to that limit. The Resources page shows how full it is and offers "Increase limit…" at any time (64, 128 or 256 GiB, or any size up to 64 TiB). Raising the limit restarts a running engine for a few seconds and grows the file system on the next start; limits can only grow. When the data disk is at least 90% full or has less than 5 GiB left, or the Windows drive that holds it has less than 10 GiB free, every page shows a warning. The build cache is capped at 20 GB (BuildKit garbage collection in a new data disk's `daemon.json`).
 - **Engine socket.** A relay in the app serves `\\.\pipe\docker_engine` on Windows and forwards it to dockerd over a Hyper-V socket. On the way it rewrites Windows bind paths: `C:\x`, `c:/x`, `\\?\C:\x`, and `\\wsl$\container-desktop\x` or `\\wsl.localhost\...` become the Linux paths the engine can see (`/mnt/c/x`, `/x`), in `-v` binds and in `--mount`.
 - **CLI.** The installer puts `docker.exe` (with the Windows credential helper) in `<install>\bin` and adds that folder to the system `PATH`, so every new console finds it. Compose and buildx are in `<install>\bin\cli-plugins`, which the app registers in `cliPluginsExtraDirs` of `~\.docker\config.json`. On the first start the app also creates the Docker context `container-desktop` and makes it current; a later `docker context use` of yours is kept.
 - **Networking.** Published ports reach Windows `localhost` through WSL. `host.docker.internal` resolves to the Windows host's address on the WSL network (NAT mode), so containers reach Windows services that listen on all interfaces; services that listen on `127.0.0.1` only are not reachable that way.
@@ -101,7 +111,7 @@ cargo tauri build
 Produces the UI-only MSI under `target\release\bundle\msi`. The full edition needs the backend in `backend\dist` first (a Docker engine with buildx on the build machine, any edition of this app will do):
 
 ```powershell
-pwsh -File backend\build-rootfs.ps1          # backend\dist\backend: root file system and manifest
+pwsh -File backend\build-rootfs.ps1          # backend\dist\backend: system disk and manifest
 pwsh -File scripts\fetch-cli-tools.ps1       # backend\dist\bin: docker.exe, Compose, buildx, credential helper (checksums verified)
 cargo tauri build --config src-tauri\tauri.full.conf.json
 ```
@@ -122,14 +132,14 @@ The app looks for a newer [release](https://github.com/qxsch/ContainerDesktop/re
 
 When there is a newer version, the window shows a banner whose What's new button opens the release notes, the tray menu gets an "Update to version X…" entry, and Windows shows a notification with Update now and What's new buttons. The notification uses the Start menu shortcut that the MSI creates for the app's name and icon, and a new one replaces the last. "Check for updates" in Settings asks again at any time and restarts the schedule; when it finds a newer version it shows the banner and the notification the same way.
 
-Nothing is installed until you choose Update now. Each edition updates to the installer of its own edition (`-uionly-` or `-full-` in the file name). The app downloads the MSI to `%LOCALAPPDATA%\dev.qxsch.containerdesktop\updates`, checks its size and SHA-256 against the release, and closes while Windows Installer runs with a progress bar after the UAC prompt. A hidden helper waits for the installer, deletes the downloaded MSI and starts the app again, which then reports the result. In the full edition, the first start after an update replaces the system disk and keeps the data disk, so images, containers and volumes stay. Versions up to 0.5.1 have no updater; install a newer MSI over them once.
+Nothing is installed until you choose Update now. Each edition updates to the installer of its own edition (`-x64-ui.msi` or `-x64-full.msi` at the end of the file name). The app downloads the MSI to `%LOCALAPPDATA%\dev.qxsch.containerdesktop\updates`, checks its size and SHA-256 against the release, and closes while Windows Installer runs with a progress bar after the UAC prompt. A hidden helper waits for the installer, deletes the downloaded MSI and starts the app again, which then reports the result. In the full edition, the first start after an update replaces the system disk and keeps the data disk, so images, containers and volumes stay. Versions up to 0.5.1 have no updater, and 0.6.0 and 0.7.0 look for the installer names used before 0.8.0, so they are not offered 0.8.0 or later; install a newer MSI over them once.
 
 ## CI and releases
 
-Two workflows run on Windows runners, sharing the toolchain setup in `.github\actions\setup-windows`; the full edition's root file system is built on Linux runners:
+Two workflows run on Windows runners, sharing the toolchain setup in `.github\actions\setup-windows`; the full edition's system disk is built on Linux runners:
 
-- `ci.yml` runs on pull requests and on pushes to `main`: the tests, a check that the UI crate compiles for WebAssembly, and a build of the backend's root file system with a check of its contents. It builds nothing to ship.
-- `release.yml` ships a version, and only when you publish a GitHub release. Create a release for a semantic version tag (GitHub creates the tag if it does not exist) and the workflow builds both MSIs and attaches them, each with a SHA-256 checksum, to that release (`ContainerDesktop-1.0.0-uionly-x64.msi`, `ContainerDesktop-1.0.0-full-x64.msi`):
+- `ci.yml` runs on pull requests and on pushes to `main`: the tests, a check that the UI crate compiles for WebAssembly, and a build of the backend's system disk (the Dockerfile checks the root file system's contents, the workflow the manifest and the disk). It builds nothing to ship.
+- `release.yml` ships a version, and only when you publish a GitHub release. Create a release for a semantic version tag (GitHub creates the tag if it does not exist) and the workflow builds both MSIs and attaches them, each with a SHA-256 checksum, to that release (`ContainerDesktop-1.0.0-x64-ui.msi`, `ContainerDesktop-1.0.0-x64-full.msi`):
 
   ```powershell
   gh release create v1.0.0 --generate-notes

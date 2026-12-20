@@ -100,6 +100,13 @@ mount_data() {
         exit 1
       fi
     fi
+    # Container Desktop raises the disk's limit while the engine is off; the file system grows into the new space
+    # here, online. When it fills the disk already, resize2fs does nothing.
+    if resize2fs "$devices" > /var/log/data-disk-resize.log 2>&1; then
+      grep -q ' is now ' /var/log/data-disk-resize.log && say "the data disk grew to $(df -h "$DATA_ROOT" | awk 'NR == 2 { print $2 }')"
+    else
+      say "could not grow the data disk's file system, see /var/log/data-disk-resize.log"
+    fi
   fi
   for dir in $DATA_DIRS; do
     mountpoint -q "$dir" && continue

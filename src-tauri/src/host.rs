@@ -104,6 +104,20 @@ pub async fn backend_reset(everything: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Raises the limit of the bundled backend's data disk to `gib` GiB; it is never lowered. A running engine restarts
+/// for it, and the progress and any error arrive with the status.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn backend_grow_data_disk(gib: u64) -> Result<(), String> {
+    if !backend::is_bundled() {
+        return Err("this edition has no bundled backend".to_string());
+    }
+    let bytes = gib.checked_mul(1 << 30).ok_or("that limit is too large")?;
+    tauri::async_runtime::spawn(async move {
+        let _ = backend::grow_data_disk(bytes).await;
+    });
+    Ok(())
+}
+
 // ----- WSL resources -----
 
 #[tauri::command(rename_all = "snake_case")]

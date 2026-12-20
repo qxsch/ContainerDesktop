@@ -4,10 +4,12 @@ name: Release
 # v1.0.0 (GitHub creates the tag when it does not exist yet), and this workflow builds both editions
 # and attaches each MSI, with a SHA-256 checksum, to that release:
 #
-#   ContainerDesktop-1.0.0-uionly-x64.msi  the app alone, for Rancher Desktop or Docker Desktop
-#   ContainerDesktop-1.0.0-full-x64.msi    the app with its own engine in WSL 2 and the docker CLI
+#   ContainerDesktop-1.0.0-x64-ui.msi    the app alone, for Rancher Desktop or Docker Desktop
+#   ContainerDesktop-1.0.0-x64-full.msi  the app with its own engine in WSL 2 and the docker CLI
 #
-# The in-app updater picks the installer of its own edition by these names.
+# The in-app updater picks the installer of its own edition by these names. Updaters before 0.8.0
+# take the first ContainerDesktop-*-x64.msi of a release, which neither name matches, so they never
+# switch an installation to the other edition.
 #
 # The tag sets the app version (Cargo.toml [workspace.package]), so the MSI, the exe and Settings
 # all show 1.0.0. A numeric pre-release such as v1.0.0-1 works too. A tag that is not a version an
@@ -32,15 +34,15 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # The full edition's engine: an Alpine root file system with Docker, built with buildx, which the
+  # The full edition's engine: a system disk with Alpine and Docker, built with buildx, which the
   # Windows runners do not have for Linux images.
   rootfs:
-    name: Backend root file system
+    name: Backend system disk
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build the root file system
+      - name: Build the system disk
         shell: pwsh
         run: ./backend/build-rootfs.ps1 -Output backend/dist/backend
 
@@ -60,7 +62,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - edition: uionly
+          - edition: ui
             tauri-config: ""
           - edition: full
             tauri-config: --config src-tauri/tauri.full.conf.json
@@ -81,10 +83,10 @@ jobs:
       # used from here on; the dependencies themselves stay pinned by the lock file. Both editions
       # are the same code, so the tests run once.
       - name: Tests
-        if: matrix.edition == 'uionly'
+        if: matrix.edition == 'ui'
         run: cargo test
 
-      # tauri.full.conf.json bundles backend\dist: the root file system and, from versions.json with
+      # tauri.full.conf.json bundles backend\dist: the system disk and, from versions.json with
       # verified checksums, docker.exe with the Compose and buildx plugins.
       - uses: actions/download-artifact@v4
         if: matrix.edition == 'full'
@@ -110,7 +112,7 @@ jobs:
           $built = @(Get-ChildItem target/release/bundle/msi/*.msi)
           if ($built.Count -ne 1) { throw "Expected one MSI, found: $($built.Name -join ', ')" }
           $out = New-Item -ItemType Directory -Force dist-release
-          $name = "ContainerDesktop-$env:VERSION-$env:EDITION-x64.msi"
+          $name = "ContainerDesktop-$env:VERSION-x64-$env:EDITION.msi"
           $msi = Join-Path $out $name
           Copy-Item $built[0].FullName $msi
           $hash = (Get-FileHash $msi -Algorithm SHA256).Hash.ToLowerInvariant()

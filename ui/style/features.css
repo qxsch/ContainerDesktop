@@ -493,6 +493,16 @@
 .disk-row .names { flex: 1 1 auto; }
 .disk-row .names > .mono { overflow-wrap: anywhere; }
 .disk-row > .cell-main { flex: none; }
+/* The full edition's data disk card. */
+.datadisk { display: grid; gap: 8px; min-width: 0; }
+.datadisk > .row-between { flex-wrap: wrap; }
+.datadisk .names { min-width: 0; }
+.datadisk .names strong { font-weight: 600; }
+.datadisk-facts { font-size: 12px; overflow-wrap: anywhere; }
+.datadisk .rd-note { margin-top: 2px; }
+.grow-sizes { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.grow-custom { display: inline-flex; align-items: center; gap: 8px; }
+.grow-custom .input { width: 110px; }
 .usage-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 28px; }
 .usage-grid .meter { margin: 8px 0 4px; }
 @media (max-width: 820px) { .usage-grid { grid-template-columns: 1fr; } }
