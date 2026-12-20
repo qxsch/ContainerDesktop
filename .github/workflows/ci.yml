@@ -31,3 +31,29 @@ jobs:
 
       - name: Check the UI (wasm)
         run: cargo check -p cd-ui --target wasm32-unknown-unknown --locked
+
+  # The full edition's backend: builds the system disk. The Dockerfile itself checks that what the app
+  # relies on (cd-init, the engine, the data disk tools, the emulators) is in the root file system.
+  rootfs:
+    name: Backend system disk
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the guest scripts
+        run: sh -n backend/rootfs/usr/local/sbin/cd-init && sh -n backend/rootfs/usr/local/sbin/cd-stop
+
+      - name: Build the system disk
+        shell: pwsh
+        run: ./backend/build-rootfs.ps1 -Output backend/dist/backend
+
+      - name: Check the manifest and the disk
+        shell: bash
+        working-directory: backend/dist/backend
+        run: |
+          cat manifest.json
+          [ "$(jq -r .format manifest.json)" = 2 ] || { echo "manifest format is not 2"; exit 1; }
+          disk=$(jq -r .system manifest.json)
+          echo "$(jq -r .sha256 manifest.json)  $disk" | sha256sum -c -
+          sig=$(gzip -dc "$disk" | head -c 8 || true)
+          [ "$sig" = vhdxfile ] || { echo "$disk is not a gzipped VHDX"; exit 1; }

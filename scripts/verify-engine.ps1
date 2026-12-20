@@ -1,6 +1,7 @@
 <#
 .SYNOPSIS
-  Checks that the engine behind Container Desktop (Rancher Desktop, moby) behaves like Docker Desktop.
+  Checks that the engine behind Container Desktop (its own backend in the full edition, or Rancher Desktop; moby)
+  behaves like Docker Desktop.
 
 .DESCRIPTION
   Non-destructive: runs short-lived containers and removes everything it creates (prefix cd-verify).
@@ -16,9 +17,12 @@ param()
 $ErrorActionPreference = 'Continue'
 $results = [System.Collections.Generic.List[object]]::new()
 
+$cdBin = Join-Path $env:ProgramFiles 'Container Desktop\bin'
 $rdBin = Join-Path $env:ProgramFiles 'Rancher Desktop\resources\resources\win32\bin'
-if (-not (Get-Command docker -ErrorAction SilentlyContinue) -and (Test-Path $rdBin)) {
-    $env:PATH = "$rdBin;$env:PATH"
+foreach ($bin in $cdBin, $rdBin) {
+    if (-not (Get-Command docker -ErrorAction SilentlyContinue) -and (Test-Path $bin)) {
+        $env:PATH = "$bin;$env:PATH"
+    }
 }
 
 function Invoke-Docker {
@@ -62,6 +66,8 @@ try {
     Step 'compose plugin' { (Invoke-Docker compose version) }
 
     Step 'run a container' {
+        # Pulled first, so the pull messages of a fresh engine do not end up in the output.
+        Invoke-Docker pull -q busybox:latest | Out-Null
         $o = Invoke-Docker run --rm busybox:latest echo ok
         if ($o -ne 'ok') { throw "unexpected output '$o'" }
         'busybox echo'
@@ -84,9 +90,11 @@ try {
         finally { & docker rm -f $name 2>&1 | Out-Null }
     }
 
+    # Rancher Desktop answers the name in its DNS; the full edition's backend puts it in /etc/hosts, which
+    # nslookup does not read.
     Step 'host.docker.internal resolves' {
-        $o = Invoke-Docker run --rm busybox:latest nslookup host.docker.internal
-        ($o -split "`n" | Where-Object { $_ -match 'Address' } | Select-Object -Last 1)
+        $o = Invoke-Docker run --rm busybox:latest sh -c 'grep -w host.docker.internal /etc/hosts || nslookup host.docker.internal'
+        ($o -split "`n" | Where-Object { $_ -match 'Address|^\s*[0-9a-f.:]+\s' } | Select-Object -Last 1).Trim()
     }
 
     Step 'Windows bind mount (read and write)' {
@@ -142,8 +150,9 @@ try {
     Step 'docker on the machine or user PATH (new shells)' {
         $machine = [Environment]::GetEnvironmentVariable('Path', 'Machine')
         $user = [Environment]::GetEnvironmentVariable('Path', 'User')
-        if (("$machine;$user") -notmatch 'Rancher Desktop') { throw 'Rancher Desktop bin directory is not on PATH; enable it in Rancher Desktop preferences' }
-        'Rancher Desktop bin directory is on PATH'
+        $hit = ("$machine;$user" -split ';') | Where-Object { $_ -match 'Container Desktop\\bin|Rancher Desktop' } | Select-Object -First 1
+        if (-not $hit) { throw 'no docker on PATH: install the full edition, or enable PATH in Rancher Desktop preferences' }
+        "$hit is on PATH"
     }
 }
 finally {

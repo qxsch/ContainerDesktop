@@ -367,6 +367,18 @@ pub async fn rd_start() -> Result<(), String> {
 pub async fn rd_stop() -> Result<(), String> {
     call("rd_stop", &NoArgs {}).await
 }
+/// Full edition: installs WSL (Windows asks for permission).
+pub async fn wsl_install() -> Result<(), String> {
+    call("wsl_install", &NoArgs {}).await
+}
+/// Full edition: deletes the backend's WSL distribution with everything in it.
+pub async fn backend_reset(everything: bool) -> Result<(), String> {
+    call("backend_reset", &serde_json::json!({ "everything": everything })).await
+}
+/// Full edition: raises the data disk's limit to `gib` GiB (a running engine restarts).
+pub async fn backend_grow_data_disk(gib: u64) -> Result<(), String> {
+    call("backend_grow_data_disk", &serde_json::json!({ "gib": gib })).await
+}
 pub async fn wsl_resources() -> Result<WslResources, String> {
     call("wsl_resources", &NoArgs {}).await
 }

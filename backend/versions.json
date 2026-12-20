@@ -1,0 +1,25 @@
+{
+  "alpine": "3.25",
+  "systemDiskGiB": 8,
+  "docker": {
+    "version": "29.10.2",
+    "windowsZipSha256": "3438bfa948dbdc580c02d2f8679589a3ff18876192ee5ec999275b27a67b54bf",
+    "linuxTgzSha256": "6813af07af22b513006ef8c5a06ce9de8e19342274fdd300999ebd11ef5501d9"
+  },
+  "compose": {
+    "version": "v5.8.1",
+    "windowsSha256": "7a0e8c884521adfb5dbf7c6250f89172cd7f5cb68ce284c401cc3fe1a116f988"
+  },
+  "buildx": {
+    "version": "v0.39.1",
+    "windowsSha256": "4a665d2c71f6f87a42313cb8847b8e834e2dfb1626a1b57fcdbaacf41a6c8387"
+  },
+  "credentialHelper": {
+    "version": "v0.9.14",
+    "windowsSha256": "9c775ddb9178d1b13c209faad9b851ce414d0099745f7dd557300ae54d50829f"
+  },
+  "binfmt": {
+    "image": "tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0",
+    "platforms": "arm64,arm,riscv64,ppc64le,s390x"
+  }
+}

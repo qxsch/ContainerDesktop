@@ -1,0 +1,17 @@
+#!/bin/sh
+# Stops the engine that cd-init started: SIGTERM, so dockerd stops the running containers first, then
+# SIGKILL if it has not exited after 40 seconds. Does nothing when no engine runs.
+
+PID_FILE=/run/container-desktop/dockerd.pid
+pid=$(cat "$PID_FILE" 2>/dev/null) || exit 0
+[ -n "$pid" ] || exit 0
+kill -0 "$pid" 2>/dev/null || exit 0
+
+kill -TERM "$pid" 2>/dev/null
+tries=0
+while kill -0 "$pid" 2>/dev/null && [ "$tries" -lt 400 ]; do
+  sleep 0.1
+  tries=$((tries + 1))
+done
+kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null
+exit 0

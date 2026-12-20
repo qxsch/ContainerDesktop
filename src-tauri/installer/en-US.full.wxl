@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Installer wording for the full edition, which brings its own engine (tauri.full.conf.json). Keep the ids in step
+     with en-US.wxl, the UI-only edition's wording. -->
+<WixLocalization Culture="en-us" Codepage="1252" xmlns="http://schemas.microsoft.com/wix/2006/localization">
+  <String Id="LaunchApp">Launch Container Desktop now</String>
+  <String Id="DowngradeErrorMessage">A newer version of Container Desktop is already installed. Uninstall it first if you really want this older version.</String>
+
+  <String Id="WelcomeDlgTitle">{\WixUI_Font_Bigger}Welcome to Container Desktop</String>
+  <!-- WelcomeDlg's text box holds about 7 lines, ExitDialog's about 5, InstallDirDlg's 1. -->
+  <String Id="WelcomeDlgDescription">Setup installs Container Desktop [ProductVersion], a fast, open-source desktop for containers, images, volumes and Kubernetes, together with its own Docker engine.&#13;&#10;&#13;&#10;The engine runs in WSL 2. Click Next to continue.</String>
+
+  <String Id="InstallDirDlgDescription">Click Next to install to this folder, or Change to pick another.</String>
+
+  <String Id="VerifyReadyDlgInstallTitle">{\WixUI_Font_Title}Ready to install Container Desktop</String>
+  <String Id="VerifyReadyDlgInstallText">Click Install to begin. If Container Desktop is running, it is closed first, and you can start it again when setup finishes. The docker command is added to the PATH for new console windows.&#13;&#10;&#13;&#10;Click Back to review the install folder, or Cancel to exit.</String>
+
+  <String Id="ProgressDlgTextInstalling">Please wait while Container Desktop and its engine are installed.</String>
+
+  <String Id="ExitDialogTitle">{\WixUI_Font_Bigger}[CDEXITTITLE]</String>
+  <String Id="ExitDialogDescription">[CDEXITTEXT]</String>
+  <String Id="CdExitTitleInstalled">Container Desktop is ready</String>
+  <String Id="CdExitTitleMaintenance">Container Desktop setup is complete</String>
+  <String Id="CdExitInstalled">Container Desktop [ProductVersion] is installed. Its first start sets up the engine, which takes about a minute; if WSL is missing, the app offers to install it. docker, compose and buildx work in new console windows.</String>
+  <String Id="CdExitMaintenance">Setup has finished. Click Finish to close it.</String>
+
+  <String Id="CdArpComments">Fast, open-source desktop for containers, images, volumes, networks and Kubernetes, with its own Docker engine in WSL 2.</String>
+  <String Id="CdNeedsWindowsForWsl2">This edition of Container Desktop brings its own engine, which runs in WSL 2 and needs Windows 10 version 2004 (build 19041) or later. On this PC, use the UI-only edition with another engine.</String>
+</WixLocalization>

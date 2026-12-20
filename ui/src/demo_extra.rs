@@ -208,16 +208,31 @@ impl Extra {
             releases_checked: now_s() - 7 * 60,
             deps: Vec::new(),
             svcs: Vec::new(),
-            rd: RdStatus {
-                installed: true,
-                path: "C:\\Program Files\\Rancher Desktop\\resources\\resources\\win32\\bin\\rdctl.exe".into(),
-                version: "1.25.0".into(),
-                phase: RdPhase::Running,
-                app_running: true,
-                backend_state: Some("STARTED".into()),
-                container_engine: Some("moby".into()),
-                busy: None,
-                last_error: None,
+            rd: if demo_full() {
+                RdStatus {
+                    kind: BackendKind::Bundled,
+                    installed: true,
+                    path: "C:\\Users\\demo\\AppData\\Local\\dev.qxsch.containerdesktop\\wsl\\data.vhdx".into(),
+                    version: "Docker 29.10.2".into(),
+                    phase: RdPhase::Running,
+                    app_running: true,
+                    backend_state: Some("Running".into()),
+                    container_engine: Some("moby".into()),
+                    distro_present: true,
+                    data_disk: Some(demo_data_disk()),
+                    ..RdStatus::default()
+                }
+            } else {
+                RdStatus {
+                    installed: true,
+                    path: "C:\\Program Files\\Rancher Desktop\\resources\\resources\\win32\\bin\\rdctl.exe".into(),
+                    version: "1.25.0".into(),
+                    phase: RdPhase::Running,
+                    app_running: true,
+                    backend_state: Some("STARTED".into()),
+                    container_engine: Some("moby".into()),
+                    ..RdStatus::default()
+                }
             },
             wsl: WslResources {
                 config_path: "C:\\Users\\demo\\.wslconfig".into(),
@@ -225,10 +240,17 @@ impl Extra {
                 settings: WslSettings { memory_mb: Some(16384), processors: Some(8), swap_mb: None, auto_memory_reclaim: Some("gradual".into()), sparse_vhd: Some(true) },
                 host_cpus: 16,
                 host_memory: 64 * 1024 * 1024 * 1024,
-                disks: vec![
-                    VmDisk { name: "rancher-desktop".into(), path: "C:\\Users\\demo\\AppData\\Local\\rancher-desktop\\distro\\ext4.vhdx".into(), size: 3_900_000_000 },
-                    VmDisk { name: "rancher-desktop-data".into(), path: "C:\\Users\\demo\\AppData\\Local\\rancher-desktop\\distro-data\\ext4.vhdx".into(), size: 21_400_000_000 },
-                ],
+                disks: if demo_full() {
+                    vec![
+                        VmDisk { name: "container-desktop".into(), path: "C:\\Users\\demo\\AppData\\Local\\dev.qxsch.containerdesktop\\wsl\\container-desktop\\ext4.vhdx".into(), size: 336_592_896 },
+                        VmDisk { name: "container-desktop-data".into(), path: "C:\\Users\\demo\\AppData\\Local\\dev.qxsch.containerdesktop\\wsl\\data.vhdx".into(), size: 13_400_000_000 },
+                    ]
+                } else {
+                    vec![
+                        VmDisk { name: "rancher-desktop".into(), path: "C:\\Users\\demo\\AppData\\Local\\rancher-desktop\\distro\\ext4.vhdx".into(), size: 3_900_000_000 },
+                        VmDisk { name: "rancher-desktop-data".into(), path: "C:\\Users\\demo\\AppData\\Local\\rancher-desktop\\distro-data\\ext4.vhdx".into(), size: 21_400_000_000 },
+                    ]
+                },
                 wsl_version: "2.5.9.0".into(),
             },
             prefs: AppPrefs::default(),
@@ -923,6 +945,38 @@ fn kube_command(cmd: &str, args: &Value) -> Result<String, String> {
 
 // ------------------------------------------------------------------ Rancher Desktop and WSL
 
+/// `?edition=full` in the address plays the full edition, with its own backend, instead of the UI-only one.
+pub fn demo_full() -> bool {
+    demo_query("edition=full")
+}
+
+fn demo_query(wanted: &str) -> bool {
+    let location = web_sys::window().and_then(|w| js_sys::Reflect::get(&w, &"location".into()).ok());
+    let search = location.and_then(|l| js_sys::Reflect::get(&l, &"search".into()).ok()).and_then(|s| s.as_string()).unwrap_or_default();
+    search.trim_start_matches('?').split('&').any(|p| p == wanted)
+}
+
+/// The full edition's data disk. `&disk=full` in the address plays one that is nearly full.
+fn demo_data_disk() -> DataDisk {
+    const GIB: u64 = 1 << 30;
+    let full = demo_query("disk=full");
+    let mut disk = DataDisk {
+        path: "C:\\Users\\demo\\AppData\\Local\\dev.qxsch.containerdesktop\\wsl\\data.vhdx".into(),
+        limit: 32 * GIB,
+        file_size: if full { 30 * GIB } else { 13_400_000_000 },
+        used: Some(if full { 28 * GIB } else { 12 * GIB }),
+        available: Some(if full { 3 * GIB } else { 19 * GIB + GIB / 4 }),
+        host_free: Some(212 * GIB),
+        ..Default::default()
+    };
+    disk.assess();
+    disk
+}
+
+fn rd_engine_name() -> &'static str {
+    if demo_full() { "the built-in backend" } else { "Rancher Desktop" }
+}
+
 fn rd_publish(f: impl FnOnce(&mut RdStatus)) {
     let status = x(|e| {
         f(&mut e.rd);
@@ -1229,7 +1283,7 @@ pub fn handle(cmd: &str, args: &Value) -> Result<String, String> {
         "rd_start" => {
             rd_publish(|r| {
                 r.phase = RdPhase::Starting;
-                r.busy = Some("Starting Rancher Desktop…".into());
+                r.busy = Some(format!("Starting {}…", rd_engine_name()));
             });
             rd_after(2200, |r| {
                 r.phase = RdPhase::Running;
@@ -1241,11 +1295,75 @@ pub fn handle(cmd: &str, args: &Value) -> Result<String, String> {
         "rd_stop" => {
             rd_publish(|r| {
                 r.phase = RdPhase::Stopping;
-                r.busy = Some("Shutting down Rancher Desktop…".into());
+                r.busy = Some(format!("Shutting down {}…", rd_engine_name()));
             });
             rd_after(1800, |r| {
                 r.phase = RdPhase::Stopped;
                 r.app_running = false;
+                r.busy = None;
+            });
+            ok(())
+        }
+        "wsl_install" => {
+            rd_publish(|r| r.busy = Some("Installing WSL…".into()));
+            rd_after(2500, |r| {
+                r.needs_wsl = false;
+                r.installed = true;
+                r.phase = RdPhase::Stopped;
+                r.busy = None;
+            });
+            ok(())
+        }
+        "backend_reset" => {
+            let everything = args.get("everything").and_then(Value::as_bool).unwrap_or(true);
+            rd_publish(move |r| {
+                r.phase = RdPhase::Stopping;
+                r.busy = Some(if everything { "Removing the backend and its data…" } else { "Removing the backend's system…" }.into());
+            });
+            if everything {
+                rd_after(2000, |r| {
+                    r.phase = RdPhase::Stopped;
+                    r.app_running = false;
+                    r.distro_present = false;
+                    r.busy = None;
+                });
+            } else {
+                rd_after(1500, |r| {
+                    r.phase = RdPhase::Starting;
+                    r.app_running = false;
+                    r.busy = Some("Setting up the backend's system…".into());
+                });
+                rd_after(4000, |r| {
+                    r.phase = RdPhase::Running;
+                    r.app_running = true;
+                    r.busy = None;
+                });
+            }
+            ok(())
+        }
+        "backend_grow_data_disk" => {
+            let gib = args.get("gib").and_then(Value::as_u64).unwrap_or(0);
+            let current = x(|e| e.rd.data_disk.as_ref().map(|d| d.limit).unwrap_or(0));
+            if gib << 30 <= current {
+                return Err(format!("The limit can only be raised: the data disk's limit is {} already.", cd_models::gib(current)));
+            }
+            let running = x(|e| e.rd.phase == RdPhase::Running);
+            rd_publish(move |r| {
+                if running {
+                    r.phase = RdPhase::Starting;
+                }
+                r.busy = Some(if running { "Restarting the engine to raise the data disk's limit…" } else { "Raising the data disk's limit…" }.into());
+            });
+            rd_after(if running { 3500 } else { 900 }, move |r| {
+                if let Some(disk) = r.data_disk.as_mut() {
+                    let added = (gib << 30).saturating_sub(disk.limit);
+                    disk.limit = gib << 30;
+                    disk.available = disk.available.map(|a| a + added);
+                    disk.assess();
+                }
+                if running {
+                    r.phase = RdPhase::Running;
+                }
                 r.busy = None;
             });
             ok(())
@@ -1260,7 +1378,7 @@ pub fn handle(cmd: &str, args: &Value) -> Result<String, String> {
             }
             x(|e| e.wsl.settings = settings);
             if cmd == "wsl_apply" {
-                rd_cycle("Shutting down WSL to apply the new limits…", "Restarting Rancher Desktop…");
+                rd_cycle("Shutting down WSL to apply the new limits…", if demo_full() { "Restarting the built-in backend…" } else { "Restarting Rancher Desktop…" });
             }
             ok(())
         }

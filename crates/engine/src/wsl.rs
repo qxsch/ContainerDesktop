@@ -194,7 +194,7 @@ pub fn validate(settings: &WslSettings, host_cpus: u32, host_memory_mb: u64) -> 
 
 // ---- host information ----
 
-fn decode_console(bytes: &[u8]) -> String {
+pub(crate) fn decode_console(bytes: &[u8]) -> String {
     if bytes.len() >= 2 && bytes.iter().skip(1).step_by(2).filter(|b| **b == 0).count() > bytes.len() / 4 {
         let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
         String::from_utf16_lossy(&units)
@@ -228,14 +228,23 @@ async fn wsl_version() -> String {
 fn disks() -> Vec<VmDisk> {
     let Some(base) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) else { return Vec::new() };
     let root = base.join("rancher-desktop");
-    [("rancher-desktop", "distro"), ("rancher-desktop-data", "distro-data")]
+    let mut disks: Vec<VmDisk> = [("rancher-desktop", "distro"), ("rancher-desktop-data", "distro-data")]
         .iter()
         .filter_map(|(name, dir)| {
             let path = root.join(dir).join("ext4.vhdx");
             let size = std::fs::metadata(&path).ok()?.len();
             Some(VmDisk { name: name.to_string(), path: path.to_string_lossy().to_string(), size })
         })
-        .collect()
+        .collect();
+    let own = crate::backend::distro_dir().join("ext4.vhdx");
+    if let Some(size) = std::fs::metadata(&own).ok().map(|m| m.len()) {
+        disks.push(VmDisk { name: crate::backend::DISTRO.to_string(), path: own.to_string_lossy().to_string(), size });
+    }
+    let data = crate::backend::data_disk_path();
+    if let Some(size) = std::fs::metadata(&data).ok().map(|m| m.len()) {
+        disks.push(VmDisk { name: format!("{}-data", crate::backend::DISTRO), path: data.to_string_lossy().to_string(), size });
+    }
+    disks
 }
 
 pub fn host_resources() -> (u32, u64) {

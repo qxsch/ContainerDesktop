@@ -1,0 +1,253 @@
+#!/bin/sh
+# Container Desktop backend init. Container Desktop starts it with
+#
+#   wsl.exe -d container-desktop --exec /usr/local/sbin/cd-init
+#
+# and keeps that process running for as long as the engine should run: WSL stops an idle distribution,
+# so this process is what keeps it, and the engine, alive.
+#
+# It prepares the WSL 2 VM for containers, starts dockerd, prints "cd-init: READY" once the engine answers
+# and then waits. Started again while the engine already runs, it only prints READY and waits. SIGTERM,
+# or cd-stop, stops the engine cleanly and ends the script. Every line it prints starts with "cd-init:".
+#
+# Before READY it also tells Container Desktop how to reach the engine: "cd-init: vsock <port> <vm id>" when
+# the engine's socket is offered on a Hyper-V socket (the fast way, in the guest done by socat), and
+# "cd-init: networking <mode>" for the WSL networking mode.
+#
+# Container Desktop starts it with "--data-disk <label>": the engine's images, containers, volumes, build cache and
+# settings then live on that disk (data.vhdx, which the app attached to the WSL VM), and this distribution holds
+# only the system, which an update replaces whole. Without the option they stay in the distribution.
+
+RUN_DIR=/run/container-desktop
+PID_FILE=$RUN_DIR/dockerd.pid
+VSOCK_PID_FILE=$RUN_DIR/vsock.pid
+VSOCK_PORT=17220
+SOCKET=/var/run/docker.sock
+LOG=/var/log/dockerd.log
+READY_TIMEOUT=90
+# Where the data disk is mounted, and what of the system is kept on it.
+DATA_ROOT=/data
+DATA_DIRS="/var/lib/docker /etc/docker"
+
+say() { echo "cd-init: $*"; }
+
+data_label=""
+while [ $# -gt 0 ]; do
+  case $1 in
+    --data-disk)
+      [ $# -ge 2 ] || { say "ERROR --data-disk needs the disk's label"; exit 2; }
+      data_label=$2
+      shift 2
+      ;;
+    *) say "ERROR unknown option $1"; exit 2 ;;
+  esac
+done
+
+# A pid file can be stale, and `kill -0 ""` would test the whole process group, so check for a value first.
+engine_pid() {
+  pid=$(cat "$PID_FILE" 2>/dev/null)
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && echo "$pid"
+}
+
+vsock_pid() {
+  pid=$(cat "$VSOCK_PID_FILE" 2>/dev/null)
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && echo "$pid"
+}
+
+# Offers the engine socket to the Windows host on a Hyper-V socket. Each connection is a stream of its own, and
+# the end of one reaches the other side at once. The long -t keeps socat from cutting off the answer of a client
+# that has closed only its input (docker run -i); it ends when the other side closes.
+start_vsock() {
+  [ -n "$(vsock_pid)" ] && return 0
+  vm_id=$(wslinfo --vm-id 2>/dev/null)
+  [ -n "$vm_id" ] || return 1
+  socat -t 31536000 "VSOCK-LISTEN:$VSOCK_PORT,fork,reuseaddr" "UNIX-CONNECT:$SOCKET" > /var/log/vsock-relay.log 2>&1 &
+  echo $! > "$VSOCK_PID_FILE"
+  sleep 0.3
+  [ -n "$(vsock_pid)" ] || return 1
+  say "vsock $VSOCK_PORT $vm_id"
+}
+
+stop_vsock() {
+  pid=$(vsock_pid)
+  [ -n "$pid" ] && kill "$pid" 2>/dev/null
+  rm -f "$VSOCK_PID_FILE"
+}
+
+# Mounts the data disk, found by its label, and binds the folders in DATA_DIRS to it. A folder the disk does not
+# have yet starts as a copy of the system's (the default daemon.json, for one). A disk that does not mount is
+# checked and repaired once.
+mount_data() {
+  if ! mountpoint -q "$DATA_ROOT"; then
+    devices=$(blkid | grep -F "LABEL=\"$data_label\"" | cut -d: -f1)
+    count=$(printf '%s' "$devices" | grep -c .)
+    if [ "$count" -eq 0 ]; then
+      say "ERROR the data disk (label $data_label) is not attached to WSL"
+      exit 1
+    fi
+    if [ "$count" -gt 1 ]; then
+      say "ERROR $count disks carry the label $data_label: $(echo $devices)"
+      exit 1
+    fi
+    mkdir -p "$DATA_ROOT"
+    # noinit_itable: the kernel would otherwise zero the disk's inode tables in the background, making the
+    # dynamic VHDX grow by gigabytes for nothing (a new one reads as zeros already).
+    if ! mount -t ext4 -o noatime,noinit_itable "$devices" "$DATA_ROOT" 2>/dev/null; then
+      say "checking the data disk"
+      e2fsck -p "$devices" > /var/log/data-disk-check.log 2>&1
+      if ! mount -t ext4 -o noatime,noinit_itable "$devices" "$DATA_ROOT" 2>> /var/log/data-disk-check.log; then
+        say "ERROR the data disk $devices does not mount, see /var/log/data-disk-check.log"
+        exit 1
+      fi
+    fi
+    # Container Desktop raises the disk's limit while the engine is off; the file system grows into the new space
+    # here, online. When it fills the disk already, resize2fs does nothing.
+    if resize2fs "$devices" > /var/log/data-disk-resize.log 2>&1; then
+      grep -q ' is now ' /var/log/data-disk-resize.log && say "the data disk grew to $(df -h "$DATA_ROOT" | awk 'NR == 2 { print $2 }')"
+    else
+      say "could not grow the data disk's file system, see /var/log/data-disk-resize.log"
+    fi
+  fi
+  for dir in $DATA_DIRS; do
+    mountpoint -q "$dir" && continue
+    kept=$DATA_ROOT$dir
+    if [ ! -d "$kept" ]; then
+      mkdir -p "$kept"
+      [ -d "$dir" ] && cp -a "$dir/." "$kept/"
+    fi
+    mkdir -p "$dir"
+    mount --bind "$kept" "$dir" || { say "ERROR could not bind $dir to the data disk"; exit 1; }
+  done
+}
+
+mkdir -p "$RUN_DIR" /var/run /var/lib/docker
+
+# The app needs the networking mode to decide whether host.docker.internal can work (see below).
+mode=$(wslinfo --networking-mode 2>/dev/null || echo nat)
+say "networking $mode"
+
+# ---- already running? ----
+if [ -n "$(engine_pid)" ]; then
+  say "the engine is already running"
+  start_vsock
+  say READY
+  trap 'stop_vsock; exit 0' TERM INT HUP
+  while [ -n "$(engine_pid)" ]; do sleep 1; done
+  stop_vsock
+  say "the engine stopped"
+  exit 0
+fi
+
+# ---- kernel facilities containers need ----
+say "preparing the VM"
+mountpoint -q /sys/fs/cgroup || mount -t cgroup2 none /sys/fs/cgroup 2>/dev/null
+if [ -r /sys/fs/cgroup/cgroup.controllers ]; then
+  for controller in $(cat /sys/fs/cgroup/cgroup.controllers); do
+    echo "+$controller" > /sys/fs/cgroup/cgroup.subtree_control 2>/dev/null
+  done
+fi
+mountpoint -q /proc/sys/fs/binfmt_misc || mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc 2>/dev/null
+# Containers started with bind mounts need the root mount to propagate.
+mount --make-rshared / 2>/dev/null
+
+# ---- the data disk ----
+if [ -n "$data_label" ]; then
+  say "mounting the data disk"
+  mount_data
+fi
+
+# ---- emulators for other CPU architectures (docker run --platform, buildx multi-platform) ----
+# The emulators come from tonistiigi/binfmt, built to expect the kernel to pass on argv[0] (binfmt flag P). Its installer
+# only asks for that flag when QEMU_PRESERVE_ARGV0 is set, as it is in its own image. Registrations last until WSL
+# shuts down, so one of ours made without the flag is replaced; other distributions' registrations are left alone.
+platforms=""
+for emulator in /usr/bin/qemu-*; do
+  [ -e "$emulator" ] || continue
+  registration=/proc/sys/fs/binfmt_misc/${emulator#/usr/bin/}
+  if [ -f "$registration" ] && grep -qx "interpreter $emulator" "$registration" && ! grep -q '^flags:.*P' "$registration"; then
+    echo -1 > "$registration" 2>/dev/null
+  fi
+  arch=${emulator#/usr/bin/qemu-}
+  case $arch in aarch64) arch=arm64 ;; i386) arch=386 ;; esac
+  platforms="$platforms${platforms:+,}$arch"
+done
+if [ -n "$platforms" ] && [ -x /usr/local/libexec/container-desktop/binfmt ]; then
+  say "registering emulators ($platforms)"
+  QEMU_PRESERVE_ARGV0=1 /usr/local/libexec/container-desktop/binfmt --install "$platforms" > /var/log/binfmt.log 2>&1 \
+    || say "could not register every emulator, see /var/log/binfmt.log"
+fi
+
+# ---- the engine's settings ----
+# dockerd refuses a setting that is given both as a flag and in daemon.json. That file is the user's (it lives on the
+# data disk, so an update keeps it), so a setting made there wins over the default here. Two settings are how
+# Container Desktop reaches and stops the engine, so they stay its own.
+DAEMON_JSON=/etc/docker/daemon.json
+configured() { [ -f "$DAEMON_JSON" ] && grep -q "\"$1\"[[:space:]]*:" "$DAEMON_JSON"; }
+for key in hosts pidfile; do
+  if configured "$key"; then
+    say "ERROR $DAEMON_JSON sets \"$key\", which Container Desktop manages itself. Remove it, then start the engine again."
+    exit 1
+  fi
+done
+engine_args="--host=unix://$SOCKET --pidfile=$PID_FILE"
+configured log-level || engine_args="$engine_args --log-level=warn"
+
+# host.docker.internal: with WSL's default NAT networking the Windows host is the VM's gateway.
+if [ "$mode" = "nat" ] && ! configured host-gateway-ip && ! configured host-gateway-ips; then
+  gateway=$(ip route show default 2>/dev/null | awk '{ print $3; exit }')
+  [ -n "$gateway" ] && engine_args="$engine_args --host-gateway-ip=$gateway"
+fi
+
+# The last thing dockerd logged, which usually says why it stopped.
+last_log() { tail -n 1 "$LOG" 2>/dev/null | cut -c1-300; }
+
+# ---- the engine ----
+[ -f "$LOG" ] && mv -f "$LOG" "$LOG.1"
+rm -f "$SOCKET" "$PID_FILE"
+say "starting the engine"
+# shellcheck disable=SC2086
+dockerd $engine_args > "$LOG" 2>&1 &
+DOCKERD=$!
+
+stopping=""
+on_signal() {
+  stopping=1
+  kill -TERM "$DOCKERD" 2>/dev/null
+}
+trap on_signal TERM INT HUP
+
+waited=0
+until docker -H "unix://$SOCKET" info > /dev/null 2>&1; do
+  if ! kill -0 "$DOCKERD" 2>/dev/null; then
+    wait "$DOCKERD"
+    code=$?
+    say "ERROR the engine exited while starting (exit code $code): $(last_log). The log is $LOG"
+    exit 1
+  fi
+  if [ -n "$stopping" ]; then break; fi
+  waited=$((waited + 1))
+  if [ "$waited" -gt $((READY_TIMEOUT * 2)) ]; then
+    say "ERROR the engine did not answer within $READY_TIMEOUT seconds: $(last_log). The log is $LOG"
+    kill -TERM "$DOCKERD" 2>/dev/null
+    exit 1
+  fi
+  sleep 0.5
+done
+if [ -z "$stopping" ]; then
+  start_vsock
+  say READY
+fi
+
+# wait returns early when a trapped signal arrives, so keep waiting until dockerd is really gone.
+while kill -0 "$DOCKERD" 2>/dev/null; do
+  wait "$DOCKERD"
+done
+wait "$DOCKERD" 2>/dev/null
+code=$?
+stop_vsock
+if [ -n "$stopping" ] || [ "$code" -eq 0 ]; then
+  say "the engine stopped"
+  exit 0
+fi
+say "ERROR the engine stopped (exit code $code), see $LOG"
+exit "$code"

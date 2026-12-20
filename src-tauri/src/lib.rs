@@ -9,7 +9,7 @@ mod toast;
 mod update;
 
 use cd_engine::exec::Terminal;
-use cd_engine::{builders, contexts, logs, Engine, EngineManager};
+use cd_engine::{backend, builders, contexts, logs, Engine, EngineManager};
 use cd_models::{
     events, AppPrefs, BuildersReport, ContainerAction, ContainerDetail, ContainerSummary, ContextInfo,
     DiskUsage, EngineEvent, EngineInfo, EngineStatus, ImageSummary, LogBatch, NetworkSummary,
@@ -208,6 +208,8 @@ fn cleanup(app: &AppHandle) {
             let _ = tokio::time::timeout(Duration::from_secs(4), cd_engine::fs::sweep_helpers(&engine, Duration::ZERO)).await;
         });
     }
+    // The bundled backend belongs to the app: quitting it stops the engine and the containers.
+    backend::shutdown_blocking();
 }
 
 pub fn run() {
@@ -225,7 +227,15 @@ pub fn run() {
             }
         })
         .setup(|app| {
-            let manager = EngineManager::new(contexts::AUTO.to_string());
+            // The full edition has its own engine: the CLI context is registered up front, so the app finds the
+            // pipe as soon as the backend is up.
+            let initial_context = if backend::is_bundled() {
+                let _ = backend::prepare_cli(false);
+                backend::CONTEXT.to_string()
+            } else {
+                contexts::AUTO.to_string()
+            };
+            let manager = EngineManager::new(initial_context);
             let prefs = host::load_prefs(app.handle());
             app.manage(AppState {
                 manager: manager.clone(),
@@ -247,6 +257,9 @@ pub fn run() {
 
             let emitter: Arc<dyn cd_engine::Emitter> = Arc::new(TauriEmitter(app.handle().clone()));
             tauri::async_runtime::spawn(manager.clone().run(emitter));
+
+            host::watch_backend(app.handle());
+            host::autostart_backend();
 
             update::sweep(app.handle());
             update::schedule(app.handle().clone());
@@ -339,6 +352,9 @@ pub fn run() {
             host::rd_status,
             host::rd_start,
             host::rd_stop,
+            host::wsl_install,
+            host::backend_reset,
+            host::backend_grow_data_disk,
             host::wsl_resources,
             host::wsl_save,
             host::wsl_apply,

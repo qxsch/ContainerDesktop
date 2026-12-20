@@ -581,7 +581,15 @@ pub fn ConfirmModal() -> impl IntoView {
     let store = expect_context::<Store>();
     move || {
         store.confirm.get().map(|c| {
-            let on_confirm = c.on_confirm;
+            let picked = RwSignal::new(0usize);
+            let choices = StoredValue::new(c.choices.clone());
+            let fallback = StoredValue::new((c.label.clone(), c.danger, c.on_confirm.clone()));
+            // The label, danger and action of the button: those of the picked choice, if the dialog offers any.
+            let current = move || {
+                choices
+                    .with_value(|list| list.get(picked.get()).map(|ch| (ch.label.clone(), ch.danger, ch.on_confirm.clone())))
+                    .unwrap_or_else(|| fallback.get_value())
+            };
             view! {
                 <div class="modal-wrap" on:click=move |_| store.confirm.set(None)>
                     <div class="modal" on:click=|ev| ev.stop_propagation()>
@@ -592,12 +600,26 @@ pub fn ConfirmModal() -> impl IntoView {
                                 {c.items.iter().map(|name| view! { <li title=name.clone()>{name.clone()}</li> }).collect_view()}
                             </ul>
                         })}
+                        {(!c.choices.is_empty()).then(|| view! {
+                            <div class="choice-list" role="radiogroup">
+                                {c.choices.iter().enumerate().map(|(i, ch)| view! {
+                                    <label class="choice" class:on=move || picked.get() == i class:danger=ch.danger>
+                                        <input type="radio" name="confirm-choice" prop:checked=move || picked.get() == i on:change=move |_| picked.set(i)/>
+                                        <span class="names">
+                                            <strong>{ch.title.clone()}</strong>
+                                            <span class="faint">{ch.detail.clone()}</span>
+                                        </span>
+                                    </label>
+                                }).collect_view()}
+                            </div>
+                        })}
                         <div class="modal-actions">
                             <button class="btn" on:click=move |_| store.confirm.set(None)>"Cancel"</button>
-                            <button class=if c.danger { "btn danger" } else { "btn primary" } on:click=move |_| {
+                            <button class=move || if current().1 { "btn danger" } else { "btn primary" } on:click=move |_| {
+                                let (_, _, run) = current();
                                 store.confirm.set(None);
-                                on_confirm.run(());
-                            }>{c.label.clone()}</button>
+                                run(());
+                            }>{move || current().0}</button>
                         </div>
                     </div>
                 </div>
@@ -612,14 +634,15 @@ pub fn PromptModal() -> impl IntoView {
     move || {
         store.prompt.get().map(|p| {
             let value = RwSignal::new(p.value.clone());
-            let on_submit = p.on_submit;
+            let on_submit = StoredValue::new(p.on_submit.clone());
             let submit = move || {
                 let text = value.get_untracked();
                 if text.trim().is_empty() {
                     return;
                 }
+                let run = on_submit.get_value();
                 store.prompt.set(None);
-                on_submit.run(text.trim().to_string());
+                run(text.trim().to_string());
             };
             let input = NodeRef::<leptos::html::Input>::new();
             Effect::new(move |_| {
@@ -666,7 +689,19 @@ pub fn EngineBanner() -> impl IntoView {
             let detail = status.error.clone().unwrap_or_else(|| "Looking for a running container engine…".to_string());
             let starting = matches!(rd.phase, RdPhase::Starting | RdPhase::Stopping) || rd.busy.is_some();
             let can_start = rd.installed && rd.phase == RdPhase::Stopped;
-            let hint = if rd.installed {
+            let bundled = rd.kind == BackendKind::Bundled;
+            let hint = if bundled {
+                if rd.needs_wsl {
+                    " WSL 2, which the built-in backend runs in, is not installed. Open Engine & resources to install it."
+                } else {
+                    match rd.phase {
+                        RdPhase::Starting => " The built-in backend is starting up; this view connects automatically.",
+                        RdPhase::Stopping => " The built-in backend is shutting down.",
+                        RdPhase::Stopped => " The built-in backend is not running.",
+                        _ => " Start the built-in backend and this view connects automatically.",
+                    }
+                }
+            } else if rd.installed {
                 match rd.phase {
                     RdPhase::Starting => " Rancher Desktop is starting up; this view connects automatically.",
                     RdPhase::Stopping => " Rancher Desktop is shutting down.",
@@ -676,6 +711,7 @@ pub fn EngineBanner() -> impl IntoView {
             } else {
                 " Start Rancher Desktop (or another Docker-compatible engine) and this view connects automatically."
             };
+            let start_label = if bundled { "Start backend" } else { "Start Rancher Desktop" };
             view! {
                 <div class="banner">
                     <Icon name="alert" size=22/>
@@ -684,7 +720,7 @@ pub fn EngineBanner() -> impl IntoView {
                         <span>{detail}{hint}</span>
                     </div>
                     {can_start.then(|| view! {
-                        <button class="btn primary" on:click=move |_| start_rancher(store)><Icon name="power" size=15/>"Start Rancher Desktop"</button>
+                        <button class="btn primary" on:click=move |_| start_engine(store)><Icon name="power" size=15/>{start_label}</button>
                     })}
                     {starting.then(|| view! { <span class="badge info">"Working…"</span> })}
                     <button class="btn" on:click=move |_| store.go(Page::Resources)>"Engine & resources"</button>
@@ -694,8 +730,10 @@ pub fn EngineBanner() -> impl IntoView {
     }
 }
 
-pub fn start_rancher(store: Store) {
-    store.toast(ToastKind::Info, "Starting Rancher Desktop…");
+/// Starts Rancher Desktop, or the built-in backend in the full edition.
+pub fn start_engine(store: Store) {
+    let name = if store.rd.with_untracked(|r| r.kind == BackendKind::Bundled) { "the built-in backend" } else { "Rancher Desktop" };
+    store.toast(ToastKind::Info, format!("Starting {name}…"));
     leptos::task::spawn_local(async move {
         if let Err(e) = crate::api::rd_start().await {
             store.toast(ToastKind::Bad, e);

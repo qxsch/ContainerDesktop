@@ -482,8 +482,27 @@
   background: rgba(96, 165, 250, 0.1);
   color: var(--info);
   font-size: 12.5px;
+  min-width: 0;
+  /* Notes quote Windows paths, which have no spaces to wrap at. */
+  overflow-wrap: anywhere;
 }
+.rd-note > .icon, .rd-note > .spinning { flex: none; }
 .rd-note.warn { background: rgba(251, 191, 36, 0.1); color: var(--warn); }
+.rd-card > .row-between { flex-wrap: wrap; }
+.rd-actions { flex-wrap: wrap; justify-content: flex-end; }
+.disk-row .names { flex: 1 1 auto; }
+.disk-row .names > .mono { overflow-wrap: anywhere; }
+.disk-row > .cell-main { flex: none; }
+/* The full edition's data disk card. */
+.datadisk { display: grid; gap: 8px; min-width: 0; }
+.datadisk > .row-between { flex-wrap: wrap; }
+.datadisk .names { min-width: 0; }
+.datadisk .names strong { font-weight: 600; }
+.datadisk-facts { font-size: 12px; overflow-wrap: anywhere; }
+.datadisk .rd-note { margin-top: 2px; }
+.grow-sizes { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.grow-custom { display: inline-flex; align-items: center; gap: 8px; }
+.grow-custom .input { width: 110px; }
 .usage-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 28px; }
 .usage-grid .meter { margin: 8px 0 4px; }
 @media (max-width: 820px) { .usage-grid { grid-template-columns: 1fr; } }
@@ -784,6 +803,40 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+/* The ways a confirmation offers to carry something out, one picked. */
+.choice-list {
+  display: grid;
+  gap: 8px;
+  margin: -8px 0 20px;
+}
+.choice {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--panel-2);
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s;
+}
+.choice:hover { border-color: var(--border-strong); }
+.choice.on {
+  border-color: rgba(var(--accent-rgb), 0.6);
+  background: rgba(var(--accent-rgb), 0.07);
+}
+.choice.danger.on {
+  border-color: color-mix(in srgb, var(--bad) 60%, transparent);
+  background: color-mix(in srgb, var(--bad) 7%, transparent);
+}
+.choice input {
+  flex: none;
+  margin: 3px 0 0;
+  accent-color: var(--accent);
+}
+.choice.danger input { accent-color: var(--bad); }
+.choice .names { min-width: 0; display: grid; gap: 3px; }
+.choice .names .faint { font-size: 12.5px; line-height: 1.45; }
 /* ---------- Azure site-to-site ---------- */
 .az-title { display: flex; align-items: center; gap: 12px; min-width: 0; }
 .az-title .names > span { font-size: 12px; }

@@ -11,6 +11,10 @@ use tokio::process::Command;
 /// when it was started from a shell that predates the engine's installer.
 fn find_docker() -> PathBuf {
     let exe = if cfg!(windows) { "docker.exe" } else { "docker" };
+    // The full edition carries its own CLI.
+    if let Some(dir) = crate::backend::cli_dir() {
+        return dir.join(exe);
+    }
     if let Some(paths) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&paths) {
             let candidate = dir.join(exe);

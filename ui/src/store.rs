@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 pub const HISTORY_LEN: usize = 120;
@@ -146,6 +147,11 @@ pub struct Toast {
     pub text: String,
 }
 
+/// What a dialog runs when it is confirmed. A plain closure, not a reactive `Callback`: a dialog is opened from an
+/// event handler, which runs in the owner of the view holding the button, so a `Callback` made there is disposed as
+/// soon as that view re-renders (a status refresh while the dialog is open) and confirming would panic.
+pub type Action<T = ()> = Arc<dyn Fn(T) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct Confirm {
     pub title: String,
@@ -154,7 +160,32 @@ pub struct Confirm {
     pub items: Vec<String>,
     pub label: String,
     pub danger: bool,
-    pub on_confirm: Callback<()>,
+    pub on_confirm: Action,
+    /// Ways to do it, one of them picked in the dialog. When there are any, the picked one's label, danger
+    /// and action replace the ones above.
+    pub choices: Vec<Choice>,
+}
+
+/// One way to carry out what a [`Confirm`] asks about.
+#[derive(Clone)]
+pub struct Choice {
+    pub title: String,
+    pub detail: String,
+    pub label: String,
+    pub danger: bool,
+    pub on_confirm: Action,
+}
+
+impl Choice {
+    pub fn new(
+        title: impl Into<String>,
+        detail: impl Into<String>,
+        label: impl Into<String>,
+        danger: bool,
+        on_confirm: impl Fn() + Send + Sync + 'static,
+    ) -> Choice {
+        Choice { title: title.into(), detail: detail.into(), label: label.into(), danger, on_confirm: Arc::new(move |_| on_confirm()) }
+    }
 }
 
 #[derive(Clone)]
@@ -163,7 +194,7 @@ pub struct Prompt {
     pub label: String,
     pub value: String,
     pub confirm: String,
-    pub on_submit: Callback<String>,
+    pub on_submit: Action<String>,
 }
 
 /// Opens the New volume dialog. A dialog that asks for a volume gets the name of the one made.
@@ -225,6 +256,10 @@ pub struct Store {
     pub update_open: RwSignal<bool>,
     /// The check whose update the user put off with "Later"; the next check shows it again.
     pub update_later: RwSignal<Option<i64>>,
+    /// Full edition: the dialog that raises the data disk's limit is open.
+    pub disk_grow: RwSignal<bool>,
+    /// The data disk warning the user closed; a different one shows again.
+    pub disk_warning_hidden: RwSignal<Option<String>>,
 }
 
 fn storage() -> Option<web_sys::Storage> {
@@ -304,6 +339,8 @@ impl Store {
             update: RwSignal::new(UpdateStatus::default()),
             update_open: RwSignal::new(false),
             update_later: RwSignal::new(None),
+            disk_grow: RwSignal::new(false),
+            disk_warning_hidden: RwSignal::new(None),
         }
     }
 
@@ -371,7 +408,22 @@ impl Store {
             items,
             label: label.into(),
             danger,
-            on_confirm: Callback::new(move |_| on_confirm()),
+            on_confirm: Arc::new(move |_| on_confirm()),
+            choices: Vec::new(),
+        }));
+    }
+
+    /// Asks which of several ways to carry something out; the first choice is picked to begin with.
+    pub fn choose(&self, title: impl Into<String>, message: impl Into<String>, choices: Vec<Choice>) {
+        let Some(first) = choices.first().cloned() else { return };
+        self.confirm.set(Some(Confirm {
+            title: title.into(),
+            message: message.into(),
+            items: Vec::new(),
+            label: first.label,
+            danger: first.danger,
+            on_confirm: first.on_confirm,
+            choices,
         }));
     }
 
@@ -425,7 +477,7 @@ impl Store {
             label: label.into(),
             value: value.into(),
             confirm: confirm.into(),
-            on_submit: Callback::new(on_submit),
+            on_submit: Arc::new(on_submit),
         }));
     }
 
@@ -498,10 +550,12 @@ pub fn action_verb(action: ContainerAction) -> &'static str {
     }
 }
 
-/// "Rancher Desktop", "Docker Desktop" or plain "Docker Engine".
+/// "Container Desktop" (the full edition's own backend), "Rancher Desktop", "Docker Desktop" or plain "Docker Engine".
 pub fn product(info: &EngineInfo) -> &'static str {
     let os = info.operating_system.to_lowercase();
-    if os.contains("rancher") || info.name.to_lowercase().contains("rancher") {
+    if os.contains("container desktop backend") || info.name == "container-desktop" {
+        "Container Desktop"
+    } else if os.contains("rancher") || info.name.to_lowercase().contains("rancher") {
         "Rancher Desktop"
     } else if os.contains("docker desktop") || info.name == "docker-desktop" {
         "Docker Desktop"

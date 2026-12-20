@@ -1,4 +1,5 @@
 pub mod azure;
+pub mod backend;
 pub mod builders;
 pub mod client;
 pub mod contexts;

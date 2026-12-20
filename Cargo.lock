@@ -532,6 +532,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "getrandom 0.4.4",
+ "httparse",
  "reqwest",
  "serde",
  "serde_json",
@@ -540,6 +541,7 @@ dependencies = [
  "sysinfo",
  "tar",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
