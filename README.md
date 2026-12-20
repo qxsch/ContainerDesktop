@@ -87,14 +87,13 @@ Rancher Desktop is a prerequisite and is not bundled. The wizard artwork is gene
 Two workflows run on Windows runners, sharing the toolchain setup in `.github\actions\setup-windows`:
 
 - `ci.yml` runs on pull requests and on pushes to `main`: the tests and a check that the UI crate compiles for WebAssembly. It builds nothing to ship.
-- `release.yml` ships a version. Push a semantic version tag and it builds the MSI and publishes a GitHub release with the MSI and its SHA-256 checksum:
+- `release.yml` ships a version, and only when you publish a GitHub release. Create a release for a semantic version tag (GitHub creates the tag if it does not exist) and the workflow builds the MSI and attaches it, with a SHA-256 checksum, to that release:
 
   ```powershell
-  git tag v1.0.0
-  git push origin v1.0.0
+  gh release create v1.0.0 --generate-notes
   ```
 
-  The tag sets the app version for the exe, the Settings page and the MSI, so there is no version to edit by hand. `scripts\set-version.ps1` validates the tag first: `vMAJOR.MINOR.PATCH` with an optional numeric pre-release (`v1.0.0-1`, published as a pre-release). Windows Installer limits major and minor to 255 and patch to 65535. Run the workflow manually with a version for a dry run that uploads the MSI as a workflow artifact without publishing anything.
+  Pushing a tag on its own does nothing. The tag sets the app version for the exe, the Settings page and the MSI, so there is no version to edit by hand. `scripts\set-version.ps1` validates the tag first: `vMAJOR.MINOR.PATCH` with an optional numeric pre-release (`v1.0.0-1`). Windows Installer limits major and minor to 255 and patch to 65535. Run the workflow manually with a version for a dry run that uploads the MSI as a workflow artifact and touches no release.
 
 ## Verify the engine
 
