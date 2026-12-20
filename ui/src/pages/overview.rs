@@ -228,19 +228,19 @@ pub fn Overview() -> impl IntoView {
                             empty_state("box", "Nothing running", "Start a container and live metrics appear here.").into_any()
                         } else {
                             view! {
-                                <div style="display:grid;gap:14px">
+                                <div class="top-list">
                                     {rows.into_iter().map(|(c, s)| {
                                         let id = c.id.clone();
                                         let mem_pct = if s.mem_limit > 0 { s.mem_usage as f64 / s.mem_limit as f64 * 100.0 } else { 0.0 };
                                         view! {
-                                            <button class="row-between" style="text-align:left;width:100%;background:none;border:0;padding:0" on:click=move |_| store.drawer.set(Some(id.clone()))>
-                                                <span class="cell-main" style="flex:1">
+                                            <button class="top-row" on:click=move |_| store.drawer.set(Some(id.clone()))>
+                                                <span class="cell-main">
                                                     <span class="dot running"></span>
                                                     <span class="names"><strong>{container_label(&c)}</strong><span>{c.compose_project.clone().unwrap_or_else(|| c.image.clone())}</span></span>
                                                 </span>
-                                                <span style="width:46%;display:grid;gap:6px">
+                                                <span class="top-usage">
                                                     {meter_neutral(s.cpu_percent.min(100.0), fmt::percent(s.cpu_percent))}
-                                                    <span class="faint num" style="font-size:12px;text-align:right">{format!("{} · {}", fmt::bytes_iec(s.mem_usage as f64), fmt::percent(mem_pct))}</span>
+                                                    <span class="faint num">{format!("{} · {}", fmt::bytes_iec(s.mem_usage as f64), fmt::percent(mem_pct))}</span>
                                                 </span>
                                             </button>
                                         }

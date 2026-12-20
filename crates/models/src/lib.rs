@@ -278,12 +278,20 @@ pub mod events {
     pub const UPDATE: &str = "cd://update";
     /// The tray's update entry was chosen, so the window should show the update.
     pub const UPDATE_PROMPT: &str = "cd://update-prompt";
+    /// An `S2sStatus` while an Azure connection is being set up, changed or removed.
+    pub const S2S: &str = "cd://s2s";
+    /// A `PullProgress` while an image is pulled for a new container.
+    pub const PULL: &str = "cd://pull";
 }
 
+mod azure;
+mod create;
 mod fs;
 mod net;
 mod system;
 mod update;
+pub use azure::*;
+pub use create::*;
 pub use fs::*;
 pub use net::*;
 pub use system::*;

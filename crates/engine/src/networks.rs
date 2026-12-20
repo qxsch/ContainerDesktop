@@ -7,7 +7,7 @@ use bollard::query_parameters as qp;
 use cd_models as m;
 use std::collections::{BTreeMap, HashMap};
 
-fn opt(s: &str) -> Option<String> {
+pub(crate) fn opt(s: &str) -> Option<String> {
     let t = s.trim();
     if t.is_empty() { None } else { Some(t.to_string()) }
 }

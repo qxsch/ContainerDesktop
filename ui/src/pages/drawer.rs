@@ -35,6 +35,7 @@ fn DrawerBody(id: String) -> impl IntoView {
     let initial = match store.drawer_tab.get_untracked() {
         Some("terminal") => Tab::Terminal,
         Some("files") => Tab::Files,
+        Some("logs") => Tab::Logs,
         _ => Tab::Overview,
     };
     store.drawer_tab.set(None);

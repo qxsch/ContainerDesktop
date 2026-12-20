@@ -15,8 +15,8 @@ type Listener = Box<dyn FnMut(&str)>;
 pub(crate) struct Demo {
     pub(crate) containers: Vec<ContainerSummary>,
     paused: HashSet<String>,
-    images: Vec<ImageSummary>,
-    volumes: Vec<VolumeSummary>,
+    pub(crate) images: Vec<ImageSummary>,
+    pub(crate) volumes: Vec<VolumeSummary>,
     pub(crate) networks: Vec<NetworkSummary>,
     cache: Vec<BuildCacheEntry>,
     phase: f64,
@@ -428,6 +428,15 @@ pub(crate) fn arg_str(args: &Value, key: &str) -> String {
     args.get(key).and_then(|v| v.as_str()).unwrap_or_default().to_string()
 }
 
+pub async fn handle_async(cmd: &str, args_json: &str) -> Result<String, String> {
+    if cmd == "create_container" {
+        start_ticker();
+        let args: Value = serde_json::from_str(args_json).unwrap_or(Value::Null);
+        return crate::demo_create::create_container(&args).await;
+    }
+    handle(cmd, args_json)
+}
+
 pub fn handle(cmd: &str, args_json: &str) -> Result<String, String> {
     start_ticker();
     let args: Value = serde_json::from_str(args_json).unwrap_or(Value::Null);
@@ -471,6 +480,8 @@ pub fn handle(cmd: &str, args_json: &str) -> Result<String, String> {
             ok(())
         }
         "disk_usage" => ok(disk()),
+        "list_volumes" => crate::demo_create::volumes(),
+        "create_volume" => crate::demo_create::create_volume(&args),
         "remove_volume" => {
             let name = arg_str(&args, "name");
             with(|d| d.volumes.retain(|v| v.name != name));

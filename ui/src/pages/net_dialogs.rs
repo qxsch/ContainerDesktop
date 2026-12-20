@@ -7,7 +7,7 @@ use crate::store::*;
 use cd_models::*;
 use leptos::prelude::*;
 
-fn parse_labels(text: &str) -> std::collections::BTreeMap<String, String> {
+pub(crate) fn parse_labels(text: &str) -> std::collections::BTreeMap<String, String> {
     text.lines()
         .filter_map(|line| {
             let (k, v) = line.trim().split_once('=')?;
@@ -23,6 +23,7 @@ pub fn NetworkDialogs() -> impl IntoView {
     view! {
         {move || store.network_detail.get().map(|id| view! { <NetworkDetailDialog id=id/> })}
         {move || store.network_create.get().then(|| view! { <CreateNetworkDialog/> })}
+        {move || store.azure_network.get().map(|network| view! { <crate::pages::azure::AzureDialog network=network/> })}
     }
 }
 
@@ -38,6 +39,7 @@ fn CreateNetworkDialog() -> impl IntoView {
     let attachable = RwSignal::new(false);
     let ipv6 = RwSignal::new(false);
     let labels = RwSignal::new(String::new());
+    let azure = RwSignal::new(false);
     let busy = RwSignal::new(false);
     let error: RwSignal<Option<String>> = RwSignal::new(None);
 
@@ -61,11 +63,19 @@ fn CreateNetworkDialog() -> impl IntoView {
         };
         busy.set(true);
         error.set(None);
+        let then_azure = azure.get_untracked() && request.driver == "bridge" && !request.internal;
         leptos::task::spawn_local(async move {
             match api::create_network(&request).await {
                 Ok(_) => {
                     store.toast(ToastKind::Ok, format!("Network {} created", request.name));
                     store.network_create.set(false);
+                    if then_azure {
+                        // The Azure dialog reads the subnet from the network list, so load it first.
+                        if let Ok(list) = api::list_networks().await {
+                            store.networks.set(list);
+                        }
+                        store.azure_network.set(Some(request.name.clone()));
+                    }
                     store.reload();
                 }
                 Err(e) => {
@@ -114,6 +124,7 @@ fn CreateNetworkDialog() -> impl IntoView {
                         <label class="check"><input type="checkbox" prop:checked=move || internal.get() on:change=move |ev| internal.set(event_target_checked(&ev))/><span><strong>"Internal"</strong>" — no access to the outside world"</span></label>
                         <label class="check"><input type="checkbox" prop:checked=move || attachable.get() on:change=move |ev| attachable.set(event_target_checked(&ev))/><span><strong>"Attachable"</strong>" — standalone containers may join"</span></label>
                         <label class="check"><input type="checkbox" prop:checked=move || ipv6.get() on:change=move |ev| ipv6.set(event_target_checked(&ev))/><span><strong>"IPv6"</strong>" — enable IPv6 addressing"</span></label>
+                        <label class="check" class:disabled=move || driver.get() != "bridge" || internal.get()><input type="checkbox" disabled=move || driver.get() != "bridge" || internal.get() prop:checked=move || azure.get() on:change=move |ev| azure.set(event_target_checked(&ev))/><span><strong>"Azure"</strong>" — connect it to an Azure virtual network next (site-to-site VPN)"</span></label>
                     </div>
                     <div class="field">
                         <label class="field-label">"Labels (optional, one key=value per line)"</label>
@@ -200,6 +211,10 @@ fn NetworkDetailDialog(id: String) -> impl IntoView {
                                         {d.attachable.then(|| view! { <span class="badge info">"attachable"</span> })}
                                         {d.ipv6.then(|| view! { <span class="badge info">"IPv6"</span> })}
                                         {d.summary.compose_project.clone().map(|p| view! { <span class="badge accent">{format!("compose · {p}")}</span> })}
+                                        {store.s2s.with_untracked(|s| s.hub_of(&net_name).map(|h| h.hub_name.clone())).map(|hub| {
+                                            let name = net_name.clone();
+                                            view! { <button class="chip tone-violet link" title="Azure connection" on:click=move |_| store.azure_network.set(Some(name.clone()))><Icon name="cloud" size=12/>{format!("Azure · {hub}")}</button> }
+                                        })}
                                     </div>
                                 </div>
                                 <button class="btn ghost icon-only" title="Close (Esc)" on:click=move |_| close()><Icon name="x" size=18/></button>

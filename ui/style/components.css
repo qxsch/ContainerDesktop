@@ -693,6 +693,36 @@ tr.row:hover .row-actions,
   font-size: 12.5px;
 }
 
+/* Top consumers: the name takes what the usage leaves and is cut with an ellipsis, so a long
+   image name never pushes the numbers out of the card. */
+.top-list {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+}
+.top-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(120px, 46%);
+  align-items: center;
+  gap: 16px;
+  width: 100%;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  text-align: left;
+}
+.top-usage {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+.top-usage > .faint {
+  font-size: 12px;
+  text-align: right;
+  white-space: nowrap;
+}
+
 .empty {
   display: grid;
   place-items: center;
@@ -701,7 +731,7 @@ tr.row:hover .row-actions,
   text-align: center;
   color: var(--text-2);
 }
-.empty .icon {
+.empty > .icon {
   width: 54px;
   height: 54px;
   border-radius: 16px;
@@ -760,6 +790,8 @@ tr.row:hover .row-actions,
 }
 .kv dt {
   color: var(--text-3);
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .kv dd {
   margin: 0;
