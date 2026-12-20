@@ -51,6 +51,188 @@ pub fn meter_neutral(pct: f64, label: String) -> impl IntoView {
     }
 }
 
+/// Widths for the columns of a table that fits its box. Each column has a preferred and a minimum
+/// width. With room to spare, every column gets its preferred width and the first one takes the rest.
+/// In a narrower box every column gives up the same share of what it can spare above its minimum, so
+/// the columns still add up to the box. Below the sum of the minimums they stay at their minimums and
+/// the box scrolls sideways.
+pub fn fit_columns(cols: &[(f64, f64)], avail: f64) -> Vec<f64> {
+    let preferred: f64 = cols.iter().map(|c| c.0).sum();
+    let minimum: f64 = cols.iter().map(|c| c.1).sum();
+    if avail >= preferred {
+        let mut widths: Vec<f64> = cols.iter().map(|c| c.0).collect();
+        widths[0] += avail - preferred;
+        widths
+    } else if avail > minimum {
+        let squeeze = (preferred - avail) / (preferred - minimum);
+        cols.iter().map(|(pref, min)| pref - squeeze * (pref - min)).collect()
+    } else {
+        cols.iter().map(|c| c.1).collect()
+    }
+}
+
+/// Column widths of a table whose columns the user can resize by dragging the edges in its header.
+///
+/// By default the columns fit the table's box ([`fit_columns`]) and follow it when the window, the
+/// sidebar or a scrollbar changes its width. The first drag fixes every column at its current width and
+/// gives the spare space to the last column, so the dragged edge follows the pointer, and the box
+/// scrolls sideways once the columns no longer fit. Double-clicking an edge goes back to the fitted
+/// layout. Nothing is stored: the widths reset when the page is left.
+#[derive(Clone, Copy)]
+pub struct ColumnSizes {
+    /// Preferred and minimum width of every column.
+    cols: &'static [(f64, f64)],
+    /// Inner width of the table's box.
+    avail: RwSignal<f64>,
+    /// Widths of every column but the last, once the user has resized one.
+    set: RwSignal<Option<Vec<f64>>>,
+    /// Column being dragged, pointer position and column width when the drag started.
+    drag: RwSignal<Option<(usize, f64, f64)>>,
+    wrap: NodeRef<leptos::html::Div>,
+}
+
+impl ColumnSizes {
+    /// Call while the page is built, and give the table's box `node_ref=sizes.wrap()`.
+    pub fn new(cols: &'static [(f64, f64)]) -> Self {
+        use wasm_bindgen::{closure::Closure, JsCast};
+        let sizes = Self { cols, avail: RwSignal::new(0.0), set: RwSignal::new(None), drag: RwSignal::new(None), wrap: NodeRef::new() };
+        let observer = StoredValue::new_local(None::<(web_sys::ResizeObserver, Closure<dyn FnMut()>)>);
+        Effect::new(move |_| {
+            let Some(el) = sizes.wrap.get() else {
+                return;
+            };
+            if observer.with_value(Option::is_some) {
+                return;
+            }
+            let avail = sizes.avail;
+            let target = el.clone();
+            let on_resize = Closure::<dyn FnMut()>::new(move || {
+                avail.try_set(target.client_width() as f64);
+            });
+            if let Ok(ro) = web_sys::ResizeObserver::new(on_resize.as_ref().unchecked_ref()) {
+                ro.observe(&el);
+                observer.set_value(Some((ro, on_resize)));
+            }
+            avail.set(el.client_width() as f64);
+        });
+        on_cleanup(move || {
+            observer.update_value(|o| {
+                if let Some((ro, _)) = o.take() {
+                    ro.disconnect();
+                }
+            });
+        });
+        sizes
+    }
+
+    pub fn wrap(self) -> NodeRef<leptos::html::Div> {
+        self.wrap
+    }
+
+    fn last(self) -> usize {
+        self.cols.len() - 1
+    }
+
+    pub fn table_class(self) -> impl Fn() -> &'static str + Copy {
+        move || if self.drag.with(Option::is_some) { "table cols resizing" } else { "table cols" }
+    }
+
+    /// Keeps the columns from being squeezed below their minimums; the box scrolls sideways instead.
+    pub fn table_style(self) -> impl Fn() -> String + Copy {
+        move || {
+            let min = self.set.with(|w| match w {
+                Some(w) => w.iter().sum::<f64>() + self.cols[self.last()].1,
+                None => self.cols.iter().map(|c| c.1).sum(),
+            });
+            format!("min-width:{}px", min.ceil())
+        }
+    }
+
+    pub fn colgroup(self) -> impl IntoView {
+        let cols = (0..=self.last())
+            .map(|i| {
+                // The column without a width (the first by default, the last once the user has resized
+                // one) takes what the others leave, so rounding never adds a scrollbar.
+                let style = move || match self.set.with(|w| w.as_ref().map(|w| w.get(i).copied())) {
+                    Some(Some(width)) => format!("width:{width:.0}px"),
+                    Some(None) => String::new(),
+                    None if i == 0 => String::new(),
+                    None => format!("width:{}px", fit_columns(self.cols, self.avail.get())[i].floor()),
+                };
+                view! { <col style=style/> }
+            })
+            .collect_view();
+        view! { <colgroup>{cols}</colgroup> }
+    }
+
+    /// The drag handle on the right edge of header cell `col`. The last column has none.
+    pub fn handle(self, col: usize) -> impl IntoView {
+        use wasm_bindgen::JsCast;
+        let last = self.last();
+        let on_down = move |ev: web_sys::PointerEvent| {
+            ev.prevent_default();
+            ev.stop_propagation();
+            let Some(el) = ev.target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()) else {
+                return;
+            };
+            let _ = el.set_pointer_capture(ev.pointer_id());
+            if self.set.with_untracked(Option::is_none) {
+                let rendered: Vec<f64> = el
+                    .closest("tr")
+                    .ok()
+                    .flatten()
+                    .map(|tr| {
+                        let cells = tr.children();
+                        (0..cells.length()).filter_map(|i| cells.item(i)).map(|c| c.get_bounding_client_rect().width()).collect()
+                    })
+                    .unwrap_or_default();
+                let fixed: Vec<f64> = if rendered.len() == last + 1 {
+                    rendered[..last].iter().zip(self.cols).map(|(w, c)| w.round().max(c.1)).collect()
+                } else {
+                    fit_columns(self.cols, self.avail.get_untracked())[..last].iter().map(|w| w.floor()).collect()
+                };
+                self.set.set(Some(fixed));
+            }
+            let start = self.set.with_untracked(|w| w.as_ref().map(|w| w[col]).unwrap_or(self.cols[col].1));
+            self.drag.set(Some((col, ev.client_x() as f64, start)));
+        };
+        let on_move = move |ev: web_sys::PointerEvent| {
+            let Some((c, x0, w0)) = self.drag.get_untracked() else {
+                return;
+            };
+            let width = (w0 + ev.client_x() as f64 - x0).max(self.cols[c].1).round();
+            self.set.update(|w| {
+                if let Some(w) = w {
+                    w[c] = width;
+                }
+            });
+        };
+        let on_up = move |_: web_sys::PointerEvent| {
+            if self.drag.get_untracked().is_some() {
+                self.drag.set(None);
+            }
+        };
+        let on_reset = move |ev: leptos::ev::MouseEvent| {
+            ev.stop_propagation();
+            self.drag.set(None);
+            self.set.set(None);
+        };
+        let class = move || if self.drag.with(|d| d.map(|d| d.0) == Some(col)) { "col-resize active" } else { "col-resize" };
+        view! {
+            <span
+                class=class
+                title="Drag to resize · double-click to fit the window"
+                on:pointerdown=on_down
+                on:pointermove=on_move
+                on:pointerup=on_up
+                on:pointercancel=on_up
+                on:click=|ev| ev.stop_propagation()
+                on:dblclick=on_reset
+            ></span>
+        }
+    }
+}
+
 #[component]
 pub fn Kpi(
     icon: &'static str,
@@ -437,5 +619,32 @@ pub fn port_chips(ports: &[PortMapping], max: usize) -> impl IntoView {
             {chips}
             {(extra > 0).then(|| view! { <span class="chip tone-slate">{format!("+{extra}")}</span> })}
         </span>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fit_columns;
+
+    const COLS: &[(f64, f64)] = &[(300.0, 160.0), (150.0, 100.0), (120.0, 120.0)];
+
+    #[test]
+    fn spare_room_goes_to_the_first_column() {
+        assert_eq!(fit_columns(COLS, 1000.0), vec![730.0, 150.0, 120.0]);
+    }
+
+    #[test]
+    fn a_narrower_box_shrinks_every_column_towards_its_minimum_and_still_fits() {
+        let widths = fit_columns(COLS, 480.0);
+        assert!((widths.iter().sum::<f64>() - 480.0).abs() < 1e-9);
+        // 90 of the 190 that can be spared: each column gives up the same share.
+        assert!((widths[0] - (300.0 - 140.0 * 90.0 / 190.0)).abs() < 1e-9);
+        assert!((widths[1] - (150.0 - 50.0 * 90.0 / 190.0)).abs() < 1e-9);
+        assert_eq!(widths[2], 120.0);
+    }
+
+    #[test]
+    fn below_the_minimums_every_column_keeps_its_minimum() {
+        assert_eq!(fit_columns(COLS, 200.0), vec![160.0, 100.0, 120.0]);
     }
 }

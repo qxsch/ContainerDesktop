@@ -25,5 +25,9 @@ jobs:
       - name: Tests
         run: cargo test --locked
 
+      # The UI crate is not a default member (trunk builds it for wasm), so its unit tests run on their own.
+      - name: UI tests
+        run: cargo test -p cd-ui --locked
+
       - name: Check the UI (wasm)
         run: cargo check -p cd-ui --target wasm32-unknown-unknown --locked

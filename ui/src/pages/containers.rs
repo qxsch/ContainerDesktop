@@ -226,12 +226,13 @@ fn render_row(store: Store, row: Row, collapsed: RwSignal<HashSet<String>>) -> A
             };
 
             let open_id = id.clone();
+            let full_name = format!("{title}\n{sub}");
             view! {
                 <tr class="row clickable" on:click=move |_| store.drawer.set(Some(open_id.clone()))>
                     <td style=if grouped { "padding-left:44px" } else { "" }>
                         <div class="cell-main">
                             <span class=format!("dot {}", c.state)></span>
-                            <span class="names">
+                            <span class="names" title=full_name>
                                 <strong>{title}</strong>
                                 <span>{sub}</span>
                             </span>
@@ -241,7 +242,7 @@ fn render_row(store: Store, row: Row, collapsed: RwSignal<HashSet<String>>) -> A
                     <td>
                         <div style="display:grid;gap:3px;justify-items:start">
                             {state_badge(&c.state, &c.status)}
-                            <span class="faint" style="font-size:11.5px;white-space:nowrap">{c.status.clone()}</span>
+                            <span class="faint ellipsis" style="font-size:11.5px" title=c.status.clone()>{c.status.clone()}</span>
                         </div>
                     </td>
                     <td>{cpu}</td>
@@ -271,9 +272,17 @@ pub fn Containers() -> impl IntoView {
             (cs.len(), running)
         })
     };
+    // Memos, so the table (and a column drag in progress) is only rebuilt when it changes between
+    // loading, empty and filled, not on every refresh of the container list.
+    let loading = Memo::new(move |_| !store.containers_loaded.get() && store.connected());
+    let no_containers = Memo::new(move |_| store.containers.with(|c| c.is_empty()));
+    let no_rows = Memo::new(move |_| rows.with(|r| r.is_empty()));
+    // Preferred and minimum widths: name (also takes any spare room), status, CPU, memory, ports, and
+    // the actions (six buttons for a running container).
+    let cols = ColumnSizes::new(&[(300.0, 160.0), (160.0, 118.0), (150.0, 120.0), (150.0, 120.0), (140.0, 112.0), (216.0, 216.0)]);
 
     view! {
-        <div class="page">
+        <div class="page fill">
             {page_head(
                 "Containers",
                 move || { let (total, running) = counts(); format!("{running} running · {total} total") },
@@ -290,27 +299,28 @@ pub fn Containers() -> impl IntoView {
                 },
             )}
 
-            <div class="table-wrap">
+            <div class="table-wrap" node_ref=cols.wrap()>
                 {move || {
-                    if !store.containers_loaded.get() && store.connected() {
+                    if loading.get() {
                         return skeleton_rows(5).into_any();
                     }
-                    if store.containers.with(|c| c.is_empty()) {
+                    if no_containers.get() {
                         return empty_state("box", "No containers yet", view! { "Try " <span class="chip">"docker run -d -p 8080:80 nginx"</span> " in a terminal — it shows up here instantly." }).into_any();
                     }
-                    if rows.with(|r| r.is_empty()) {
+                    if no_rows.get() {
                         return empty_state("search", "No matches", "Nothing fits the current search or filter.").into_any();
                     }
                     view! {
-                        <table class="table">
+                        <table class=cols.table_class() style=cols.table_style()>
+                            {cols.colgroup()}
                             <thead>
                                 <tr>
-                                    <th style="width:34%">"Name"</th>
-                                    <th>"Status"</th>
-                                    <th style="width:170px">"CPU"</th>
-                                    <th style="width:170px">"Memory"</th>
-                                    <th>"Ports"</th>
-                                    <th class="right" style="width:150px">"Actions"</th>
+                                    <th>"Name"{cols.handle(0)}</th>
+                                    <th>"Status"{cols.handle(1)}</th>
+                                    <th>"CPU"{cols.handle(2)}</th>
+                                    <th>"Memory"{cols.handle(3)}</th>
+                                    <th>"Ports"{cols.handle(4)}</th>
+                                    <th class="right">"Actions"</th>
                                 </tr>
                             </thead>
                             <tbody>

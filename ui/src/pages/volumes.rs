@@ -26,6 +26,11 @@ pub fn Volumes() -> impl IntoView {
             None => "Loading…".to_string(),
         })
     };
+    // Memos, so the table (and a column drag) is only rebuilt when it switches between loading, empty and filled.
+    let loading = Memo::new(move |_| store.disk.with(|d| d.is_none()) && store.connected());
+    let no_rows = Memo::new(move |_| rows.with(|r| r.is_empty()));
+    // Preferred and minimum widths: name (also takes any spare room), driver, size, status, created, actions.
+    let cols = ColumnSizes::new(&[(360.0, 160.0), (100.0, 80.0), (100.0, 80.0), (140.0, 112.0), (130.0, 100.0), (96.0, 96.0)]);
 
     let prune = move |_| {
         store.confirm(
@@ -42,7 +47,7 @@ pub fn Volumes() -> impl IntoView {
     };
 
     view! {
-        <div class="page">
+        <div class="page fill">
             {page_head(
                 "Volumes",
                 summary,
@@ -54,17 +59,25 @@ pub fn Volumes() -> impl IntoView {
                     <button class="btn danger" on:click=prune><Icon name="trash" size=15/>"Prune unused"</button>
                 },
             )}
-            <div class="table-wrap">
+            <div class="table-wrap" node_ref=cols.wrap()>
                 {move || {
-                    if store.disk.with(|d| d.is_none()) && store.connected() {
+                    if loading.get() {
                         return skeleton_rows(4).into_any();
                     }
-                    if rows.with(|r| r.is_empty()) {
+                    if no_rows.get() {
                         return empty_state("database", "No volumes", "Named volumes created by Compose or docker volume create appear here.").into_any();
                     }
                     view! {
-                        <table class="table">
-                            <thead><tr><th style="width:38%">"Name"</th><th>"Driver"</th><th>"Size"</th><th>"Status"</th><th>"Created"</th><th class="right">"Actions"</th></tr></thead>
+                        <table class=cols.table_class() style=cols.table_style()>
+                            {cols.colgroup()}
+                            <thead><tr>
+                                <th>"Name"{cols.handle(0)}</th>
+                                <th>"Driver"{cols.handle(1)}</th>
+                                <th>"Size"{cols.handle(2)}</th>
+                                <th>"Status"{cols.handle(3)}</th>
+                                <th>"Created"{cols.handle(4)}</th>
+                                <th class="right">"Actions"</th>
+                            </tr></thead>
                             <tbody>
                                 <For each=move || rows.get() key=|v| format!("{}|{:?}|{:?}", v.name, v.size, v.ref_count) let:volume>
                                     {
@@ -77,7 +90,7 @@ pub fn Volumes() -> impl IntoView {
                                                 <td>
                                                     <div class="cell-main">
                                                         <Icon name="database" size=18/>
-                                                        <span class="names"><strong>{name.clone()}</strong>{volume.compose_project.clone().map(|p| view! { <span>{format!("compose · {p}")}</span> })}</span>
+                                                        <span class="names" title=name.clone()><strong>{name.clone()}</strong>{volume.compose_project.clone().map(|p| view! { <span>{format!("compose · {p}")}</span> })}</span>
                                                     </div>
                                                 </td>
                                                 <td class="muted">{volume.driver.clone()}</td>

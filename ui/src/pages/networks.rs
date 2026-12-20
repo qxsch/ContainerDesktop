@@ -16,6 +16,11 @@ pub fn Networks() -> impl IntoView {
         list.sort_by(|a, b| a.builtin.cmp(&b.builtin).then(a.name.cmp(&b.name)));
         list
     });
+    // Memos, so the table (and a column drag) is only rebuilt when it switches between loading, empty and filled.
+    let loading = Memo::new(move |_| !store.networks_loaded.get() && store.connected());
+    let no_rows = Memo::new(move |_| rows.with(|r| r.is_empty()));
+    // Preferred and minimum widths: name (also takes any spare room), driver, subnet, gateway, containers, actions.
+    let cols = ColumnSizes::new(&[(280.0, 160.0), (130.0, 106.0), (150.0, 120.0), (130.0, 100.0), (120.0, 112.0), (96.0, 96.0)]);
 
     let prune = move |_| {
         store.confirm(
@@ -30,7 +35,7 @@ pub fn Networks() -> impl IntoView {
     };
 
     view! {
-        <div class="page">
+        <div class="page fill">
             {page_head(
                 "Networks",
                 move || format!("{} networks", store.networks.with(|l| l.len())),
@@ -43,17 +48,25 @@ pub fn Networks() -> impl IntoView {
                     <button class="btn primary" on:click=move |_| store.network_create.set(true)><Icon name="plus" size=15/>"Create network"</button>
                 },
             )}
-            <div class="table-wrap">
+            <div class="table-wrap" node_ref=cols.wrap()>
                 {move || {
-                    if !store.networks_loaded.get() && store.connected() {
+                    if loading.get() {
                         return skeleton_rows(4).into_any();
                     }
-                    if rows.with(|r| r.is_empty()) {
+                    if no_rows.get() {
                         return empty_state("network", "No networks", "Nothing matches.").into_any();
                     }
                     view! {
-                        <table class="table">
-                            <thead><tr><th style="width:30%">"Name"</th><th>"Driver"</th><th>"Subnet"</th><th>"Gateway"</th><th>"Containers"</th><th class="right">"Actions"</th></tr></thead>
+                        <table class=cols.table_class() style=cols.table_style()>
+                            {cols.colgroup()}
+                            <thead><tr>
+                                <th>"Name"{cols.handle(0)}</th>
+                                <th>"Driver"{cols.handle(1)}</th>
+                                <th>"Subnet"{cols.handle(2)}</th>
+                                <th>"Gateway"{cols.handle(3)}</th>
+                                <th>"Containers"{cols.handle(4)}</th>
+                                <th class="right">"Actions"</th>
+                            </tr></thead>
                             <tbody>
                                 <For each=move || rows.get() key=|n| format!("{}|{}", n.id, n.containers) let:network>
                                     {
@@ -61,6 +74,7 @@ pub fn Networks() -> impl IntoView {
                                         let open_id = network.id.clone();
                                         let inspect_id = network.id.clone();
                                         let name = network.name.clone();
+                                        let full_name = network.name.clone();
                                         let label = network.name.clone();
                                         let builtin = network.builtin;
                                         view! {
@@ -68,7 +82,7 @@ pub fn Networks() -> impl IntoView {
                                                 <td>
                                                     <div class="cell-main">
                                                         <Icon name="network" size=18/>
-                                                        <span class="names"><strong>{name}</strong>{network.compose_project.clone().map(|p| view! { <span>{format!("compose · {p}")}</span> })}</span>
+                                                        <span class="names" title=full_name><strong>{name}</strong>{network.compose_project.clone().map(|p| view! { <span>{format!("compose · {p}")}</span> })}</span>
                                                         {builtin.then(|| view! { <span class="badge">"built-in"</span> })}
                                                         {network.internal.then(|| view! { <span class="badge warn">"internal"</span> })}
                                                     </div>

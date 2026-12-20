@@ -21,6 +21,8 @@ The whole stack is Rust: a Tauri 2 shell, a backend crate on [bollard](https://g
 
 The app lives in the tray: the icon shows whether the engine is running, and closing the window keeps the app running unless you turn that off in Settings. While the window is hidden in the tray the app stops sampling live statistics (turn that off in Settings if you want the tray tooltip to keep updating); they resume as soon as the window is shown again.
 
+The container, image, volume and network tables fit the window: columns shrink towards a minimum before the table scrolls sideways, and long names are cut off with the full name on hover. Drag a column edge in the header to resize it (double-click it to fit the window again); the table then scrolls inside its box, with the header pinned. Column widths reset when you switch pages.
+
 The UI never needs a Docker Desktop installation. It also runs against mock data (see Demo mode) so you can work on the design without an engine.
 
 ## Architecture
