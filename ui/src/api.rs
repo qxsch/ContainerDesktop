@@ -336,3 +336,18 @@ pub async fn get_prefs() -> Result<AppPrefs, String> {
 pub async fn set_prefs(prefs: &AppPrefs) -> Result<(), String> {
     call("set_prefs", &serde_json::json!({ "prefs": prefs })).await
 }
+
+// ----- updates -----
+
+pub async fn update_status() -> Result<UpdateStatus, String> {
+    call("update_status", &NoArgs {}).await
+}
+pub async fn update_check() -> Result<UpdateStatus, String> {
+    call("update_check", &NoArgs {}).await
+}
+pub async fn update_install() -> Result<(), String> {
+    call("update_install", &NoArgs {}).await
+}
+pub async fn update_cancel() -> Result<(), String> {
+    call("update_cancel", &NoArgs {}).await
+}

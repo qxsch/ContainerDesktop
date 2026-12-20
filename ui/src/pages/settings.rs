@@ -157,8 +157,9 @@ pub fn Settings() -> impl IntoView {
             </div>
 
             <div class="card" style="margin-top:16px">
-                <div class="row-between">
+                <div class="row-between about-row">
                     <div class="cell-main"><span inner_html=crate::icons::LOGO></span><span class="names"><strong>"Container Desktop"</strong><span class="faint">{format!("v{} · Apache-2.0", env!("CARGO_PKG_VERSION"))}</span></span></div>
+                    <crate::pages::update::UpdateSettings/>
                 </div>
             </div>
         </div>

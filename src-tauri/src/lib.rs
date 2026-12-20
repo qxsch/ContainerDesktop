@@ -3,6 +3,8 @@
 mod cluster;
 mod files;
 mod host;
+mod toast;
+mod update;
 
 use cd_engine::exec::Terminal;
 use cd_engine::{builders, contexts, logs, Engine, EngineManager};
@@ -28,6 +30,8 @@ struct AppState {
     terminals: Mutex<HashMap<String, Arc<Terminal>>>,
     prefs: Mutex<AppPrefs>,
     tray_status: Mutex<Option<tauri::menu::MenuItem<tauri::Wry>>>,
+    tray_menu: Mutex<Option<tauri::menu::Menu<tauri::Wry>>>,
+    tray_update: Mutex<Option<tauri::menu::MenuItem<tauri::Wry>>>,
 }
 
 impl AppState {
@@ -228,7 +232,11 @@ pub fn run() {
                 terminals: Mutex::new(HashMap::new()),
                 prefs: Mutex::new(prefs),
                 tray_status: Mutex::new(None),
+                tray_menu: Mutex::new(None),
+                tray_update: Mutex::new(None),
             });
+            let installer_result = update::result_from_args(&std::env::args().collect::<Vec<_>>());
+            app.manage(update::Updater::new(app.package_info().version.clone(), installer_result));
             host::setup_tray(app.handle())?;
             if let (Some(window), Some(theme)) = (app.get_webview_window("main"), host::load_window_theme(app.handle())) {
                 host::apply_window_theme(&window, &theme);
@@ -237,6 +245,9 @@ pub fn run() {
 
             let emitter: Arc<dyn cd_engine::Emitter> = Arc::new(TauriEmitter(app.handle().clone()));
             tauri::async_runtime::spawn(manager.clone().run(emitter));
+
+            update::sweep(app.handle());
+            update::schedule(app.handle().clone());
 
             // Hidden volume helpers left behind by an earlier run go on the first sweep,
             // later sweeps only remove helpers nobody has used for ten minutes.
@@ -319,6 +330,10 @@ pub fn run() {
             host::get_prefs,
             host::set_prefs,
             host::window_theme,
+            update::update_status,
+            update::update_check,
+            update::update_install,
+            update::update_cancel,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Container Desktop")

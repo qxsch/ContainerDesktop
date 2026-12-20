@@ -1073,11 +1073,132 @@ fn network_command(cmd: &str, args: &Value) -> Result<String, String> {
     }
 }
 
+// ------------------------------------------------------------------ updates
+
+thread_local! {
+    static UPDATE: RefCell<Option<UpdateStatus>> = const { RefCell::new(None) };
+}
+
+/// The demo always has the next minor version waiting.
+fn demo_update() -> UpdateStatus {
+    let current = env!("CARGO_PKG_VERSION").to_string();
+    let mut parts = current.split('.').map(|p| p.parse::<u64>().unwrap_or(0));
+    let (major, minor) = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
+    let version = format!("{major}.{}.0", minor + 1);
+    let notes = format!(
+        "## Container Desktop {version}\n\n\
+         A release with updates built in.\n\n\
+         ### New\n\n\
+         - **Updates from GitHub.** Container Desktop checks for new releases when it starts and about once a day, and installs them when you say so.\n\
+         - Release notes like these, right in the app.\n\
+         - The tray menu offers the update while the window is closed.\n\n\
+         ### Fixed\n\n\
+         - Long container names no longer push the other columns out of view.\n\
+         - `docker buildx` builders that use the `docker-container` driver show their platforms again.\n\n\
+         **Full changelog**: https://github.com/qxsch/ContainerDesktop/releases"
+    );
+    UpdateStatus {
+        available: Some(UpdateRelease {
+            title: format!("Container Desktop {version}"),
+            notes,
+            url: "https://github.com/qxsch/ContainerDesktop/releases".into(),
+            published: iso_ago(2 * 86400 + 3 * 3600),
+            size: 4_690_000,
+            version,
+        }),
+        checked: Some(now_s() - 90),
+        current,
+        ..Default::default()
+    }
+}
+
+fn update_with<R>(f: impl FnOnce(&mut UpdateStatus) -> R) -> R {
+    UPDATE.with(|u| f(u.borrow_mut().get_or_insert_with(demo_update)))
+}
+
+fn update_publish(change: impl FnOnce(&mut UpdateStatus)) {
+    let status = update_with(|s| {
+        change(s);
+        s.clone()
+    });
+    emit(events::UPDATE, &status);
+}
+
+/// Plays the download and install; the real app closes at the end and the installer starts it again.
+fn update_step() {
+    let delay = match update_with(|s| s.phase) {
+        UpdatePhase::Downloading => 160,
+        UpdatePhase::Verifying => 700,
+        UpdatePhase::Installing => 1800,
+        _ => return,
+    };
+    leptos::prelude::set_timeout(
+        || {
+            match update_with(|s| s.phase) {
+                UpdatePhase::Downloading => update_publish(|s| {
+                    s.received = (s.received + s.total / 18).min(s.total);
+                    if s.received >= s.total {
+                        s.phase = UpdatePhase::Verifying;
+                    }
+                }),
+                UpdatePhase::Verifying => update_publish(|s| s.phase = UpdatePhase::Installing),
+                UpdatePhase::Installing => update_publish(|s| {
+                    let version = s.available.take().map(|r| r.version).unwrap_or_default();
+                    s.phase = UpdatePhase::Idle;
+                    s.received = 0;
+                    s.outcome = Some(UpdateOutcome { ok: true, message: format!("Container Desktop was updated to {version} (demo).") });
+                    s.current = version;
+                }),
+                _ => return,
+            }
+            update_step();
+        },
+        Duration::from_millis(delay),
+    );
+}
+
+fn update_command(cmd: &str) -> Result<String, String> {
+    match cmd {
+        "update_status" => ok(update_with(|s| s.clone())),
+        "update_check" => {
+            update_publish(|s| {
+                s.checked = Some(now_s());
+                s.check_error = None;
+            });
+            ok(update_with(|s| s.clone()))
+        }
+        "update_install" => {
+            if update_with(|s| s.available.is_none()) {
+                return Err("There is no update to install.".into());
+            }
+            update_publish(|s| {
+                s.phase = UpdatePhase::Downloading;
+                s.received = 0;
+                s.total = s.available.as_ref().map(|r| r.size).unwrap_or(0);
+                s.install_error = None;
+            });
+            update_step();
+            ok(())
+        }
+        "update_cancel" => {
+            update_publish(|s| {
+                if s.phase == UpdatePhase::Downloading {
+                    s.phase = UpdatePhase::Idle;
+                    s.received = 0;
+                }
+            });
+            ok(())
+        }
+        other => Err(format!("demo backend: unknown command {other}")),
+    }
+}
+
 // ------------------------------------------------------------------ dispatcher
 
 pub fn handle(cmd: &str, args: &Value) -> Result<String, String> {
     match cmd {
         c if c.starts_with("fs_") => fs_command(c, args),
+        c if c.starts_with("update_") => update_command(c),
         "image_layers" => ok(image_layers(&arg_str(args, "id"))),
         "reveal_path" | "window_theme" => ok(()),
         "exec_start" => {

@@ -274,14 +274,20 @@ pub mod events {
     pub const RD: &str = "cd://rd";
     /// `true` while live statistics are paused because the window is in the tray.
     pub const STATS_PAUSED: &str = "cd://stats-paused";
+    /// An `UpdateStatus` whenever a check or an update moves on.
+    pub const UPDATE: &str = "cd://update";
+    /// The tray's update entry was chosen, so the window should show the update.
+    pub const UPDATE_PROMPT: &str = "cd://update-prompt";
 }
 
 mod fs;
 mod net;
 mod system;
+mod update;
 pub use fs::*;
 pub use net::*;
 pub use system::*;
+pub use update::*;
 
 pub fn short_id(id: &str) -> String {
     id.trim_start_matches("sha256:").chars().take(12).collect()

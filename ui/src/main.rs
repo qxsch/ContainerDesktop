@@ -7,6 +7,7 @@ mod demo;
 mod demo_extra;
 mod fmt;
 mod icons;
+mod markdown;
 mod pages;
 mod store;
 

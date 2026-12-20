@@ -213,7 +213,7 @@ fn EnableCard(busy: RwSignal<bool>) -> impl IntoView {
     });
     view! {
         <div class="card kube-hero">
-            <div class="kube-hero-icon"><Icon name="kube" size=40/></div>
+            <div class="kube-hero-icon"><Icon name="kube" size=52/></div>
             <div class="kube-hero-body">
                 <h2>"Run Kubernetes on your machine"</h2>
                 <p class="muted">"Starts a single-node k3s cluster as one container in your engine. It stays out of the way until you switch it on, and one click removes every trace of it again."</p>
