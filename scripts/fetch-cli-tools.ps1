@@ -7,7 +7,8 @@
   Versions and SHA-256 checksums come from backend\versions.json; a download that does not match is
   rejected. The tools land in <Output>\bin, which the installer puts on PATH. Compose and buildx are
   Docker CLI plugins, so they go to <Output>\bin\cli-plugins, a folder the app registers with the CLI.
-  Also copies the third-party notice to <Output>\licenses.
+  Also writes <Output>\licenses: the app's license, the third-party notice and, in licenses\windows,
+  the license and NOTICE files of each tool at the version shipped.
 
 .EXAMPLE
   pwsh -File scripts\fetch-cli-tools.ps1 -Output backend\dist
@@ -24,6 +25,8 @@ $root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 if (-not $Output) { $Output = Join-Path $root 'backend\dist' }
 $versions = Get-Content (Join-Path $root 'backend\versions.json') -Raw | ConvertFrom-Json
 
+New-Item -ItemType Directory -Force $Output | Out-Null
+$Output = (Resolve-Path $Output).Path
 $bin = Join-Path $Output 'bin'
 $plugins = Join-Path $bin 'cli-plugins'
 $licenses = Join-Path $Output 'licenses'
@@ -64,9 +67,28 @@ try {
 
   Copy-Item (Join-Path $root 'backend\THIRD-PARTY.md') (Join-Path $licenses 'THIRD-PARTY.md') -Force
   Copy-Item (Join-Path $root 'LICENSE') (Join-Path $licenses 'LICENSE') -Force
+
+  # The tools' license and NOTICE files, from their source at the versions shipped.
+  $notices = @(
+    @{ Name = 'docker-cli'; Base = "https://raw.githubusercontent.com/docker/cli/v$docker"; Files = @('LICENSE', 'NOTICE') }
+    @{ Name = 'compose'; Base = "https://raw.githubusercontent.com/docker/compose/$compose"; Files = @('LICENSE', 'NOTICE') }
+    @{ Name = 'buildx'; Base = "https://raw.githubusercontent.com/docker/buildx/$buildx"; Files = @('LICENSE') }
+    @{ Name = 'docker-credential-helpers'; Base = "https://raw.githubusercontent.com/docker/docker-credential-helpers/$helper"; Files = @('LICENSE') }
+  )
+  foreach ($notice in $notices) {
+    $dir = Join-Path $licenses "windows\$($notice.Name)"
+    New-Item -ItemType Directory -Force $dir | Out-Null
+    foreach ($file in $notice.Files) {
+      Write-Host "Downloading $($notice.Base)/$file"
+      Invoke-WebRequest "$($notice.Base)/$file" -OutFile (Join-Path $dir $file) -UseBasicParsing
+    }
+  }
 }
 finally {
   Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
 }
 
-Get-ChildItem $bin -Recurse -File | ForEach-Object { "{0,-50} {1,8:N1} MiB" -f $_.FullName.Substring($Output.Length).TrimStart('\'), ($_.Length / 1MB) }
+Get-ChildItem $bin, $licenses -Recurse -File | ForEach-Object {
+  $size = if ($_.Length -ge 1MB) { '{0,8:N1} MiB' -f ($_.Length / 1MB) } else { '{0,8:N1} KiB' -f ($_.Length / 1KB) }
+  '{0,-60} {1}' -f $_.FullName.Substring($Output.Length).TrimStart('\'), $size
+}

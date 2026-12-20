@@ -8,15 +8,25 @@
   manifest next to it. The installer carries both files, and the app registers the disk as the
   "container-desktop" WSL distribution on first start. Versions come from backend\versions.json.
 
+  It also exports the disk's third-party notices (backend\third-party.sh): the license and NOTICE files of
+  the engine components and the list of Alpine packages, which the installer ships in licenses\system.
+  With -Sources it writes the disk's source code, which each release attaches, to that tar file.
+
   Needs a Docker engine on the build machine (Linux, or a Docker engine on Windows) and runs under
   Windows PowerShell 5.1 and PowerShell 7.
 
 .EXAMPLE
   pwsh -File backend\build-rootfs.ps1 -Output backend\dist\backend
+
+.EXAMPLE
+  pwsh -File backend\build-rootfs.ps1 -Output backend\dist\backend -Sources dist-release\system-sources.tar
 #>
 [CmdletBinding()]
 param(
-  [string] $Output
+  [string] $Output,
+  # Where the notices go; licenses\system next to the output folder when not given.
+  [string] $Licenses,
+  [string] $Sources
 )
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -34,27 +44,30 @@ if (-not (Get-Command docker -ErrorAction SilentlyContinue)) { throw 'docker is 
 
 New-Item -ItemType Directory -Force $Output | Out-Null
 $Output = (Resolve-Path $Output).Path
+if (-not $Licenses) { $Licenses = Join-Path (Split-Path -Parent $Output) 'licenses\system' }
 $build = Join-Path $Output 'build'
 $gz = Join-Path $Output $name
 if (Test-Path $build) { Remove-Item -Recurse -Force $build }
 # What an older version of this script wrote.
 Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $Output 'container-desktop-rootfs.tar.gz')
 
-$buildArgs = @(
+$common = @(
   'buildx', 'build', $here,
-  '--target', 'systemdisk',
   '--platform', 'linux/amd64',
   '--build-arg', "ALPINE_VERSION=$($versions.alpine)",
   '--build-arg', "SYSTEM_DISK_GIB=$($versions.systemDiskGiB)",
   '--build-arg', "BINFMT_IMAGE=$($versions.binfmt.image)",
   '--build-arg', "BINFMT_PLATFORMS=$($versions.binfmt.platforms)",
   '--build-arg', "DOCKER_VERSION=$($versions.docker.version)",
-  '--build-arg', "DOCKER_LINUX_SHA256=$($versions.docker.linuxTgzSha256)",
-  '--output', "type=local,dest=$build"
+  '--build-arg', "DOCKER_LINUX_SHA256=$($versions.docker.linuxTgzSha256)"
 )
+function Invoke-Build([string] $Target, [string] $Destination) {
+  & docker @common --target $Target --output $Destination
+  if ($LASTEXITCODE -ne 0) { throw "docker buildx build --target $Target failed with exit code $LASTEXITCODE" }
+}
+
 Write-Host "Building the backend (Alpine $($versions.alpine), Docker $($versions.docker.version), $($versions.systemDiskGiB) GiB system disk)"
-& docker @buildArgs
-if ($LASTEXITCODE -ne 0) { throw "docker buildx build failed with exit code $LASTEXITCODE" }
+Invoke-Build 'systemdisk' "type=local,dest=$build"
 $vhdx = Join-Path $build $disk
 if (-not (Test-Path $vhdx)) { throw "the build did not produce $disk" }
 
@@ -86,3 +99,17 @@ $manifestPath = Join-Path $Output 'manifest.json'
 [IO.File]::WriteAllText($manifestPath, (($manifest | ConvertTo-Json) + "`n"), (New-Object Text.UTF8Encoding($false)))
 
 Write-Host ("{0} ({1:N1} MiB, {2:N1} MiB unpacked) sha256 {3}" -f $name, ((Get-Item $gz).Length / 1MB), ($diskBytes / 1MB), $hash)
+
+Write-Host "Writing the third-party notices to $Licenses"
+if (Test-Path $Licenses) { Remove-Item -Recurse -Force $Licenses }
+New-Item -ItemType Directory -Force $Licenses | Out-Null
+Invoke-Build 'notices' "type=local,dest=$Licenses"
+if (-not (Test-Path (Join-Path $Licenses 'packages.txt'))) { throw 'the build wrote no packages.txt' }
+
+if ($Sources) {
+  Write-Host "Collecting the source code into $Sources"
+  $dir = Split-Path -Parent $Sources
+  if ($dir) { New-Item -ItemType Directory -Force $dir | Out-Null }
+  Invoke-Build 'sources' "type=tar,dest=$Sources"
+  Write-Host ("{0} ({1:N1} MiB)" -f (Split-Path -Leaf $Sources), ((Get-Item $Sources).Length / 1MB))
+}
