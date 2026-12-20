@@ -87,23 +87,18 @@ RUN --mount=type=bind,from=rootfs,target=/rootfs \
 FROM scratch AS systemdisk
 COPY --from=systemdisk-build /out/ /
 
-# Third-party notices and source code of the system disk (third-party.sh). build-rootfs.ps1 exports the "notices"
-# stage for the installer's licenses\system folder and, for a release, the "sources" stage as one tar file.
+# Third-party notices of the system disk and where to download the source code of the full installer
+# (third-party.sh). build-rootfs.ps1 exports the "notices" stage for the installer's licenses folder. git fetches the
+# Alpine recipes and abuild's functions read them; the Windows tools' versions only name their sources.
 FROM alpine:${ALPINE_VERSION} AS notices-build
-COPY third-party.sh /usr/local/bin/third-party.sh
-RUN --mount=type=bind,from=rootfs,target=/rootfs \
-    sed -i 's/\r$//' /usr/local/bin/third-party.sh \
- && sh /usr/local/bin/third-party.sh notices /rootfs /out
-
-FROM scratch AS notices
-COPY --from=notices-build /out/ /
-
-FROM alpine:${ALPINE_VERSION} AS sources-build
+ARG COMPOSE_VERSION
+ARG BUILDX_VERSION
+ARG CREDENTIAL_HELPER_VERSION
 RUN apk add --no-cache abuild git
 COPY third-party.sh /usr/local/bin/third-party.sh
 RUN --mount=type=bind,from=rootfs,target=/rootfs \
     sed -i 's/\r$//' /usr/local/bin/third-party.sh \
- && sh /usr/local/bin/third-party.sh sources /rootfs /out
+ && sh /usr/local/bin/third-party.sh /rootfs /out
 
-FROM scratch AS sources
-COPY --from=sources-build /out/ /
+FROM scratch AS notices
+COPY --from=notices-build /out/ /
