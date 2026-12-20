@@ -1,4 +1,4 @@
-# Container Desktop
+# <img src="ui/assets/logo.svg" alt="" width="40" height="40" align="absmiddle"> Container Desktop
 
 An open-source desktop UI for your local container engine, built to feel like Docker Desktop without the account prompts and without any AI assistant. It talks to the standard Docker Engine API (moby/dockerd), so everything that works with Docker Desktop keeps working: `docker`, `docker compose`, `docker buildx`, VS Code dev containers, Testcontainers.
 
