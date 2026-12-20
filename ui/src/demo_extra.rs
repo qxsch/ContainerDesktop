@@ -1161,10 +1161,7 @@ fn update_command(cmd: &str) -> Result<String, String> {
     match cmd {
         "update_status" => ok(update_with(|s| s.clone())),
         "update_check" => {
-            update_publish(|s| {
-                s.checked = Some(now_s());
-                s.check_error = None;
-            });
+            update_publish(|s| s.checked = Some(now_s()));
             ok(update_with(|s| s.clone()))
         }
         "update_install" => {
