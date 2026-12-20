@@ -214,6 +214,7 @@ pub fn run() {
                 if to_tray {
                     api.prevent_close();
                     let _ = window.hide();
+                    host::sync_stats(window.app_handle(), true);
                 }
             }
         })

@@ -277,14 +277,17 @@ pub struct WslResources {
 // ----- app preferences kept by the shell -----
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct AppPrefs {
     /// Closing the window keeps the app running in the tray.
     pub close_to_tray: bool,
+    /// While the window is hidden in the tray, live statistics and periodic refreshes stop.
+    pub pause_stats_in_tray: bool,
 }
 
 impl Default for AppPrefs {
     fn default() -> Self {
-        Self { close_to_tray: true }
+        Self { close_to_tray: true, pause_stats_in_tray: true }
     }
 }
 
@@ -308,6 +311,12 @@ mod tests {
 
     fn tags(list: &[&str]) -> Vec<String> {
         list.iter().map(|t| t.to_string()).collect()
+    }
+
+    #[test]
+    fn prefs_saved_before_a_setting_existed_keep_their_values() {
+        let prefs: AppPrefs = serde_json::from_str(r#"{ "close_to_tray": false }"#).unwrap();
+        assert_eq!(prefs, AppPrefs { close_to_tray: false, pause_stats_in_tray: true });
     }
 
     #[test]

@@ -185,6 +185,8 @@ pub struct Store {
     pub kube_overview: RwSignal<Option<KubeOverview>>,
     pub wsl: RwSignal<Option<WslResources>>,
     pub prefs: RwSignal<AppPrefs>,
+    /// The window is in the tray and live statistics are paused, so periodic refreshes skip too.
+    pub stats_paused: RwSignal<bool>,
     pub theme: RwSignal<Theme>,
     pub accent: RwSignal<usize>,
     pub collapsed: RwSignal<bool>,
@@ -255,6 +257,7 @@ impl Store {
             kube_overview: RwSignal::new(None),
             wsl: RwSignal::new(None),
             prefs: RwSignal::new(AppPrefs::default()),
+            stats_paused: RwSignal::new(false),
             theme: RwSignal::new(theme),
             accent: RwSignal::new(accent.min(ACCENTS.len() - 1)),
             collapsed: RwSignal::new(collapsed),

@@ -310,13 +310,16 @@ fn ActivityCard() -> impl IntoView {
                 } else {
                     view! {
                         <div class="feed">
-                            {events.into_iter().take(8).map(|e| {
+                            {events.into_iter().map(|e| {
                                 let icon = match e.kind.as_str() { "container" => "box", "image" => "layers", "volume" => "database", _ => "network" };
                                 let tone = match e.action.as_str() { "die" | "kill" | "oom" | "destroy" | "delete" | "remove" | "stop" => "bad", "start" | "create" | "pull" | "unpause" => "ok", _ => "" };
+                                let action = e.action.replace('_', " ");
+                                let detail = if e.detail.is_empty() { String::new() } else { format!(" · {}", e.detail) };
+                                let full = format!("{action} {}{detail}", e.name);
                                 view! {
                                     <div class="feed-item">
                                         <span class=format!("feed-icon {tone}")><Icon name=icon size=15/></span>
-                                        <span class="feed-text"><b>{e.action.replace('_', " ")}</b>" "{e.name.clone()}<span class="faint">{if e.detail.is_empty() { String::new() } else { format!(" · {}", e.detail) }}</span></span>
+                                        <span class="feed-text" title=full><b>{action}</b>" "{e.name.clone()}<span class="faint">{detail}</span></span>
                                         <span class="faint num">{fmt::ago_unix(e.ts)}</span>
                                     </div>
                                 }

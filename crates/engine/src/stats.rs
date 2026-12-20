@@ -8,6 +8,7 @@ use futures_util::StreamExt;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 type Shared = Arc<Mutex<HashMap<String, ContainerStats>>>;
@@ -22,11 +23,17 @@ struct Prev {
 
 struct TaskSet(HashMap<String, JoinHandle<()>>);
 
-impl Drop for TaskSet {
-    fn drop(&mut self) {
+impl TaskSet {
+    fn stop_all(&mut self) {
         for (_, handle) in self.0.drain() {
             handle.abort();
         }
+    }
+}
+
+impl Drop for TaskSet {
+    fn drop(&mut self) {
+        self.stop_all();
     }
 }
 
@@ -38,15 +45,34 @@ pub fn now_ms() -> i64 {
 }
 
 /// Follows every running container and emits one aggregated snapshot per second.
+/// While `active` is false every stats stream is closed and nothing is emitted.
 /// Aborting the returned handle also stops all per-container streams.
-pub fn spawn(engine: Engine, emit: Arc<dyn Fn(StatsSnapshot) + Send + Sync>) -> JoinHandle<()> {
+pub fn spawn(
+    engine: Engine,
+    mut active: watch::Receiver<bool>,
+    emit: Arc<dyn Fn(StatsSnapshot) + Send + Sync>,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
         let shared: Shared = Arc::default();
         let mut tasks = TaskSet(HashMap::new());
         let mut refresh = tokio::time::interval(Duration::from_secs(2));
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         loop {
+            if !*active.borrow_and_update() {
+                tasks.stop_all();
+                shared.lock().unwrap().clear();
+                if active.wait_for(|on| *on).await.is_err() {
+                    return;
+                }
+                refresh.reset_immediately();
+                tick.reset();
+            }
             tokio::select! {
+                changed = active.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
                 _ = refresh.tick() => {
                     let Ok(list) = engine.containers().await else { continue };
                     let running: Vec<String> =

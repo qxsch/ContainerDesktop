@@ -90,6 +90,13 @@ pub fn init(store: Store) {
         store.stats.set(map);
     });
 
+    api::listen::<bool>(events::STATS_PAUSED, move |paused| {
+        store.stats_paused.set(paused);
+        if !paused {
+            store.soft_reload();
+        }
+    });
+
     api::listen::<EngineEvent>(events::ENGINE_EVENT, move |event| {
         store.events.update(|list| {
             list.insert(0, event);
@@ -114,6 +121,9 @@ pub fn init(store: Store) {
 
     let pending = Rc::new(Cell::new(false));
     api::listen::<()>(events::CHANGED, move |_| {
+        if store.stats_paused.get_untracked() {
+            return;
+        }
         if !pending.replace(true) {
             let pending = pending.clone();
             set_timeout(
@@ -126,7 +136,14 @@ pub fn init(store: Store) {
         }
     });
 
-    set_interval(move || store.soft_reload(), Duration::from_secs(10));
+    set_interval(
+        move || {
+            if !store.stats_paused.get_untracked() {
+                store.soft_reload();
+            }
+        },
+        Duration::from_secs(10),
+    );
 
     leptos::task::spawn_local(async move {
         if let Ok(status) = api::engine_status().await {

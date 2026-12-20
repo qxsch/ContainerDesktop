@@ -69,8 +69,10 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_active, active_rx) = tokio::sync::watch::channel(true);
     let task = stats::spawn(
         engine.clone(),
+        active_rx,
         Arc::new(move |snapshot| {
             let _ = tx.send(snapshot);
         }),

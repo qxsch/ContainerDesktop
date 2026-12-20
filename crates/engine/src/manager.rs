@@ -20,15 +20,18 @@ pub struct EngineManager {
     engine: RwLock<Option<Engine>>,
     status: RwLock<EngineStatus>,
     selected: watch::Sender<String>,
+    stats_active: watch::Sender<bool>,
 }
 
 impl EngineManager {
     pub fn new(initial_context: String) -> Arc<Self> {
         let (selected, _) = watch::channel(initial_context);
+        let (stats_active, _) = watch::channel(true);
         Arc::new(Self {
             engine: RwLock::new(None),
             status: RwLock::new(EngineStatus::default()),
             selected,
+            stats_active,
         })
     }
 
@@ -53,6 +56,16 @@ impl EngineManager {
                 true
             }
         });
+    }
+
+    /// Pauses or resumes the live statistics. While paused no stats streams are open.
+    /// Returns whether the state changed.
+    pub fn set_stats_active(&self, active: bool) -> bool {
+        self.stats_active.send_if_modified(|current| std::mem::replace(current, active) != active)
+    }
+
+    pub fn stats_active(&self) -> bool {
+        *self.stats_active.borrow()
     }
 
     fn publish(&self, emitter: &Arc<dyn Emitter>, status: EngineStatus) {
@@ -133,8 +146,11 @@ impl EngineManager {
                     emitter.changed();
 
                     let stats_emitter = emitter.clone();
-                    let stats_task =
-                        stats::spawn(engine.clone(), Arc::new(move |s| stats_emitter.stats(&s)));
+                    let stats_task = stats::spawn(
+                        engine.clone(),
+                        self.stats_active.subscribe(),
+                        Arc::new(move |s| stats_emitter.stats(&s)),
+                    );
                     let events_task = events::spawn(engine.clone(), emitter.clone());
 
                     let context_changed = loop {

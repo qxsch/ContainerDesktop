@@ -272,6 +272,8 @@ pub mod events {
     pub const EXEC: &str = "cd://exec";
     pub const KUBE: &str = "cd://kube";
     pub const RD: &str = "cd://rd";
+    /// `true` while live statistics are paused because the window is in the tray.
+    pub const STATS_PAUSED: &str = "cd://stats-paused";
 }
 
 mod fs;

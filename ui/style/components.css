@@ -812,6 +812,10 @@ tr.row:hover .row-actions,
 .switch.on::after {
   transform: translateX(16px);
 }
+.switch:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
 .row-between {
   display: flex;
   align-items: center;

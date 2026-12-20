@@ -159,12 +159,31 @@ pub fn set_prefs(app: AppHandle, state: State<'_, AppState>, prefs: AppPrefs) ->
         std::fs::write(path, serde_json::to_string_pretty(&prefs).map_err(err)?).map_err(err)?;
     }
     *state.prefs.lock().unwrap() = prefs;
+    sync_stats(&app, window_in_tray(&app));
     Ok(())
+}
+
+fn window_in_tray(app: &AppHandle) -> bool {
+    app.get_webview_window("main").and_then(|w| w.is_visible().ok()).is_some_and(|visible| !visible)
+}
+
+/// Pauses the live statistics while the window sits in the tray, if the user asked for that,
+/// and resumes them otherwise.
+pub fn sync_stats(app: &AppHandle, in_tray: bool) {
+    let state = app.state::<AppState>();
+    let active = !(in_tray && state.prefs.lock().unwrap().pause_stats_in_tray);
+    if state.manager.set_stats_active(active) {
+        let _ = app.emit(events::STATS_PAUSED, !active);
+        if !active {
+            tray_for_status(app, &state.manager.status());
+        }
+    }
 }
 
 // ----- tray -----
 
 pub fn show_main_window(app: &AppHandle) {
+    sync_stats(app, false);
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
@@ -222,15 +241,21 @@ fn format_bytes(bytes: u64) -> String {
 }
 
 pub fn tray_for_status(app: &AppHandle, status: &EngineStatus) {
-    let line = if status.connected {
+    let mut line = if status.connected {
         format!("Connected to {}", if status.context.is_empty() { "the engine" } else { status.context.as_str() })
     } else {
         "Engine not reachable".to_string()
     };
+    if status.connected && !app.state::<AppState>().manager.stats_active() {
+        line.push_str(" · statistics paused");
+    }
     set_tray_text(app, &line);
 }
 
 pub fn tray_for_stats(app: &AppHandle, snapshot: &StatsSnapshot) {
+    if !app.state::<AppState>().manager.stats_active() {
+        return;
+    }
     let running = snapshot.containers.len();
     let cpu: f64 = snapshot.containers.iter().map(|c| c.cpu_percent).sum();
     let mem: u64 = snapshot.containers.iter().map(|c| c.mem_usage).sum();

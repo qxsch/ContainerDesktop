@@ -2,7 +2,11 @@
 
 .feed {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 2px;
+  max-height: 372px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 .feed-item {
   display: flex;

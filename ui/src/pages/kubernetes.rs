@@ -148,7 +148,12 @@ pub fn Kubernetes() -> impl IntoView {
     provide_context(releases);
     releases.load(store, false);
 
-    if let Ok(handle) = set_interval_with_handle(move || store.soft_reload(), Duration::from_secs(3)) {
+    let poll = move || {
+        if !store.stats_paused.get_untracked() {
+            store.soft_reload();
+        }
+    };
+    if let Ok(handle) = set_interval_with_handle(poll, Duration::from_secs(3)) {
         on_cleanup(move || handle.clear());
     }
 

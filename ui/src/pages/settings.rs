@@ -12,6 +12,17 @@ fn select_engine(store: Store, name: String) {
     });
 }
 
+fn save_prefs(store: Store, change: impl FnOnce(&mut cd_models::AppPrefs)) {
+    let mut prefs = store.prefs.get_untracked();
+    change(&mut prefs);
+    store.prefs.set(prefs.clone());
+    leptos::task::spawn_local(async move {
+        if let Err(e) = api::set_prefs(&prefs).await {
+            store.toast(ToastKind::Bad, e);
+        }
+    });
+}
+
 #[component]
 pub fn Settings() -> impl IntoView {
     let store = expect_context::<Store>();
@@ -124,28 +135,30 @@ pub fn Settings() -> impl IntoView {
 
             <div class="card" style="margin-top:16px">
                 <div class="card-head"><h3>"Desktop app"</h3><span class="hint">"tray icon and window behaviour"</span></div>
-                <div class="row-between">
-                    <span class="names"><strong>"Keep running in the tray when the window is closed"</strong><span class="faint">"The tray icon shows the engine state and has Open and Quit. Turn this off to quit when the window closes."</span></span>
-                    <button
-                        class=move || if store.prefs.with(|p| p.close_to_tray) { "switch on" } else { "switch" }
-                        title="Close to tray"
-                        on:click=move |_| {
-                            let mut prefs = store.prefs.get_untracked();
-                            prefs.close_to_tray = !prefs.close_to_tray;
-                            store.prefs.set(prefs.clone());
-                            leptos::task::spawn_local(async move {
-                                if let Err(e) = api::set_prefs(&prefs).await {
-                                    store.toast(ToastKind::Bad, e);
-                                }
-                            });
-                        }
-                    ></button>
+                <div class="stack">
+                    <div class="row-between">
+                        <span class="names"><strong>"Keep running in the tray when the window is closed"</strong><span class="faint">"The tray icon shows the engine state and has Open and Quit. Turn this off to quit when the window closes."</span></span>
+                        <button
+                            class=move || if store.prefs.with(|p| p.close_to_tray) { "switch on" } else { "switch" }
+                            title="Close to tray"
+                            on:click=move |_| save_prefs(store, |p| p.close_to_tray = !p.close_to_tray)
+                        ></button>
+                    </div>
+                    <div class="row-between">
+                        <span class="names"><strong>"Pause live statistics while in the tray"</strong><span class="faint">"CPU, memory, network and disk metrics and the periodic refresh stop while the window is hidden in the tray, and resume when you open it."</span></span>
+                        <button
+                            class=move || if store.prefs.with(|p| p.close_to_tray && p.pause_stats_in_tray) { "switch on" } else { "switch" }
+                            title="Pause live statistics in the tray"
+                            disabled=move || !store.prefs.with(|p| p.close_to_tray)
+                            on:click=move |_| save_prefs(store, |p| p.pause_stats_in_tray = !p.pause_stats_in_tray)
+                        ></button>
+                    </div>
                 </div>
             </div>
 
             <div class="card" style="margin-top:16px">
                 <div class="row-between">
-                    <div class="cell-main"><span inner_html=crate::icons::LOGO></span><span class="names"><strong>"Container Desktop"</strong><span class="faint">{format!("v{} · Apache-2.0 · built with Rust, Tauri and Leptos", env!("CARGO_PKG_VERSION"))}</span></span></div>
+                    <div class="cell-main"><span inner_html=crate::icons::LOGO></span><span class="names"><strong>"Container Desktop"</strong><span class="faint">{format!("v{} · Apache-2.0", env!("CARGO_PKG_VERSION"))}</span></span></div>
                 </div>
             </div>
         </div>
