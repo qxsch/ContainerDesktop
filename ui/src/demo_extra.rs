@@ -1195,6 +1195,7 @@ fn update_command(cmd: &str) -> Result<String, String> {
 pub fn handle(cmd: &str, args: &Value) -> Result<String, String> {
     match cmd {
         c if c.starts_with("fs_") => fs_command(c, args),
+        c if c.starts_with("az_") || c.starts_with("s2s_") => crate::demo_azure::handle(c, args),
         c if c.starts_with("update_") => update_command(c),
         "image_layers" => ok(image_layers(&arg_str(args, "id"))),
         "reveal_path" | "window_theme" => ok(()),

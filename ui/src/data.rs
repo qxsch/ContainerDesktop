@@ -118,6 +118,14 @@ pub fn init(store: Store) {
         store.kube.set(status);
         store.soft_reload();
     });
+    api::listen::<S2sStatus>(events::S2S, move |status| {
+        let finished = store.s2s.with_untracked(|s| s.progress.is_some()) && status.progress.is_none();
+        store.s2s.set(status);
+        if finished {
+            store.soft_reload();
+        }
+    });
+    api::listen::<PullProgress>(events::PULL, move |progress| store.pull.set(Some(progress)));
 
     // The installer helper starts the app with how the update went; say it once.
     let told = Rc::new(Cell::new(false));
@@ -253,6 +261,11 @@ async fn refresh(store: Store, page: Page, force: bool) {
         Page::Networks => {
             if let Ok(l) = api::list_networks().await {
                 store.networks.set(l);
+            }
+            if let Ok(s) = api::s2s_status().await {
+                if store.s2s.with_untracked(|cur| cur != &s) {
+                    store.s2s.set(s);
+                }
             }
             store.networks_loaded.set(true);
         }

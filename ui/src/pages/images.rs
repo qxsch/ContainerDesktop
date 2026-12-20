@@ -98,7 +98,7 @@ pub fn Images() -> impl IntoView {
     let loading = Memo::new(move |_| !store.images_loaded.get() && store.connected());
     let no_rows = Memo::new(move |_| rows.with(|r| r.is_empty()));
     // Preferred and minimum widths: image (also takes any spare room), ID, size, created, used by, actions.
-    let cols = ColumnSizes::new(&[(320.0, 160.0), (140.0, 134.0), (100.0, 80.0), (130.0, 100.0), (140.0, 112.0), (120.0, 120.0)]);
+    let cols = ColumnSizes::new(&[(320.0, 160.0), (140.0, 134.0), (100.0, 80.0), (130.0, 100.0), (140.0, 112.0), (152.0, 152.0)]);
     let selection = Selection::new(move || rows.with(|r| r.iter().map(|i| i.id.clone()).collect()));
     let delete_selected = move || {
         let ids = selection.keys();
@@ -163,6 +163,7 @@ pub fn Images() -> impl IntoView {
                                         let browse_id = image.id.clone();
                                         let browse_name = name.clone();
                                         let kube_image = image.repo_tags.first().cloned();
+                                        let run_image = image.repo_tags.first().cloned();
                                         let in_use = image.in_use;
                                         let full_name = std::iter::once(name.clone()).chain(extra.iter().cloned()).collect::<Vec<_>>().join("\n");
                                         let (row_id, tick_id, click_id) = (image.id.clone(), image.id.clone(), image.id.clone());
@@ -197,6 +198,9 @@ pub fn Images() -> impl IntoView {
                                                 <td class="muted">{fmt::ago_unix(image.created)}</td>
                                                 <td>{if in_use > 0 { view! { <span class="badge ok">{format!("{}", fmt::count(in_use as u64, "container"))}</span> }.into_any() } else { view! { <span class="faint">"Unused"</span> }.into_any() }}</td>
                                                 <td class="right"><span class="row-actions">
+                                                    {run_image.map(|reference| view! {
+                                                        <button class="btn ghost icon-only sm" title="Run a container from this image" on:click=move |_| store.container_create.set(Some(reference.clone()))><Icon name="play" size=15/></button>
+                                                    })}
                                                     {kube_image.map(|reference| view! {
                                                         <button class="btn ghost icon-only sm" title="Load into the Kubernetes cluster" disabled=move || store.kube.with(|k| k.state != KubeState::Running) on:click=move |_| {
                                                             let reference = reference.clone();

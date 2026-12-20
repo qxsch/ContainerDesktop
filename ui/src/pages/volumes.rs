@@ -95,6 +95,7 @@ pub fn Volumes() -> impl IntoView {
                         <input class="input" placeholder="Search volumes…" prop:value=move || query.get() on:input=move |ev| query.set(event_target_value(&ev))/>
                     </div>
                     <button class="btn danger" on:click=prune><Icon name="trash" size=15/>"Prune unused"</button>
+                    <button class="btn primary" on:click=move |_| store.volume_create.set(Some(VolumeTarget::default()))><Icon name="plus" size=15/>"New volume"</button>
                 },
             )}
             <div class="table-wrap" node_ref=cols.wrap()>
@@ -103,7 +104,10 @@ pub fn Volumes() -> impl IntoView {
                         return skeleton_rows(4).into_any();
                     }
                     if no_rows.get() {
-                        return empty_state("database", "No volumes", "Named volumes created by Compose or docker volume create appear here.").into_any();
+                        return empty_state("database", "No volumes", view! {
+                            "Named volumes created by Compose, docker volume create or the button below appear here."
+                            <div class="empty-action"><button class="btn primary" on:click=move |_| store.volume_create.set(Some(VolumeTarget::default()))><Icon name="plus" size=15/>"New volume"</button></div>
+                        }).into_any();
                     }
                     view! {
                         <table class=cols.table_class() style=cols.table_style()>

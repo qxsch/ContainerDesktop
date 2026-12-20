@@ -356,6 +356,7 @@ pub fn Containers() -> impl IntoView {
                         <button class=move || if filter.get() == Filter::Running { "on" } else { "" } on:click=move |_| filter.set(Filter::Running)>"Running"<span class="count">{move || counts().1}</span></button>
                         <button class=move || if filter.get() == Filter::Stopped { "on" } else { "" } on:click=move |_| filter.set(Filter::Stopped)>"Stopped"<span class="count">{move || { let (t, r) = counts(); t - r }}</span></button>
                     </div>
+                    <button class="btn primary" on:click=move |_| store.container_create.set(Some(String::new()))><Icon name="plus" size=15/>"New container"</button>
                 },
             )}
 
@@ -365,7 +366,10 @@ pub fn Containers() -> impl IntoView {
                         return skeleton_rows(5).into_any();
                     }
                     if no_containers.get() {
-                        return empty_state("box", "No containers yet", view! { "Try " <span class="chip">"docker run -d -p 8080:80 nginx"</span> " in a terminal — it shows up here instantly." }).into_any();
+                        return empty_state("box", "No containers yet", view! {
+                            "Start one from an image, or try " <span class="chip">"docker run -d -p 8080:80 nginx"</span> " in a terminal. It shows up here instantly."
+                            <div class="empty-action"><button class="btn primary" on:click=move |_| store.container_create.set(Some(String::new()))><Icon name="plus" size=15/>"New container"</button></div>
+                        }).into_any();
                     }
                     if no_rows.get() {
                         return empty_state("search", "No matches", "Nothing fits the current search or filter.").into_any();
