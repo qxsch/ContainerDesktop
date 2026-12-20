@@ -32,9 +32,9 @@ jobs:
       - name: Check the UI (wasm)
         run: cargo check -p cd-ui --target wasm32-unknown-unknown --locked
 
-  # The full edition's backend: builds the system disk, its notices and its source code. The Dockerfile itself
-  # checks that what the app relies on (cd-init, the engine, the data disk tools, the emulators) is in the root
-  # file system.
+  # The full edition's backend: builds the system disk and its notices, among them the links to the source code. The
+  # Dockerfile itself checks that what the app relies on (cd-init, the engine, the data disk tools, the emulators) is
+  # in the root file system.
   rootfs:
     name: Backend system disk
     runs-on: ubuntu-latest
@@ -49,7 +49,7 @@ jobs:
 
       - name: Build the system disk
         shell: pwsh
-        run: ./backend/build-rootfs.ps1 -Output backend/dist/backend -Sources "$env:RUNNER_TEMP/system-sources.tar"
+        run: ./backend/build-rootfs.ps1 -Output backend/dist/backend
 
       - name: Check the manifest and the disk
         shell: bash
@@ -62,20 +62,22 @@ jobs:
           sig=$(gzip -dc "$disk" | head -c 8 || true)
           [ "$sig" = vhdxfile ] || { echo "$disk is not a gzipped VHDX"; exit 1; }
 
-      - name: Check the notices and the source code
+      - name: Check the notices and the source links
         shell: bash
         run: |
           notices=backend/dist/licenses/system
+          sources=backend/dist/licenses/sources.txt
           for f in packages.txt versions.txt moby/NOTICE docker-cli/NOTICE containerd/NOTICE runc/NOTICE tini/LICENSE qemu/COPYING; do
             [ -s "$notices/$f" ] || { echo "missing notice $f"; exit 1; }
           done
           cat "$notices/versions.txt"
-          mkdir "$RUNNER_TEMP/sources"
-          tar -xf "$RUNNER_TEMP/system-sources.tar" -C "$RUNNER_TEMP/sources"
-          (cd "$RUNNER_TEMP/sources" && sha256sum --quiet -c SHA256SUMS)
-          # One Alpine source package for every origin in packages.txt, and the emulators' QEMU and binfmt.
+          # The introduction first, a recipe for every origin in packages.txt, the emulators' sources, and links only.
+          head -n 1 "$sources" | grep -q '^If you are interested in the sources' || { echo "sources.txt does not start with the introduction"; exit 1; }
           origins=$(grep -v '^#' "$notices/packages.txt" | tail -n +2 | cut -f3 | sort -u | wc -l)
-          packages=$(ls "$RUNNER_TEMP/sources/alpine" | grep -c '\.src\.tar\.gz$')
-          echo "$packages source packages for $origins origins"
-          [ "$origins" -eq "$packages" ] || exit 1
-          ls "$RUNNER_TEMP/sources/qemu"/qemu-*.tar.xz "$RUNNER_TEMP/sources/qemu"/binfmt-*.tar.gz
+          recipes=$(grep -c '^  recipe    https://github.com/alpinelinux/aports/tree/[0-9a-f]\{40\}/' "$sources")
+          echo "$recipes recipes for $origins origins"
+          [ "$origins" -eq "$recipes" ] || exit 1
+          grep -q '^  upstream  https://download.qemu.org/qemu-[0-9.]*\.tar\.xz$' "$sources"
+          grep -q '^  upstream  https://github.com/tonistiigi/binfmt/archive/[0-9a-f]*\.tar\.gz$' "$sources"
+          if grep '^  [a-z]' "$sources" | grep -v '^  [a-z]*  *\(https\?\|ftp\)://[^ ]*$'; then echo "not a link"; exit 1; fi
+          echo "sources.txt: $(grep -c '^  [a-z]' "$sources") links, $(wc -c < "$sources") bytes"

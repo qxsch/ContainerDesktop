@@ -9,24 +9,21 @@
   "container-desktop" WSL distribution on first start. Versions come from backend\versions.json.
 
   It also exports the disk's third-party notices (backend\third-party.sh): the license and NOTICE files of
-  the engine components and the list of Alpine packages, which the installer ships in licenses\system.
-  With -Sources it writes the disk's source code, which each release attaches, to that tar file.
+  the engine components and the list of Alpine packages, which the installer ships in licenses\system, and
+  sources.txt, the links to the source code of everything in the full installer, which goes next to that
+  folder (licenses\sources.txt) and which each release attaches.
 
   Needs a Docker engine on the build machine (Linux, or a Docker engine on Windows) and runs under
   Windows PowerShell 5.1 and PowerShell 7.
 
 .EXAMPLE
   pwsh -File backend\build-rootfs.ps1 -Output backend\dist\backend
-
-.EXAMPLE
-  pwsh -File backend\build-rootfs.ps1 -Output backend\dist\backend -Sources dist-release\system-sources.tar
 #>
 [CmdletBinding()]
 param(
   [string] $Output,
-  # Where the notices go; licenses\system next to the output folder when not given.
-  [string] $Licenses,
-  [string] $Sources
+  # Where the notices go; licenses\system next to the output folder when not given. sources.txt goes to its parent.
+  [string] $Licenses
 )
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -59,7 +56,10 @@ $common = @(
   '--build-arg', "BINFMT_IMAGE=$($versions.binfmt.image)",
   '--build-arg', "BINFMT_PLATFORMS=$($versions.binfmt.platforms)",
   '--build-arg', "DOCKER_VERSION=$($versions.docker.version)",
-  '--build-arg', "DOCKER_LINUX_SHA256=$($versions.docker.linuxTgzSha256)"
+  '--build-arg', "DOCKER_LINUX_SHA256=$($versions.docker.linuxTgzSha256)",
+  '--build-arg', "COMPOSE_VERSION=$($versions.compose.version)",
+  '--build-arg', "BUILDX_VERSION=$($versions.buildx.version)",
+  '--build-arg', "CREDENTIAL_HELPER_VERSION=$($versions.credentialHelper.version)"
 )
 function Invoke-Build([string] $Target, [string] $Destination) {
   & docker @common --target $Target --output $Destination
@@ -104,12 +104,9 @@ Write-Host "Writing the third-party notices to $Licenses"
 if (Test-Path $Licenses) { Remove-Item -Recurse -Force $Licenses }
 New-Item -ItemType Directory -Force $Licenses | Out-Null
 Invoke-Build 'notices' "type=local,dest=$Licenses"
-if (-not (Test-Path (Join-Path $Licenses 'packages.txt'))) { throw 'the build wrote no packages.txt' }
-
-if ($Sources) {
-  Write-Host "Collecting the source code into $Sources"
-  $dir = Split-Path -Parent $Sources
-  if ($dir) { New-Item -ItemType Directory -Force $dir | Out-Null }
-  Invoke-Build 'sources' "type=tar,dest=$Sources"
-  Write-Host ("{0} ({1:N1} MiB)" -f (Split-Path -Leaf $Sources), ((Get-Item $Sources).Length / 1MB))
+foreach ($file in 'packages.txt', 'sources.txt') {
+  if (-not (Test-Path (Join-Path $Licenses $file))) { throw "the build wrote no $file" }
 }
+$sourcesList = Join-Path (Split-Path -Parent $Licenses) 'sources.txt'
+Move-Item -Force (Join-Path $Licenses 'sources.txt') $sourcesList
+Write-Host ("{0} ({1:N1} KiB)" -f $sourcesList, ((Get-Item $sourcesList).Length / 1KB))

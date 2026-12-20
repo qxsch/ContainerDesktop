@@ -6,9 +6,9 @@ name: Release
 #
 #   ContainerDesktop-1.0.0-x64-ui.msi    the app alone, for Rancher Desktop or Docker Desktop
 #   ContainerDesktop-1.0.0-x64-full.msi  the app with its own engine in WSL 2 and the docker CLI
-#   ContainerDesktop-1.0.0-system-sources.tar
-#                                        the source code of the full edition's system disk (Alpine's
-#                                        source packages, QEMU), as its GPL parts require
+#   ContainerDesktop-1.0.0-sources.txt   where to download the source code of everything the full
+#                                        installer bundles, pinned to the versions in it (the full
+#                                        installer carries the same file in licenses\sources.txt)
 #
 # The in-app updater picks the installer of its own edition by these names. Updaters before 0.8.0
 # take the first ContainerDesktop-*-x64.msi of a release, which neither name matches, so they never
@@ -39,7 +39,7 @@ concurrency:
 jobs:
   # The full edition's engine: a system disk with Alpine and Docker, built with buildx, which the
   # Windows runners do not have for Linux images. Also its third-party notices, which the full MSI
-  # ships in licenses\system, and its source code, which the release carries next to the MSIs.
+  # ships in licenses, among them sources.txt, which the release also carries next to the MSIs.
   rootfs:
     name: Backend system disk
     runs-on: ubuntu-latest
@@ -55,37 +55,29 @@ jobs:
 
       - name: Build the system disk
         shell: pwsh
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          $sources = "dist-release/ContainerDesktop-$env:VERSION-system-sources.tar"
-          ./backend/build-rootfs.ps1 -Output backend/dist/backend -Sources $sources
-          $hash = (Get-FileHash $sources -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  $(Split-Path -Leaf $sources)" | Out-File -FilePath "$sources.sha256" -Encoding ascii -NoNewline
+        run: ./backend/build-rootfs.ps1 -Output backend/dist/backend
 
-      # Holds backend/ (the disk and its manifest) and licenses/system/.
+      # Holds backend/ (the disk and its manifest), licenses/system/ and licenses/sources.txt.
       - uses: actions/upload-artifact@v4
         with:
           name: backend-rootfs
           path: |
             backend/dist/backend/
             backend/dist/licenses/system/
+            backend/dist/licenses/sources.txt
           if-no-files-found: error
           retention-days: 7
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: system-sources
-          path: dist-release/*
-          if-no-files-found: error
-          retention-days: 7
-
-      - name: Attach the source code to the release
+      - name: Attach the source links to the release
         if: github.event_name == 'release'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh release upload "$RELEASE_TAG" dist-release/* --clobber
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          mkdir -p dist-release
+          cp backend/dist/licenses/sources.txt "dist-release/ContainerDesktop-$VERSION-sources.txt"
+          gh release upload "$RELEASE_TAG" "dist-release/ContainerDesktop-$VERSION-sources.txt" --clobber
 
   windows:
     name: Windows MSI (${{ matrix.edition }})
