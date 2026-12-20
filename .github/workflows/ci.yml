@@ -14,8 +14,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  windows:
-    name: Windows build and tests
+  tests:
+    name: Tests
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -27,7 +27,3 @@ jobs:
 
       - name: Check the UI (wasm)
         run: cargo check -p cd-ui --target wasm32-unknown-unknown --locked
-
-      # The same optimised build the release ships, without packaging the installer.
-      - name: Release build
-        run: cargo tauri build --ci --no-bundle
