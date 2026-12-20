@@ -36,5 +36,4 @@ $text = ([regex] $pattern).Replace($text, "`${1}`"$version`"", 1)
 Write-Host "Version $version"
 if ($env:GITHUB_OUTPUT) {
   "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-  "prerelease=$(if ($null -ne $pre) { 'true' } else { 'false' })" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 }
