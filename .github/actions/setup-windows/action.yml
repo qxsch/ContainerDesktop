@@ -1,0 +1,48 @@
+name: Set up the Windows toolchain
+description: Rust stable with the wasm target, the cargo cache, Trunk and the Tauri CLI.
+
+inputs:
+  trunk-version:
+    description: Trunk release to install.
+    default: "0.22.2"
+  tauri-cli-version:
+    description: Tauri CLI release to install.
+    default: "2.13.1"
+
+runs:
+  using: composite
+  steps:
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        targets: wasm32-unknown-unknown
+
+    - uses: Swatinem/rust-cache@v2
+      with:
+        shared-key: windows
+
+    # Prebuilt binaries from the projects' own GitHub releases, so nothing is compiled here.
+    - name: Install Trunk and the Tauri CLI
+      shell: pwsh
+      env:
+        TRUNK_VERSION: ${{ inputs.trunk-version }}
+        TAURI_CLI_VERSION: ${{ inputs.tauri-cli-version }}
+      run: |
+        $tools = Join-Path $env:RUNNER_TEMP 'cd-tools'
+        New-Item -ItemType Directory -Force $tools | Out-Null
+        $downloads = [ordered]@{
+          'trunk.zip'       = "https://github.com/trunk-rs/trunk/releases/download/v$env:TRUNK_VERSION/trunk-x86_64-pc-windows-msvc.zip"
+          'cargo-tauri.zip' = "https://github.com/tauri-apps/tauri/releases/download/tauri-cli-v$env:TAURI_CLI_VERSION/cargo-tauri-x86_64-pc-windows-msvc.zip"
+        }
+        foreach ($name in $downloads.Keys) {
+          $zip = Join-Path $env:RUNNER_TEMP $name
+          Invoke-WebRequest $downloads[$name] -OutFile $zip
+          Expand-Archive $zip -DestinationPath $tools -Force
+        }
+        $tools | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+    - name: Tool versions
+      shell: pwsh
+      run: |
+        rustc --version
+        trunk --version
+        cargo tauri --version
