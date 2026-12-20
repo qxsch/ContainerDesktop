@@ -24,24 +24,51 @@ Both install to the same place and share the upgrade code, so installing the oth
 
 ## What it does
 
-| Area | Features |
-| --- | --- |
-| Overview | Live CPU, memory, network and disk I/O for the whole engine and per container, stacked resource chart, top consumers, storage breakdown, engine activity feed |
-| Containers | Compose projects grouped with bulk start, stop, restart and delete, filters, ports as clickable chips, live stats per row, and a New container dialog (ports, volumes and Windows folders, environment, network, restart policy, limits; a missing image is pulled with progress) |
-| Container drawer | Overview, streaming logs (search, follow, wrap), terminal (xterm.js over `docker exec`), file browser with editing, per-container stats charts, full config, networks and mounts. The drawer is resizable. |
-| Files | Browse and preview files in containers, volumes and images; edit text files in running containers and in volumes; browse an image layer by layer with added, changed and deleted files marked |
-| Images, volumes | Usage, size and attachment counts, prune and remove with confirmation, Compose project labels, load an image into the Kubernetes cluster, run a container from an image in one click, create volumes |
-| Networks | Create (driver, subnet, gateway, IP range, internal, attachable, IPv6, labels), inspect, connect and disconnect containers with alias and fixed IP, prune, opt-in Azure site-to-site VPN per network |
-| Builds and cache | Every buildx builder with driver, BuildKit version and platforms, build cache usage and prune, multi-arch setup tips, unreachable builders flagged |
-| Kubernetes | Opt-in single-node k3s cluster: enable, start, stop, upgrade, remove completely. Pods, deployments, services and nodes with logs, scale, restart, delete, apply YAML, NodePort links and kubeconfig merge |
-| Resources | Start and stop the engine (Rancher Desktop, or the full edition's own backend with a system only or full reset), engine usage, WSL memory, CPU and swap limits (`.wslconfig`), virtual disks |
-| Settings | Engine selection, theme and accent colour (the native title bar follows the theme), close to tray, pause live statistics while in the tray, compatibility signals |
+<table>
+<tr>
+<td width="50%" valign="top"><b>Overview</b><br>Live CPU, memory, network and disk I/O for the engine and every container, with top consumers, storage and an activity feed.<br><br><a href="docs/img/overview.png"><img src="docs/img/overview.png" alt="Overview"></a></td>
+<td width="50%" valign="top"><b>Compose-aware containers</b><br>Projects are grouped, with start, stop and restart per project. Tick a project, a range (Shift-click) or everything, and delete them in one go.<br><br><a href="docs/img/containers-select.png"><img src="docs/img/containers-select.png" alt="Containers grouped by Compose project, with several selected"></a></td>
+</tr>
+<tr>
+<td width="50%" valign="top"><b>New container</b><br>Image, ports, volumes and Windows folders, environment, network, restart policy and limits. A missing image is pulled with progress.<br><br><a href="docs/img/new-container.png"><img src="docs/img/new-container.png" alt="New container dialog"></a></td>
+<td width="50%" valign="top"><b>Logs</b><br>Streaming logs with filter, follow, wrap and timestamps.<br><br><a href="docs/img/drawer-logs.png"><img src="docs/img/drawer-logs.png" alt="Container logs"></a></td>
+</tr>
+<tr>
+<td width="50%" valign="top"><b>Terminal</b><br>A real shell in the container (xterm.js over <code>docker exec</code>): bash if the image has it, otherwise sh.<br><br><a href="docs/img/drawer-terminal.png"><img src="docs/img/drawer-terminal.png" alt="Container terminal"></a></td>
+<td width="50%" valign="top"><b>Files</b><br>Browse, upload, download and edit files in containers and volumes.<br><br><a href="docs/img/drawer-files.png"><img src="docs/img/drawer-files.png" alt="Container file browser"></a></td>
+</tr>
+<tr>
+<td width="50%" valign="top"><b>Stats</b><br>CPU, memory, network and disk I/O charts for each container.<br><br><a href="docs/img/drawer-stats.png"><img src="docs/img/drawer-stats.png" alt="Container stats"></a></td>
+<td width="50%" valign="top"><b>Image layers</b><br>Walk an image layer by layer, from the Dockerfile step to the files it added, changed or deleted.<br><br><a href="docs/img/image-layers.png"><img src="docs/img/image-layers.png" alt="Image layers"></a></td>
+</tr>
+<tr>
+<td width="50%" valign="top"><b>Networks</b><br>Create, inspect, connect and prune networks, with subnets, gateways and Compose projects at a glance.<br><br><a href="docs/img/networks.png"><img src="docs/img/networks.png" alt="Networks"></a></td>
+<td width="50%" valign="top"><b>Azure site-to-site</b><br>Connect a Docker network to an Azure virtual network over a VPN tunnel, with traffic, DNS and snippets ready to paste.<br><br><a href="docs/img/azure.png"><img src="docs/img/azure.png" alt="Azure site-to-site connection"></a></td>
+</tr>
+<tr>
+<td width="50%" valign="top"><b>Builds and cache</b><br>Every buildx builder with its platforms, and the build cache with what it holds and how much you can prune.<br><br><a href="docs/img/builds.png"><img src="docs/img/builds.png" alt="Builds and cache"></a></td>
+<td width="50%" valign="top"><b>Kubernetes</b><br>An opt-in single-node k3s cluster: pods, deployments, services and nodes, logs, scale, apply YAML and kubeconfig merge.<br><br><a href="docs/img/kubernetes.png"><img src="docs/img/kubernetes.png" alt="Kubernetes"></a></td>
+</tr>
+<tr>
+<td width="50%" valign="top"><b>Engine and resources (full edition)</b><br>Start, stop and reset the built-in backend, set WSL memory, CPU and swap limits, and see how full the data disk is.<br><br><a href="docs/img/resources-full.png"><img src="docs/img/resources-full.png" alt="Resources in the full edition"></a></td>
+<td width="50%" valign="top"><b>A data disk that grows with you</b><br>It starts with a 32 GiB limit and only takes the space it uses. Raise the limit any time; it is never lowered.<br><br><a href="docs/img/grow-disk.png"><img src="docs/img/grow-disk.png" alt="Increase the data disk limit"></a></td>
+</tr>
+<tr>
+<td width="50%" valign="top"><b>Disk space warnings</b><br>A banner on every page when the data disk or the Windows drive runs low, one click away from more space.<br><br><a href="docs/img/disk-warning.png"><img src="docs/img/disk-warning.png" alt="Data disk almost full warning"></a></td>
+<td width="50%" valign="top"><b>Updates built in</b><br>Release notes in the app. Update now fetches the installer of your edition, checks its SHA-256 and installs it.<br><br><a href="docs/img/update.png"><img src="docs/img/update.png" alt="Update with release notes"></a></td>
+</tr>
+<tr>
+<td width="50%" valign="top"><b>UI edition with Rancher Desktop</b><br>Start and stop Rancher Desktop from the app, with the same limits and disk views.<br><br><a href="docs/img/resources-ui.png"><img src="docs/img/resources-ui.png" alt="Resources in the UI edition with Rancher Desktop"></a></td>
+<td width="50%" valign="top"><b>Settings</b><br>Engine selection, a dark, light or system theme with accent colours, tray behaviour and compatibility checks.<br><br><a href="docs/img/settings.png"><img src="docs/img/settings.png" alt="Settings"></a></td>
+</tr>
+</table>
 
-The app lives in the tray: the icon shows whether the engine is running, and closing the window keeps the app running unless you turn that off in Settings. While the window is hidden in the tray the app stops sampling live statistics (turn that off in Settings if you want the tray tooltip to keep updating); they resume as soon as the window is shown again.
+And a few more things:
 
-The container, image, volume and network tables fit the window: columns shrink towards a minimum before the table scrolls sideways, and long names are cut off with the full name on hover. Drag a column edge in the header to resize it (double-click it to fit the window again); the table then scrolls inside its box, with the header pinned. Column widths reset when you switch pages. To delete several containers, images or volumes at once, tick their boxes (Shift-click ticks a range, the header box ticks everything listed, a compose project's box ticks all its containers) and choose Delete in the bar at the bottom; one confirmation lists them all.
-
-The UI never needs a Docker Desktop installation. It also runs against mock data (see Demo mode) so you can work on the design without an engine.
+- **Lives in the tray.** The icon shows whether the engine runs, closing the window keeps the app running, and live statistics pause while the window is hidden (both can be turned off in Settings).
+- **Images and volumes.** Usage, size and attachment counts, prune and remove with confirmation, run a container from an image in one click, load an image into the Kubernetes cluster, create volumes.
+- **Tables that fit.** Columns shrink before a table scrolls sideways; drag a header edge to resize a column, double-click it to fit the window again.
+- **No Docker Desktop needed.** The UI also runs against mock data (see Demo mode), which is where these screenshots come from.
 
 ## Architecture
 
@@ -240,6 +267,7 @@ backend          the full edition's engine: Dockerfile, guest scripts (rootfs/),
 ui               Leptos frontend (components, pages, charts, demo backend, CSS design system)
 ui/assets/xterm  xterm.js 5.5.0 (MIT), vendored
 scripts          engine verification, release version from a tag, CLI download for the full edition
+docs/img         README screenshots (demo mode, light theme)
 .github          CI and release workflows, shared Windows toolchain setup
 ```
 
