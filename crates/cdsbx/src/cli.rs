@@ -1,5 +1,8 @@
 use anyhow::{ensure, Context, Result};
-use cdsbx::{Config, Host, Input, Launch, Mount, Policy, Profile, Streams};
+use cdsbx::{
+    parse_size, plan_id, read_policy, Config, Host, Input, Launch, Mount, Policy, Profile,
+    PublishedPort, Resources, State, Streams,
+};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use crossterm::{
     event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
@@ -7,6 +10,7 @@ use crossterm::{
 };
 use std::{
     io::{self, IsTerminal, Write},
+    path::PathBuf,
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
@@ -25,17 +29,63 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Build and manage local profiles. No agent is bundled.
+    Profile {
+        #[command(subcommand)]
+        action: Profiles,
+    },
+    /// Inspect a resolved project without running it.
+    Plan(ProjectFile),
+    /// Start the approved project, creating its private disk on first use.
+    Up(ProjectFile),
+    /// Stop a project without deleting its private disk.
+    Down(ProjectFile),
+    /// Recreate a stopped project; permanently deletes its previous private disk.
+    Rebuild {
+        #[command(flatten)]
+        project: ProjectFile,
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Run the configured profile command in a running sandbox.
+    Attach {
+        name: Option<String>,
+        #[arg(short, long, default_value = "cdsbx.yaml")]
+        file: PathBuf,
+    },
+    /// Print an OpenSSH / VS Code Remote-SSH entry for an explicitly published SSH listener.
+    SshConfig {
+        name: String,
+        #[arg(long, default_value = "22")]
+        guest_port: u16,
+        #[arg(long, default_value = "user")]
+        user: String,
+    },
+    /// Validate, inspect or replace the host-enforced egress policy.
+    Network {
+        #[command(subcommand)]
+        action: Networks,
+    },
+    /// Report logical storage usage in bytes (including sparse disk capacities).
+    Df,
+    /// List locally built image digests.
+    Image {
+        #[command(subcommand)]
+        action: Images,
+    },
+    /// Remove unreferenced profile images; no sandbox disks are removed.
+    Prune(Prune),
     /// Verify the installed runtime; optionally execute a disposable Linux command.
     Doctor {
         #[arg(long)]
         boot: bool,
-        #[arg(long, value_enum, default_value = "base")]
-        profile: Profile,
+        #[arg(long, default_value = "base")]
+        profile: String,
     },
     /// Capture a clean local template. Use --network for proxy-enabled guests.
     Prepare {
-        #[arg(value_enum, default_value = "base")]
-        profile: Profile,
+        #[arg(default_value = "base")]
+        profile: String,
         #[arg(long)]
         network: bool,
     },
@@ -46,8 +96,8 @@ enum Action {
     },
     /// Time command output and shutdown separately, including Windows process startup.
     Bench {
-        #[arg(long, value_enum, default_value = "base")]
-        profile: Profile,
+        #[arg(long, default_value = "base")]
+        profile: String,
         #[arg(long, value_enum, default_value = "auto")]
         launch: Launch,
         /// Measure reattachment to a running sandbox instead of launching a new one.
@@ -64,18 +114,49 @@ enum Action {
         config: Options,
         #[arg(long, value_enum, default_value = "auto")]
         launch: Launch,
-        #[arg(last = true, required = true)]
+        #[arg(last = true)]
         argv: Vec<String>,
     },
     Create {
         name: String,
         #[command(flatten)]
         config: Options,
+        /// Freeze after this many seconds without an exec or published connection.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        idle_pause_secs: Option<u64>,
+        /// Stop after this many idle seconds (including time automatically paused).
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        idle_stop_secs: Option<u64>,
     },
+    /// Start a named VM and its per-user supervisor in the background.
     Start {
         name: String,
         #[arg(long, value_enum, default_value = "auto")]
         launch: Launch,
+    },
+    #[command(hide = true)]
+    Supervise {
+        name: String,
+        #[arg(long, value_enum)]
+        launch: Launch,
+    },
+    /// List configured loopback TCP mappings.
+    Ports {
+        name: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Forward a Windows loopback TCP port to guest loopback.
+    Publish {
+        name: String,
+        #[arg(value_name = "HOST:GUEST")]
+        port: PublishedPort,
+    },
+    /// Remove a mapping and close its active connections.
+    Unpublish {
+        name: String,
+        #[arg(value_parser = clap::value_parser!(u16).range(1..))]
+        host: u16,
     },
     Exec {
         name: String,
@@ -87,6 +168,12 @@ enum Action {
     },
     Diff {
         name: String,
+    },
+    /// Export committed HEAD history from a private clone to a new Git bundle.
+    Bundle {
+        name: String,
+        #[arg(long)]
+        to: PathBuf,
     },
     Export {
         name: String,
@@ -125,6 +212,93 @@ enum Action {
     },
 }
 
+#[derive(Args)]
+struct ProjectFile {
+    #[arg(short, long, default_value = "cdsbx.yaml")]
+    file: PathBuf,
+    /// Approve exactly the plan hash printed by `plan` (for unattended use).
+    #[arg(long)]
+    approve: Option<String>,
+}
+
+#[derive(Args)]
+struct Prune {
+    #[arg(long)]
+    dry_run: bool,
+    #[arg(long)]
+    unused: bool,
+    /// Only images at least this old (e.g. 7d or 24h).
+    #[arg(long)]
+    older_than: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum Images {
+    Ls,
+    Rm { id: String },
+    Prune(Prune),
+}
+
+#[derive(Subcommand)]
+enum Profiles {
+    /// Print an editable YAML recipe.
+    Init {
+        name: String,
+        #[arg(long, default_value = "dev")]
+        extends: String,
+    },
+    /// Inspect build commands and permissions without building.
+    Plan(RecipeFile),
+    /// Install a local profile after reviewing the resolved recipe.
+    Build(RecipeFile),
+    /// Re-read and rebuild the installed recipe from its source.
+    Update {
+        name: String,
+        #[arg(long)]
+        approve: Option<String>,
+    },
+    Ls,
+    Inspect {
+        name: String,
+    },
+    /// Print the resolved build identity and immutable image digest as YAML.
+    Lock {
+        name: String,
+    },
+    Rm {
+        name: String,
+    },
+    Prune(Prune),
+}
+
+#[derive(Args)]
+struct RecipeFile {
+    file: PathBuf,
+    /// Override the parent to reuse this recipe on a different image.
+    #[arg(long)]
+    extends: Option<String>,
+    #[arg(long)]
+    name: Option<String>,
+    #[arg(long)]
+    approve: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum Networks {
+    Validate {
+        file: PathBuf,
+    },
+    Inspect {
+        name: String,
+    },
+    Apply {
+        name: String,
+        file: PathBuf,
+        #[arg(long)]
+        approve: Option<String>,
+    },
+}
+
 #[derive(Subcommand)]
 enum Pool {
     Serve {
@@ -144,20 +318,40 @@ enum Network {
 
 #[derive(Args)]
 struct Options {
-    #[arg(long, value_enum, default_value = "base")]
-    profile: Profile,
-    #[arg(long, value_enum, default_value = "none")]
-    network: Network,
+    #[arg(long, default_value = "base")]
+    profile: String,
+    #[arg(long, value_enum)]
+    network: Option<Network>,
+    /// Read a versioned firewall policy. Overrides this profile's runtime policy.
+    #[arg(long, conflicts_with_all = ["network", "domain", "lockdown"])]
+    firewall: Option<PathBuf>,
+    #[arg(long, requires = "firewall")]
+    approve: Option<String>,
+    /// Require no NIC, no live mounts and no published ports.
+    #[arg(long, conflicts_with_all = ["network", "domain"])]
+    lockdown: bool,
+    #[arg(long)]
+    cpus: Option<u32>,
+    #[arg(long, value_parser = parse_size)]
+    memory: Option<u64>,
+    #[arg(long, value_parser = parse_size)]
+    disk: Option<u64>,
+    /// Non-secret KEY=VALUE for guest commands. Saved in the sandbox record.
+    #[arg(long, short = 'e')]
+    env: Vec<String>,
     /// A DNS name or *.example.org. Repeat for multiple domains.
     #[arg(long)]
     domain: Vec<String>,
+    /// Map Windows 127.0.0.1 to guest 127.0.0.1 over the control channel; repeatable.
+    #[arg(long, value_name = "HOST:GUEST")]
+    publish: Vec<PublishedPort>,
     /// Host directory, guest directory, and optional access, e.g. C:\src,/workspace,ro.
     #[arg(long,value_name="HOST,GUEST[,ro|rw]",value_parser=parse_mount)]
     mount: Vec<Mount>,
     /// Copy tracked Git files into private storage, or mount the selected directory live.
     #[arg(long)]
     workspace: Option<std::path::PathBuf>,
-    #[arg(long,requires="workspace",value_parser=["copy","ro","rw"])]
+    #[arg(long,requires="workspace",value_parser=["copy","clone","ro","rw"])]
     mode: Option<String>,
 }
 fn parse_mount(s: &str) -> Result<Mount> {
@@ -178,34 +372,255 @@ fn parse_mount(s: &str) -> Result<Mount> {
     })
 }
 impl Options {
-    fn config(self) -> Result<Config> {
-        let network = match self.network {
-            Network::None => {
+    fn config(self, host: &Host) -> Result<Config> {
+        let mut config = host.profile(&self.profile)?;
+        let mut policy_warned = false;
+        config.network = match self.network {
+            None | Some(Network::None) => {
                 ensure!(
                     self.domain.is_empty(),
                     "--domain requires --network allowlist or denylist"
                 );
-                Policy::None
+                if self.lockdown || self.network.is_some() {
+                    Policy::None
+                } else if let Some(file) = self.firewall {
+                    let policy = read_policy(&file)?;
+                    warn_policy_risks(&policy);
+                    policy_warned = true;
+                    confirm(&policy, self.approve.as_deref())?;
+                    policy
+                } else {
+                    config.network
+                }
             }
-            Network::Allowlist => Policy::Allowlist(self.domain),
-            Network::Denylist => Policy::Denylist(self.domain),
+            Some(Network::Allowlist) => Policy::Allowlist(self.domain),
+            Some(Network::Denylist) => Policy::Denylist(self.domain),
         };
-        let mut mounts = self.mount;
-        let mut workspace = self.workspace;
-        if matches!(self.mode.as_deref(), Some("ro" | "rw")) {
-            mounts.push(Mount {
-                host: workspace.take().context("missing workspace")?,
-                guest: "/workspace".into(),
-                writable: self.mode.as_deref() == Some("rw"),
-            });
+        config.lockdown |= self.lockdown;
+        config.resources.overlay(Resources {
+            cpus: self.cpus,
+            memory_mib: self.memory,
+            disk_mib: self.disk,
+        });
+        for entry in self.env {
+            let (key, value) = entry.split_once('=').context("use --env KEY=VALUE")?;
+            config.env.insert(key.into(), value.into());
         }
-        Ok(Config {
-            profile: self.profile,
-            mounts,
-            network,
-            workspace,
-        })
+        config.publish = self.publish;
+        config.mounts = self.mount;
+        if let Some(workspace) = self.workspace {
+            config.workspace_mode(workspace, self.mode.as_deref().unwrap_or("copy"))?;
+        }
+        config.check_grants()?;
+        if !policy_warned {
+            warn_policy_risks(&config.network);
+        }
+        warn_published_ports(&config.publish);
+        Ok(config)
     }
+}
+
+fn show_plan(value: &impl serde::Serialize) -> Result<String> {
+    let id = plan_id(value)?;
+    eprintln!(
+        "{}\nPlan SHA256: {id}",
+        serde_json::to_string_pretty(value)?
+    );
+    Ok(id)
+}
+
+fn describe(config: &Config) {
+    eprintln!(
+        "{} ({}): {} CPUs, {} MiB RAM, {} MiB disk, guest {}",
+        config.name(),
+        config.profile.name(),
+        config.cpus(),
+        config.memory_mib(),
+        config.disk_bytes() >> 20,
+        config
+            .user
+            .as_deref()
+            .unwrap_or(if config.profile == Profile::Docker {
+                "root"
+            } else {
+                "user"
+            }),
+    );
+    if config.lockdown {
+        eprintln!("Lockdown: no NIC, live mounts or published ports.");
+    }
+    if config.git_clone {
+        eprintln!("Clone includes tracked files and the entire history reachable from HEAD.");
+    }
+    describe_policy(&config.network);
+    for mount in &config.mounts {
+        eprintln!(
+            "{} {:?} -> {:?}",
+            if mount.writable { "WRITE" } else { "READ" },
+            mount.host,
+            mount.guest
+        );
+    }
+    for port in &config.publish {
+        eprintln!(
+            "TCP 127.0.0.1:{} -> guest 127.0.0.1:{}",
+            port.host, port.guest
+        );
+    }
+    for endpoint in &config.required_https {
+        eprintln!("Required HTTPS: {endpoint}:443");
+    }
+    warn_published_ports(&config.publish);
+}
+
+fn describe_policy(policy: &Policy) {
+    for line in policy.describe() {
+        eprintln!("Network: {line}");
+    }
+}
+
+fn warn_policy_risks(policy: &Policy) {
+    for line in policy
+        .describe()
+        .into_iter()
+        .filter(|line| line.starts_with("WARNING:"))
+    {
+        eprintln!("{line}");
+    }
+}
+
+fn warn_published_ports(ports: &[PublishedPort]) {
+    if !ports.is_empty() {
+        eprintln!(
+            "WARNING: published TCP ports are reachable by other local processes, including other Windows users; authenticate sensitive services."
+        );
+    }
+}
+
+fn warn_runtime_risks(config: &Config) {
+    warn_policy_risks(&config.network);
+    warn_published_ports(&config.publish);
+}
+
+fn confirm(value: &impl serde::Serialize, approved: Option<&str>) -> Result<()> {
+    let id = show_plan(value)?;
+    if let Some(expected) = approved {
+        ensure!(expected == id, "approval does not match this plan");
+    } else {
+        ensure!(
+            io::stdin().is_terminal(),
+            "review the plan and supply its exact --approve hash"
+        );
+        eprint!("Approve this configuration and its permissions? [y/N] ");
+        io::stderr().flush()?;
+        let mut answer = String::new();
+        io::stdin().read_line(&mut answer)?;
+        ensure!(matches!(answer.trim(), "y" | "Y" | "yes"), "not approved");
+    }
+    Ok(())
+}
+
+fn profiles(host: &Host, action: Profiles) -> Result<()> {
+    let (plan, approval, refresh) = match action {
+        Profiles::Init { name, extends } => {
+            println!("{}", cdsbx::profile_example(&name, &extends)?);
+            return Ok(());
+        }
+        Profiles::Plan(args) => {
+            let plan = host.plan_profile(&args.file, args.extends, args.name)?;
+            describe(&plan.config);
+            describe_policy(&plan.builder.network);
+            show_plan(&plan)?;
+            return Ok(());
+        }
+        Profiles::Build(args) => (
+            host.plan_profile(&args.file, args.extends, args.name)?,
+            args.approve,
+            false,
+        ),
+        Profiles::Update { name, approve } => (host.plan_update(&name)?, approve, true),
+        Profiles::Ls => {
+            for name in host.profile_names()? {
+                let config = host.profile(&name)?;
+                println!(
+                    "{name}\t{}\t{} CPUs\t{} MiB\t{} MiB disk",
+                    config.profile.name(),
+                    config.cpus(),
+                    config.memory_mib(),
+                    config.disk_bytes() >> 20
+                );
+            }
+            return Ok(());
+        }
+        Profiles::Inspect { name } => {
+            println!("{}", serde_json::to_string_pretty(&host.profile(&name)?)?);
+            return Ok(());
+        }
+        Profiles::Lock { name } => {
+            print!("{}", host.profile_lock(&name)?);
+            return Ok(());
+        }
+        Profiles::Rm { name } => return host.remove_profile(&name),
+        Profiles::Prune(args) => return prune(host, args),
+    };
+    describe(&plan.config);
+    describe_policy(&plan.builder.network);
+    confirm(&plan, approval.as_deref())?;
+    let config = host.build_profile(plan, refresh)?;
+    println!(
+        "Installed {} ({})",
+        config.name(),
+        config.image.as_deref().unwrap_or(config.profile.name())
+    );
+    Ok(())
+}
+
+fn prune(host: &Host, args: Prune) -> Result<()> {
+    ensure!(
+        args.unused || args.dry_run,
+        "use --dry-run to preview or --unused to remove unreferenced images"
+    );
+    for id in host.prune_images(args.older_than.as_deref(), args.dry_run, None)? {
+        println!("{id}");
+    }
+    Ok(())
+}
+
+fn project_up(host: &Host, project: ProjectFile, rebuild: bool) -> Result<()> {
+    let plan = host.plan(&project.file)?;
+    if project.approve.is_some() || !host.approved(&plan)? {
+        describe(&plan.config);
+        confirm(&plan, project.approve.as_deref())?;
+        host.approve(&plan)?;
+    } else {
+        warn_runtime_risks(&plan.config);
+    }
+    let name = &plan.name;
+    let mut create = true;
+    if let Some(old) = host.list()?.into_iter().find(|info| info.name == *name) {
+        ensure!(
+            old.config.project == plan.config.project,
+            "name already belongs to another sandbox"
+        );
+        if rebuild {
+            host.remove(name)?;
+        } else {
+            ensure!(
+                plan_id(&old.config)? == plan_id(&plan.config)?,
+                "configuration changed; export your work, stop and rebuild"
+            );
+            create = false;
+            match old.state {
+                State::Running => return Ok(()),
+                State::Paused => return host.resume(name),
+                State::Stopped => {}
+            }
+        }
+    }
+    if create {
+        host.create(name, plan.config)?;
+    }
+    start_detached(host, name, Launch::Auto)
 }
 
 struct Console(bool);
@@ -264,25 +679,164 @@ impl Streams for Console {
     }
 }
 
+fn start_detached(host: &Host, name: &str, launch: Launch) -> Result<()> {
+    use std::{
+        io::{BufRead, BufReader},
+        process::{Command, Stdio},
+    };
+    ensure!(
+        host.inspect(name)?.state == cdsbx::State::Stopped,
+        "already running"
+    );
+    let mode = launch.to_possible_value().context("invalid launch mode")?;
+    let mut command = Command::new(std::env::current_exe()?);
+    #[cfg(windows)]
+    {
+        use std::os::windows::{io::AsRawHandle, process::CommandExt};
+        use windows_sys::Win32::Foundation::{
+            SetHandleInformation, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+        };
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+        // Windows also passes inheritable handles other than the requested stdio.
+        // A caller capturing `start` must get EOF without waiting for the VM to stop.
+        for handle in [
+            io::stdin().as_raw_handle(),
+            io::stdout().as_raw_handle(),
+            io::stderr().as_raw_handle(),
+        ] {
+            if !handle.is_null()
+                && handle != INVALID_HANDLE_VALUE
+                && unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } == 0
+            {
+                return Err(io::Error::last_os_error().into());
+            }
+        }
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = command
+        .args(["supervise", name, "--launch", mode.get_name()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut response = String::new();
+    BufReader::new(child.stdout.take().context("missing startup pipe")?)
+        .read_line(&mut response)?;
+    if response.trim_end() != "READY" {
+        let status = child.wait()?;
+        anyhow::bail!(
+            "supervisor startup failed ({status}): {}",
+            response.trim_end()
+        );
+    }
+    Ok(())
+}
+
 pub fn run() -> Result<i32> {
     let args = Cli::parse();
     let host = Host::local()?;
     ctrlc::set_handler(|| INTERRUPTED.store(true, Ordering::Relaxed))?;
     let mut console = Console(false);
     match args.command {
+        Action::Profile { action } => profiles(&host, action)?,
+        Action::Plan(project) => {
+            let plan = host.plan(&project.file)?;
+            describe(&plan.config);
+            show_plan(&plan)?;
+        }
+        Action::Up(project) => project_up(&host, project, false)?,
+        Action::Rebuild { project, yes } => {
+            ensure!(yes, "export any changes first; --yes permanently deletes the stopped project's private disk");
+            project_up(&host, project, true)?;
+        }
+        Action::Down(project) => host.stop(&host.project_name(&project.file)?)?,
+        Action::SshConfig {
+            name,
+            guest_port,
+            user,
+        } => {
+            print!("{}", host.ssh_config(&name, guest_port, &user)?);
+        }
+        Action::Attach { name, file } => {
+            let name = match name {
+                Some(name) => name,
+                None => host.project_name(&file)?,
+            };
+            let command = host.inspect(&name)?.config.command;
+            ensure!(
+                !command.is_empty(),
+                "no runtime.command configured; use shell or exec"
+            );
+            if io::stdin().is_terminal() {
+                terminal::enable_raw_mode()?;
+                console.0 = true;
+            }
+            return host.exec(&name, &command, &mut console);
+        }
+        Action::Network { action } => match action {
+            Networks::Validate { file } => {
+                let policy = read_policy(&file)?;
+                describe_policy(&policy);
+                show_plan(&policy)?;
+            }
+            Networks::Inspect { name } => {
+                let config = host.inspect(&name)?.config;
+                warn_policy_risks(&config.network);
+                let mut credentials = std::collections::BTreeMap::new();
+                if let Policy::Services(services) = &config.network {
+                    for service in &services.services {
+                        if let Some(target) = service.credential_target()? {
+                            credentials.insert(&service.name, target);
+                        }
+                    }
+                }
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "network": config.network, "requiredHttps": config.required_https,
+                        "lockdown": config.lockdown, "publish": config.publish, "credentialTargets": credentials
+                    }))?
+                );
+            }
+            Networks::Apply {
+                name,
+                file,
+                approve,
+            } => {
+                let policy = read_policy(&file)?;
+                warn_policy_risks(&policy);
+                confirm(&policy, approve.as_deref())?;
+                host.apply_policy(&name, policy)?;
+            }
+        },
+        Action::Df => {
+            for (group, bytes) in host.storage_usage()? {
+                println!("{group}\t{bytes}");
+            }
+        }
+        Action::Image { action } => match action {
+            Images::Ls => {
+                for id in host.list_images()? {
+                    println!("{id}");
+                }
+            }
+            Images::Rm { id } => {
+                host.prune_images(None, false, Some(&id))?;
+            }
+            Images::Prune(args) => prune(&host, args)?,
+        },
+        Action::Prune(args) => prune(&host, args)?,
         Action::Doctor { boot, profile } => {
-            host.doctor(profile)?;
+            let config = host.profile(&profile)?;
+            host.doctor(config.profile)?;
             println!(
                 "WHP and {} runtime verified ({} MiB)",
-                profile.name(),
-                profile.memory_mib()
+                config.profile.name(),
+                config.memory_mib()
             );
             if boot {
                 let (status, _) = host.run(
-                    Config {
-                        profile,
-                        ..Default::default()
-                    },
+                    config,
                     Launch::Cold,
                     &["/bin/echo".into(), "hello".into()],
                     &mut console,
@@ -290,7 +844,10 @@ pub fn run() -> Result<i32> {
                 ensure!(status == 0, "guest failed with status {status}");
             }
         }
-        Action::Prepare { profile, network } => host.prepare(profile, network)?,
+        Action::Prepare { profile, network } => {
+            let config = host.profile(&profile)?;
+            host.prepare_config(&config, network || config.network.online())?;
+        }
         Action::Pool {
             action: Pool::Serve { .. },
         } => host.serve_pool(|| INTERRUPTED.load(Ordering::Relaxed))?,
@@ -305,20 +862,61 @@ pub fn run() -> Result<i32> {
             config,
             launch,
             argv,
-        } => return Ok(host.run(config.config()?, launch, &argv, &mut console)?.0),
-        Action::Create { name, config } => host.create(&name, config.config()?)?,
+        } => {
+            let config = config.config(&host)?;
+            let command = if argv.is_empty() {
+                ensure!(
+                    !config.command.is_empty(),
+                    "supply -- COMMAND or select a profile with runtime.command"
+                );
+                if io::stdin().is_terminal() {
+                    terminal::enable_raw_mode()?;
+                    console.0 = true;
+                }
+                config.command.clone()
+            } else {
+                argv
+            };
+            return Ok(host.run(config, launch, &command, &mut console)?.0);
+        }
+        Action::Create {
+            name,
+            config,
+            idle_pause_secs,
+            idle_stop_secs,
+        } => {
+            let mut config = config.config(&host)?;
+            config.idle_pause_secs = idle_pause_secs;
+            config.idle_stop_secs = idle_stop_secs;
+            host.create(&name, config)?;
+        }
         Action::Start { name, launch } => {
-            if let Some(guard) = host.start(&name, launch)? {
-                eprintln!("cdsbx: network gateway active; use Ctrl+C or cdsbx stop {name} to exit");
-                while !guard.exited(Duration::from_millis(250))? {
-                    if INTERRUPTED.swap(false, Ordering::Relaxed) {
-                        if let Err(err) = host.stop(&name) {
-                            eprintln!("cdsbx: stop {name}: {err:#}");
-                        }
-                    }
+            warn_runtime_risks(&host.inspect(&name)?.config);
+            start_detached(&host, &name, launch)?;
+        }
+        Action::Supervise { name, launch } => {
+            let guard = host.start_supervised(&name, launch).inspect_err(|e| {
+                println!("ERROR: {e:#}");
+            })?;
+            writeln!(io::stdout(), "READY")?;
+            io::stdout().flush()?;
+            guard.wait()?;
+        }
+        Action::Ports { name, json } => {
+            let ports = host.ports(&name)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&ports)?);
+            } else {
+                for port in ports {
+                    println!("{port}");
                 }
             }
         }
+        Action::Publish { name, port } => {
+            warn_published_ports(std::slice::from_ref(&port));
+            host.publish(&name, port)?;
+        }
+        Action::Unpublish { name, host: port } => host.unpublish(&name, port)?,
         Action::Exec { name, argv } => return host.exec(&name, &argv, &mut console),
         Action::Shell { name } => {
             terminal::enable_raw_mode()?;
@@ -332,6 +930,7 @@ pub fn run() -> Result<i32> {
             }
         }
         Action::Export { name, to } => host.export(&name, &to)?,
+        Action::Bundle { name, to } => host.export_commits(&name, &to)?,
         Action::Resume { name } => host.resume(&name)?,
         Action::Stop { name } => host.stop(&name)?,
         Action::Rm { name, yes } => {
@@ -345,7 +944,7 @@ pub fn run() -> Result<i32> {
                     "non-interactive full reset requires --yes"
                 );
                 eprintln!(
-                    "This stops all guests and permanently deletes every sandbox disk, Docker image and volume, template and pool slot. The installed cdsbx runtime is kept."
+                    "This stops all guests and permanently deletes every sandbox disk, Docker image and volume, local profile and image, approval, template and pool slot. The installed cdsbx runtime is kept."
                 );
                 eprint!("Type RESET to continue: ");
                 io::stderr().flush()?;
@@ -365,7 +964,7 @@ pub fn run() -> Result<i32> {
                     println!(
                         "{}\t{}\t{:?}\t{} MiB",
                         item.name,
-                        item.config.profile.name(),
+                        item.config.name(),
                         item.state,
                         item.memory_mib
                     );
@@ -386,7 +985,7 @@ pub fn run() -> Result<i32> {
 
 fn bench(
     host: &Host,
-    mut profile: Profile,
+    mut profile: String,
     launch: Launch,
     exec: Option<&str>,
     runs: u32,
@@ -410,7 +1009,7 @@ fn bench(
             info.state == cdsbx::State::Running,
             "sandbox is not running"
         );
-        profile = info.config.profile;
+        profile = info.config.name().to_string();
         command.args(["exec", name]);
         String::from("exec")
     } else {
@@ -419,9 +1018,13 @@ fn bench(
             .context("invalid launch mode")?
             .get_name()
             .to_owned();
-        command.args(["run", "--profile", profile.name(), "--launch", &mode]);
+        host.profile(&profile)?;
+        command.args(["run", "--profile", &profile, "--launch", &mode]);
         if launch == Launch::Pool {
-            ensure!(profile == Profile::Base, "pool requires the base profile");
+            ensure!(
+                profile == Profile::Base.name(),
+                "pool requires the base profile"
+            );
         }
         mode
     };

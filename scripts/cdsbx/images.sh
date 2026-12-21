@@ -18,6 +18,10 @@ image() {
     # notices.sh lists the packages of each image.
     cp lib/apk/db/installed "$out/$1.apk-installed"
 }
+sed -i 's|^http://|https://|' etc/apk/repositories
+cp -L /etc/resolv.conf etc/resolv.conf
+chroot . /sbin/apk add --no-cache erofs-utils
+: > etc/resolv.conf
 image base
 cp -L /etc/resolv.conf etc/resolv.conf
 chroot . /sbin/apk add --no-cache git curl

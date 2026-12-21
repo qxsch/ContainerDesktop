@@ -628,14 +628,19 @@ dependencies = [
  "crossterm",
  "ctrlc",
  "getrandom 0.4.4",
+ "httparse",
+ "ipnet",
  "nvx",
+ "reqwest",
  "rustls",
  "serde",
  "serde_json",
+ "serde_yaml",
  "sha2 0.10.9",
  "tar",
  "tempfile",
  "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]
@@ -647,6 +652,7 @@ dependencies = [
  "libc",
  "nix 0.31.4",
  "nvx",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -2380,6 +2386,9 @@ name = "ipnet"
 version = "2.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "is-docker"
@@ -3910,6 +3919,7 @@ checksum = "16a1cfa75cc186dd73d5818e510e042e40927bccc9c236b061cea97e1eb08029"
 dependencies = [
  "base64 0.23.1",
  "bytes",
+ "futures-channel",
  "futures-core",
  "futures-util",
  "http",

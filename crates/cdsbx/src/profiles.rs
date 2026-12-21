@@ -1,0 +1,752 @@
+use crate::{store, Config, Host, Mount, Policy, Profile, PublishedPort};
+use anyhow::{bail, ensure, Context, Result};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Resources {
+    pub cpus: Option<u32>,
+    #[serde(rename = "memory", default, deserialize_with = "size")]
+    pub memory_mib: Option<u64>,
+    #[serde(rename = "disk", default, deserialize_with = "size")]
+    pub disk_mib: Option<u64>,
+}
+
+pub fn parse_size(value: &str) -> Result<u64> {
+    let (digits, scale) = if let Some(num) = value.strip_suffix("GiB") {
+        (num, 1024)
+    } else {
+        (
+            value
+                .strip_suffix("MiB")
+                .context("use MiB or GiB, e.g. 512MiB or 4GiB")?,
+            1,
+        )
+    };
+    digits
+        .parse::<u64>()?
+        .checked_mul(scale)
+        .context("size overflow")
+}
+
+fn size<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Size {
+        Mib(u64),
+        Text(String),
+    }
+    Option::<Size>::deserialize(deserializer)?
+        .map(|s| match s {
+            Size::Mib(n) => Ok(n),
+            Size::Text(text) => parse_size(&text).map_err(serde::de::Error::custom),
+        })
+        .transpose()
+}
+
+impl Resources {
+    pub fn overlay(&mut self, other: Resources) {
+        self.cpus = other.cpus.or(self.cpus);
+        self.memory_mib = other.memory_mib.or(self.memory_mib);
+        self.disk_mib = other.disk_mib.or(self.disk_mib);
+    }
+}
+
+impl Config {
+    pub fn name(&self) -> &str {
+        self.profile_name
+            .as_deref()
+            .unwrap_or_else(|| self.profile.name())
+    }
+    pub fn cpus(&self) -> u32 {
+        self.resources.cpus.unwrap_or_else(|| self.profile.cpus())
+    }
+    pub fn memory_mib(&self) -> u64 {
+        self.resources
+            .memory_mib
+            .unwrap_or_else(|| self.profile.memory_mib())
+    }
+    pub fn disk_bytes(&self) -> u64 {
+        self.resources
+            .disk_mib
+            .map_or_else(|| self.profile.disk_bytes(), |m| m << 20)
+    }
+    pub(crate) fn template_key(&self) -> String {
+        let mut key = self.profile.name().to_string();
+        if self.resources != Resources::default() || self.image.is_some() {
+            key.push_str(&format!(
+                "-{}-{}-{}",
+                self.cpus(),
+                self.memory_mib(),
+                self.disk_bytes()
+            ));
+            if let Some(id) = &self.image {
+                key.push_str(&format!("-{:x}", Sha256::digest(id.as_bytes())));
+            }
+        }
+        key
+    }
+    pub(crate) fn is_plain_base(&self) -> bool {
+        self.resources == Resources::default()
+            && self.image.is_none()
+            && self.env.is_empty()
+            && self.user.is_none()
+            && self.workdir.is_none()
+            && self.publish.is_empty()
+            && !self.git_clone
+    }
+    pub fn check_grants(&self) -> Result<()> {
+        self.validate_ports()?;
+        ensure!((1..=64).contains(&self.cpus()), "cpus must be 1..64");
+        ensure!(
+            (512..=262144).contains(&self.memory_mib()),
+            "memory must be 512MiB..256GiB"
+        );
+        if let Some(disk) = self.resources.disk_mib {
+            ensure!(
+                (512..=1048576).contains(&disk),
+                "disk must be 512MiB..1024GiB"
+            );
+        }
+        ensure!(
+            !self.git_clone || (self.workspace.is_some() && self.profile != Profile::Base),
+            "clone requires a workspace and a Git-capable dev or docker base"
+        );
+        ensure!(
+            !self.lockdown
+                || (matches!(self.network, Policy::None)
+                    && self.mounts.is_empty()
+                    && self.publish.is_empty()),
+            "lockdown forbids networking, published ports and live mounts; use a private copy"
+        );
+        self.network.validate()?;
+        if !self.required_https.is_empty() {
+            Policy::Allowlist(self.required_https.clone()).validate()?;
+            for domain in &self.required_https {
+                ensure!(
+                    !domain.contains('*') && self.network.allows_https(domain),
+                    "profile requires HTTPS to {domain}:443; refusing incompatible policy"
+                );
+            }
+        }
+        Ok(())
+    }
+    pub fn workspace_mode(&mut self, path: PathBuf, mode: &str) -> Result<()> {
+        match mode {
+            "copy" | "clone" => {
+                self.workspace = Some(path);
+                self.git_clone = mode == "clone";
+            }
+            "ro" | "rw" => self.mounts.push(Mount {
+                host: path,
+                guest: "/workspace".into(),
+                writable: mode == "rw",
+            }),
+            _ => bail!("workspace mode must be copy, clone, ro or rw"),
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct Runtime {
+    command: Option<Vec<String>>,
+    user: Option<String>,
+    workdir: Option<String>,
+}
+
+impl Runtime {
+    fn apply(self, config: &mut Config) -> Result<()> {
+        if let Some(command) = self.command {
+            validate_command(&command)?;
+            config.command = command;
+        }
+        if let Some(user) = self.user {
+            ensure!(
+                matches!(user.as_str(), "user" | "root"),
+                "runtime.user must be user or root"
+            );
+            config.user = Some(user);
+        }
+        if let Some(dir) = self.workdir {
+            ensure!(
+                dir.starts_with('/') && !dir.contains('\0'),
+                "use an absolute Linux workdir"
+            );
+            config.workdir = Some(dir);
+        }
+        Ok(())
+    }
+}
+
+fn validate_command(command: &[String]) -> Result<()> {
+    ensure!(
+        command.first().is_some_and(|c| !c.is_empty()) && command.iter().all(|s| !s.contains('\0')),
+        "expected a non-empty command argument list"
+    );
+    Ok(())
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct Build {
+    packages: Vec<String>,
+    npm: Vec<String>,
+    commands: Vec<Vec<String>>,
+    #[serde(deserialize_with = "network")]
+    network: Option<serde_yaml::Value>,
+    environment: BTreeMap<String, String>,
+}
+
+impl Build {
+    fn commands(self) -> Result<Vec<Vec<String>>> {
+        let mut result = Vec::new();
+        for (prefix, packages) in [
+            (&["/sbin/apk", "add", "--no-cache"][..], self.packages),
+            (
+                &["npm", "install", "--global", "--no-audit", "--no-fund"][..],
+                self.npm,
+            ),
+        ] {
+            if !packages.is_empty() {
+                ensure!(
+                    packages.iter().all(|s| !s.is_empty()
+                        && !s.starts_with('-')
+                        && !s.contains(char::is_whitespace)),
+                    "invalid package name; use commands for advanced installs"
+                );
+                let mut args = prefix.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+                args.extend(packages);
+                result.push(args);
+            }
+        }
+        result.extend(self.commands);
+        for command in &result {
+            validate_command(command)?;
+        }
+        Ok(result)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Recipe {
+    version: u32,
+    kind: String,
+    name: String,
+    extends: Option<String>,
+    description: Option<String>,
+    #[serde(default)]
+    resources: Resources,
+    #[serde(default)]
+    build: Build,
+    #[serde(default)]
+    runtime: Runtime,
+    #[serde(default)]
+    environment: BTreeMap<String, String>,
+    #[serde(default)]
+    required_https: Vec<String>,
+    #[serde(default, deserialize_with = "network")]
+    network: Option<serde_yaml::Value>,
+    #[serde(default)]
+    lockdown: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Workspace {
+    source: PathBuf,
+    mode: String,
+    target: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Port {
+    host: u16,
+    guest: u16,
+    protocol: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Lifecycle {
+    idle: Option<Idle>,
+    stop_after: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Idle {
+    after: String,
+    action: String,
+}
+
+fn seconds(text: &str) -> Result<u64> {
+    let scale = match text.as_bytes().last() {
+        Some(b's') => 1,
+        Some(b'm') => 60,
+        Some(b'h') => 3600,
+        Some(b'd') => 86400,
+        _ => bail!("use an idle duration like 30s, 15m or 2h"),
+    };
+    text[..text.len() - 1]
+        .parse::<u64>()?
+        .checked_mul(scale)
+        .filter(|n| *n > 0)
+        .context("invalid idle duration")
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Project {
+    version: u32,
+    kind: String,
+    name: String,
+    profile: String,
+    #[serde(default)]
+    resources: Resources,
+    #[serde(default)]
+    runtime: Runtime,
+    #[serde(default)]
+    environment: BTreeMap<String, String>,
+    workspace: Option<Workspace>,
+    #[serde(default)]
+    mounts: Vec<Workspace>,
+    #[serde(default, deserialize_with = "network")]
+    network: Option<serde_yaml::Value>,
+    #[serde(default)]
+    lockdown: bool,
+    #[serde(default)]
+    publish: Vec<Port>,
+    #[serde(default)]
+    lifecycle: Lifecycle,
+}
+
+fn network<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<serde_yaml::Value>, D::Error> {
+    // Explicit null must not accidentally inherit a more permissive parent.
+    let mapping = serde_yaml::Mapping::deserialize(input)?;
+    Ok(Some(serde_yaml::Value::Mapping(mapping)))
+}
+
+#[derive(Debug, Serialize)]
+pub struct ProjectPlan {
+    pub name: String,
+    pub config: Config,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct BuildPlan {
+    pub name: String,
+    pub parent: String,
+    pub description: Option<String>,
+    pub source: PathBuf,
+    pub config: Config,
+    pub builder: Config,
+    pub commands: Vec<Vec<String>>,
+    pub runtime_sha256: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Registered {
+    plan: BuildPlan,
+    image: Option<String>,
+}
+
+fn builtin(name: &str) -> Option<Profile> {
+    [Profile::Base, Profile::Dev, Profile::Docker]
+        .into_iter()
+        .find(|p| p.name() == name)
+}
+
+pub fn profile_example(name: &str, parent: &str) -> Result<String> {
+    store::valid(name)?;
+    store::valid(parent)?;
+    ensure!(
+        builtin(name).is_none() && name != parent,
+        "choose a new profile name"
+    );
+    Ok(format!("version: 1\nkind: Profile\nname: '{name}'\nextends: '{parent}'\nruntime:\n  command: [/bin/sh, -i]\n# requiredHttps: [api.example.org]"))
+}
+
+fn read_yaml<T: DeserializeOwned>(path: &Path) -> Result<T> {
+    let file = File::open(path).with_context(|| format!("reading {}", path.display()))?;
+    let mut bytes = Vec::new();
+    file.take(1024 * 1024 + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= 1024 * 1024, "YAML exceeds 1 MiB");
+    serde_yaml::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))
+}
+
+pub fn read_policy(path: &Path) -> Result<Policy> {
+    let value: serde_yaml::Value = read_yaml(path)?;
+    match value.get("network") {
+        Some(inner) => {
+            ensure!(
+                value.get("version").and_then(|v| v.as_u64()) == Some(1)
+                    && value.as_mapping().is_some_and(|m| m.len() == 2),
+                "expected version: 1 and network only"
+            );
+            Policy::from_yaml(inner.clone())
+        }
+        None => Policy::from_yaml(value),
+    }
+}
+
+fn persist(path: &Path, value: &impl Serialize) -> Result<()> {
+    let mut file = tempfile::NamedTempFile::new_in(path.parent().context("invalid output path")?)?;
+    file.write_all(&serde_json::to_vec_pretty(value)?)?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    Ok(())
+}
+
+pub fn plan_id(plan: &impl Serialize) -> Result<String> {
+    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(plan)?)))
+}
+
+impl Host {
+    pub fn ssh_config(&self, name: &str, guest_port: u16, user: &str) -> Result<String> {
+        store::valid(name)?;
+        ensure!(
+            !user.is_empty()
+                && user
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')),
+            "invalid SSH username"
+        );
+        let binding = self
+            .ports(name)?
+            .into_iter()
+            .find(|p| p.guest == guest_port)
+            .context("publish the guest SSH port explicitly before requesting SSH configuration")?;
+        Ok(format!("Host {name}.cdsbx\n    HostName 127.0.0.1\n    HostKeyAlias {name}.cdsbx\n    Port {}\n    User {user}\n    ForwardAgent no\n    ForwardX11 no\n",binding.host))
+    }
+    pub fn storage_usage(&self) -> Result<BTreeMap<String, u64>> {
+        fn bytes(path: &Path) -> Result<u64> {
+            let meta = path.symlink_metadata()?;
+            if meta.file_type().is_symlink() {
+                return Ok(0);
+            }
+            if !meta.is_dir() {
+                return Ok(meta.len());
+            }
+            let mut total = 0;
+            for entry in fs::read_dir(path)? {
+                total += bytes(&entry?.path())?;
+            }
+            Ok(total)
+        }
+        let mut usage = BTreeMap::new();
+        for entry in fs::read_dir(&self.root)? {
+            let item = entry?;
+            if item.file_type()?.is_dir() {
+                usage.insert(
+                    item.file_name().to_string_lossy().into_owned(),
+                    bytes(&item.path())?,
+                );
+            }
+        }
+        Ok(usage)
+    }
+    pub fn prune_images(
+        &self,
+        older_than: Option<&str>,
+        dry_run: bool,
+        only: Option<&str>,
+    ) -> Result<Vec<String>> {
+        let _lock = self.lock("profiles")?;
+        let age = older_than.map(seconds).transpose()?.unwrap_or(0);
+        let mut used = BTreeSet::new();
+        for name in self.profile_names()? {
+            used.extend(self.profile(&name)?.image);
+        }
+        for info in self.list()? {
+            used.extend(info.config.image);
+        }
+        let mut unused = Vec::new();
+        for id in self.list_images()? {
+            if only.is_some_and(|target| target != id) || used.contains(&id) {
+                continue;
+            }
+            if age != 0 && self.image_modified(&id)?.elapsed()?.as_secs() < age {
+                continue;
+            }
+            if !dry_run {
+                self.remove_image(&id)?;
+            }
+            unused.push(id);
+        }
+        ensure!(
+            only.is_none() || !unused.is_empty(),
+            "image not found or still referenced"
+        );
+        Ok(unused)
+    }
+    pub fn project_name(&self, path: &Path) -> Result<String> {
+        let path = path.canonicalize()?;
+        let project: Project = read_yaml(&path)?;
+        ensure!(
+            project.kind == "Sandbox"
+                && project.version == 1
+                && self.inspect(&project.name)?.config.project.as_ref() == Some(&path),
+            "not the owner of this sandbox"
+        );
+        Ok(project.name)
+    }
+    fn profile_file(&self, name: &str) -> Result<PathBuf> {
+        store::valid(name)?;
+        ensure!(
+            builtin(name).is_none(),
+            "built-in profiles cannot be replaced or removed"
+        );
+        Ok(self
+            .root
+            .join("profiles")
+            .join(format!("profile-{name}.json")))
+    }
+    fn registered(&self, name: &str) -> Result<Registered> {
+        let bytes = fs::read(self.profile_file(name)?)
+            .with_context(|| format!("reading local profile {name}; build it first"))?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+    pub fn profile_lock(&self, name: &str) -> Result<String> {
+        let record = self.registered(name)?;
+        let lock = serde_json::json!({
+            "version": 1, "kind": "ProfileLock", "name": record.plan.name,
+            "parent": record.plan.parent, "base": record.plan.config.profile,
+            "runtimeSha256": record.plan.runtime_sha256, "parentImage": record.plan.builder.image,
+            "image": record.image, "planSha256": plan_id(&record.plan)?,
+            "commands": record.plan.commands,
+        });
+        Ok(serde_yaml::to_string(&lock)?)
+    }
+    pub fn profile(&self, name: &str) -> Result<Config> {
+        if let Some(profile) = builtin(name) {
+            return Ok(Config {
+                profile,
+                ..Config::default()
+            });
+        }
+        let record = self.registered(name)?;
+        let mut config = record.plan.config;
+        config.image = record.image;
+        config.check_grants()?;
+        Ok(config)
+    }
+    pub fn profile_names(&self) -> Result<Vec<String>> {
+        let mut names = vec!["base".into(), "dev".into(), "docker".into()];
+        for entry in fs::read_dir(self.root.join("profiles"))? {
+            let file = entry?.file_name();
+            if let Some(name) = file
+                .to_str()
+                .and_then(|s| s.strip_prefix("profile-"))
+                .and_then(|s| s.strip_suffix(".json"))
+            {
+                store::valid(name)?;
+                names.push(name.to_owned());
+            }
+        }
+        names[3..].sort();
+        Ok(names)
+    }
+    pub fn remove_profile(&self, name: &str) -> Result<()> {
+        let _lock = self.lock("profiles")?;
+        fs::remove_file(self.profile_file(name)?)?;
+        Ok(())
+    }
+    pub fn plan_profile(
+        &self,
+        path: &Path,
+        parent: Option<String>,
+        name: Option<String>,
+    ) -> Result<BuildPlan> {
+        let source = path.canonicalize()?;
+        let mut recipe: Recipe = read_yaml(&source)?;
+        ensure!(
+            recipe.version == 1 && recipe.kind == "Profile",
+            "expected version: 1 and kind: Profile"
+        );
+        let name = name.unwrap_or(recipe.name);
+        self.profile_file(&name)?;
+        let parent = parent
+            .or(recipe.extends)
+            .context("choose a parent with extends or --extends")?;
+        ensure!(parent != name, "a profile cannot extend itself");
+        let mut config = self.profile(&parent)?;
+        config.profile_name = Some(name.clone());
+        config.resources.overlay(recipe.resources);
+        config.env.extend(recipe.environment);
+        recipe.runtime.apply(&mut config)?;
+        config.lockdown |= recipe.lockdown;
+        config.required_https.extend(recipe.required_https);
+        for host in &mut config.required_https {
+            host.make_ascii_lowercase();
+        }
+        config.required_https.sort();
+        config.required_https.dedup();
+        if let Some(network) = recipe.network {
+            config.network = Policy::from_yaml(network)?;
+        } else if !config.required_https.is_empty() && !config.lockdown {
+            match &mut config.network {
+                Policy::None => config.network = Policy::Allowlist(config.required_https.clone()),
+                Policy::Allowlist(domains) => {
+                    domains.extend(config.required_https.clone());
+                    domains.sort();
+                    domains.dedup();
+                }
+                _ => {}
+            }
+        }
+        self.validate(&mut config)?;
+        let mut builder = Config {
+            profile: config.profile,
+            lockdown: config.lockdown,
+            resources: config.resources.clone(),
+            image: config.image.clone(),
+            network: recipe
+                .build
+                .network
+                .take()
+                .map(Policy::from_yaml)
+                .transpose()?
+                .unwrap_or_default(),
+            env: std::mem::take(&mut recipe.build.environment),
+            ..Config::default()
+        };
+        ensure!(
+            !matches!(builder.network, Policy::Services(_)),
+            "a builder cannot request runtime service credentials"
+        );
+        self.validate(&mut builder)?;
+        let runtime_sha256 = format!(
+            "{:x}",
+            Sha256::digest(fs::read(self.pack.join("runtime.json"))?)
+        );
+        Ok(BuildPlan {
+            source,
+            name,
+            parent,
+            config,
+            builder,
+            runtime_sha256,
+            commands: recipe.build.commands()?,
+            description: recipe.description,
+        })
+    }
+    pub fn plan_update(&self, name: &str) -> Result<BuildPlan> {
+        let old = self.registered(name)?.plan;
+        self.plan_profile(&old.source, Some(old.parent), Some(name.into()))
+    }
+    pub fn build_profile(&self, plan: BuildPlan, refresh: bool) -> Result<Config> {
+        let _lock = self.lock("profiles")?;
+        let path = self.profile_file(&plan.name)?;
+        if !refresh && path.try_exists()? {
+            let previous = self.registered(&plan.name)?;
+            if plan_id(&previous.plan)? == plan_id(&plan)? {
+                return self.profile(&plan.name);
+            }
+        }
+        plan.config.check_grants()?;
+        let image = if plan.commands.is_empty() {
+            plan.config.image.clone()
+        } else {
+            Some(self.build_image(&plan.builder, &plan.commands)?)
+        };
+        let mut result = plan.config.clone();
+        result.image = image.clone();
+        persist(&path, &Registered { plan, image })?;
+        Ok(result)
+    }
+    pub fn plan(&self, path: &Path) -> Result<ProjectPlan> {
+        let path = path.canonicalize()?;
+        let base = store::local_dir(path.parent().context("invalid project file")?)?;
+        let project: Project = read_yaml(&path)?;
+        ensure!(
+            project.version == 1 && project.kind == "Sandbox",
+            "expected version: 1 and kind: Sandbox"
+        );
+        store::valid(&project.name)?;
+        let mut config = self.profile(&project.profile)?;
+        config.project = Some(path);
+        config.resources.overlay(project.resources);
+        config.env.extend(project.environment);
+        project.runtime.apply(&mut config)?;
+        config.lockdown |= project.lockdown;
+        if let Some(network) = project.network {
+            config.network = Policy::from_yaml(network)?;
+        }
+        if let Some(workspace) = project.workspace {
+            ensure!(
+                workspace
+                    .target
+                    .as_deref()
+                    .is_none_or(|t| t == "/workspace"),
+                "workspace target must be /workspace"
+            );
+            config.workspace_mode(base.join(workspace.source), &workspace.mode)?;
+        }
+        for mount in project.mounts {
+            ensure!(
+                matches!(mount.mode.as_str(), "ro" | "rw"),
+                "mount mode must be ro or rw"
+            );
+            config.mounts.push(Mount {
+                host: base.join(mount.source),
+                guest: mount.target.context("missing mount target")?,
+                writable: mount.mode == "rw",
+            });
+        }
+        for port in project.publish {
+            ensure!(
+                port.protocol.as_deref().is_none_or(|p| p == "tcp"),
+                "only TCP can be published"
+            );
+            config.publish.push(PublishedPort {
+                host: port.host,
+                guest: port.guest,
+            });
+        }
+        if let Some(idle) = project.lifecycle.idle {
+            let duration = seconds(&idle.after)?;
+            match idle.action.as_str() {
+                "pause" => config.idle_pause_secs = Some(duration),
+                "stop" if project.lifecycle.stop_after.is_none() => {
+                    config.idle_stop_secs = Some(duration)
+                }
+                _ => bail!("use idle.action: pause or stop (only one stop timer)"),
+            }
+        }
+        if let Some(duration) = project.lifecycle.stop_after {
+            config.idle_stop_secs = Some(seconds(&duration)?);
+        }
+        self.validate(&mut config)?;
+        Ok(ProjectPlan {
+            name: project.name,
+            config,
+        })
+    }
+    pub fn approved(&self, plan: &ProjectPlan) -> Result<bool> {
+        Ok(self
+            .root
+            .join("approvals")
+            .join(plan_id(plan)?)
+            .try_exists()?)
+    }
+    pub fn approve(&self, plan: &ProjectPlan) -> Result<()> {
+        let _lock = self.lock("approvals")?;
+        persist(
+            &self.root.join("approvals").join(plan_id(plan)?),
+            &plan.config.project,
+        )
+    }
+}

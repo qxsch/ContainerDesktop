@@ -1,10 +1,12 @@
 use crate::{
     machine::{self, Channel, Machine, Purpose, TIMEOUT},
     policy::Gateway,
-    Config, Host, Launch, Profile, Streams,
+    ports::{PortChange, Ports},
+    supervisor::{Endpoint, Request, Server},
+    Config, Host, Launch, Profile, PublishedPort, Streams,
 };
 use anyhow::{ensure, Context, Result};
-use cdsbx_protocol::Message;
+use cdsbx_protocol::{Exec, Message};
 use nvx::host::{
     process::{Opened, Process, ProcessRef},
     runtime::RuntimeIdentity,
@@ -46,10 +48,54 @@ pub(crate) struct Active {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Record {
-    info: Info,
+pub(crate) struct Record {
+    pub info: Info,
     formatted: bool,
-    active: Option<Active>,
+    pub active: Option<Active>,
+    #[serde(default)]
+    pub supervisor: Option<Endpoint>,
+}
+
+impl Record {
+    pub fn change_ports(
+        &mut self,
+        dir: &Path,
+        ports: &mut Ports,
+        change: PortChange,
+    ) -> Result<Vec<Message>> {
+        let mut config = self.info.config.clone();
+        match change {
+            PortChange::Publish(port) => config.publish.push(port),
+            PortChange::Unpublish(host) => {
+                let index = config
+                    .publish
+                    .iter()
+                    .position(|p| p.host == host)
+                    .context("port not published")?;
+                config.publish.remove(index);
+            }
+        }
+        config.validate_ports()?;
+        // A new listener cannot accept until the save commits; keep an old one
+        // available until its removal commits, so a failed save changes nothing.
+        if let PortChange::Publish(port) = change {
+            if self.info.state == State::Running {
+                ports.add(port)?;
+            }
+        }
+        let previous = std::mem::replace(&mut self.info.config, config);
+        if let Err(e) = save(dir, self) {
+            self.info.config = previous;
+            if let PortChange::Publish(port) = change {
+                ports.remove(port.host);
+            }
+            return Err(e);
+        }
+        Ok(match change {
+            PortChange::Unpublish(host) => ports.remove(host),
+            PortChange::Publish(_) => Vec::new(),
+        })
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -65,7 +111,7 @@ struct Ephemeral {
 }
 
 #[cfg(windows)]
-fn protect(bytes: &[u8], encrypt: bool) -> Result<Vec<u8>> {
+pub(crate) fn protect(bytes: &[u8], encrypt: bool) -> Result<Vec<u8>> {
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::{Foundation::LocalFree, Security::Cryptography::*};
     let input = CRYPT_INTEGER_BLOB {
@@ -109,11 +155,11 @@ fn protect(bytes: &[u8], encrypt: bool) -> Result<Vec<u8>> {
 }
 
 #[cfg(not(windows))]
-fn protect(_: &[u8], _: bool) -> Result<Vec<u8>> {
+pub(crate) fn protect(_: &[u8], _: bool) -> Result<Vec<u8>> {
     anyhow::bail!("Windows DPAPI required")
 }
 
-fn disk(path: &Path, bytes: u64) -> Result<()> {
+pub(crate) fn disk(path: &Path, bytes: u64) -> Result<()> {
     let file = File::create_new(path)?;
     #[cfg(windows)]
     {
@@ -141,6 +187,17 @@ fn disk(path: &Path, bytes: u64) -> Result<()> {
 }
 
 pub(crate) fn local_dir(path: &Path) -> Result<PathBuf> {
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        if let Some(Component::Prefix(prefix)) = path.components().next() {
+            ensure!(
+                matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+                    && path.is_absolute(),
+                "use an absolute local drive path, not a UNC, device or drive-relative path"
+            );
+        }
+    }
     let full = path.canonicalize()?;
     ensure!(full.is_dir(), "not a directory: {}", path.display());
     #[cfg(windows)]
@@ -170,7 +227,7 @@ pub(crate) fn sort_mounts(mounts: &mut [crate::Mount]) {
     });
 }
 
-fn valid(name: &str) -> Result<()> {
+pub(crate) fn valid(name: &str) -> Result<()> {
     ensure!(
         (1..=48).contains(&name.len())
             && name
@@ -181,7 +238,7 @@ fn valid(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn save(dir: &Path, record: &Record) -> Result<()> {
+pub(crate) fn save(dir: &Path, record: &Record) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
     file.write_all(&serde_json::to_vec(record)?)?;
     file.as_file().sync_all()?;
@@ -279,12 +336,7 @@ fn save_ephemeral(active: &Active, profile: Profile) -> Result<()> {
     Ok(())
 }
 
-/// Keep this guard alive for the lifetime of a networked sandbox. Embedders need no CLI process.
-pub struct Guard {
-    process: Process,
-    _job: Option<machine::Job>,
-    _gateway: Gateway,
-}
+pub use crate::supervisor::Guard;
 
 pub(crate) struct OperationLock {
     _gate: File,
@@ -308,15 +360,6 @@ impl Streams for ResetAware<'_> {
     }
     fn output(&mut self, stderr: bool, bytes: &[u8]) -> Result<()> {
         self.inner.output(stderr, bytes)
-    }
-}
-impl Guard {
-    pub fn exited(&self, timeout: Duration) -> Result<bool> {
-        Ok(self.process.wait(Instant::now() + timeout)?.is_some())
-    }
-    pub fn wait(self) -> Result<()> {
-        while !self.exited(Duration::from_secs(60))? {}
-        Ok(())
     }
 }
 
@@ -355,7 +398,9 @@ impl Host {
         valid(name)?;
         Ok(self.root.join("sessions").join(format!("vm-{name}")))
     }
-    fn validate(&self, config: &mut Config) -> Result<()> {
+    pub(crate) fn validate(&self, config: &mut Config) -> Result<()> {
+        config.check_grants()?;
+        config.validate_command()?;
         config.network.validate()?;
         let root = local_dir(&self.root)?;
         let pack = local_dir(&self.pack)?;
@@ -422,6 +467,7 @@ impl Host {
             if matches!(Process::open(&active.process)?, Opened::Exited(_)) {
                 record.info.state = State::Stopped;
                 record.info.pid = None;
+                record.supervisor = None;
             }
         }
         Ok(record)
@@ -443,14 +489,26 @@ impl Host {
     pub fn create(&self, name: &str, mut config: Config) -> Result<()> {
         let dir = self.resolve(name)?;
         let _lock = self.lock(&format!("vm-{name}"))?;
+        let _images = config
+            .image
+            .as_ref()
+            .map(|_| self.lock("profiles"))
+            .transpose()?;
+        if let Some(id) = &config.image {
+            ensure!(
+                self.list_images()?.contains(id),
+                "profile image is no longer available"
+            );
+        }
         self.validate(&mut config)?;
+        self.root_image(&config)?;
         ensure!(!dir.try_exists()?, "sandbox already exists");
         let stage = tempfile::tempdir_in(self.root.join("sessions"))?;
         crate::workspace::stage(&config, stage.path())?;
-        disk(&stage.path().join("data.ext4"), config.profile.disk_bytes())?;
+        disk(&stage.path().join("data.ext4"), config.disk_bytes())?;
         let info = Info {
             name: name.into(),
-            memory_mib: config.profile.memory_mib(),
+            memory_mib: config.memory_mib(),
             config,
             state: State::Stopped,
             launch: None,
@@ -461,15 +519,26 @@ impl Host {
             &Record {
                 info,
                 active: None,
+                supervisor: None,
                 formatted: false,
             },
         )?;
         fs::rename(stage.path(), dir)?;
         Ok(())
     }
+    /// Retain the returned guard for networked, published or idle-managed VMs.
+    /// Plain offline guests detach without a supervisor for backwards compatibility.
     pub fn start(&self, name: &str, mode: Launch) -> Result<Option<Guard>> {
+        self.start_inner(name, mode, false)
+    }
+    /// Always supervise, including plain offline VMs, for parallel execs and live publishing.
+    pub fn start_supervised(&self, name: &str, mode: Launch) -> Result<Guard> {
+        self.start_inner(name, mode, true)?
+            .context("missing sandbox supervisor")
+    }
+    fn start_inner(&self, name: &str, mode: Launch, supervised: bool) -> Result<Option<Guard>> {
         let dir = self.resolve(name)?;
-        let _lock = self.lock(&format!("vm-{name}"))?;
+        let lock = self.lock(&format!("vm-{name}"))?;
         let mut record = self.read(name)?;
         ensure!(record.info.state == State::Stopped, "already running");
         if let Some(old) = record.active.take() {
@@ -478,10 +547,23 @@ impl Host {
             }
         }
         let config = &record.info.config;
+        config.check_grants()?;
         for m in &config.mounts {
             ensure!(local_dir(&m.host)? == m.host, "mount source changed");
         }
-        let gateway = Gateway::bind(&config.network)?;
+        let gateway = Gateway::open(&config.network, Some(&dir))?;
+        let server = if supervised
+            || gateway.is_some()
+            || !config.publish.is_empty()
+            || config.idle_pause_secs.is_some()
+            || config.idle_stop_secs.is_some()
+        {
+            let (server, endpoint) = Server::bind(config)?;
+            record.supervisor = Some(endpoint);
+            Some(server)
+        } else {
+            None
+        };
         let mut boot = if !record.formatted {
             crate::workspace::with_import(config, &dir)?
         } else {
@@ -494,7 +576,7 @@ impl Host {
             &boot,
             mode,
             Some((&dir.join("data.ext4"), !record.formatted)),
-            gateway.as_ref().map(|g| g.port),
+            gateway.as_ref().map(Gateway::attachment),
             Purpose::Run,
         )?;
         let active = Active::from_vm(&machine)?;
@@ -504,18 +586,32 @@ impl Host {
         record.active = Some(active);
         record.formatted = true;
         save(&dir, &record)?;
-        // Only a persisted, reattachable offline guest may outlive its creator.
-        if gateway.is_none() {
-            machine.detach_offline()?;
+        if let Some(server) = server {
+            return Ok(Some(server.start(
+                machine,
+                gateway,
+                lock,
+                record,
+                dir,
+                self.root.join("reset.requested"),
+            )?));
         }
-        let launched = machine.launched.take().context("lost process")?;
-        Ok(gateway.map(|g| Guard {
-            process: launched.process,
-            _job: machine.job.take(),
-            _gateway: g,
-        }))
+        // Only a persisted, reattachable offline guest may outlive its creator.
+        machine.detach_offline()?;
+        machine.launched.take().context("lost process")?;
+        Ok(None)
     }
     pub fn exec(&self, name: &str, argv: &[String], io: &mut dyn Streams) -> Result<i32> {
+        ensure!(!argv.is_empty(), "missing guest command");
+        if let Some(endpoint) = self.read(name)?.supervisor {
+            return endpoint.request(
+                Request::Exec(Exec::Start {
+                    argv: argv.to_vec(),
+                    terminal: io.terminal(),
+                }),
+                Some(io),
+            );
+        }
         let dir = self.resolve(name)?;
         let _lock = self.lock(&format!("vm-{name}"))?;
         let mut record = self.read(name)?;
@@ -533,6 +629,7 @@ impl Host {
         channel.execute_controlled(
             argv,
             &mut io,
+            &mut Ports::default(),
             || match fs::read(&request) {
                 Ok(data) => Ok(Some(serde_json::from_slice(&data)?)),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -561,6 +658,10 @@ impl Host {
         let _control = self.lock(&format!("control-{name}"))?;
         let mut record = self.read(name)?;
         ensure!(record.info.state != State::Stopped, "sandbox is stopped");
+        if let Some(endpoint) = record.supervisor {
+            endpoint.request(Request::Freeze(value), None)?;
+            return Ok(());
+        }
         let active = record.active.as_ref().context("missing worker")?;
         let expected = if value { State::Paused } else { State::Running };
         let deadline = Instant::now() + TIMEOUT;
@@ -606,6 +707,10 @@ impl Host {
     }
     pub fn stop(&self, name: &str) -> Result<()> {
         let dir = self.resolve(name)?;
+        if let Some(endpoint) = self.read(name)?.supervisor {
+            endpoint.request(Request::Stop, None)?;
+            return Ok(());
+        }
         let _lock = self.lock(&format!("vm-{name}"))?;
         let mut record = self.read(name)?;
         if let Some(active) = record.active.take() {
@@ -617,6 +722,41 @@ impl Host {
         record.info.state = State::Stopped;
         record.info.pid = None;
         save(&dir, &record)
+    }
+    pub fn apply_policy(&self, name: &str, policy: crate::Policy) -> Result<()> {
+        let dir = self.resolve(name)?;
+        let _lock = self.lock(&format!("vm-{name}"))?;
+        let mut record = self.read(name)?;
+        ensure!(
+            record.info.state == State::Stopped,
+            "stop the sandbox before changing its network policy"
+        );
+        record.info.config.network = policy;
+        record.info.config.check_grants()?;
+        save(&dir, &record)
+    }
+    pub fn ports(&self, name: &str) -> Result<Vec<PublishedPort>> {
+        Ok(self.inspect(name)?.config.publish)
+    }
+    pub fn publish(&self, name: &str, port: PublishedPort) -> Result<()> {
+        self.change_ports(name, PortChange::Publish(port))
+    }
+    pub fn unpublish(&self, name: &str, host: u16) -> Result<()> {
+        self.change_ports(name, PortChange::Unpublish(host))
+    }
+    fn change_ports(&self, name: &str, change: PortChange) -> Result<()> {
+        if let Some(endpoint) = self.read(name)?.supervisor {
+            endpoint.request(Request::Ports(change), None)?;
+            return Ok(());
+        }
+        let _lock = self.lock(&format!("vm-{name}"))?;
+        let mut record = self.read(name)?;
+        ensure!(
+            record.info.state == State::Stopped,
+            "restart with start_supervised to change live ports"
+        );
+        record.change_ports(&self.resolve(name)?, &mut Ports::default(), change)?;
+        Ok(())
     }
     pub fn remove(&self, name: &str) -> Result<()> {
         let dir = self.resolve(name)?;
@@ -711,7 +851,14 @@ impl Host {
                     .with_context(|| format!("stopping VM in {}", path.display()))?;
             }
 
-            for name in ["sessions", "templates", "runs"] {
+            for name in [
+                "sessions",
+                "templates",
+                "runs",
+                "profiles",
+                "approvals",
+                "images",
+            ] {
                 let dir = self.root.join(name);
                 for entry in fs::read_dir(&dir)? {
                     let path = entry?.path();
@@ -737,8 +884,16 @@ impl Host {
     ) -> Result<(i32, Launch)> {
         let gate = self.read_gate()?;
         self.validate(&mut config)?;
+        ensure!(
+            config.idle_pause_secs.is_none() && config.idle_stop_secs.is_none(),
+            "idle timers require a named sandbox"
+        );
+        let mut ports = Ports::bind(&config)?;
         if matches!(mode, Launch::Auto | Launch::Pool)
             && config.profile == Profile::Base
+            && config.is_plain_base()
+            && config.image.is_none()
+            && config.default_command()
             && !config.network.online()
             && config.mounts.is_empty()
             && config.workspace.is_none()
@@ -755,7 +910,7 @@ impl Host {
                     }
                 };
                 let process = vm::verify(&active.saved()?, &active.runtime)?;
-                let result = channel.execute(argv, io);
+                let result = channel.execute(argv, io, &mut ports);
                 let outputs = VmOutputs {
                     endpoint: active.endpoint,
                     log: active.dir.join("openvmm.log"),
@@ -780,7 +935,7 @@ impl Host {
         }
         let scratch = if config.profile == Profile::Docker {
             let file = tempfile::tempdir_in(self.root.join("runs"))?;
-            disk(&file.path().join("data.ext4"), config.profile.disk_bytes())?;
+            disk(&file.path().join("data.ext4"), config.disk_bytes())?;
             Some(file)
         } else {
             None
@@ -790,11 +945,11 @@ impl Host {
             &config,
             mode,
             path.as_deref().map(|p| (p, true)),
-            gateway.as_ref().map(|g| g.port),
+            gateway.as_ref().map(Gateway::attachment),
             Purpose::Ephemeral,
         )?;
         drop(gate);
-        let result = vm.channel()?.execute(argv, io);
+        let result = vm.channel()?.execute(argv, io, &mut ports);
         vm.shutdown()?;
         Ok((result?, vm.mode))
     }

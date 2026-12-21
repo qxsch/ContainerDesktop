@@ -1,8 +1,10 @@
 //! Run with CDSBX_RUNTIME pointing at the built pack and `cargo test -p cdsbx --test whp -- --ignored`.
 #![cfg(windows)]
 use anyhow::{ensure, Context, Result};
-use cdsbx::{Config, Host, Input, Launch, Mount, Policy, Profile, State, Streams};
+use cdsbx::{Config, Host, Input, Launch, Mount, Policy, Profile, PublishedPort, State, Streams};
 use std::{
+    io::{Read, Write},
+    net::{Ipv4Addr, Shutdown, TcpListener, TcpStream},
     path::PathBuf,
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
@@ -38,6 +40,19 @@ fn host(dir: &tempfile::TempDir) -> Result<Host> {
         &PathBuf::from(std::env::var_os("CDSBX_RUNTIME").context("set CDSBX_RUNTIME")?),
     )
 }
+
+#[test]
+#[ignore = "requires Windows WHP and a built guest"]
+fn repeated_template_capture_reports_usable_templates() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let host = host(&dir)?;
+    for iteration in 0..5 {
+        host.prepare(Profile::Base, false)
+            .with_context(|| format!("template capture iteration {}", iteration + 1))?;
+    }
+    Ok(())
+}
+
 fn shell(s: &str) -> Vec<String> {
     vec!["/bin/sh".into(), "-ec".into(), s.into()]
 }
@@ -49,6 +64,157 @@ fn wait_for(mut condition: impl FnMut() -> bool) -> Result<()> {
         std::thread::sleep(Duration::from_millis(20));
     }
     Ok(())
+}
+
+fn http(port: u16) -> Result<Vec<u8>> {
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))?;
+    stream.set_read_timeout(Some(Duration::from_secs(8)))?;
+    stream.write_all(b"GET / HTTP/1.0\r\n\r\n")?;
+    stream.shutdown(Shutdown::Write)?;
+    let mut reply = Vec::new();
+    stream.read_to_end(&mut reply)?;
+    Ok(reply)
+}
+
+#[test]
+#[ignore = "requires Windows WHP and a built dev guest"]
+fn offline_publish_concurrent_terminal_and_lifecycle() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let host = host(&dir)?;
+    let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?
+        .local_addr()?
+        .port();
+    let mapping = PublishedPort {
+        host: port,
+        guest: 3000,
+    };
+    host.create(
+        "web",
+        Config {
+            profile: Profile::Dev,
+            publish: vec![mapping],
+            ..Default::default()
+        },
+    )?;
+    let guard = host.start("web", Launch::Cold)?.context("no supervisor")?;
+    let mut output = Output::default();
+    let script = "test ! -e /sys/class/net/eth0; dd if=/dev/zero of=index.html bs=65536 count=4; httpd -p 127.0.0.1:3000 -h /workspace";
+    ensure!(
+        host.exec("web", &shell(script), &mut output)? == 0,
+        "{}",
+        String::from_utf8_lossy(&output.err)
+    );
+
+    // Stall one consumer past its output window while a terminal and a socket run.
+    struct Slow {
+        ready: std::sync::mpsc::SyncSender<()>,
+        resume: std::sync::mpsc::Receiver<()>,
+        bytes: usize,
+    }
+    impl Streams for Slow {
+        fn output(&mut self, _: bool, bytes: &[u8]) -> Result<()> {
+            if self.bytes == 0 {
+                self.ready.send(())?;
+                self.resume.recv_timeout(Duration::from_secs(15))?;
+            }
+            self.bytes += bytes.len();
+            Ok(())
+        }
+    }
+    std::thread::scope(|scope| -> Result<()> {
+        let (ready, started) = std::sync::mpsc::sync_channel(1);
+        let (release, resume) = std::sync::mpsc::sync_channel(1);
+        let mut slow = Slow {
+            ready,
+            resume,
+            bytes: 0,
+        };
+        let other = &host;
+        let exec = scope.spawn(move || -> Result<_> {
+            let code = other.exec("web", &shell("cat index.html"), &mut slow)?;
+            Ok((code, slow.bytes))
+        });
+        started.recv_timeout(Duration::from_secs(5))?;
+        let mut terminal = Output {
+            terminal: true,
+            input: Some(Input::Keys(b"echo interactive; exit 19\r".to_vec())),
+            ..Default::default()
+        };
+        assert_eq!(
+            host.exec("web", &["/bin/sh".into(), "-i".into()], &mut terminal)?,
+            19
+        );
+        assert!(String::from_utf8_lossy(&terminal.out).contains("interactive"));
+        assert!(http(port)?.ends_with(&vec![0; 262144]));
+        release.send(())?;
+        assert_eq!(exec.join().unwrap()?, (0, 262144));
+        Ok(())
+    })?;
+
+    host.pause("web")?;
+    let collision = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
+    assert!(host.resume("web").is_err());
+    assert_eq!(host.inspect("web")?.state, State::Paused);
+    drop(collision);
+    host.resume("web")?;
+    assert!(http(port)?.ends_with(&vec![0; 262144]));
+    host.unpublish("web", port)?;
+    let collision = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
+    assert!(host.publish("web", mapping).is_err());
+    assert!(host.ports("web")?.is_empty());
+    drop(collision);
+    host.publish("web", mapping)?;
+    assert!(http(port)?.ends_with(&vec![0; 262144]));
+    host.stop("web")?;
+    guard.wait()?;
+    assert_eq!(host.ports("web")?, [mapping]);
+    assert_eq!(host.inspect("web")?.state, State::Stopped);
+    TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
+    Ok(())
+}
+
+#[cfg(feature = "cli")]
+#[test]
+#[ignore = "requires Windows WHP and a built guest"]
+fn detached_networked_start_and_idle_shutdown() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let host = host(&dir)?;
+    host.create(
+        "idle",
+        Config {
+            network: Policy::Allowlist(vec!["example.org".into()]),
+            idle_pause_secs: Some(1),
+            idle_stop_secs: Some(3),
+            ..Default::default()
+        },
+    )?;
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_cdsbx"))
+        .env("CDSBX_HOME", dir.path().join("state"))
+        .args(["start", "idle", "--launch", "cold"])
+        .output()?;
+    ensure!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let check = (|| -> Result<()> {
+        assert_eq!(
+            host.exec(
+                "idle",
+                &shell("test -e /sys/class/net/eth0"),
+                &mut Output::default()
+            )?,
+            0
+        );
+        wait_for(|| host.inspect("idle").is_ok_and(|i| i.state == State::Paused))?;
+        wait_for(|| {
+            host.inspect("idle")
+                .is_ok_and(|i| i.state == State::Stopped)
+        })?;
+        Ok(())
+    })();
+    host.reset_all()?;
+    check
 }
 
 #[test]
@@ -249,6 +415,54 @@ fn proxy_policies_on_restored_guest() -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires Windows WHP, the dev guest and public HTTP and HTTPS"]
+fn brokered_and_native_firewall_policies_on_a_real_guest() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let host = host(&dir)?;
+    host.prepare(Profile::Dev, true)?;
+    let yaml = |text: &str| Policy::from_yaml(serde_yaml::from_str(text).unwrap());
+    let brokered = yaml(
+        "{mode: brokered, default: deny, rules: [
+            {action: allow, protocol: https, domains: [example.org]},
+            {action: allow, protocol: http, domains: [example.com], ports: [80], methods: [GET], paths: ['/']}]}",
+    )?;
+    let brokered_script = r#"
+        curl -fsS --max-time 15 https://example.org -o /dev/null
+        curl -fsS --max-time 15 http://example.com/ -o /dev/null
+        test "$(curl -s --max-time 10 -o /dev/null -w '%{http_code}' http://example.com/blocked)" = 403
+        test "$(curl -s --max-time 10 -o /dev/null -w '%{http_code}' -X POST http://example.com/)" = 403
+        test "$(curl -s --max-time 5 -o /dev/null -w '%{http_connect}' https://example.com || true)" = 403
+        if curl --noproxy '*' --max-time 2 -ks https://1.1.1.1 -o /dev/null; then exit 1; fi
+    "#;
+    let firewall = yaml(
+        "{mode: firewall, default: deny, dns: true, rules: [
+            {name: https, action: allow, protocol: tcp, ports: [443]}]}",
+    )?;
+    let firewall_script = r#"
+        test -z "${HTTPS_PROXY:-}"
+        grep -qx 'nameserver 10.0.0.1' /etc/resolv.conf
+        curl -fsS --max-time 15 https://example.org -o /dev/null
+        if curl --max-time 4 -s http://example.org -o /dev/null; then exit 1; fi
+        if curl --max-time 4 -ks https://192.168.0.1 -o /dev/null; then exit 1; fi
+    "#;
+    for (network, script) in [(brokered, brokered_script), (firewall, firewall_script)] {
+        let mut io = Output::default();
+        let (code, _) = host.run(
+            Config {
+                profile: Profile::Dev,
+                network,
+                ..Default::default()
+            },
+            Launch::Auto,
+            &shell(script),
+            &mut io,
+        )?;
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&io.err));
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires Windows WHP and a built guest"]
 fn persistent_disk_and_live_mounts() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -318,6 +532,21 @@ fn single_use_pool() -> Result<()> {
     std::thread::scope(|scope| -> Result<()> {
         let server = scope.spawn(|| host.serve_pool(|| quit.load(Ordering::Acquire)));
         let result = (|| -> Result<()> {
+            wait_for(|| host.pool_ready().unwrap_or(false))?;
+            let mut io = Output::default();
+            let (code, mode) = host.run(
+                Config {
+                    env: [("CUSTOM".into(), "ok".into())].into(),
+                    ..Default::default()
+                },
+                Launch::Auto,
+                &shell(r#"test "$CUSTOM" = ok"#),
+                &mut io,
+            )?;
+            ensure!(
+                code == 0 && mode == Launch::Restore,
+                "pool ignored command settings"
+            );
             let mut ids = Vec::new();
             for _ in 0..3 {
                 let start = Instant::now();
@@ -382,6 +611,172 @@ fn private_engine_and_compose() -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires Windows WHP and the Docker guest with erofs-utils"]
+fn built_docker_image_retains_private_engine_offline() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let host = host(&dir)?;
+    let build = Config {
+        profile: Profile::Docker,
+        env: [("MARKER".into(), "ready".into())].into(),
+        ..Default::default()
+    };
+    let id = host.build_image(
+        &build,
+        &[
+            shell(r#"test ! -e /sys/class/net/eth0; printf '#!/bin/sh\necho %s\n' "$MARKER" > /usr/local/bin/marker"#),
+            vec!["chmod".into(), "+x".into(), "/usr/local/bin/marker".into()],
+        ],
+    )?;
+    let mut io = Output::default();
+    let (status, actual) = host.run(
+        Config {
+            profile: Profile::Docker,
+            image: Some(id),
+            ..Default::default()
+        },
+        Launch::Auto,
+        &shell(
+            r#"
+            test ! -e /sys/class/net/eth0
+            test -z "${HTTPS_PROXY-}${MARKER-}"
+            test "$(marker)" = ready
+            docker info >/dev/null
+        "#,
+        ),
+        &mut io,
+    )?;
+    assert_eq!(actual, Launch::Cold);
+    assert_eq!(status, 0, "{}", String::from_utf8_lossy(&io.err));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Windows WHP and a built guest with erofs-utils"]
+fn built_images_are_cached_immutable_and_chainable() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let host = host(&dir)?;
+    let err = host
+        .build_image(&Config::default(), &[shell("touch partial; exit 23")])
+        .unwrap_err();
+    assert!(err.to_string().contains("status 23"), "{err:#}");
+    for subdir in ["images", "runs"] {
+        assert!(std::fs::read_dir(dir.path().join("state").join(subdir))?
+            .next()
+            .is_none());
+    }
+
+    let commands = [shell(
+        "test ! -e partial; echo base > /usr/local/bin/mark; touch /tmp/transient",
+    )];
+    let id = host.build_image(&Config::default(), &commands)?;
+    let modified = host.image_modified(&id)?;
+    assert_eq!(host.build_image(&Config::default(), &commands)?, id);
+    assert_eq!(host.image_modified(&id)?, modified);
+    host.remove_image(&id)?;
+    assert_eq!(host.build_image(&Config::default(), &commands)?, id);
+    let child = host.build_image(
+        &Config {
+            image: Some(id.clone()),
+            user: Some("user".into()),
+            workdir: Some("/home/user".into()),
+            ..Default::default()
+        },
+        &[shell(
+            "test $(id -u) = 1000; cat /usr/local/bin/mark > saved",
+        )],
+    )?;
+    host.remove_image(&id)?;
+    assert_eq!(host.list_images()?, std::slice::from_ref(&child));
+    let config = Config {
+        image: Some(child),
+        workdir: Some("/home/user".into()),
+        env: [("VALUE".into(), "two words".into())].into(),
+        ..Default::default()
+    };
+    host.create("built", config.clone())?;
+    host.start("built", Launch::Auto)?;
+    let result = (|| -> Result<()> {
+        let mut io = Output::default();
+        let script = r#"
+            test "$(id -u):$HOME:$PWD:$VALUE" = '1000:/home/user:/home/user:two words'
+            test ! -e /tmp/transient
+            grep -q base saved
+            echo changed > saved
+            echo project > /workspace/project
+        "#;
+        assert_eq!(
+            host.exec("built", &shell(script), &mut io)?,
+            0,
+            "{}",
+            String::from_utf8_lossy(&io.err)
+        );
+        assert_eq!(host.diff("built")?, ["A project"]);
+        host.stop("built")?;
+        host.start("built", Launch::Cold)?;
+        assert_eq!(
+            host.exec("built", &shell("grep -q changed saved"), &mut io)?,
+            0
+        );
+        Ok(())
+    })();
+    host.stop("built")?;
+    result?;
+    let mut io = Output::default();
+    let (status, _) = host.run(
+        config,
+        Launch::Cold,
+        &shell("grep -q base saved; test ! -e /workspace/project"),
+        &mut io,
+    )?;
+    assert_eq!(status, 0, "{}", String::from_utf8_lossy(&io.err));
+    host.reset_all()?;
+    assert!(host.list_images()?.is_empty());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Windows WHP, the dev guest and public Alpine/npm HTTPS"]
+fn built_packages_work_without_build_network() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let host = host(&dir)?;
+    let registry = std::env::var("CDSBX_TEST_NPM_REGISTRY")
+        .unwrap_or_else(|_| "https://registry.npmjs.org/".into());
+    let domain = registry
+        .strip_prefix("https://")
+        .and_then(|url| url.split('/').next())
+        .context("use an HTTPS test registry")?;
+    let mut domains = vec!["dl-cdn.alpinelinux.org".into(), domain.into()];
+    if let Ok(extra) = std::env::var("CDSBX_TEST_NPM_DOMAINS") {
+        domains.extend(extra.split(',').map(str::to_owned));
+    }
+    let id = host.build_image(
+        &Config {
+            profile: Profile::Dev,
+            network: Policy::Allowlist(domains),
+            env: [("npm_config_registry".into(), registry)].into(),
+            ..Default::default()
+        },
+        &[
+            shell("apk add --no-cache nodejs npm"),
+            shell("npm install --ignore-scripts --no-audit --no-fund --fetch-retries=0 --fetch-timeout=15000 is-number@7.0.0"),
+        ],
+    )?;
+    let mut io = Output::default();
+    let (status, _) = host.run(
+        Config {
+            profile: Profile::Dev,
+            image: Some(id),
+            ..Default::default()
+        },
+        Launch::Auto,
+        &shell("test ! -e /sys/class/net/eth0; node --version; test -f node_modules/is-number/index.js"),
+        &mut io,
+    )?;
+    assert_eq!(status, 0, "{}", String::from_utf8_lossy(&io.err));
+    Ok(())
+}
+
+#[test]
 fn reset_recovers_after_interruption() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let state = dir.path().join("state");
@@ -392,6 +787,226 @@ fn reset_recovers_after_interruption() -> Result<()> {
     assert!(!state.join("reset.requested").exists());
     assert!(!state.join("templates/partial").exists());
     Ok(())
+}
+
+#[test]
+#[ignore = "requires Windows WHP and a built guest"]
+fn fixed_https_operation_does_not_grant_a_general_proxy() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let host = host(&dir)?;
+    let network = Policy::from_yaml(serde_yaml::from_str(
+        "mode: services\nservices: [{name: EXAMPLE, domain: example.org, method: GET, path: /}]",
+    )?)?;
+    let mut output = Output::default();
+    let script = r#"
+        test -n "$CDSBX_EXAMPLE_URL"
+        curl --noproxy '*' -fsS --max-time 15 "$CDSBX_EXAMPLE_URL" -o /dev/null
+        if curl --noproxy '*' -fs --max-time 5 "${CDSBX_EXAMPLE_URL}other"; then exit 1; fi
+        if curl -fs --max-time 5 https://example.org; then exit 1; fi
+        if curl --noproxy '*' -fs --max-time 3 https://example.org; then exit 1; fi
+    "#;
+    let (status, _) = host.run(
+        Config {
+            profile: Profile::Dev,
+            network,
+            ..Default::default()
+        },
+        Launch::Cold,
+        &shell(script),
+        &mut output,
+    )?;
+    ensure!(status == 0, "{}", String::from_utf8_lossy(&output.err));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Windows WHP and a built guest"]
+fn docker_profile_layers_preserve_engine_and_lockdown() -> Result<()> {
+    use std::fs;
+    let dir = tempfile::tempdir()?;
+    let host = host(&dir)?;
+    let file = dir.path().join("layer.yaml");
+    fs::write(
+        &file,
+        r#"
+version: 1
+kind: Profile
+name: local-agent
+build:
+  commands:
+    - [/bin/sh, -ec, 'echo installed >/opt-marker']
+runtime:
+  command: [/bin/sh, -ec, 'test ! -e /sys/class/net/eth0; grep installed /opt-marker; docker info >/dev/null']
+lockdown: true
+"#,
+    )?;
+    let plan = host.plan_profile(&file, Some("docker".into()), None)?;
+    let built = host.build_profile(plan, false)?;
+    assert_eq!(built.memory_mib(), 8192);
+    let id = built.image.clone().context("missing image")?;
+    host.create("demo", built.clone())?;
+    host.remove_profile("local-agent")?;
+    ensure!(
+        host.prune_images(None, true, None)?.is_empty(),
+        "named guest lost image reference"
+    );
+    let guard = host.start_supervised("demo", Launch::Cold)?;
+    let result = (|| -> Result<()> {
+        ensure!(
+            host.publish("demo", "8100:3000".parse()?).is_err(),
+            "live publish bypassed lockdown"
+        );
+        let mut io = Output::default();
+        let code = host.exec("demo", &built.command, &mut io)?;
+        ensure!(code == 0, "{}", String::from_utf8_lossy(&io.err));
+        Ok(())
+    })();
+    host.stop("demo")?;
+    guard.wait()?;
+    result?;
+    host.remove("demo")?;
+    assert_eq!(host.prune_images(None, false, None)?, [id]);
+    assert!(host.list_images()?.is_empty());
+    Ok(())
+}
+
+#[cfg(feature = "cli")]
+#[test]
+#[ignore = "requires Windows WHP and a built guest"]
+fn profile_cli_approves_one_plan_and_launches_its_exact_configuration() -> Result<()> {
+    use std::{fs, process::Command};
+    let dir = tempfile::tempdir()?;
+    let home = dir.path().join("state");
+    let cli = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_cdsbx"))
+            .current_dir(dir.path())
+            .env("CDSBX_HOME", &home)
+            .env(
+                "CDSBX_RUNTIME",
+                std::path::absolute(
+                    std::env::var_os("CDSBX_RUNTIME").context("set CDSBX_RUNTIME")?,
+                )?,
+            )
+            .args(args)
+            .output()
+            .map_err(anyhow::Error::from)
+    };
+    let recipe = dir.path().join("local.yaml");
+    let yaml = r#"
+version: 1
+kind: Profile
+name: local
+extends: base
+lockdown: true
+resources: {cpus: 2, memory: 768MiB}
+environment: {EXPECTED: approved}
+runtime:
+  command: [/bin/sh, -ec, 'test ! -e /sys/class/net/eth0; test "$(grep -c ^processor /proc/cpuinfo)" = 2; echo "$EXPECTED"']
+"#;
+    fs::write(&recipe, yaml)?;
+    let plan = cli(&["profile", "plan", "local.yaml"])?;
+    let output = String::from_utf8(plan.stderr)?;
+    let hash = output
+        .rsplit_once("Plan SHA256: ")
+        .context(output.clone())?
+        .1
+        .trim();
+    fs::write(&recipe, yaml.replace("approved", "changed"))?;
+    assert!(
+        !cli(&["profile", "build", "local.yaml", "--approve", hash])?
+            .status
+            .success()
+    );
+    fs::write(&recipe, yaml)?;
+    let build = cli(&["profile", "build", "local.yaml", "--approve", hash])?;
+    ensure!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    for args in [
+        &["prepare", "local"][..],
+        &["run", "--profile", "local", "--launch", "restore"],
+    ] {
+        let result = cli(args)?;
+        ensure!(
+            result.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        if args[0] == "run" {
+            assert_eq!(result.stdout, b"approved\n");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Windows WHP and Git"]
+fn clone_keeps_history_private_and_exports_without_host_changes() -> Result<()> {
+    use std::{fs, process::Command};
+    let dir = tempfile::tempdir()?;
+    let host = host(&dir)?;
+    let repo = dir.path().join("repo");
+    fs::create_dir(&repo)?;
+    fs::write(repo.join("tracked"), "first")?;
+    for args in [
+        &["init", "-q"][..],
+        &["add", "tracked"],
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "-qm",
+            "initial",
+        ],
+    ] {
+        ensure!(
+            Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .status()?
+                .success(),
+            "Git setup failed"
+        );
+    }
+    fs::write(repo.join("tracked"), "modified")?;
+    fs::write(repo.join("private"), "not tracked")?;
+    let mut config = Config {
+        profile: Profile::Dev,
+        ..Default::default()
+    };
+    config.workspace_mode(repo.clone(), "clone")?;
+    host.create("clone", config)?;
+    host.start("clone", Launch::Cold)?;
+    let result = (|| -> Result<()> {
+        let mut io = Output::default();
+        let command = "test ! -e private; test ! -e .cdsbx-history.bundle; git show HEAD:tracked | grep first; grep modified tracked; echo guest > tracked; git -c user.name=Test -c user.email=test@example.org commit -qam guest";
+        ensure!(
+            host.exec("clone", &shell(command), &mut io)? == 0,
+            "{}",
+            String::from_utf8_lossy(&io.err)
+        );
+        assert_eq!(host.diff("clone")?, ["M tracked"]);
+        let target = dir.path().join("changes.bundle");
+        host.export_commits("clone", &target)?;
+        ensure!(
+            Command::new("git")
+                .current_dir(&repo)
+                .args(["bundle", "verify"])
+                .arg(target)
+                .output()?
+                .status
+                .success(),
+            "invalid bundle"
+        );
+        assert_eq!(fs::read(repo.join("tracked"))?, b"modified");
+        Ok(())
+    })();
+    host.stop("clone")?;
+    result
 }
 
 #[test]

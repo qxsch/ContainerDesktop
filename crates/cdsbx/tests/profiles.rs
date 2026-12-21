@@ -1,0 +1,187 @@
+use anyhow::Result;
+use cdsbx::{plan_id, Config, Host, Policy, Profile};
+use std::fs;
+
+fn host(dir: &tempfile::TempDir) -> Result<Host> {
+    let pack = dir.path().join("pack");
+    fs::create_dir(&pack)?;
+    fs::write(pack.join("runtime.json"), "{}")?;
+    Host::open(&dir.path().join("state"), &pack)
+}
+
+#[test]
+fn same_recipe_on_different_bases_preserves_requirements() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let host = host(&dir)?;
+    let path = dir.path().join("agent.yaml");
+    fs::write(
+        &path,
+        r#"
+version: 1
+kind: Profile
+name: helper
+runtime:
+  command: [my-tool, --interactive]
+environment:
+  APP: example
+requiredHttps: [LOGIN.example.org, api.example.org]
+"#,
+    )?;
+    assert!(host.plan_profile(&path, None, None).is_err());
+    for base in ["base", "dev", "docker"] {
+        let name = format!("{base}-helper");
+        let plan = host.plan_profile(&path, Some(base.into()), Some(name.clone()))?;
+        assert!(matches!(plan.builder.network, Policy::None));
+        assert!(plan.builder.env.is_empty());
+        assert!(!plan.config.network.allows_https("other.example.org"));
+        host.build_profile(plan, false)?;
+        let config = host.profile(&name)?;
+        assert_eq!(config.profile.name(), base);
+        assert_eq!(config.command, ["my-tool", "--interactive"]);
+        assert!(config.network.allows_https("login.example.org"));
+        assert_eq!(config.env["APP"], "example");
+    }
+    assert_eq!(host.profile("docker-helper")?.memory_mib(), 8192);
+    fs::write(&path, "version: 1\nkind: Profile\nname: layered\nextends: docker-helper\nresources: {cpus: 3}\nrequiredHttps: [tools.example.org]\n")?;
+    let config = host.build_profile(host.plan_profile(&path, None, None)?, false)?;
+    assert_eq!(
+        (config.profile, config.cpus(), config.memory_mib()),
+        (Profile::Docker, 3, 8192)
+    );
+    assert!(config.network.allows_https("tools.example.org"));
+    assert!(config.network.allows_https("api.example.org"));
+    assert_eq!(config.required_https.len(), 3);
+    host.reset_all()?;
+    assert_eq!(host.profile_names()?, ["base", "dev", "docker"]);
+    Ok(())
+}
+
+#[test]
+fn deny_wins_over_required_endpoints_and_no_implicit_build_access() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let host = host(&dir)?;
+    let path = dir.path().join("profile.yaml");
+    let header =
+        "version: 1\nkind: Profile\nname: test\nextends: dev\nrequiredHttps: [login.example.org]\n";
+    for extra in [
+        "network: {mode: denylist, domains: ['*.example.org']}",
+        "network: {mode: none}",
+        "network: null",
+        "network: {mode: allowlist, domains: [example.org]}",
+        "lockdown: true",
+        "lockdwon: true",
+        "runtime: {command: []}",
+        "resources: {memory: 3GB}",
+        "resources: {disk: 18446744073709551615GiB}",
+        "extends: docker",
+        "build: {npm: [--help]}",
+    ] {
+        fs::write(&path, format!("{header}{extra}\n"))?;
+        assert!(host.plan_profile(&path, None, None).is_err(), "{extra}");
+    }
+
+    fs::write(
+        &path,
+        format!("{header}build:\n  packages: [nodejs, npm]\n  npm: ['@org/tool@1.0.0']\n"),
+    )?;
+    let plan = host.plan_profile(&path, None, None)?;
+    assert_eq!(
+        plan.commands[0],
+        ["/sbin/apk", "add", "--no-cache", "nodejs", "npm"]
+    );
+    assert!(matches!(plan.builder.network, Policy::None));
+    assert!(plan.config.network.allows_https("login.example.org"));
+    Ok(())
+}
+
+#[test]
+fn documented_profiles_and_project_are_valid() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let host = host(&dir)?;
+    let file = dir.path().join("cdsbx.yaml");
+    let guide = include_str!("../../../docs/cdsbx-profiles.md");
+    let mut checked = vec![];
+    for example in guide.split("```yaml").skip(1) {
+        let yaml = example.split("```").next().unwrap().trim();
+        if !yaml.starts_with("version:") {
+            continue;
+        }
+        fs::write(&file, yaml)?;
+        if yaml.contains("kind: Profile") {
+            let plan = host.plan_profile(&file, None, None)?;
+            checked.push(plan.name);
+        } else {
+            let plan = host.plan(&file)?;
+            assert!(matches!(plan.config.network, Policy::None));
+            assert_eq!(plan.config.publish[0].host, 8080);
+            checked.push(plan.name);
+        }
+    }
+    assert_eq!(
+        checked,
+        ["hello", "ghcp", "claude", "model-client", "webapp"]
+    );
+    Ok(())
+}
+
+#[test]
+fn project_approval_is_scoped_to_resolved_grants_and_path() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let host = host(&dir)?;
+    let project = dir.path().join("cdsbx.yaml");
+    let data = dir.path().join("data");
+    fs::create_dir(&data)?;
+    let header = "version: 1\nkind: Sandbox\nname: local\nprofile: dev\nresources: {memory: 1GiB, disk: 2GiB}\n";
+    fs::write(
+        &project,
+        format!("{header}workspace: {{source: data, mode: ro}}"),
+    )?;
+    let plan = host.plan(&project)?;
+    assert_eq!(plan.config.memory_mib(), 1024);
+    assert_eq!(plan.config.disk_bytes(), 2 << 30);
+    assert!(!host.approved(&plan)?);
+    host.approve(&plan)?;
+    assert!(host.approved(&host.plan(&project)?)?);
+    let second = dir.path().join("other.yaml");
+    fs::copy(&project, &second)?;
+    assert!(!host.approved(&host.plan(&second)?)?);
+    fs::write(
+        &project,
+        format!("{header}workspace: {{source: data, mode: rw}}"),
+    )?;
+    assert!(!host.approved(&host.plan(&project)?)?);
+    for incompatible in [
+        "publish: [{host: 8080, guest: 3000}]",
+        "workspace: {source: data, mode: ro}",
+        "network: {mode: allowlist, domains: [example.org]}",
+    ] {
+        fs::write(&project, format!("{header}lockdown: true\n{incompatible}"))?;
+        assert!(host.plan(&project).is_err());
+    }
+    fs::write(&project, format!("{header}lockdown: true\n"))?;
+    let locked = host.plan(&project)?;
+    host.create(&locked.name, locked.config.clone())?;
+    assert!(host
+        .apply_policy(&locked.name, Policy::Allowlist(vec!["example.org".into()]))
+        .is_err());
+    assert_eq!(
+        plan_id(&locked.config)?,
+        plan_id(&host.inspect(&locked.name)?.config)?
+    );
+    assert!(host.publish(&locked.name, "8080:3000".parse()?).is_err());
+    host.reset_all()?;
+    assert!(!host.approved(&plan)?);
+    assert!(data.is_dir() && project.is_file());
+    Ok(())
+}
+
+#[test]
+fn old_records_remain_offline() -> Result<()> {
+    let config: Config =
+        serde_json::from_str(r#"{"profile":"docker","network":"none","mounts":[]}"#)?;
+    assert_eq!(config.memory_mib(), 8192);
+    assert_eq!(config.cpus(), 4);
+    assert!(matches!(config.network, Policy::None));
+    assert!(config.publish.is_empty());
+    Ok(())
+}

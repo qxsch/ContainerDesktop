@@ -1,6 +1,6 @@
-use crate::{Config, Host, Input, Launch, Profile, Streams};
+use crate::{policy::Attachment, ports::Ports, Config, Host, Input, Launch, Profile, Streams};
 use anyhow::{bail, ensure, Context, Result};
-use cdsbx_protocol::{Decoder, Message, Setup, ABI};
+use cdsbx_protocol::{Decoder, Exec, Message, Setup, ABI};
 use nvx::{
     guest_restore::{GuestRestoreReady, TransactionId},
     host::{
@@ -9,7 +9,7 @@ use nvx::{
             Invariants, LayeredRoot, NetworkConfig, RootConfig, UpperConfig, VmConfig,
         },
         filesystem::{Bind, ExportChild, ExportPlan, Owner},
-        network::{Access, NetworkPolicy, NetworkProxy, ProxyScheme},
+        network::{Access, NetworkPolicy},
         process::Process,
         restore::{RestoreAction, RestoreInput, RestoreMachine},
         runtime::{
@@ -24,10 +24,11 @@ use nvx::{
         view::{MachineIdMode, View},
     },
 };
-use sha2::{Digest, Sha256};
+#[cfg(windows)]
+use std::io;
 use std::{
     collections::BTreeMap,
-    fs, io,
+    fs,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -35,6 +36,7 @@ use std::{
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(45);
 pub(crate) enum Purpose<'a> {
     Capture,
+    Build,
     Ephemeral,
     Pool(&'a str),
     Run,
@@ -61,11 +63,11 @@ impl Channel {
             decoder: Decoder::default(),
         }
     }
-    fn send(&mut self, msg: Message, deadline: Instant) -> Result<()> {
+    pub fn send(&mut self, msg: Message, deadline: Instant) -> Result<()> {
         self.link.send(&msg.encode()?, Some(deadline))?;
         Ok(())
     }
-    fn read(&mut self, deadline: Instant) -> Result<Option<Message>> {
+    pub fn read(&mut self, deadline: Instant) -> Result<Option<Message>> {
         loop {
             if let Some(msg) = self.decoder.take()? {
                 if let Message::Error(err) = msg {
@@ -90,29 +92,42 @@ impl Channel {
         })
     }
     pub fn request(&mut self, msg: Message, deadline: Instant) -> Result<()> {
+        let stopping = matches!(msg, Message::Stop);
         self.send(msg, deadline)?;
-        ensure!(
-            matches!(self.read(deadline)?, Some(Message::Ok)),
-            "missing guest acknowledgement"
-        );
-        Ok(())
+        loop {
+            match self.read(deadline)? {
+                Some(Message::Ok) => return Ok(()),
+                Some(Message::Exec(..) | Message::Port(..))
+                    if stopping && Instant::now() < deadline => {}
+                _ => bail!("missing guest acknowledgement"),
+            }
+        }
     }
-    pub fn execute(&mut self, argv: &[String], io: &mut dyn Streams) -> Result<i32> {
-        self.execute_controlled(argv, io, || Ok(None), |_| Ok(()))
+    pub fn execute(
+        &mut self,
+        argv: &[String],
+        io: &mut dyn Streams,
+        ports: &mut Ports,
+    ) -> Result<i32> {
+        self.execute_controlled(argv, io, ports, || Ok(None), |_| Ok(()))
     }
     pub fn execute_controlled(
         &mut self,
         argv: &[String],
         io: &mut dyn Streams,
+        ports: &mut Ports,
         mut freeze: impl FnMut() -> Result<Option<bool>>,
         mut applied: impl FnMut(bool) -> Result<()>,
     ) -> Result<i32> {
         ensure!(!argv.is_empty(), "missing guest command");
         self.send(
-            Message::Exec {
-                argv: argv.to_vec(),
-                terminal: io.terminal(),
-            },
+            Message::Exec(
+                0,
+                Exec::Start {
+                    argv: argv.to_vec(),
+                    terminal: io.terminal(),
+                },
+            ),
             Instant::now() + TIMEOUT,
         )?;
         let mut cancelled = None;
@@ -121,6 +136,9 @@ impl Channel {
         let mut paused = false;
         let mut exited = None;
         loop {
+            for packet in ports.pump()? {
+                self.send(packet, Instant::now() + TIMEOUT)?;
+            }
             if pending.is_none() && cancelled.is_none() && Instant::now() >= next {
                 next = Instant::now() + Duration::from_millis(50);
                 if let Some(value) = freeze()? {
@@ -150,24 +168,47 @@ impl Channel {
                 other => Some(other),
             }) {
                 let msg = match event {
-                    Input::Keys(bytes) => Message::Input(bytes),
-                    Input::Resize(c, r) => Message::Resize(c, r),
+                    Input::Keys(bytes) => Exec::Input(bytes),
+                    Input::Resize(c, r) => Exec::Resize(c, r),
                     Input::Cancel => {
                         cancelled = Some(Instant::now() + Duration::from_secs(5));
-                        Message::Cancel
+                        Exec::Cancel
                     }
                 };
-                self.send(msg, Instant::now() + Duration::from_secs(5))?;
+                self.send(
+                    Message::Exec(0, msg),
+                    Instant::now() + Duration::from_secs(5),
+                )?;
             }
             match self.read(
                 Instant::now()
-                    + Duration::from_millis(if io.terminal().is_some() { 5 } else { 50 }),
+                    + Duration::from_millis(if ports.active() {
+                        2
+                    } else if io.terminal().is_some() {
+                        5
+                    } else {
+                        50
+                    }),
             )? {
                 None => continue,
-                Some(Message::Stdout(b)) => io.output(false, &b)?,
-                Some(Message::Stderr(b)) => io.output(true, &b)?,
-                Some(Message::Exit(code)) if pending.is_some() => exited = Some(code),
-                Some(Message::Exit(code)) => return Ok(code),
+                Some(Message::Port(id, packet)) => {
+                    if let Some(close) = ports.receive(id, packet) {
+                        self.send(close, Instant::now() + TIMEOUT)?;
+                    }
+                }
+                Some(Message::Exec(0, data @ (Exec::Stdout(_) | Exec::Stderr(_)))) => {
+                    match data {
+                        Exec::Stdout(b) => io.output(false, &b)?,
+                        Exec::Stderr(b) => io.output(true, &b)?,
+                        _ => unreachable!(),
+                    }
+                    self.send(Message::Exec(0, Exec::Ack), Instant::now() + TIMEOUT)?;
+                }
+                Some(Message::Exec(0, Exec::Error(err))) => bail!("guest: {err}"),
+                Some(Message::Exec(0, Exec::Exit(code))) if pending.is_some() => {
+                    exited = Some(code)
+                }
+                Some(Message::Exec(0, Exec::Exit(code))) => return Ok(code),
                 Some(Message::Ok) => {
                     paused = pending
                         .take()
@@ -224,6 +265,25 @@ pub(crate) fn stop(
         "guest failed: {report:?}"
     );
     Ok(())
+}
+
+fn capture_diagnostics(dir: &Path) -> String {
+    let outcome = fs::read_to_string(dir.join("outcome.json"))
+        .map(|text| text.chars().take(4096).collect::<String>())
+        .unwrap_or_else(|error| format!("<unavailable: {error}>"));
+    let log = fs::read_to_string(dir.join("openvmm.log"))
+        .map(|text| {
+            text.lines()
+                .rev()
+                .take(24)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_else(|error| format!("<unavailable: {error}>"));
+    format!("capture diagnostics:\noutcome.json:\n{outcome}\nopenvmm.log (last 24 lines):\n{log}")
 }
 
 pub(crate) struct Machine {
@@ -495,10 +555,8 @@ impl Host {
             let path = self.pack.join(name);
             ensure!(path.is_file(), "missing {}", path.display());
             if check {
-                let mut h = Sha256::new();
-                io::copy(&mut fs::File::open(path)?, &mut h)?;
                 ensure!(
-                    digest == &format!("{:x}", h.finalize()),
+                    digest == &crate::hash(fs::File::open(path)?)?,
                     "integrity check failed for {name}"
                 );
             }
@@ -529,38 +587,58 @@ impl Host {
             options: Default::default(),
         })
     }
-    fn template(&self, profile: Profile, network: bool) -> PathBuf {
+    fn template(&self, config: &Config, network: bool) -> PathBuf {
         self.root.join("templates").join(format!(
             "{}-{}",
-            profile.name(),
+            config.template_key(),
             if network { "nic" } else { "offline" }
         ))
     }
     pub fn prepare(&self, profile: Profile, network: bool) -> Result<()> {
-        self.doctor(profile)?;
-        let path = self.template(profile, network);
-        let _lock = self.lock(&format!("prepare-{}-{network}", profile.name()))?;
-        let config = Config {
-            profile,
+        self.prepare_config(
+            &Config {
+                profile,
+                ..Default::default()
+            },
+            network,
+        )
+    }
+    pub fn prepare_config(&self, config: &Config, network: bool) -> Result<()> {
+        config.check_grants()?;
+        ensure!(
+            !config.lockdown || !network,
+            "lockdown requires an offline template"
+        );
+        let clean = Config {
+            profile: config.profile,
+            resources: config.resources.clone(),
+            image: config.image.clone(),
             ..Default::default()
         };
+        self.doctor(config.profile)?;
+        let path = self.template(config, network);
+        let _lock = self.lock(&format!("prepare-{}-{network}", config.template_key()))?;
         let (mut vm, ctx) = self.launch(
-            &config,
+            &clean,
             Launch::Cold,
             None,
-            network.then_some(0),
+            network.then(Attachment::capture),
             Purpose::Capture,
         )?;
         // The worker has to commit up to 8 GiB of RAM before exiting.
         let deadline = Instant::now() + Duration::from_secs(180);
         vm.channel()?.request(Message::Capture, deadline)?;
         let process = &vm.launched.as_ref().context("missing capture VM")?.process;
-        let exited = process.wait(deadline)?.context("capture did not exit")?;
+        let exited = process
+            .wait(deadline)
+            .context("waiting for template capture VM")?
+            .with_context(|| format!("capture did not exit; {}", capture_diagnostics(&vm.dir)))?;
         snapshot::finish_capture(
             &VmDir::open(&vm.dir)?,
             &ctx.context("no capture context")?,
             &exited,
-        )?;
+        )
+        .with_context(|| capture_diagnostics(&vm.dir))?;
         let stage = vm.dir.join("template");
         vm::create_private_dir(&stage)?;
         for name in [
@@ -571,7 +649,7 @@ impl Host {
             fs::rename(vm.dir.join(name), stage.join(name))?;
         }
         Snapshot::open(&stage)?;
-        let publish = self.lock_file(&format!("template-{}-{network}", profile.name()))?;
+        let publish = self.lock_file(&format!("template-{}-{network}", config.template_key()))?;
         publish.lock()?;
         let previous = vm.dir.join("previous");
         if path.try_exists()? {
@@ -591,16 +669,32 @@ impl Host {
         config: &Config,
         mode: Launch,
         disk: Option<(&Path, bool)>,
-        port: Option<u16>,
+        network: Option<Attachment>,
         purpose: Purpose<'_>,
     ) -> Result<(Machine, Option<snapshot::CaptureContext>)> {
+        config.validate_command()?;
         let capture = matches!(purpose, Purpose::Capture);
+        let builder = matches!(purpose, Purpose::Build);
+        // A stock snapshot has the bundled disk geometry, not this image's.
+        let mode = if config.image.is_some() {
+            ensure!(
+                matches!(mode, Launch::Auto | Launch::Cold),
+                "managed images require cold or auto launch"
+            );
+            Launch::Cold
+        } else {
+            mode
+        };
+        let image = self.root_image(config)?;
         let profile = config.profile;
         let runtime = self.runtime(profile, false)?;
-        let template = self.template(profile, port.is_some());
+        let template = self.template(config, network.is_some());
         let read_lock = if matches!(mode, Launch::Auto | Launch::Restore) {
-            let file =
-                self.lock_file(&format!("template-{}-{}", profile.name(), port.is_some()))?;
+            let file = self.lock_file(&format!(
+                "template-{}-{}",
+                config.template_key(),
+                network.is_some()
+            ))?;
             file.lock_shared()?;
             Some(file)
         } else {
@@ -624,9 +718,8 @@ impl Host {
                 }
             }
         };
-        let image = self.image(profile);
-        let memory = profile.memory_mib();
-        let cpus = profile.cpus();
+        let memory = config.memory_mib();
+        let cpus = config.cpus();
         let capacity = |boot| Capacity {
             boot,
             capacity: boot,
@@ -635,7 +728,7 @@ impl Host {
             Some(CaptureConfig {
                 disks: DiskCapture::Fresh {
                     image: geometry(image.metadata()?.len()),
-                    scratch: geometry(profile.disk_bytes()),
+                    scratch: geometry(config.disk_bytes()),
                 },
                 processors: capacity(cpus.into()),
                 memory: capacity(memory),
@@ -651,12 +744,12 @@ impl Host {
                 hostname: b"cdsbx".to_vec(),
                 machine_id: MachineIdMode::Generated,
             },
-            network: port.map(|p| NetworkConfig {
+            network: network.as_ref().map(|n| NetworkConfig {
                 guest_network: None,
                 policy: if capture {
                     NetworkPolicy::new(Access::Deny)
                 } else {
-                    NetworkPolicy::proxy_only(NetworkProxy::new(p).with_scheme(ProxyScheme::Http))
+                    n.policy.clone()
                 },
             }),
             root: if capture {
@@ -726,7 +819,7 @@ impl Host {
                 .process,
             name,
         )?);
-        if matches!(purpose, Purpose::Ephemeral) {
+        if matches!(purpose, Purpose::Ephemeral | Purpose::Build) {
             crate::store::track_ephemeral(&machine, profile)?;
         }
         let deadline = Instant::now() + TIMEOUT;
@@ -745,11 +838,24 @@ impl Host {
                         .into_iter()
                         .map(|m| (m.source, m.target, m.read_only))
                         .collect(),
-                    proxy: port,
+                    proxy: network.as_ref().and_then(|n| n.proxy),
+                    nic: network.is_some(),
+                    dns: network.as_ref().and_then(|n| n.dns),
                     persistent: disk.is_some(),
                     format: disk.is_some_and(|(_, new)| new),
-                    docker: profile == Profile::Docker,
+                    docker: profile == Profile::Docker && !builder,
+                    builder,
                     import: config.workspace.is_some(),
+                    git_clone: config.git_clone && config.workspace.is_some(),
+                    env: {
+                        let mut env = config.env.clone();
+                        if let Some(network) = &network {
+                            env.extend(network.env.clone());
+                        }
+                        env
+                    },
+                    user: config.user.clone(),
+                    workdir: config.workdir.clone(),
                 }),
                 deadline,
             )?;
