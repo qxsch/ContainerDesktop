@@ -8,7 +8,9 @@ use anyhow::{anyhow, bail, ensure, Result};
 use ipnet::IpNet;
 use nvx::host::{
     config::DEFAULT_GUEST_NETWORK,
-    network::{self, Access, Destination, EgressRule, NetworkPolicy, PortSelector, Protocol},
+    network::{
+        self, Access, Destination, EgressRule, HostLoopback, NetworkPolicy, PortSelector, Protocol,
+    },
 };
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
@@ -74,6 +76,8 @@ pub struct FirewallRule {
     /// Explicitly grants the private networks in `destinations`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub private: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires: Option<String>,
 }
 
 /// The OpenVMM `--network-egress-allow` and `--network-egress-deny` values, deny first.
@@ -91,6 +95,14 @@ fn everywhere() -> Vec<IpNet> {
 }
 
 impl FirewallRule {
+    pub(super) fn matches(&self, ip: IpAddr, protocol: IpProtocol, port: Option<u16>) -> bool {
+        (self.protocol == IpProtocol::Any || self.protocol == protocol)
+            && (self.ports.is_empty()
+                || port.is_some_and(|p| self.ports.iter().any(|s| s.contains(p))))
+            && (self.destinations.is_empty() || self.destinations.iter().any(|n| n.contains(&ip)))
+            && !self.except.iter().any(|n| n.contains(&ip))
+    }
+
     fn validate(&self, at: &str, default: Action) -> Result<()> {
         check_name(&self.name, at)?;
         check_len(self.destinations.len(), &format!("{at}.destinations"))?;
@@ -209,6 +221,9 @@ impl FirewallRule {
         if self.private {
             text += " (private grant)";
         }
+        if let Some(end) = &self.expires {
+            text += &format!(" expires {end}");
+        }
         let label = self
             .name
             .clone()
@@ -222,16 +237,21 @@ impl Firewall {
         self.compile().map(drop)
     }
 
-    fn check(&self) -> Result<()> {
+    fn check(&self, hybrid: bool) -> Result<()> {
         ensure!(
             self.rules.len() <= MAX_RULES,
             "network.rules has more than {MAX_RULES} rules"
         );
         for (i, rule) in self.rules.iter().enumerate() {
+            ensure!(
+                hybrid || rule.expires.is_none(),
+                "expires requires hybrid mode"
+            );
             rule.validate(&format!("network.rules[{i}]"), self.default)?;
         }
         ensure!(
-            self.default == Action::Allow
+            hybrid
+                || self.default == Action::Allow
                 || self.dns
                 || self.rules.iter().any(|r| r.action == Action::Allow),
             "a firewall with default: deny needs an allow rule or dns: true; use mode: none for \
@@ -244,10 +264,32 @@ impl Firewall {
     /// private grants, and other allow rules exclude those holes, so only the grant opens them.
     /// OpenVMM applies every deny rule before any allow rule.
     pub(crate) fn compile(&self) -> Result<NetworkPolicy> {
-        self.check()?;
+        self.compile_with_broker(None).map(|(policy, _)| policy)
+    }
+
+    pub(super) fn compile_with_broker(
+        &self,
+        broker: Option<u16>,
+    ) -> Result<(NetworkPolicy, Option<time::OffsetDateTime>)> {
+        self.check(broker.is_some())?;
+        let gateway_service = self.dns || broker.is_some();
         let gateway = IpNet::from(IpAddr::V4(GATEWAY));
-        let grants: Vec<IpNet> = self
-            .rules
+        // Derive the watchdog deadline from the same grants we install, without
+        // rounding down fractional seconds or sampling the clock a second time.
+        let now = time::OffsetDateTime::now_utc();
+        let mut deadline = None;
+        let mut active = Vec::new();
+        for rule in &self.rules {
+            if let Some(value) = &rule.expires {
+                let end = super::hybrid::expiry(value)?;
+                if end <= now {
+                    continue;
+                }
+                deadline = Some(end.min(deadline.unwrap_or(end)));
+            }
+            active.push(rule);
+        }
+        let grants: Vec<IpNet> = active
             .iter()
             .filter(|r| r.action == Action::Allow && r.private)
             .flat_map(|r| r.destinations.iter().copied())
@@ -258,7 +300,7 @@ impl Firewall {
         });
         for reserved in RESERVED_NETS.iter() {
             let mut to = Destination::new(reserved.to_string());
-            if self.dns && reserved.contains(&gateway) {
+            if gateway_service && reserved.contains(&gateway) {
                 to.except.push(gateway.to_string());
             }
             policy = policy.with_deny(EgressRule {
@@ -272,7 +314,7 @@ impl Firewall {
                 continue;
             }
             let mut except: Vec<String> = holes.iter().map(ToString::to_string).collect();
-            if self.dns && private.contains(&gateway) {
+            if gateway_service && private.contains(&gateway) {
                 except.push(gateway.to_string());
             }
             policy = policy.with_deny(EgressRule {
@@ -283,19 +325,57 @@ impl Firewall {
                 ports: Vec::new(),
             });
         }
-        if self.dns {
-            policy = policy.with_deny(
-                EgressRule::to(gateway.to_string())
-                    .on_port_range(Protocol::Any, 1, 52)
-                    .on_port_range(Protocol::Any, 54, 65535)
-                    .on_protocol(Protocol::Icmp),
-            );
+        if let Some(port) = broker {
+            // Outbound never publishes listeners. Even a broad private grant cannot open
+            // a second gateway socket: native denies take precedence over all user grants.
+            policy.host_loopback = HostLoopback::Outbound;
+            policy =
+                policy.with_allow(EgressRule::to(gateway.to_string()).on_port(Protocol::Tcp, port));
         }
-        for rule in &self.rules {
+        if gateway_service {
+            let mut deny = EgressRule::to(gateway.to_string()).on_protocol(Protocol::Icmp);
+            for protocol in [Protocol::Tcp, Protocol::Udp] {
+                let mut start = 1u32;
+                for allowed in [
+                    self.dns.then_some(53),
+                    broker.filter(|_| protocol == Protocol::Tcp),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if start < u32::from(allowed) {
+                        deny = deny.on_port_range(protocol, start as u16, allowed - 1);
+                    }
+                    start = u32::from(allowed) + 1;
+                }
+                if start <= 65535 {
+                    deny = deny.on_port_range(protocol, start as u16, 65535);
+                }
+            }
+            policy = policy.with_deny(deny);
+        }
+        for rule in active {
+            // Infrastructure is not a user destination. A deny covering the VM subnet
+            // must still permit the internal hop to the broker.
+            let mut native = rule.native(if rule.action == Action::Allow && !rule.private {
+                &grants
+            } else {
+                &[]
+            });
+            if broker.is_some() {
+                native.to.retain(|d| d.cidr != gateway.to_string());
+                if native.to.is_empty() {
+                    continue;
+                }
+                for d in &mut native.to {
+                    if d.cidr.parse::<IpNet>()?.contains(&gateway) {
+                        d.except.push(gateway.to_string());
+                    }
+                }
+            }
             policy = match (rule.action, rule.private) {
-                (Action::Deny, _) => policy.with_deny(rule.native(&[])),
-                (Action::Allow, true) => policy.with_allow(rule.native(&[])),
-                (Action::Allow, false) => policy.with_allow(rule.native(&grants)),
+                (Action::Deny, _) => policy.with_deny(native),
+                (Action::Allow, _) => policy.with_allow(native),
             };
         }
         if self.dns {
@@ -305,7 +385,7 @@ impl Firewall {
         // Lower exactly as the launch will, so that budget and syntax errors surface now.
         network::openvmm_arguments(Some(&policy), DEFAULT_GUEST_NETWORK)
             .map_err(|e| anyhow!("firewall rules cannot be enforced: {e}"))?;
-        Ok(policy)
+        Ok((policy, deadline))
     }
 
     pub fn native_rules(&self) -> Result<NativeRules> {
@@ -382,6 +462,86 @@ mod tests {
     fn reaches(n: &NativeRules, default: Action, ip: &str, proto: &str, port: Option<u16>) -> bool {
         !covers(&n.deny, ip, proto, port)
             && (default == Action::Allow || covers(&n.allow, ip, proto, port))
+    }
+
+    #[test]
+    fn hybrid_preview_opens_only_the_broker_and_explicit_native_grants() -> Result<()> {
+        let policy = crate::read_policy(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests")
+                .join("hybrid.yaml"),
+        )?;
+        let n = policy.native_rules()?.unwrap();
+        for (ip, proto, port, allowed) in [
+            ("10.20.40.15", "tcp", 5432, true),
+            ("10.20.40.15", "udp", 5432, false),
+            ("10.20.40.16", "tcp", 5432, false),
+            ("10.20.40.20", "udp", 123, true),
+            ("10.20.40.20", "udp", 124, false),
+            ("10.20.40.20", "tcp", 123, false),
+            ("192.168.1.10", "tcp", 22, false),
+            ("140.82.112.3", "tcp", 443, false),
+            ("169.254.169.254", "tcp", 80, false),
+            ("10.0.0.1", "tcp", 49151, false),
+            ("10.0.0.1", "tcp", 49153, false),
+            ("10.0.0.1", "udp", 49152, false),
+            ("10.0.0.1", "udp", 53, false),
+        ] {
+            assert_eq!(
+                reaches(&n, Action::Deny, ip, proto, Some(port)),
+                allowed,
+                "{proto} {ip}:{port}"
+            );
+            let decision = policy.simulate(&format!("{proto}://{ip}:{port}"), None, &[])?;
+            assert_eq!(decision.action == Action::Allow, allowed, "{decision:?}");
+        }
+        assert!(reaches(
+            &n,
+            Action::Deny,
+            "10.0.0.1",
+            "tcp",
+            Some(super::super::hybrid::PREVIEW_PORT)
+        ));
+        assert!(policy.allows_https("github.com") && !policy.allows_https("api.github.com"));
+        assert_eq!(
+            policy,
+            serde_json::from_slice(&serde_json::to_vec(&policy)?)?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn hybrid_hard_blocks_survive_broad_native_grants() -> Result<()> {
+        let policy = crate::Policy::from_yaml(serde_yaml::from_str(
+            r#"
+mode: hybrid
+rules:
+  - {action: allow, destinations: [0.0.0.0/0, '::/0']}
+  - {action: allow, destinations: [10.0.0.0/8, 198.18.0.0/15], private: true}
+  - {action: deny, destinations: [10.0.0.0/24]}
+"#,
+        )?)?;
+        let n = policy.native_rules()?.unwrap();
+        for (ip, protocol, port) in [
+            ("10.0.0.1", "tcp", 65535),
+            ("10.0.0.1", "udp", 49152),
+            ("198.18.0.7", "tcp", 443),
+            ("1.1.1.1", "tcp", 443),
+            ("2606:4700:4700::1111", "tcp", 443),
+            ("::ffff:127.0.0.1", "tcp", 443),
+            ("140.82.112.3", "udp", 443),
+            ("140.82.112.3", "tcp", 853),
+            ("140.82.112.3", "tcp", 53),
+            ("140.82.112.3", "udp", 53),
+        ] {
+            assert!(
+                !reaches(&n, Action::Deny, ip, protocol, Some(port)),
+                "{ip} {protocol}:{port}"
+            );
+        }
+        assert!(reaches(&n, Action::Deny, "10.0.0.1", "tcp", Some(49152)));
+        assert!(reaches(&n, Action::Deny, "140.82.112.3", "tcp", Some(443)));
+        Ok(())
     }
 
     #[test]

@@ -116,6 +116,35 @@ Replace the example destination with your trusted API. `bearer` is an optional a
 
 Inside the guest, use `curl --noproxy '*' -d '{}' "$CDSBX_MODEL_URL"`. The URL is an ephemeral capability for this VM’s permitted operation. Do not print it, save it to a shared directory or forward it. The internal HTTP hop goes only to the host broker; the broker validates TLS upstream. It accepts `GET` or fixed-length `POST` (JSON, at most 4 MiB), forwards no guest headers, follows no redirects and returns the response body. Only grant access to services you trust not to reflect authentication information. Any code in this VM may exercise the granted operation and incur costs. Service access is not available to profile builds.
 
+## Mix domain and IP grants on any base
+
+This user-defined profile inherits Docker's 8 GiB default and permits GitHub HTTPS plus a single private PostgreSQL endpoint. There are no new build steps or implicit registry permissions. Use `extends: dev` instead if Docker is not needed.
+
+```yaml
+version: 1
+kind: Profile
+name: project-tools
+extends: docker
+requiredHttps: [github.com]
+network:
+  mode: hybrid
+  default: deny
+  dns: policy
+  transparent: true
+  rules:
+    - {name: git, action: allow, protocol: https, domains: [github.com]}
+    - {name: db, action: allow, protocol: tcp, destinations: [10.20.40.15], ports: [5432], private: true}
+    - {action: deny, destinations: [192.168.0.0/16]}
+  tests:
+    - {request: "https://github.com/", expect: allow}
+    - {request: "tcp://10.20.40.15:5432", expect: allow}
+    - {request: "tcp://10.20.40.15:22", expect: deny}
+```
+
+Save as `project-tools.yaml`, review `cdsbx profile plan .\project-tools.yaml`, then run `cdsbx profile build .\project-tools.yaml` and `cdsbx create work --profile project-tools`. No agent is implied. To place an agent on this base, include all its runtime endpoints in the parent's ceiling first. Set package access separately under `build.network`. Builders cannot use runtime service credentials, inspected credential injection, host/peer access or named audit journals.
+
+The two allow rules above are **independent**. Putting `domains` and `destinations` in the same rule instead restricts where that name can resolve and grants no direct IP access. See the [hybrid guide](cdsbx-firewall.md#hybrid-mode) for DNS options, expiry, quotas, inspection and example policies.
+
 ## How permissions and inheritance work
 
 | Field | What it does |
@@ -129,8 +158,10 @@ Inside the guest, use `curl --noproxy '*' -d '{}' "$CDSBX_MODEL_URL"`. The URL i
 | `runtime.user`, `runtime.workdir` | Guest `user` or `root`, and an absolute Linux directory. Default directory `/workspace`. Docker access is effectively guest root. |
 | `environment` | Non-secret guest environment values, merged by key. Quote strings like `"1"`. Plans, records and inspection output are not secret stores. |
 | `requiredHttps` | Exact DNS names, not URLs, paths, wildcards or IP addresses. Requirements accumulate across parents. They declare mandatory HTTPS on port 443, not a guarantee that a service is online. |
-| `network` | Replaces, rather than appends to, the inherited runtime policy. Omitting it inherits the policy. For a previously offline or simple allowlisted parent, newly required HTTPS names are included in the proposed allowlist before approval. |
+| `network` | Omit to inherit. An explicit policy replaces grants, subject to any hybrid ceiling and mandatory denies. For an implicit offline or simple allowlisted parent, newly required HTTPS names are included in the proposed allowlist before approval. |
 | `lockdown` | Inherited hard restriction. An incompatible request fails instead of silently granting access. |
+
+**A hybrid parent is an upper bound, not a default to override.** Each layer ([organization](cdsbx-managed.md), profile, project, CLI) can narrow its grants but cannot remove inherited denies, disable required logging or switch to a different online mode. Explicitly narrowing hybrid to `none` prevents a later layer from reopening networking. This differs from a built-in base's initial offline default. `network apply` and temporary grants also respect the saved profile/project restrictions.
 
 For example, a profile can require `login.example.org` and additionally permit `*.example.org`. To specify the network yourself, include all mandatory endpoints in the effective policy:
 

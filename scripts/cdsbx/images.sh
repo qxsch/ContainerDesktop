@@ -20,7 +20,7 @@ image() {
 }
 sed -i 's|^http://|https://|' etc/apk/repositories
 cp -L /etc/resolv.conf etc/resolv.conf
-chroot . /sbin/apk add --no-cache erofs-utils
+chroot . /sbin/apk add --no-cache erofs-utils nftables openssl
 : > etc/resolv.conf
 image base
 cp -L /etc/resolv.conf etc/resolv.conf

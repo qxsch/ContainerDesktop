@@ -102,7 +102,22 @@ impl Config {
             && self.publish.is_empty()
             && !self.git_clone
     }
+    pub fn restrict_network(&mut self, policy: Policy) -> Result<()> {
+        ensure!(
+            !self.network_sealed || !policy.online(),
+            "inherited network policy requires mode: none"
+        );
+        let next = self.network.restrict(policy)?;
+        self.network_sealed |= matches!(self.network, Policy::Hybrid(_)) && !next.online();
+        self.network = next;
+        Ok(())
+    }
+
     pub fn check_grants(&self) -> Result<()> {
+        ensure!(
+            !self.network_sealed || !self.network.online(),
+            "inherited network policy requires mode: none"
+        );
         self.validate_ports()?;
         ensure!((1..=64).contains(&self.cpus()), "cpus must be 1..64");
         ensure!(
@@ -126,7 +141,7 @@ impl Config {
                     && self.publish.is_empty()),
             "lockdown forbids networking, published ports and live mounts; use a private copy"
         );
-        self.network.validate()?;
+        self.network.validate_effective()?;
         if !self.required_https.is_empty() {
             Policy::Allowlist(self.required_https.clone()).validate()?;
             for domain in &self.required_https {
@@ -290,19 +305,19 @@ struct Idle {
     action: String,
 }
 
-fn seconds(text: &str) -> Result<u64> {
+pub fn seconds(text: &str) -> Result<u64> {
     let scale = match text.as_bytes().last() {
         Some(b's') => 1,
         Some(b'm') => 60,
         Some(b'h') => 3600,
         Some(b'd') => 86400,
-        _ => bail!("use an idle duration like 30s, 15m or 2h"),
+        _ => bail!("use a duration like 30s, 15m or 2h"),
     };
     text[..text.len() - 1]
         .parse::<u64>()?
         .checked_mul(scale)
         .filter(|n| *n > 0)
-        .context("invalid idle duration")
+        .context("invalid duration")
 }
 
 #[derive(Deserialize)]
@@ -327,6 +342,12 @@ struct Project {
     lockdown: bool,
     #[serde(default)]
     publish: Vec<Port>,
+    #[serde(
+        default,
+        rename = "publishAuth",
+        deserialize_with = "crate::ports::auth_map"
+    )]
+    publish_auth: BTreeMap<u16, String>,
     #[serde(default)]
     lifecycle: Lifecycle,
 }
@@ -387,19 +408,21 @@ fn read_yaml<T: DeserializeOwned>(path: &Path) -> Result<T> {
     serde_yaml::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))
 }
 
-pub fn read_policy(path: &Path) -> Result<Policy> {
-    let value: serde_yaml::Value = read_yaml(path)?;
-    match value.get("network") {
-        Some(inner) => {
-            ensure!(
-                value.get("version").and_then(|v| v.as_u64()) == Some(1)
-                    && value.as_mapping().is_some_and(|m| m.len() == 2),
-                "expected version: 1 and network only"
-            );
-            Policy::from_yaml(inner.clone())
-        }
-        None => Policy::from_yaml(value),
+pub(crate) fn network_block(mut value: serde_yaml::Value) -> Result<serde_yaml::Value> {
+    if let Some(inner) = value.get("network") {
+        ensure!(
+            value.as_mapping().is_some_and(|m| (m.len() == 2
+                && value.get("version").and_then(|v| v.as_u64()) == Some(1))
+                || (m.len() == 1 && inner.get("mode").and_then(|v| v.as_str()) == Some("hybrid"))),
+            "expected version: 1 and network only"
+        );
+        return Ok(std::mem::take(&mut value["network"]));
     }
+    Ok(value)
+}
+
+pub fn read_policy(path: &Path) -> Result<Policy> {
+    Policy::from_yaml(network_block(read_yaml(path)?)?)
 }
 
 fn persist(path: &Path, value: &impl Serialize) -> Result<()> {
@@ -595,7 +618,7 @@ impl Host {
         config.required_https.sort();
         config.required_https.dedup();
         if let Some(network) = recipe.network {
-            config.network = Policy::from_yaml(network)?;
+            config.restrict_network(Policy::from_yaml(network)?)?;
         } else if !config.required_https.is_empty() && !config.lockdown {
             match &mut config.network {
                 Policy::None => config.network = Policy::Allowlist(config.required_https.clone()),
@@ -623,10 +646,7 @@ impl Host {
             env: std::mem::take(&mut recipe.build.environment),
             ..Config::default()
         };
-        ensure!(
-            !matches!(builder.network, Policy::Services(_)),
-            "a builder cannot request runtime service credentials"
-        );
+        builder.network.check_build()?;
         self.validate(&mut builder)?;
         let runtime_sha256 = format!(
             "{:x}",
@@ -683,7 +703,7 @@ impl Host {
         project.runtime.apply(&mut config)?;
         config.lockdown |= project.lockdown;
         if let Some(network) = project.network {
-            config.network = Policy::from_yaml(network)?;
+            config.restrict_network(Policy::from_yaml(network)?)?;
         }
         if let Some(workspace) = project.workspace {
             ensure!(
@@ -715,6 +735,9 @@ impl Host {
                 host: port.host,
                 guest: port.guest,
             });
+        }
+        for (host, alias) in project.publish_auth {
+            config.add_publish_auth(host, alias)?;
         }
         if let Some(idle) = project.lifecycle.idle {
             let duration = seconds(&idle.after)?;

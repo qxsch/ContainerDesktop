@@ -1,6 +1,6 @@
 # cdsbx network policies and firewall (experimental)
 
-Every cdsbx sandbox starts with no network. A network policy grants exactly the traffic it lists, and anything a policy cannot express or enforce is refused when the policy is parsed, never silently ignored. This page covers the five policy modes, the `network:` YAML block, the enforcement backends, logging, live changes and the library API. For sandboxes in general, see [cdsbx.md](cdsbx.md).
+The built-in profiles start offline. Use [hybrid mode](#hybrid-mode) to combine a domain allowlist with independent IP, port and protocol rules. Use `none` for no egress, or `lockdown: true` to forbid networking, live mounts and publishing together. For sandbox setup see [cdsbx.md](cdsbx.md).
 
 ## Modes
 
@@ -11,17 +11,167 @@ Every cdsbx sandbox starts with no network. A network policy grants exactly the 
 | `denylist` | Windows broker | HTTPS 443 to public DNS names except listed ones | Yes | Yes |
 | `brokered` | Windows broker | DNS names, HTTPS (SNI), plain HTTP methods and paths, raw TCP ports, destination networks | Yes | Yes |
 | `firewall` | OpenVMM native rules | IPv4 and IPv6 addresses and CIDRs, TCP, UDP and ICMP, ports and port ranges | Restart required | No |
+| `hybrid` | OpenVMM **and** a per-VM Windows broker | Independent IP and name rules, policy DNS, optional transparent TCP and scoped HTTPS inspection | Restart required | Broker only |
 | `services` | Windows host client | Only listed exact HTTPS operations (domain, method, path); no tunnel. See [service grants](cdsbx-profiles.md#restrict-https-to-one-operation-instead-of-an-entire-domain) | Restart required | Allowed and refused operations, without the capability key |
 
-NVX cannot combine its proxy-only adapter with native egress rules, so a sandbox uses exactly one backend. The broker modes see DNS names and, for plain HTTP, requests. The firewall sees only packets: addresses, protocols and ports.
+NVX cannot combine its proxy-only adapter with native egress rules. Hybrid instead uses a default-deny native adapter and opens **one** gateway TCP port for that VM's broker. The broker checks the Windows TCP connection owner against the launched OpenVMM worker. Guest DNS and routing helpers improve compatibility; they do not authorize egress.
 
-A lockdown, applied by the profile and approval layer, replaces any policy with `none`. A running broker applies that change live and closes every open connection. A `firewall` sandbox must be restarted for it to take effect.
+`--lockdown` requests `none` and rejects incompatible grants, including mandatory HTTPS endpoints. It is a configuration option, not a command to disconnect existing VMs. For immediate shutdown see [emergency block](#emergency-block).
+
+## Hybrid mode
+
+Save this as `firewall.yaml`. GitHub goes through the broker, PostgreSQL and NTP use direct IP connections, and the last rule denies the indicated LAN. Replace private addresses with services you administer.
+
+```yaml
+network:
+  mode: hybrid
+  default: deny
+  rules:
+    - action: allow
+      protocol: https
+      domains: [github.com]
+
+    - action: allow
+      protocol: tcp
+      destinations: [10.20.40.15]
+      ports: [5432]
+      private: true
+
+    - action: allow
+      protocol: udp
+      destinations: [10.20.40.20]
+      ports: [123]
+      private: true
+
+    - action: deny
+      destinations: [192.168.0.0/16]
+```
+
+```powershell
+cdsbx network validate .\firewall.yaml
+cdsbx network explain .\firewall.yaml
+cdsbx network test https://github.com/ -f .\firewall.yaml
+cdsbx network test https://github.com/ --resolved 192.168.1.10 -f .\firewall.yaml
+cdsbx network test tcp://10.20.40.15:5432 -f .\firewall.yaml
+cdsbx network test udp://10.20.40.20:123 -f .\firewall.yaml
+cdsbx create work --profile dev --firewall .\firewall.yaml
+cdsbx start work
+cdsbx exec work -- curl -fsS https://github.com/ -o /dev/null
+cdsbx network inspect work
+```
+
+`test` returns a JSON decision, not a connectivity result. It does not contact the database, DNS or GitHub. Use `--method POST` for a particular operation and repeat `--resolved IP` to check a set of DNS answers. Test direct IP access as `tcp://IP:PORT`, `udp://IP:PORT` or `icmp://IP`, separately from a URL. DNS, proxy availability, TLS, credentials, headers, content and current quota usage can still prevent an allowed request.
+
+Standalone files accept a raw policy, `version: 1` plus `network:`, or just the hybrid `network:` wrapper above. Use `--firewall FILE` for `run` or `create`; `--network` is for `none`, `allowlist` and `denylist`. Review the effective plan and confirm interactively or pass its exact `--approve HASH`. A profile's inherited restrictions may change the hash. To replace a saved policy, stop the sandbox, run `cdsbx network apply work .\firewall.yaml`, then start it again.
+
+### Which rule wins?
+
+| Rule | Effect |
+|---|---|
+| `domains` only | Brokered HTTPS, HTTP or TCP. Top-level `domains` is an HTTPS/443 shorthand. |
+| `domains` **and** `destinations` in one allow rule | The name **and every returned IPv4 address** must match. No direct IP grant. Use `private: true` for a private address. |
+| `destinations` only | Native TCP, UDP, ICMP or `any`. Explicit destinations are mandatory. `except` subtracts subnets from that rule. |
+| IP deny | Takes precedence on the native path and rejects broker connections if any resolved address matches the deny's protocol and port. |
+| Domain deny | Takes precedence for that name at the broker. It cannot identify a name in an independently allowed IP connection. |
+
+Hybrid requires `default: deny` and at least one grant. The broker checks denies first, then selects the first matching grant for the protocol, preferring HTTPS over raw TCP for CONNECT. A failed address, inspection, expiry or quota check does not fall through to another rule. OpenVMM applies native denies before native allows. The internal gateway hop is reserved even if a user rule covers the entire VM subnet. `explain` shows the native rule budget using a preview port; the actual port is allocated at launch.
+
+**For strict domain control, do not grant broad direct TCP/443 or opaque TCP tunnels.** A direct grant is permission to speak any application protocol on that address and port. It bypasses the broker's name, inspection, proxy, logging and quota checks. A domain allowlist also cannot prevent data transfer to a permitted destination.
+
+### DNS and transparent applications
+
+| `dns` | What the guest gets |
+|---|---|
+| `off` (default) | No gateway resolver. Use the proxy for names and literals for direct rules. |
+| `policy` | Guest UDP/TCP resolver on `10.0.0.53`. Only names covered by broker grants can resolve. Real IPv4 answers alone do not open a native route. |
+| `open` | Unfiltered Windows-backed DNS on `10.0.0.1:53`. Queries can disclose data independently of connection rules. |
+
+`transparent: true` requires `policy` and selects it when `dns` is omitted. Apps and Docker bridge containers can use ordinary DNS and TCP without proxy variables: the guest gets synthetic addresses in `198.18.0.0/15` and routes those streams through the broker. This does not intercept literal IPs, external resolvers, IPv6 or UDP. DNS eligibility uses representative requests, not arbitrary path generation; use explicit proxy requests for narrow HTTP policies. See [guest networking and trust](cdsbx-guest-network.md).
+
+Hybrid always blocks direct DNS on TCP/UDP 53 except the explicit `open` gateway, TCP/UDP 853, UDP 443 (`quic: block`), known resolver addresses and direct synthetic-subnet traffic. The broker blocks known resolver names, requires matching SNI for HTTPS and refuses encrypted ClientHello extensions, including GREASE. This can break clients that insist on ECH. It does not recognize arbitrary DNS-over-HTTPS services, tunnels on allowed ports or QUIC on every UDP port. Avoid granting general relays.
+
+### Enterprise example
+
+This is an illustrative policy, not a complete agent recipe. It requires a corporate proxy that accepts numeric CONNECT, a separately provisioned Windows credential and a client compatible with inspected HTTP/1.1. The unpinned `github-meta` shorthand expands to only `github.com` and `api.github.com`. Use a reviewed hash-pinned feed for live metadata.
+
+```yaml
+version: 1
+network:
+  mode: hybrid
+  default: deny
+  enforce: enforce
+  dns: policy
+  transparent: true
+  quic: block
+  upstream: system
+  sets:
+    github: {feed: github-meta, domains: true}
+    corp-db: {destinations: [10.20.40.15]}
+  rules:
+    - name: github
+      action: allow
+      protocol: https
+      domains: [$github]
+    - name: copilot-api
+      action: allow
+      protocol: https
+      domains: [api.githubcopilot.com]
+      inspect: true
+      methods: [POST]
+      paths: [/chat/completions]
+      inject: {header: Authorization, credential: "cdsbx:copilot"}
+      limits: {requestsPerMinute: 30, bytesPerSecond: 8388608, uploadBytes: 16777216}
+    - name: postgres
+      action: allow
+      protocol: tcp
+      destinations: [$corp-db]
+      ports: [5432]
+      private: true
+    - name: ntp
+      action: allow
+      protocol: udp
+      destinations: [10.20.40.20]
+      ports: [123]
+      private: true
+      expires: 2027-03-31
+    - name: no-home-lan
+      action: deny
+      destinations: [192.168.0.0/16]
+  tests:
+    - {request: "https://github.com/qxsch/ContainerDesktop", expect: allow}
+    - {request: "tcp://192.168.1.10:22", expect: deny}
+    - {request: "https://api.githubcopilot.com/chat/completions", method: POST, expect: allow}
+```
+
+Inline `tests` reject the plan if a simulated verdict differs from `expect`. Restrictions apply in order: organization, profile, project, CLI. A child cannot widen a hybrid parent, remove its denies or switch to another online backend. See [managed policies and signatures](cdsbx-managed.md) and [profile inheritance](cdsbx-profiles.md#how-permissions-and-inheritance-work).
+
+| Need | Configuration and guide |
+|---|---|
+| Reusable names, networks and ports | [Sets and pinned feeds](cdsbx-sets.md). `cdsbx network refresh FILE` verifies snapshots; it never advances pins or changes a running sandbox. |
+| Corporate proxy or CA trust | [WinHTTP, PAC, WPAD, SSPI and enterprise roots](cdsbx-upstream.md). `upstream: direct` is the default. No direct fallback from a required proxy. |
+| URL, Git, header and body restrictions | [Opt-in HTTPS inspection](cdsbx-inspection.md). `inspect: true` terminates guest TLS on Windows for exact approved names. Never put bearer tokens in YAML. |
+| Central collection | [Audit and learning](cdsbx-audit.md). `auditLog: true` enables a chained OCSF journal for named VMs. `cdsbx network verify NAME` checks its local chain. |
+| Observe missing permissions | `enforce: audit` **allows** otherwise unmatched public broker HTTP/80 and HTTPS/443. It does not relax explicit denies or native rules. Review `cdsbx network learn NAME` manually; it never applies suggestions. |
+
+### Local services and resource limits
+
+Allow a specific Windows loopback service with `{action: allow, protocol: tcp, host: true, ports: [8080]}` or an authenticated sandbox publication with `{action: allow, protocol: tcp, peers: [webapp], ports: [8080]}`. Use `host.cdsbx.internal:8080` or `webapp.peer.cdsbx.internal:8080` via CONNECT or transparent TCP. These are explicit local exceptions, not external proxy destinations. Use the published **Windows** port, not the guest port. A host grant reaches whichever host process listens there; use [authenticated publishing and peer identity](cdsbx-ports.md#publish-authentication) for peers.
+
+`limits` on broker grants are shared across connections for that rule during one gateway lifetime. `requestsPerMinute` counts requests or tunnel opens, `bytesPerSecond` counts both directions in a one-second window, and `uploadBytes` caps cumulative outbound bytes. Exceeding a limit rejects or closes the transfer, not rate-shaping it. Opaque tunnels count wire bytes including the TLS hello, plain HTTP counts forwarded data and inspected HTTPS counts decoded bodies. Native grants have no flow meters.
+
+`expires` on an allow rule accepts RFC3339 or a date at **00:00 UTC**. The host closes expired broker streams. **The earliest active native expiry stops the entire VM**, even when paused, because OpenVMM cannot revoke native rules live. Save work first. Restart omits expired native grants. Watchdogs run approximately every 100 ms; this is not a real-time deadline.
+
+For a stopped hybrid sandbox, `cdsbx network grant work api.example.org --for 30m` requests temporary HTTPS/443 for one exact name for up to 24 hours. Use `--until` with a fixed RFC3339 timestamp instead for repeatable `--approve HASH` approval. Grants cannot widen a saved profile or project ceiling or override a deny.
+
+### Emergency block
+
+`cdsbx network block --all` requests immediate termination of networked and published VMs, including paused VMs, builds and disposable runs, and prevents new networking and publishing. This is abrupt: in-memory work can be lost. Offline VMs without publications can continue. `cdsbx network unblock --all` permits future launches without restarting anything. The block is scoped to the current `CDSBX_HOME` state directory, not all users, other state roots or the Windows machine.
 
 ## What every mode enforces
 
-- **No inbound traffic and no Windows loopback.** OpenVMM denies LAN ingress and host loopback, and cdsbx never configures port forwarding. No policy can grant these.
+- **No unsolicited LAN ingress.** [Published ports](cdsbx-ports.md) use a separate Windows loopback listener and the VM control channel. Direct guest loopback is not Windows loopback. Hybrid can explicitly broker specific host or peer ports.
 - **Reserved ranges are never reachable.** These ranges cannot be granted:
-  - IPv4: `0.0.0.0/8`, the sandbox subnet `10.0.0.0/24` (except DNS at the gateway, below), `100.100.100.200/32`, `127.0.0.0/8`, `168.63.129.16/32`, `169.254.0.0/16`, `192.0.0.0/24`, `192.88.99.0/24`, `224.0.0.0/4` and `240.0.0.0/4`.
+  - IPv4: `0.0.0.0/8`, the sandbox subnet `10.0.0.0/24` (except gateway infrastructure), `100.100.100.200/32`, `127.0.0.0/8`, `168.63.129.16/32`, `169.254.0.0/16`, `192.0.0.0/24`, `192.88.99.0/24`, `224.0.0.0/4` and `240.0.0.0/4`.
   - IPv6: `::/96`, `::1`, `::ffff:0:0/96`, `64:ff9b::/96`, `64:ff9b:1::/48`, `100::/64`, `2001::/32`, `2002::/16`, `fd00:ec2::254`, `fe80::/10`, `fec0::/10` and `ff00::/8`.
   - These cover the cloud metadata services, the Azure wire server, multicast, and the NAT64, 6to4 and Teredo encodings of other addresses.
 - **Private networks need an explicit grant.** The private ranges are reachable only through an allow rule marked `private: true` whose `destinations` list them, and broad rules never reach them.
@@ -35,7 +185,7 @@ A lockdown, applied by the profile and approval layer, replaces any policy with 
 
 ## The `network:` block
 
-This reference lists every key. Each mode accepts only the keys the table below allows, so this block is not itself a valid policy.
+This table covers the five basic modes. For extensions see [hybrid](#hybrid-mode) or [services](cdsbx-profiles.md#restrict-https-to-one-operation-instead-of-an-entire-domain). This block illustrates keys across modes and is not itself a valid policy.
 
 ```yaml
 network:
@@ -214,7 +364,7 @@ A named sandbox's broker appends one JSON object per line to `network.log` in th
 | Field | Meaning |
 |---|---|
 | `time` | Unix time in milliseconds |
-| `action` | `allow`, `deny`, `revoke` (a live change closed the connection), `apply` (a policy took effect) or `error` |
+| `action` | `allow`, `close`, `deny`, `dns`, `would-deny`, `revoke` (policy change or expiry), `apply` or `error` |
 | `protocol` | `https`, `http` or `tcp` |
 | `host`, `port` | The requested name and port |
 | `address` | The vetted address the broker connected to |
@@ -227,7 +377,7 @@ A named sandbox's broker appends one JSON object per line to `network.log` in th
 
 ## Live changes
 
-A running broker sandbox accepts a new broker policy, or `none`, without a restart:
+The library supports live changes between `allowlist`, `denylist`, `brokered` and `none` on an existing proxy-only adapter. CLI `network apply` always requires a stopped sandbox. Hybrid, firewall and services changes require a restart.
 
 1. Persist the policy.
 2. Call `Host::network_live(name, &policy)`.
@@ -249,19 +399,20 @@ The `cdsbx::policy` module is public. These are the main entry points:
 
 - `Policy::from_yaml(serde_yaml::Value) -> Result<Policy>` parses and validates a `network:` block.
 - `Policy::validate`, `mode`, `online`, `uses_broker`, `allows_https(host)` and `describe() -> Vec<String>` return validation results and approval-ready descriptions.
-- `Policy::native_rules() -> Result<Option<NativeRules>>` returns the exact OpenVMM allow and deny rules of a firewall policy, for inspection.
+- `Policy::native_rules() -> Result<Option<NativeRules>>` returns OpenVMM allow and deny rules, using a preview broker port for hybrid.
+- `Policy::simulate`, `Config::restrict_network`, `Host::apply_policy`, `Host::block_network` and `Host::unblock_network` expose the same decisions and lifecycle controls without launching the CLI.
 - `Host::network_live(name, &Policy) -> Result<LiveApply>` changes a running broker's policy. It does not persist the policy.
 - `Host::network_events(name, cursor) -> Result<(Vec<NetworkEvent>, u64)>` reads log events after `cursor`. Start at `0` and pass the returned cursor to follow the log, including across rotation.
 
-`Policy` keeps its earlier JSON forms: `"none"`, `{"allowlist": [...]}` and `{"denylist": [...]}`. The new forms are `{"brokered": {...}}` and `{"firewall": {...}}`.
+`Policy` keeps its earlier JSON forms: `"none"`, `{"allowlist": [...]}` and `{"denylist": [...]}`. Structured modes use `{"brokered": {...}}`, `{"firewall": {...}}`, `{"hybrid": {...}}` or `{"services": {...}}`. The resolved JSON representation is not the YAML input schema.
 
 ## Limitations
 
-- **Encrypted traffic is not inspected.** For HTTPS, the broker checks the requested name and the TLS SNI only. It cannot see or filter URLs, headers or bodies, and it does not authenticate the server for the client. Method and path rules apply to plain HTTP only.
+- **HTTPS tunnels are opaque by default.** Unless a hybrid rule explicitly enables inspection, the broker checks the name and SNI, not URLs, headers, bodies or the remote certificate. The application must verify TLS.
 - **Raw TCP is opaque.** A `tcp` rule relays any protocol on its ports to its names.
 - **Permitted services can still receive data.** No mode prevents data transfer to a destination it allows, and shared hosting, CDNs, relays and VPN endpoints can make one allowed name or address reach more than intended.
-- **The broker is IPv4-only.** It resolves names to IPv4 addresses only. Use `firewall` for IPv6 destinations.
-- **The broker listens on Windows loopback.** Other local Windows processes are not isolated from that port.
+- **The broker is IPv4-only.** Use native `firewall` or `hybrid` destination rules for IPv6.
+- **The broker listens on Windows loopback.** Hybrid checks the VM worker's TCP ownership. Legacy proxy-only modes do not provide this isolation. The host account and its writable files must be trusted.
 - **Firewall changes need a restart.** Firewall connections are not logged individually.
 - **The firewall's DNS is unfiltered.** With `dns: true`, the gateway resolves any name through Windows.
 - **The gateway's lockdown covers TCP, UDP and ICMP.** With `dns: true` and `default: allow`, the deny rules that close the gateway's other ports cover only TCP, UDP and ICMP. OpenVMM's gateway does not serve other IP protocols.

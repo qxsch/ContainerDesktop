@@ -13,8 +13,11 @@ for patch in "$src"/patches/*.patch; do patch -s -p1 < "$patch"; done
 cp "$src/config-microvm" .config
 scripts/config --enable EROFS_FS_ZIP_LZMA
 scripts/config --set-val EROFS_FS_ZIP_LZMA_DEFAULT_MAX_STREAMS 1
+# Transparent TCP uses a guest-only nftables redirect, including on non-Docker profiles.
+redirect=(NETFILTER NETFILTER_ADVANCED NF_CONNTRACK NF_NAT NF_TABLES NF_TABLES_IPV4 NFT_NAT NFT_REDIR)
+for feature in "${redirect[@]}"; do scripts/config --enable "$feature"; done
 make -s olddefconfig
-for feature in EROFS_FS EROFS_FS_ZIP EROFS_FS_ZIP_LZMA; do
+for feature in EROFS_FS EROFS_FS_ZIP EROFS_FS_ZIP_LZMA "${redirect[@]}" NF_NAT_REDIRECT; do
     grep -qx "CONFIG_$feature=y" .config || { echo "missing CONFIG_$feature" >&2; exit 1; }
 done
 grep -qx 'CONFIG_EROFS_FS_ZIP_LZMA_DEFAULT_MAX_STREAMS=1' .config || {
@@ -37,7 +40,7 @@ for feature in POSIX_MQUEUE IPC_NS USER_NS UTS_NS KEYS CPUSETS CGROUP_SCHED CFS_
     scripts/config --enable "$feature"
 done
 make -s olddefconfig
-for feature in IPC_NS UTS_NS KEYS BRIDGE NETFILTER NF_CONNTRACK NF_NAT NF_TABLES NFT_MASQ NFT_NAT NETFILTER_XT_NAT VETH CGROUPS OVERLAY_FS \
+for feature in IPC_NS UTS_NS KEYS BRIDGE "${redirect[@]}" NF_NAT_REDIRECT NFT_MASQ NETFILTER_XT_NAT VETH CGROUPS OVERLAY_FS \
     EROFS_FS EROFS_FS_ZIP EROFS_FS_ZIP_LZMA; do
     grep -qx "CONFIG_$feature=y" .config || { echo "missing CONFIG_$feature" >&2; exit 1; }
 done

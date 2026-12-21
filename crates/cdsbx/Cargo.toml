@@ -6,26 +6,32 @@ license.workspace = true
 
 [dependencies]
 anyhow = "1"
+base64 = "0.22"
 cdsbx-protocol = { path = "../cdsbx-protocol" }
 clap = { version = "4", features = ["derive"], optional = true }
 crossterm = { version = "0.29", optional = true }
 ctrlc = { version = "3", optional = true }
 getrandom = "0.4"
+hmac = "0.12"
 httparse = "1"
 ipnet = { version = "2", features = ["serde"] }
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "native-tls"] }
 zeroize = "1"
+native-tls = "0.2"
 nvx = "=0.2.0-alpha.29"
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+ring = "0.17"
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml = "0.9.34"
 sha2 = "0.10"
-rustls = { version = "0.23", default-features = false, features = ["std"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
 tempfile = "3"
 tar = { version = "0.4", default-features = false }
+time = { version = "0.3", features = ["parsing", "formatting"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Security_Credentials", "Win32_Security_Cryptography", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_SystemServices", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_NetworkManagement_IpHelper", "Win32_Networking_WinHttp", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authentication_Identity", "Win32_Security_Credentials", "Win32_Security_Cryptography", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_EventLog", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_JobObjects", "Win32_System_Memory", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_SystemServices", "Win32_System_Threading"] }
 
 [features]
 default = ["cli"]

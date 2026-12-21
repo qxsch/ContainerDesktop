@@ -1,16 +1,20 @@
 //! Network policies: no network, the legacy domain lists, the application-aware Windows broker and
 //! the native OpenVMM firewall. See docs/cdsbx-firewall.md.
 //!
-//! NVX cannot combine its proxy-only posture with native egress rules, so a sandbox uses exactly
-//! one backend: the broker (`allowlist`, `denylist`, `brokered`) or the native firewall
-//! (`firewall`). Every backend denies host loopback, ingress from the LAN and the reserved ranges
-//! in [`net`], and reaches private networks only through rules marked `private: true`.
+//! Hybrid uses native default-deny with a single outbound TCP exception for the broker on the
+//! guest gateway. NVX's separate proxy-only posture cannot carry native egress rules.
 mod broker;
 mod firewall;
 mod gateway;
 mod http;
+mod hybrid;
+mod inspect;
 mod log;
+mod managed;
 mod net;
+mod sets;
+mod simulate;
+mod upstream;
 mod yaml;
 
 use anyhow::{ensure, Result};
@@ -21,7 +25,11 @@ pub use broker::{BrokerProtocol, BrokerRule, Brokered, Logging};
 pub use firewall::{Firewall, FirewallRule, IpProtocol, NativeRules};
 pub use gateway::LiveApply;
 pub(crate) use gateway::{Attachment, Gateway};
+pub use hybrid::{Enforcement, Hybrid, HybridDns, Limits};
+pub use inspect::Inspection;
 pub use log::{EventAction, NetworkEvent};
+pub use sets::refresh as refresh_feeds;
+pub use simulate::Decision;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -36,6 +44,8 @@ pub enum Policy {
     Brokered(Brokered),
     /// IP, CIDR, protocol and port rules enforced natively by OpenVMM.
     Firewall(Firewall),
+    /// Brokered names alongside independent native destination grants.
+    Hybrid(Hybrid),
     /// Exact HTTPS operations performed by the host on the guest's behalf; no tunnel at all.
     Services(crate::services::Services),
 }
@@ -227,13 +237,44 @@ pub(crate) fn public(ip: std::net::Ipv4Addr) -> bool {
 
 impl Policy {
     /// Reads the `network:` block of a profile or sandbox file:
-    /// `{mode: none|allowlist|denylist|brokered|firewall, default: deny|allow, domains: [...],
+    /// `{mode: none|allowlist|denylist|brokered|firewall|hybrid|services, default: deny|allow, domains: [...],
     /// dns: bool, rules: [...], logging: {allowed, denied}}`. Unknown keys and combinations that
     /// the chosen backend cannot enforce are refused, never ignored.
     pub fn from_yaml(value: serde_yaml::Value) -> Result<Self> {
-        let policy = yaml::parse(value)?;
+        let mut policy = yaml::parse(value)?;
+        managed::merge(&mut policy)?;
         policy.validate()?;
+        policy.check_tests()?;
         Ok(policy)
+    }
+
+    pub fn restrict(&self, mut replacement: Self) -> Result<Self> {
+        managed::restrict(self, &mut replacement)?;
+        replacement.validate_effective()?;
+        replacement.check_tests()?;
+        Ok(replacement)
+    }
+
+    pub(crate) fn validate_effective(&self) -> Result<()> {
+        self.validate()?;
+        managed::check(self)
+    }
+
+    pub(crate) fn check_build(&self) -> Result<()> {
+        ensure!(
+            !matches!(self, Self::Services(_)),
+            "a builder cannot request runtime service credentials"
+        );
+        if let Self::Hybrid(h) = self {
+            ensure!(!h.audit_log, "auditLog requires a named sandbox");
+            ensure!(
+                !h.broker.rules.iter().any(|r| r.host
+                    || !r.peers.is_empty()
+                    || r.inspection.as_ref().is_some_and(|i| i.inject.is_some())),
+                "a builder cannot request host, peer or runtime credential access"
+            );
+        }
+        Ok(())
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -249,6 +290,7 @@ impl Policy {
             }
             Self::Brokered(b) => b.validate(),
             Self::Firewall(f) => f.validate(),
+            Self::Hybrid(h) => h.validate(),
             Self::Services(s) => s.validate(),
         }
     }
@@ -265,16 +307,21 @@ impl Policy {
             Self::Denylist(_) => "denylist",
             Self::Brokered(_) => "brokered",
             Self::Firewall(_) => "firewall",
+            Self::Hybrid(_) => "hybrid",
             Self::Services(_) => "services",
         }
     }
 
-    /// Whether the Windows broker enforces this policy. Only broker policies can change live.
+    /// Whether at least part of this policy uses the Windows broker.
     pub fn uses_broker(&self) -> bool {
         matches!(
             self,
-            Self::Allowlist(_) | Self::Denylist(_) | Self::Brokered(_)
+            Self::Allowlist(_) | Self::Denylist(_) | Self::Brokered(_) | Self::Hybrid(_)
         )
+    }
+
+    fn live_broker(&self) -> bool {
+        self.uses_broker() && !matches!(self, Self::Hybrid(_))
     }
 
     /// Whether HTTPS CONNECT to port 443 of `host` passes the name-level rules. Use this to check
@@ -282,8 +329,10 @@ impl Policy {
     /// connection resolves, so `true` is necessary, not sufficient. Always `false` for `none`,
     /// `firewall`, which cannot express DNS names, and `services`, which has no tunnel.
     pub fn allows_https(&self, host: &str) -> bool {
-        broker::Rules::compile(self)
-            .is_some_and(|rules| rules.decide(&broker::Request::connect(host, 443)).allow)
+        broker::Rules::compile(self).is_some_and(|rules| {
+            let v = rules.decide(&broker::Request::connect(host, 443));
+            v.allow && !v.would_deny && v.protocol == BrokerProtocol::Https
+        })
     }
 
     /// The legacy name check, kept for existing callers: identical to [`Self::allows_https`].
@@ -291,10 +340,11 @@ impl Policy {
         self.allows_https(host)
     }
 
-    /// The OpenVMM rules that a `firewall` policy compiles to, for inspection.
+    /// Hybrid previews reserve a representative ephemeral port; launch uses the bound port.
     pub fn native_rules(&self) -> Result<Option<NativeRules>> {
         match self {
             Self::Firewall(f) => f.native_rules().map(Some),
+            Self::Hybrid(h) => h.native_rules().map(Some),
             _ => Ok(None),
         }
     }
@@ -314,16 +364,24 @@ impl Policy {
             }
             Self::Brokered(b) => b.describe(&mut lines),
             Self::Firewall(f) => f.describe(&mut lines),
+            Self::Hybrid(h) => h.describe(&mut lines),
             Self::Services(s) => s.describe(&mut lines),
         }
-        if matches!(self, Self::Firewall(Firewall { dns: true, .. })) {
+        if matches!(
+            self,
+            Self::Firewall(Firewall { dns: true, .. })
+                | Self::Hybrid(Hybrid {
+                    dns: HybridDns::Open,
+                    ..
+                })
+        ) {
             lines.push(
                 "WARNING: DNS queries use Windows DNS without filtering and can carry data out; \
-                 leave dns: false unless this is an accepted risk"
+                 omit dns unless this is an accepted risk"
                     .into(),
             );
         }
-        if self.online() {
+        if self.online() && !matches!(self, Self::Hybrid(_)) {
             lines.push(
                 "Always denied: Windows loopback, inbound connections, link-local, metadata and \
                  other reserved ranges; private networks need a rule marked private"

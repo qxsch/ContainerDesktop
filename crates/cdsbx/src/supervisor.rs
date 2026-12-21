@@ -501,7 +501,10 @@ impl Server {
         let mut next_reset = Instant::now();
         while !stop.load(Ordering::Acquire) {
             if Instant::now() >= next_reset {
-                if reset.try_exists()? {
+                if reset.try_exists()?
+                    || (!record.info.config.publish.is_empty()
+                        && reset.with_file_name("network.block").try_exists()?)
+                {
                     break;
                 }
                 next_reset = Instant::now() + Duration::from_millis(100);
@@ -509,7 +512,7 @@ impl Server {
             if let Some(client) = self.service_clients(channel, record, dir)? {
                 return Ok(Some(client));
             }
-            for message in self.ports.pump()? {
+            for message in self.ports.pump_named(&record.info.name)? {
                 channel.send(message, Instant::now() + TIMEOUT)?;
             }
             let busy =

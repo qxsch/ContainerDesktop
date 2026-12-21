@@ -285,6 +285,54 @@ struct RecipeFile {
 
 #[derive(Subcommand)]
 enum Networks {
+    /// Print effective rules, sources and native budget after policy resolution.
+    Explain {
+        file: PathBuf,
+    },
+    /// Simulate a request offline against a policy file.
+    Test {
+        request: String,
+        #[arg(short, long, default_value = "firewall.yaml")]
+        file: PathBuf,
+        #[arg(long)]
+        method: Option<String>,
+        #[arg(long)]
+        resolved: Vec<std::net::IpAddr>,
+    },
+    /// Refresh hash-pinned feeds for a policy.
+    Refresh {
+        file: PathBuf,
+    },
+    /// Print suggested grants from reviewed audit observations, without applying them.
+    Learn {
+        name: String,
+    },
+    /// Verify the chained OCSF journal for a named sandbox.
+    Verify {
+        name: String,
+    },
+    /// Add a temporary HTTPS grant to a stopped hybrid sandbox.
+    Grant {
+        name: String,
+        domain: String,
+        #[arg(long = "for", value_parser = cdsbx::seconds, required_unless_present = "until", conflicts_with = "until")]
+        duration: Option<u64>,
+        /// Fixed RFC3339 expiry for repeatable noninteractive approval.
+        #[arg(long)]
+        until: Option<String>,
+        #[arg(long, requires = "until")]
+        approve: Option<String>,
+    },
+    /// Immediately stop networked VMs and deny future networking in this state directory.
+    Block {
+        #[arg(long, required = true)]
+        all: bool,
+    },
+    /// Permit future networked starts again. Does not restart VMs.
+    Unblock {
+        #[arg(long, required = true)]
+        all: bool,
+    },
     Validate {
         file: PathBuf,
     },
@@ -322,7 +370,7 @@ struct Options {
     profile: String,
     #[arg(long, value_enum)]
     network: Option<Network>,
-    /// Read a versioned firewall policy. Overrides this profile's runtime policy.
+    /// Read a firewall policy within the profile's network permissions.
     #[arg(long, conflicts_with_all = ["network", "domain", "lockdown"])]
     firewall: Option<PathBuf>,
     #[arg(long, requires = "firewall")]
@@ -345,6 +393,9 @@ struct Options {
     /// Map Windows 127.0.0.1 to guest 127.0.0.1 over the control channel; repeatable.
     #[arg(long, value_name = "HOST:GUEST")]
     publish: Vec<PublishedPort>,
+    /// Authenticate a published port with a scoped Windows credential alias.
+    #[arg(long, value_name = "HOST:ALIAS", requires = "publish")]
+    publish_auth: Vec<String>,
     /// Host directory, guest directory, and optional access, e.g. C:\src,/workspace,ro.
     #[arg(long,value_name="HOST,GUEST[,ro|rw]",value_parser=parse_mount)]
     mount: Vec<Mount>,
@@ -374,8 +425,7 @@ fn parse_mount(s: &str) -> Result<Mount> {
 impl Options {
     fn config(self, host: &Host) -> Result<Config> {
         let mut config = host.profile(&self.profile)?;
-        let mut policy_warned = false;
-        config.network = match self.network {
+        let policy = match self.network {
             None | Some(Network::None) => {
                 ensure!(
                     self.domain.is_empty(),
@@ -383,19 +433,18 @@ impl Options {
                 );
                 if self.lockdown || self.network.is_some() {
                     Policy::None
-                } else if let Some(file) = self.firewall {
-                    let policy = read_policy(&file)?;
-                    warn_policy_risks(&policy);
-                    policy_warned = true;
-                    confirm(&policy, self.approve.as_deref())?;
-                    policy
+                } else if let Some(file) = &self.firewall {
+                    read_policy(file)?
                 } else {
-                    config.network
+                    config.network.clone()
                 }
             }
             Some(Network::Allowlist) => Policy::Allowlist(self.domain),
             Some(Network::Denylist) => Policy::Denylist(self.domain),
         };
+        if self.firewall.is_some() || self.network.is_some() || self.lockdown {
+            config.restrict_network(policy)?;
+        }
         config.lockdown |= self.lockdown;
         config.resources.overlay(Resources {
             cpus: self.cpus,
@@ -407,15 +456,19 @@ impl Options {
             config.env.insert(key.into(), value.into());
         }
         config.publish = self.publish;
+        for value in self.publish_auth {
+            config.set_publish_auth(&value)?;
+        }
         config.mounts = self.mount;
         if let Some(workspace) = self.workspace {
             config.workspace_mode(workspace, self.mode.as_deref().unwrap_or("copy"))?;
         }
         config.check_grants()?;
-        if !policy_warned {
-            warn_policy_risks(&config.network);
+        warn_policy_risks(&config.network);
+        if self.firewall.is_some() {
+            confirm(&config.network, self.approve.as_deref())?;
         }
-        warn_published_ports(&config.publish);
+        warn_publications(&config);
         Ok(config)
     }
 }
@@ -470,7 +523,7 @@ fn describe(config: &Config) {
     for endpoint in &config.required_https {
         eprintln!("Required HTTPS: {endpoint}:443");
     }
-    warn_published_ports(&config.publish);
+    warn_publications(config);
 }
 
 fn describe_policy(policy: &Policy) {
@@ -497,9 +550,19 @@ fn warn_published_ports(ports: &[PublishedPort]) {
     }
 }
 
+fn warn_publications(config: &Config) {
+    if config
+        .publish
+        .iter()
+        .any(|p| !config.publish_auth.contains_key(&p.host))
+    {
+        warn_published_ports(&config.publish);
+    }
+}
+
 fn warn_runtime_risks(config: &Config) {
     warn_policy_risks(&config.network);
-    warn_published_ports(&config.publish);
+    warn_publications(config);
 }
 
 fn confirm(value: &impl serde::Serialize, approved: Option<&str>) -> Result<()> {
@@ -774,6 +837,60 @@ pub fn run() -> Result<i32> {
             return host.exec(&name, &command, &mut console);
         }
         Action::Network { action } => match action {
+            Networks::Explain { file } => {
+                let policy = read_policy(&file)?;
+                println!("Source: {}", file.display());
+                for line in policy.describe() {
+                    println!("{line}");
+                }
+                println!("Plan SHA256: {}", plan_id(&policy)?);
+            }
+            Networks::Test {
+                request,
+                file,
+                method,
+                resolved,
+            } => {
+                let decision =
+                    read_policy(&file)?.simulate(&request, method.as_deref(), &resolved)?;
+                println!("{}", serde_json::to_string_pretty(&decision)?);
+            }
+            Networks::Refresh { file } => {
+                for feed in cdsbx::policy::refresh_feeds(&file)? {
+                    println!("{feed}");
+                }
+            }
+            Networks::Learn { name } => {
+                print!("{}", serde_yaml::to_string(&host.network_learn(&name)?)?)
+            }
+            Networks::Verify { name } => {
+                println!("Verified {} records", host.verify_network_audit(&name)?)
+            }
+            Networks::Grant {
+                name,
+                domain,
+                duration,
+                until,
+                approve,
+            } => {
+                let config = host.inspect(&name)?.config;
+                let policy = match until {
+                    Some(end) => config.network.temporary_https_until(&domain, &end)?,
+                    None => {
+                        ensure!(
+                            io::stdin().is_terminal(),
+                            "use --until RFC3339 for noninteractive grants"
+                        );
+                        config
+                            .network
+                            .temporary_https(&domain, duration.context("missing --for")?)?
+                    }
+                };
+                confirm(&policy, approve.as_deref())?;
+                host.apply_policy(&name, policy)?;
+            }
+            Networks::Block { all: _ } => host.block_network()?,
+            Networks::Unblock { all: _ } => host.unblock_network()?,
             Networks::Validate { file } => {
                 let policy = read_policy(&file)?;
                 describe_policy(&policy);
@@ -790,11 +907,21 @@ pub fn run() -> Result<i32> {
                         }
                     }
                 }
+                if let Policy::Hybrid(h) = &config.network {
+                    for rule in &h.broker.rules {
+                        if let Some(inspect) = &rule.inspection {
+                            if let Some(target) = inspect.credential_target(rule)? {
+                                credentials
+                                    .insert(rule.name.as_ref().unwrap_or(&rule.domains[0]), target);
+                            }
+                        }
+                    }
+                }
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "network": config.network, "requiredHttps": config.required_https,
-                        "lockdown": config.lockdown, "publish": config.publish, "credentialTargets": credentials
+                        "lockdown": config.lockdown, "publish": config.publish, "publishAuth": config.publish_auth, "credentialTargets": credentials
                     }))?
                 );
             }

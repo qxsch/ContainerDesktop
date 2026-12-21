@@ -10,7 +10,7 @@ use nvx::{
         },
         filesystem::{Bind, ExportChild, ExportPlan, Owner},
         network::{Access, NetworkPolicy},
-        process::Process,
+        process::{Opened, Process},
         restore::{RestoreAction, RestoreInput, RestoreMachine},
         runtime::{
             probe_hypervisor, ArtifactIdentity, CompatibilityIdentity, Hypervisor, Runtime,
@@ -50,6 +50,50 @@ pub(crate) fn random() -> Result<[u8; 16]> {
     let mut bytes = [0; 16];
     getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("{e}"))?;
     Ok(bytes)
+}
+
+// OpenVMM cannot retract native rules while running. A grant deadline or emergency
+// block must therefore end the VM, including in a build or disposable run.
+fn guard_egress(
+    worker: &Process,
+    marker: PathBuf,
+    expiry: Option<time::OffsetDateTime>,
+    lease: fs::File,
+) -> Result<()> {
+    let Opened::Running(process) = Process::open(worker.reference())? else {
+        bail!("networked VM exited before the network guard was ready");
+    };
+    std::thread::Builder::new()
+        .name("cdsbx-network-guard".into())
+        .spawn(move || {
+            let _lease = lease;
+            loop {
+                if !matches!(marker.try_exists(), Ok(false))
+                    || expiry.is_some_and(|t| time::OffsetDateTime::now_utc() >= t)
+                {
+                    eprintln!(
+                        "cdsbx: stopping VM: emergency network block or native grant expiration"
+                    );
+                    if let Err(e) = process.kill() {
+                        eprintln!("cdsbx: cannot stop networked VM: {e}");
+                    } else {
+                        return;
+                    }
+                }
+                match process.wait(Instant::now() + Duration::from_millis(100)) {
+                    Ok(Some(_)) => return,
+                    Ok(None) => {}
+                    Err(e) => {
+                        eprintln!("cdsbx: network guard lost VM status: {e}");
+                        if let Err(err) = process.kill() {
+                            eprintln!("cdsbx: cannot stop networked VM: {err}");
+                        }
+                        return;
+                    }
+                }
+            }
+        })?;
+    Ok(())
 }
 
 pub(crate) struct Channel {
@@ -675,6 +719,15 @@ impl Host {
         config.validate_command()?;
         let capture = matches!(purpose, Purpose::Capture);
         let builder = matches!(purpose, Purpose::Build);
+        let blocked = self.root.join("network.block");
+        let lease = if !capture && (network.is_some() || !config.publish.is_empty()) {
+            let file = self.lock_file("network-active")?;
+            file.lock_shared()?;
+            ensure!(!blocked.try_exists()?, "network emergency block is active");
+            Some(file)
+        } else {
+            None
+        };
         // A stock snapshot has the bundled disk geometry, not this image's.
         let mode = if config.image.is_some() {
             ensure!(
@@ -819,6 +872,21 @@ impl Host {
                 .process,
             name,
         )?);
+        if let Some(lease) = lease {
+            let worker = &machine
+                .launched
+                .as_ref()
+                .context("missing process")?
+                .process;
+            if let Some(network) = &network {
+                network
+                    .worker_pid
+                    .set(worker.reference().pid)
+                    .map_err(|_| anyhow::anyhow!("gateway already assigned to a VM"))?;
+            }
+            let expiry = network.as_ref().and_then(|a| a.native_expiry);
+            guard_egress(worker, blocked, expiry, lease)?;
+        }
         if matches!(purpose, Purpose::Ephemeral | Purpose::Build) {
             crate::store::track_ephemeral(&machine, profile)?;
         }
@@ -839,6 +907,12 @@ impl Host {
                         .map(|m| (m.source, m.target, m.read_only))
                         .collect(),
                     proxy: network.as_ref().and_then(|n| n.proxy),
+                    policy_dns: network.as_ref().is_some_and(|n| n.policy_dns),
+                    transparent: network.as_ref().is_some_and(|n| n.transparent),
+                    trust_pem: network
+                        .as_ref()
+                        .map(|n| n.trust_pem.clone())
+                        .unwrap_or_default(),
                     nic: network.is_some(),
                     dns: network.as_ref().and_then(|n| n.dns),
                     persistent: disk.is_some(),

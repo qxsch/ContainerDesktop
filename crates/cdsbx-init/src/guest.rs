@@ -29,6 +29,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod network;
+mod trust;
+
 const GROUP: &str = "/sys/fs/cgroup/workloads";
 
 fn checked(cmd: &mut Command) -> Result<()> {
@@ -90,6 +93,24 @@ fn bind(src: &str, dst: &str, recursive: bool) -> Result<()> {
     };
     attach(Some(src), dst, None::<&str>, flags, None::<&str>)
         .with_context(|| format!("binding {dst}"))
+}
+
+// Source files in init's /run are on tmpfs. Sealing uses a non-recursive bind
+// of /guest and therefore sees the original files, not these mounts.
+fn bind_runtime_file(src: &str, dst: &str) -> Result<()> {
+    ensure!(
+        fs::canonicalize(dst)? == Path::new(dst) && fs::metadata(dst)?.is_file(),
+        "invalid runtime file target: {dst}"
+    );
+    bind(src, dst, false)?;
+    attach(
+        None::<&str>,
+        dst,
+        None::<&str>,
+        Flags::MS_REMOUNT | Flags::MS_BIND | Flags::MS_RDONLY,
+        None::<&str>,
+    )?;
+    Ok(())
 }
 
 fn setup(config: &Setup) -> Result<()> {
@@ -195,19 +216,33 @@ fn setup(config: &Setup) -> Result<()> {
         "/guest/etc/hosts",
         format!("127.0.0.1 localhost {hostname}\n"),
     )?;
-    if let Some(dns) = config.dns {
-        // A persistent upper layer may hold a link here; never write through it.
+    let dns = if config.policy_dns || config.transparent {
+        let port = config
+            .proxy
+            .filter(|&p| p != 0)
+            .context("policy DNS requires a broker")?;
+        network::start(port, config.transparent)?;
+        Some(network::DNS)
+    } else {
+        config.dns
+    };
+    if let Some(dns) = dns {
         let path = "/guest/etc/resolv.conf";
-        match fs::remove_file(path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-            _ => {}
+        ensure!(
+            fs::canonicalize("/guest/etc")? == Path::new("/guest/etc"),
+            "invalid /etc"
+        );
+        if Path::new(path).is_symlink() {
+            fs::remove_file(path)?;
         }
-        use std::io::Write;
-        fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)?
-            .write_all(format!("nameserver {dns}\n").as_bytes())?;
+        if !Path::new(path).exists() {
+            File::create_new(path)?;
+        }
+        fs::write("/run/resolv.conf", format!("nameserver {dns}\n"))?;
+        bind_runtime_file("/run/resolv.conf", path)?;
+    }
+    if !config.trust_pem.is_empty() {
+        trust::install(&config.trust_pem)?;
     }
     if config.docker {
         fs::create_dir_all("/upper/docker")?;
@@ -321,6 +356,10 @@ fn command(config: &Setup, argv: &[String], tty: bool) -> Result<Command> {
         }
         cmd.env("NO_PROXY", "127.0.0.1,localhost");
     }
+    if !config.trust_pem.is_empty() {
+        cmd.env("SSL_CERT_FILE", trust::BUNDLE)
+            .env("NODE_EXTRA_CA_CERTS", trust::BUNDLE);
+    }
     let group = File::options()
         .write(true)
         .open(format!("{GROUP}/agent/cgroup.procs"))?;
@@ -355,7 +394,14 @@ fn start_engine(config: &Setup) -> Result<Child> {
         proxy: config.proxy,
         ..Default::default()
     };
-    let mut child = command(&engine, &["/usr/local/bin/dockerd".into()], false)?
+    let mut daemon = command(&engine, &["/usr/local/bin/dockerd".into()], false)?;
+    if config.policy_dns || config.transparent {
+        daemon.arg(format!("--dns={}", network::DNS));
+    }
+    if !config.trust_pem.is_empty() {
+        daemon.env("SSL_CERT_FILE", trust::BUNDLE);
+    }
+    let mut child = daemon
         .args([
             "--host=unix:///run/docker.sock",
             "--cgroup-parent=/workloads",

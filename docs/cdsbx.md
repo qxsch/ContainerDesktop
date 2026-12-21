@@ -117,9 +117,11 @@ The built-in profiles default to `--network none`: no virtual adapter, but Linux
 
 In `allowlist` and `denylist` modes, OpenVMM allows only the designated proxy endpoint, not arbitrary outbound connections, Windows loopback, inbound listeners or direct DNS. The Windows broker accepts HTTPS CONNECT to port 443, checks the requested DNS name and TLS ClientHello SNI, resolves once and connects to a vetted public IPv4 address. It rejects literal IPs and private, link-local, metadata and other special ranges. Tools must honor the proxy environment. Plain HTTP, SSH, UDP, general DNS, IPv6 destinations and Windows port forwarding are not supported in these two modes.
 
-The `brokered` mode adds rules for protocols, ports, plain HTTP methods and paths, raw TCP and explicit private-network grants. The `firewall` mode enforces IP, CIDR, TCP, UDP and ICMP rules natively in OpenVMM. Both are set through a profile's `network:` block, and broker policies can change while the sandbox runs. See [cdsbx-firewall.md](cdsbx-firewall.md) for the schema, evaluation order, logging and limitations. For exact HTTPS operations and host-side bearer credentials, see [service grants](cdsbx-profiles.md#restrict-https-to-one-operation-instead-of-an-entire-domain).
+The `brokered` mode adds ports, plain HTTP methods and paths, raw TCP and explicit private-network grants. The `firewall` mode enforces IP, CIDR, TCP, UDP and ICMP rules natively in OpenVMM. Use [hybrid mode](cdsbx-firewall.md#hybrid-mode) for both in one policy. For example, allow HTTPS to GitHub and direct TCP to one database while denying other destinations. Use a profile's `network:` block or `--firewall FILE`. Review `cdsbx network explain FILE` and simulate decisions with `cdsbx network test URL -f FILE`. Changing a hybrid policy requires a stopped VM.
 
-This filters destinations, not encrypted HTTP content. It does not inspect URLs, authenticate the remote site on behalf of the client, prevent data transfer to permitted services, or distinguish all VPN routes, shared endpoints or relays. The broker listens on Windows loopback; local processes are not isolated from each other. Do not treat a denylist as data-loss prevention.
+Hybrid can provide [filtered DNS and transparent TCP](cdsbx-guest-network.md) for applications and Docker containers. IP denies also apply to resolved addresses, but **direct IP grants are independent of domain restrictions**. Only hybrid brokers check that a Windows loopback client belongs to the assigned VM worker. Use [authenticated publishing](cdsbx-ports.md#publish-authentication) to protect inbound ports separately.
+
+HTTPS is opaque unless you explicitly enable [inspection](cdsbx-inspection.md) for specific names. For one fixed HTTPS operation with host-only credentials, see [service grants](cdsbx-profiles.md#restrict-https-to-one-operation-instead-of-an-entire-domain). No policy prevents data transfer to permitted services or identifies all relays. `cdsbx network block --all` abruptly stops networked or published VMs in the current state directory; `cdsbx network unblock --all` permits future starts.
 
 ## Private Docker
 
@@ -142,7 +144,7 @@ $env:CDSBX_RUNTIME = (Resolve-Path .\target\release\cdsbx-runtime).Path
 cargo test --locked -p cdsbx --test whp -- --ignored --test-threads=1
 ```
 
-The ignored tests need real WHP, sufficient memory and storage, Git and a built pack. The proxy test also needs public HTTPS. The Docker test builds a local image from scratch and runs Compose without contacting a registry.
+The ignored tests need real WHP, sufficient memory and storage, Git and a built pack. Some require public HTTP/HTTPS and package access. The authenticated peer test creates a randomly named session-only test credential in Windows Credential Manager and deletes it on teardown. The Docker bridge and Compose fixtures build local images from scratch without contacting a registry.
 
 This uses the preview [NVX library and matched OpenVMM release](https://github.com/microsoft/nvx/tree/ce29402fe272736fb2edb30e6e27a1ea84d7794e). `backend\versions.json` pins the upstream artifacts. `scripts\cdsbx\build.ps1` builds the runtime on Windows through WSL or directly on Linux. `kernel.sh` applies the matching NVX patches to Linux 7.3.7, and `images.sh` builds Alpine EROFS layers with additional packages from the configured Alpine repositories. Those repository packages can change between builds, so each build records exactly what it used.
 

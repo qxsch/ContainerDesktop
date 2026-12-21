@@ -22,7 +22,7 @@ use std::{
 pub use policy::Policy;
 pub use ports::PublishedPort;
 pub use profiles::{
-    parse_size, plan_id, profile_example, read_policy, BuildPlan, ProjectPlan, Resources,
+    parse_size, plan_id, profile_example, read_policy, seconds, BuildPlan, ProjectPlan, Resources,
 };
 pub use services::{Service, Services};
 pub use store::{Guard, Info, State};
@@ -99,6 +99,9 @@ pub struct Config {
     pub profile: Profile,
     pub mounts: Vec<Mount>,
     pub network: Policy,
+    /// A hybrid parent was explicitly narrowed to no network. Not the implicit offline default.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub network_sealed: bool,
     #[serde(default)]
     pub workspace: Option<PathBuf>,
     pub resources: Resources,
@@ -109,6 +112,13 @@ pub struct Config {
     pub project: Option<PathBuf>,
     pub git_clone: bool,
     pub publish: Vec<PublishedPort>,
+    /// Published host port to Windows Credential Manager alias, never a token.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "ports::auth_map"
+    )]
+    pub publish_auth: BTreeMap<u16, String>,
     pub idle_pause_secs: Option<u64>,
     pub idle_stop_secs: Option<u64>,
     /// A managed image ID, never a host path. None selects the bundled profile.

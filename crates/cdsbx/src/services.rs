@@ -238,7 +238,7 @@ impl Services {
 }
 
 #[cfg(windows)]
-fn credential(target: &str) -> Result<Zeroizing<String>> {
+pub(crate) fn credential(target: &str) -> Result<Zeroizing<String>> {
     use windows_sys::Win32::Security::Credentials::{CredFree, CredReadW, CRED_TYPE_GENERIC};
     let wide: Vec<_> = target.encode_utf16().chain([0]).collect();
     let mut ptr = std::ptr::null_mut();
@@ -279,7 +279,7 @@ fn credential(target: &str) -> Result<Zeroizing<String>> {
 }
 
 #[cfg(not(windows))]
-fn credential(_: &str) -> Result<Zeroizing<String>> {
+pub(crate) fn credential(_: &str) -> Result<Zeroizing<String>> {
     anyhow::bail!("Windows Credential Manager required")
 }
 
