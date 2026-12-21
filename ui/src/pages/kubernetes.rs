@@ -218,7 +218,7 @@ fn EnableCard(busy: RwSignal<bool>) -> impl IntoView {
                 <h2>"Run Kubernetes on your machine"</h2>
                 <p class="muted">"Starts a single-node k3s cluster as one container in your engine. It stays out of the way until you switch it on, and one click removes every trace of it again."</p>
                 <ul class="kube-points">
-                    <li><Icon name="check" size=15/>"Nothing is installed on Windows: it is a single container plus one volume"</li>
+                    <li><Icon name="check" size=15/>{format!("Nothing is installed on {}: it is a single container plus one volume", crate::platform::os())}</li>
                     <li><Icon name="check" size=15/>"Your local images can be pushed to the cluster, no registry needed"</li>
                     <li><Icon name="check" size=15/>"Optional kubeconfig merge for kubectl, Lens and VS Code"</li>
                     <li><Icon name="check" size=15/>"Needs about 1 GB of memory and a one-time 200 MB image pull"</li>

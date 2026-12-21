@@ -31,6 +31,7 @@ fn env_dir(key: &str) -> Option<PathBuf> {
 }
 
 /// Directories Rancher Desktop is usually installed in (per machine and per user).
+#[cfg(not(target_os = "macos"))]
 fn install_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     for key in ["ProgramFiles", "ProgramW6432"] {
@@ -45,10 +46,30 @@ fn install_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+/// Where `rdctl` lives in the installed app, and in `~/.rd/bin`, where Rancher Desktop links it on macOS.
+#[cfg(target_os = "macos")]
+fn rdctl_candidates() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut apps = vec![PathBuf::from("/Applications")];
+    if let Some(home) = env_dir("HOME") {
+        apps.push(home.join("Applications"));
+        out.push(home.join(".rd").join("bin").join("rdctl"));
+    }
+    for dir in apps {
+        out.insert(0, dir.join("Rancher Desktop.app/Contents/Resources/resources/darwin/bin/rdctl"));
+    }
+    out
+}
+
+#[cfg(not(target_os = "macos"))]
+fn rdctl_candidates() -> Vec<PathBuf> {
+    let exe = if cfg!(windows) { "rdctl.exe" } else { "rdctl" };
+    install_dirs().into_iter().map(|dir| dir.join("resources").join("resources").join("win32").join("bin").join(exe)).collect()
+}
+
 pub fn find_rdctl() -> Option<PathBuf> {
     let exe = if cfg!(windows) { "rdctl.exe" } else { "rdctl" };
-    for dir in install_dirs() {
-        let candidate = dir.join("resources").join("resources").join("win32").join("bin").join(exe);
+    for candidate in rdctl_candidates() {
         if candidate.is_file() {
             return Some(candidate);
         }
@@ -204,6 +225,10 @@ pub async fn stop(on_change: impl Fn()) -> Result<()> {
 }
 
 async fn wsl_shutdown() -> Result<()> {
+    // macOS has no WSL: Rancher Desktop's own VM picks up new limits when it starts again.
+    if cfg!(target_os = "macos") {
+        return Ok(());
+    }
     let mut wsl = Command::new("wsl.exe");
     wsl.arg("--shutdown").kill_on_drop(true);
     #[cfg(windows)]
@@ -244,6 +269,73 @@ pub async fn restart_with_wsl_shutdown(on_change: impl Fn(), engine_up: impl Fn(
     result
 }
 
+// ----- the VM's limits on macOS -----
+
+/// Rancher Desktop's VM limits on macOS: `virtualMachine.memoryInGB` and `numberCPUs` of its settings.
+pub fn parse_vm_limits(json: &str) -> Option<(Option<u64>, Option<u32>)> {
+    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    let vm = v.get("virtualMachine")?;
+    Some((vm["memoryInGB"].as_f64().map(|g| (g * 1024.0).round() as u64), vm["numberCPUs"].as_u64().map(|n| n as u32)))
+}
+
+/// Rancher Desktop's VM, its limits and disks, while it runs (it answers `rdctl list-settings` only then).
+#[cfg(target_os = "macos")]
+pub async fn vm_resources() -> Option<cd_models::WslResources> {
+    let rdctl = find_rdctl()?;
+    let (host_cpus, host_memory) = crate::wsl::host_resources();
+    let settings = run_rdctl(&rdctl, &["list-settings"], Duration::from_secs(5)).await.ok();
+    let (memory_mb, processors) = settings.as_deref().and_then(parse_vm_limits).unwrap_or((None, None));
+    let version = run_rdctl(&rdctl, &["version"], Duration::from_secs(5)).await.map(|v| parse_version(&v)).unwrap_or_default();
+    let base = env_dir("HOME").unwrap_or_default().join("Library/Application Support/rancher-desktop/lima/0");
+    let disks = ["basedisk", "diffdisk"]
+        .iter()
+        .filter_map(|name| {
+            use std::os::unix::fs::MetadataExt;
+            let path = base.join(name);
+            let size = std::fs::metadata(&path).ok()?.blocks() * 512;
+            Some(cd_models::VmDisk { name: format!("rancher-desktop {name}"), path: path.to_string_lossy().to_string(), size })
+        })
+        .collect();
+    let running = settings.is_some();
+    Some(cd_models::WslResources {
+        config_path: "Rancher Desktop preferences".to_string(),
+        config_exists: running,
+        settings: cd_models::WslSettings { memory_mb, processors, ..Default::default() },
+        host_cpus,
+        host_memory,
+        disks,
+        wsl_version: format!("Rancher Desktop {version}").trim().to_string(),
+        editable: running,
+        note: Some(if running {
+            "Rancher Desktop keeps these limits in its preferences and restarts its VM to apply them.".to_string()
+        } else {
+            "Start Rancher Desktop to see and change its VM's limits.".to_string()
+        }),
+        auto_processors: None,
+        auto_memory_mb: None,
+    })
+}
+
+/// Sets Rancher Desktop's VM limits on macOS; Rancher Desktop restarts its VM to apply them. It takes whole GB.
+#[cfg(target_os = "macos")]
+pub async fn set_vm_limits(settings: &cd_models::WslSettings) -> Result<()> {
+    let rdctl = find_rdctl().ok_or_else(|| anyhow!("Rancher Desktop is not installed, and this engine's limits are in its own settings"))?;
+    let (cpus, memory) = crate::wsl::host_resources();
+    crate::wsl::validate(settings, cpus, memory / (1 << 20))?;
+    let mut args = vec!["set".to_string()];
+    if let Some(mb) = settings.memory_mb {
+        args.push(format!("--virtual-machine.memory-in-gb={}", mb.div_ceil(1024).max(1)));
+    }
+    if let Some(n) = settings.processors {
+        args.push(format!("--virtual-machine.number-cpus={n}"));
+    }
+    if args.len() == 1 {
+        return Ok(());
+    }
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    run_rdctl(&rdctl, &args, Duration::from_secs(60)).await.map(|_| ())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -261,5 +353,6 @@ mod tests {
     fn parses_cli_output() {
         assert_eq!(parse_version("rdctl client version: v1.25.0, targeting server version: v1"), "v1.25.0");
         assert_eq!(parse_engine_name(r#"{"containerEngine":{"name":"moby"}}"#).as_deref(), Some("moby"));
+        assert_eq!(parse_vm_limits(r#"{"virtualMachine":{"memoryInGB":6,"numberCPUs":4}}"#), Some((Some(6144), Some(4))));
     }
 }

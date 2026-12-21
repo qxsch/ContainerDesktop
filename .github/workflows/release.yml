@@ -11,6 +11,12 @@ name: Release
 #                                        installer bundles, pinned to the versions in it (the full
 #                                        installer carries the same file in licenses\sources.txt)
 #
+# and, built on macOS runners, a disk image per Mac processor and edition (see the macos job):
+#
+#   ContainerDesktop-1.0.0-macos-arm64-ui.dmg, ContainerDesktop-1.0.0-macos-arm64-full.dmg,
+#   ContainerDesktop-1.0.0-macos-x64-ui.dmg and ContainerDesktop-1.0.0-macos-x64-full.dmg, each with
+#   a SHA-256 checksum, and ContainerDesktop-1.0.0-macos-<arch>-sources.txt for the full ones.
+#
 # The in-app updater picks the installer of its own edition by these names. Updaters before 0.8.0
 # take the first ContainerDesktop-*-x64.msi of a release, which neither name matches, so they never
 # switch an installation to the other edition.
@@ -211,3 +217,73 @@ jobs:
           $files = @(Get-ChildItem dist-release | ForEach-Object FullName)
           gh release upload $env:RELEASE_TAG @files --clobber
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  # The macOS editions, for Apple silicon (arm64) and Intel (x64), as disk images:
+  #
+  #   ContainerDesktop-1.0.0-macos-arm64-ui.dmg    the app alone, for Docker Desktop, Rancher Desktop,
+  #                                                Colima or OrbStack
+  #   ContainerDesktop-1.0.0-macos-arm64-full.dmg  the app with its own engine in a Lima VM, the docker
+  #                                                CLI, Compose and buildx
+  #
+  # and the same with -macos-x64-. The in-app updater picks the disk image of its processor and edition
+  # by these names. The apps are signed ad hoc, not notarized, like the MSIs are not code-signed.
+  macos:
+    name: macOS DMG (${{ matrix.arch }}, ${{ matrix.edition }})
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, x64]
+        edition: [ui, full]
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.version }}
+      TARGET: ${{ matrix.arch == 'arm64' && 'aarch64-apple-darwin' || 'x86_64-apple-darwin' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version from the tag
+        id: version
+        shell: pwsh
+        run: ./scripts/set-version.ps1 -Tag $env:RELEASE_TAG
+
+      - uses: ./.github/actions/setup-macos
+
+      # Lima, the docker CLI with Compose and buildx, Docker's static Linux engine and the notices, with
+      # the checksums from versions.json. The VM's system image is downloaded on the first start.
+      - name: Download the full edition's tools
+        if: matrix.edition == 'full'
+        run: ./scripts/fetch-macos-tools.sh --arch ${{ matrix.arch }}
+
+      - name: Build the disk image
+        run: cargo tauri build --ci --target "$TARGET" ${{ matrix.edition == 'full' && '--config src-tauri/tauri.macos.full.conf.json' || '' }}
+
+      - name: Name the disk image and its checksum
+        id: dmg
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          built=(target/"$TARGET"/release/bundle/dmg/*.dmg)
+          [ ${#built[@]} -eq 1 ] || { echo "Expected one disk image, found: ${built[*]}"; exit 1; }
+          mkdir -p dist-release
+          name="ContainerDesktop-$VERSION-macos-${{ matrix.arch }}-${{ matrix.edition }}.dmg"
+          cp "${built[0]}" "dist-release/$name"
+          (cd dist-release && printf '%s  %s' "$(shasum -a 256 "$name" | cut -d' ' -f1)" "$name" > "$name.sha256")
+          echo "$name ($(du -h "dist-release/$name" | cut -f1)) sha256 $(cut -d' ' -f1 "dist-release/$name.sha256")"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          if [ "${{ matrix.edition }}" = full ]; then
+            cp backend/dist-macos/licenses/sources.txt "dist-release/ContainerDesktop-$VERSION-macos-${{ matrix.arch }}-sources.txt"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.dmg.outputs.name }}
+          path: dist-release/*
+          if-no-files-found: error
+
+      - name: Attach the disk image to the release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release upload "$RELEASE_TAG" dist-release/* --clobber

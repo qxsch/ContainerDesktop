@@ -12,6 +12,7 @@ pub mod kube_releases;
 pub mod logs;
 pub mod manager;
 pub mod networks;
+pub mod platform;
 pub mod rancher;
 pub mod s2s;
 pub mod stats;

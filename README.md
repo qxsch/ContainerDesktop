@@ -23,6 +23,8 @@ Both are built from the same code and look the same. Pick the one that fits wher
 
 Both install to the same place and share the upgrade code, so installing the other edition's MSI switches editions in place: start with the UI edition and move to the full one whenever you like.
 
+Both editions also run on **macOS** (Apple silicon and Intel), as disk images: the UI edition for Docker Desktop, Rancher Desktop, Colima or OrbStack, and a full edition whose engine runs in a Lima VM on Apple's Virtualization framework. See [macOS](#macos).
+
 ### Install with winget
 
 ```powershell
@@ -123,6 +125,41 @@ The full edition is detected at run time: its installer carries `backend\manifes
 
 Rancher Desktop does not need to be on `PATH` for the app itself: the backend looks for the `docker` CLI on `PATH` first and then in the Rancher Desktop and Docker Desktop install locations.
 
+## macOS
+
+The same app, built for macOS 13 or newer on Apple silicon and Intel Macs. Everything in [What it does](#what-it-does) works the same; the differences are where the engine runs and how the app is installed and updated.
+
+| | UI edition | Full edition |
+| --- | --- | --- |
+| Disk image | `ContainerDesktop-<version>-macos-<arm64\|x64>-ui.dmg` (about 4 MB) | `ContainerDesktop-<version>-macos-<arm64\|x64>-full.dmg` (about 135 MB) |
+| Engine | One you run yourself: Docker Desktop, Rancher Desktop with dockerd (moby), Colima, OrbStack | Built in: Docker Engine in a Lima VM (Apple Virtualization framework) |
+| `docker` CLI, Compose, buildx | From your engine | Included, linked into `~/.container-desktop/bin` |
+| Memory and CPU limits | Rancher Desktop's, through `rdctl`; other engines keep theirs in their own settings | The VM's, on the Resources page |
+| `cdsbx` | Not available: it needs Windows Hypervisor Platform | Not available |
+
+Drag the app to Applications. The apps are signed ad hoc but not notarized (as the MSIs are not code-signed), so the first time, open it with right-click > Open, or run `xattr -dr com.apple.quarantine "/Applications/Container Desktop.app"`.
+
+**The full edition's engine.** On the first start the app creates a Lima VM from a pinned Debian 13 cloud image, which it downloads once (about 340 MB) and checks against the SHA-512 in its manifest; a build made with `--bundle-image` carries the image and needs no download. The guest script `backend/macos/cd-provision` installs Docker's static Linux engine from the app at every boot of the VM and starts it. It takes about a minute the first time and a few seconds afterwards. Everything lives in `~/.container-desktop`:
+
+- **Two disks.** The VM (`lima/container-desktop`) holds only the system and is replaced whole when an update brings a newer one, or on a system only reset. Images, containers, volumes, the build cache and `/etc/docker/daemon.json` are on the data disk `lima/_disks/cd-data/datadisk`, a sparse disk that takes only the space it uses; its limit starts at 32 GiB and can be raised on the Resources page, like on Windows. A full reset deletes both.
+- **Engine socket and CLI.** Lima forwards the engine's socket to `~/.container-desktop/docker.sock`. On the first start the app creates the Docker context `container-desktop` and makes it current, registers the bundled Compose and buildx in `cliPluginsExtraDirs`, and links `docker` and `docker-credential-osxkeychain` into `~/.container-desktop/bin` (and into `/usr/local/bin` when that folder is writable and has no `docker` yet). Add `~/.container-desktop/bin` to your `PATH` when no other `docker` is on it.
+- **Folders.** Your home folder, `/Volumes` and the temporary folders under `/var/folders` are shared with the VM at the same paths (virtiofs), so `-v ~/project:/src`, Compose bind mounts, dev containers and Testcontainers work as with Docker Desktop.
+- **Networking.** Published ports reach `localhost` on the Mac, and `host.docker.internal` reaches the Mac.
+- **Other processors.** With Rosetta installed (`softwareupdate --install-rosetta`), `linux/amd64` containers and builds run on Apple silicon. QEMU, which the VM installs once in the background, adds `arm`, `arm64` (on Intel Macs), `riscv64`, `ppc64le` and `s390x`.
+- **Limits.** Memory and CPUs of the VM are set on the Resources page; "Automatic" is half the CPUs and a quarter of the memory (2 to 8 GiB). Quitting the app stops the VM, and with it the containers.
+
+**Updates** work as on Windows, with the disk image of the Mac's processor and edition: the app downloads it to its cache folder, checks its size and SHA-256 against the release, quits, and a helper copies the new app over the installed one and starts it again. When the app's folder is not writable without an administrator, the disk image opens in the Finder instead so you can drag the app to Applications.
+
+**Build it.** The UI edition needs only `cargo tauri build`, which makes `target/release/bundle/dmg/*.dmg` (Tauri picks up `src-tauri/tauri.macos.conf.json` on a Mac). The full edition needs its tools in `backend/dist-macos` first:
+
+```sh
+scripts/fetch-macos-tools.sh                 # Lima, docker CLI, Compose, buildx, the Linux engine, notices (checksums verified)
+scripts/fetch-macos-tools.sh --bundle-image  # the same, with the VM's system image in the app (about 340 MB more)
+cargo tauri build --config src-tauri/tauri.macos.full.conf.json
+```
+
+For a development build of the full edition without bundling, set `CD_BACKEND_DIR=backend/dist-macos/backend`, `CD_LIMA_DIR=backend/dist-macos/lima` and `CD_CLI_DIR=backend/dist-macos/bin` before `cargo tauri dev`; `CD_HOME` moves `~/.container-desktop` elsewhere. `cargo run -p cd-engine --example backendprobe -- start` drives the same backend without the UI.
+
 ## Standalone microVM CLI (experimental)
 
 [cdsbx.exe](docs/cdsbx.md) runs a separate Linux kernel per sandbox on Windows Hypervisor Platform. It supports disposable or persistent guests, fast restores, pause/resume, explicit filesystem sharing, [host-enforced firewall policies](docs/cdsbx-firewall.md) and an optional private 8 GiB Docker guest. Networking is off by default. [Build your own YAML profiles](docs/cdsbx-profiles.md) on top of any installed profile, including Docker. No agent software or vendor allowlists are preinstalled. It is experimental: commands, options and on-disk state may change between releases.
@@ -184,7 +221,7 @@ Nothing is installed until you choose Update now. Each edition updates to the in
 
 ## CI and releases
 
-Three workflows run on Windows runners, sharing the toolchain setup in `.github\actions\setup-windows`; the full edition's system disk is built on Linux runners:
+Three workflows run on Windows runners, sharing the toolchain setup in `.github\actions\setup-windows`; the full edition's system disk is built on Linux runners, and the macOS editions on macOS runners with `.github/actions/setup-macos` (tests, the wasm check and the full edition's downloads in `ci.yml`; four disk images per release in `release.yml`):
 
 - `ci.yml` runs on pull requests and on pushes to `main`: the tests, a check that the UI crate compiles for WebAssembly, and a build of the backend's system disk with its notices (the Dockerfile checks the root file system's contents, the workflow the manifest, the disk, the notices and the source links). It builds nothing to ship.
 - `release.yml` ships a version, and only when you publish a GitHub release. Create a release for a semantic version tag (GitHub creates the tag if it does not exist) and the workflow builds both MSIs and attaches them, each with a SHA-256 checksum, to that release (`ContainerDesktop-1.0.0-x64-ui.msi`, `ContainerDesktop-1.0.0-x64-full.msi`), together with the links to the source code of everything the full edition bundles (`ContainerDesktop-1.0.0-sources.txt`):
@@ -281,6 +318,7 @@ The feed is the only internet request the app itself sends, and only while the K
 
 - The Resources page edits the `[wsl2]` section of `%USERPROFILE%\.wslconfig` (memory, processors, swap, `autoMemoryReclaim`, `sparseVhd`) and keeps comments and settings it does not know. The first save keeps a backup as `.wslconfig.cd-backup`. Changes apply after WSL restarts; "Save and restart engine" stops the engine, runs `wsl --shutdown` and starts it again.
 - Rancher Desktop is started and stopped with its own `rdctl`. Stopping it stops every container.
+- On macOS the page sets the memory and CPUs of the full edition's VM (they apply when it starts next, or right away with "Save and restart engine"), or Rancher Desktop's through `rdctl set`, which restarts its VM. Engines such as Docker Desktop, Colima or OrbStack keep their limits in their own settings.
 - The full edition starts its backend with the app and shows its state, disks and versions on the Resources page. Reset asks which kind: **System only reset** replaces the system disk and starts the engine again, keeping images, containers, volumes and `daemon.json` (the fix for a broken system); **Full reset** also deletes the data disk, and with it everything the engine stored.
 
 ## Repository layout
@@ -292,23 +330,26 @@ crates/cdsbx     the experimental cdsbx microVM CLI and the library behind it (f
 crates/engine    Docker Engine API client, stats, logs, events, buildx discovery, files, exec, networks,
                  container and volume creation, Azure site-to-site tunnel, k3s cluster and release feed,
                  Rancher Desktop control, .wslconfig, the full edition's backend (backend/: WSL distro,
-                 data disk, pipe relay, path rewrite, CLI setup)
+                 data disk, pipe relay, path rewrite, CLI setup on Windows; lima.rs on macOS)
 src-tauri        Tauri 2 shell, commands, tray, updater and notifications; tauri.full.conf.json and
-                 installer/full.wxs make the full edition's MSI
-backend          the full edition's engine: Dockerfile, guest scripts (rootfs/), pinned versions, build script, third-party notices and source links
+                 installer/full.wxs make the full edition's MSI, tauri.macos*.conf.json the disk images
+backend          the full edition's engine: Dockerfile, guest scripts (rootfs/), pinned versions, build script, third-party notices and source links;
+                 macos/cd-provision sets up the macOS edition's Lima VM
 ui               Leptos frontend (components, pages, charts, demo backend, CSS design system)
 ui/assets/xterm  xterm.js 5.5.0 (MIT), vendored
-scripts          engine verification, release version from a tag, CLI download for the full edition;
+scripts          engine verification, release version from a tag, CLI download for the full edition
+                 (fetch-cli-tools.ps1 on Windows, fetch-macos-tools.sh on macOS);
                  scripts/cdsbx builds and stages cdsbx with its runtime; scripts/winget writes and
                  submits the winget manifests
 docs             cdsbx guide (cdsbx.md); docs/img holds the README screenshots (demo mode, light theme)
-.github          CI, release and winget workflows, shared Windows toolchain setup
+.github          CI, release and winget workflows, shared Windows and macOS toolchain setup
 ```
 
 ## Not built yet
 
 - Launch at login
 - Full edition: `host.docker.internal` for Windows services that listen on `127.0.0.1` only, and in WSL's mirrored networking mode
+- macOS: notarized builds, and the update notification's Update now button (the window and the menu bar offer the update)
 
 ## License
 

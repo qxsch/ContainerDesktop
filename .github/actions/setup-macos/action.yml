@@ -1,0 +1,45 @@
+name: Set up the macOS toolchain
+description: Rust stable with the wasm and both macOS targets, the cargo cache, Trunk and the Tauri CLI.
+
+inputs:
+  trunk-version:
+    description: Trunk release to install.
+    default: "0.22.2"
+  tauri-cli-version:
+    description: Tauri CLI release to install.
+    default: "2.13.1"
+
+runs:
+  using: composite
+  steps:
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        targets: wasm32-unknown-unknown, aarch64-apple-darwin, x86_64-apple-darwin
+
+    - uses: Swatinem/rust-cache@v2
+      with:
+        shared-key: macos
+
+    # Prebuilt binaries from the projects' own GitHub releases, so nothing is compiled here.
+    - name: Install Trunk and the Tauri CLI
+      shell: bash
+      env:
+        TRUNK_VERSION: ${{ inputs.trunk-version }}
+        TAURI_CLI_VERSION: ${{ inputs.tauri-cli-version }}
+      run: |
+        set -euo pipefail
+        arch=$( [ "$(uname -m)" = arm64 ] && echo aarch64 || echo x86_64 )
+        tools="$RUNNER_TEMP/cd-tools"
+        mkdir -p "$tools"
+        curl -fsSL "https://github.com/trunk-rs/trunk/releases/download/v$TRUNK_VERSION/trunk-$arch-apple-darwin.tar.gz" | tar -xz -C "$tools"
+        curl -fsSL -o "$RUNNER_TEMP/cargo-tauri.zip" "https://github.com/tauri-apps/tauri/releases/download/tauri-cli-v$TAURI_CLI_VERSION/cargo-tauri-$arch-apple-darwin.zip"
+        unzip -o -q "$RUNNER_TEMP/cargo-tauri.zip" -d "$tools"
+        chmod +x "$tools"/*
+        echo "$tools" >> "$GITHUB_PATH"
+
+    - name: Tool versions
+      shell: bash
+      run: |
+        rustc --version
+        trunk --version
+        cargo tauri --version

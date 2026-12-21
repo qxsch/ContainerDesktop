@@ -1,8 +1,10 @@
-//! Resources page: engine control (Rancher Desktop, or the full edition's own backend), VM size and the `.wslconfig` limits.
+//! Resources page: engine control (Rancher Desktop, or the full edition's own backend), VM size and its memory and CPU
+//! limits: the `.wslconfig` limits on Windows; on macOS the limits of the full edition's Lima VM or of Rancher Desktop.
 
 use crate::api;
 use crate::components::*;
 use crate::fmt;
+use crate::platform;
 use crate::store::*;
 use cd_models::*;
 use leptos::prelude::*;
@@ -51,7 +53,8 @@ pub fn Resources() -> impl IntoView {
     }
 }
 
-/// The full edition's own engine: a WSL 2 distribution the app imports, starts and stops.
+/// The full edition's own engine: a WSL 2 distribution on Windows, a Lima VM on macOS, which the app sets up, starts
+/// and stops.
 #[component]
 fn BundledCard() -> impl IntoView {
     let store = expect_context::<Store>();
@@ -110,7 +113,7 @@ fn BundledCard() -> impl IntoView {
         };
         store.choose(
             "Reset the backend?",
-            "Both stop the engine first. Your Windows files are not touched.",
+            format!("Both stop the engine first. Your {} files are not touched.", if platform::is_mac() { "Mac's" } else { "Windows" }),
             vec![
                 Choice::new(
                     "System only reset",
@@ -139,7 +142,8 @@ fn BundledCard() -> impl IntoView {
                         <strong>"Container Desktop backend"</strong>
                         <span class="faint">{move || store.rd.with(|r| {
                             if r.needs_wsl { return "WSL 2 is not installed on this PC".to_string(); }
-                            if r.version.is_empty() { "Built-in WSL 2 distribution".to_string() } else { format!("{} · built-in WSL 2 distribution", r.version) }
+                            let kind = if platform::is_mac() { "built-in Linux VM" } else { "built-in WSL 2 distribution" };
+                            if r.version.is_empty() { format!("{}{}", kind[..1].to_uppercase(), &kind[1..]) } else { format!("{} · {kind}", r.version) }
                         })}</span>
                     </span>
                 </div>
@@ -176,7 +180,11 @@ fn BundledCard() -> impl IntoView {
             {move || store.rd.with(|r| r.busy.clone()).map(|text| view! { <div class="rd-note"><span class="spinning"><Icon name="refresh" size=14/></span>{text}</div> })}
             {move || store.rd.with(|r| r.last_error.clone()).map(|e| view! { <div class="form-error" style="margin-top:12px">{e}</div> })}
             {move || store.rd.with(|r| !r.needs_wsl && r.busy.is_none() && !r.distro_present).then(|| view! {
-                <div class="rd-note"><Icon name="info" size=14/>"The first start sets the backend up: it imports its Linux distribution and creates its data disk, which takes a minute or so, and then starts Docker."</div>
+                <div class="rd-note"><Icon name="info" size=14/>{if platform::is_mac() {
+                    "The first start sets the backend up: it downloads its Linux system once (a few hundred MB, checked against its published checksum unless this installation carries it), creates the VM and its data disk, and then starts Docker."
+                } else {
+                    "The first start sets the backend up: it imports its Linux distribution and creates its data disk, which takes a minute or so, and then starts Docker."
+                }}</div>
             })}
         </div>
     }
@@ -202,7 +210,7 @@ fn limit_presets(limit: u64) -> Vec<u64> {
     [64u64, 128, 256, 512, 1024, 2048, 4096].into_iter().filter(|g| g << 30 > limit).take(3).collect()
 }
 
-/// The full edition's data disk: how full it is, its limit and the Windows drive it lives on.
+/// The full edition's data disk: how full it is, its limit and the drive it lives on.
 #[component]
 fn DataDiskRow() -> impl IntoView {
     let store = expect_context::<Store>();
@@ -220,7 +228,7 @@ fn DataDiskRow() -> impl IntoView {
             DiskLevel::Ok => "bar",
         };
         let limit = if disk.limit > 0 { format!("limit {}", gib(disk.limit)) } else { "limit unknown".to_string() };
-        let mut facts = vec![format!("The file takes {} on the Windows drive", gib(disk.file_size))];
+        let mut facts = vec![format!("The file takes {} on the {}", gib(disk.file_size), platform::drive())];
         if let Some(free) = disk.host_free {
             facts.push(format!("{} free there", gib(free)));
         }
@@ -254,7 +262,7 @@ fn DataDiskRow() -> impl IntoView {
     }
 }
 
-/// Warns on every page when the full edition's data disk, or the Windows drive under it, is nearly full.
+/// Warns on every page when the full edition's data disk, or the drive under it, is nearly full.
 #[component]
 pub fn DataDiskBanner() -> impl IntoView {
     let store = expect_context::<Store>();
@@ -277,9 +285,9 @@ pub fn DataDiskBanner() -> impl IntoView {
         }
         let drive = cause == Some(DiskCause::WindowsDrive);
         let (title, hint) = if drive {
-            ("The Windows drive is almost full", " Free up space on it, or remove images and build cache you no longer need.")
+            (format!("The {} is almost full", platform::drive()), " Free up space on it, or remove images and build cache you no longer need.")
         } else {
-            ("The data disk is almost full", " Raise its limit, or remove images, containers and build cache you no longer need.")
+            ("The data disk is almost full".to_string(), " Raise its limit, or remove images, containers and build cache you no longer need.")
         };
         Some(view! {
             <div class="banner">
@@ -325,7 +333,7 @@ pub fn GrowDiskDialog() -> impl IntoView {
             let g = parsed()?;
             let free = host_free?;
             let growth = (g << 30).saturating_sub(file_size);
-            (growth > free).then(|| format!("The Windows drive has only {} free, so the disk cannot fill this limit until you free up space there.", gib(free)))
+            (growth > free).then(|| format!("The {} has only {} free, so the disk cannot fill this limit until you free up space there.", platform::drive(), gib(free)))
         };
         let submit = move || {
             let Some(g) = parsed().filter(|_| problem().is_none()) else { return };
@@ -490,7 +498,7 @@ fn UsageCard() -> impl IntoView {
     }
 }
 
-/// Slider with an "automatic" switch; `auto` means the key is left out of `.wslconfig`.
+/// Slider with an "automatic" switch; `auto` means the key is left out of `.wslconfig` (on macOS: the app picks).
 #[allow(clippy::too_many_arguments)]
 fn limit_row(
     icon: &'static str,
@@ -540,6 +548,11 @@ fn WslCard() -> impl IntoView {
     // Only changes when the host numbers do, so a periodic refresh never rebuilds the sliders mid-drag.
     let host = Memo::new(move |_| store.wsl.with(|w| w.as_ref().map(|r| (r.host_cpus, r.host_memory)).unwrap_or((0, 0))));
     let loaded = Memo::new(move |_| store.wsl.with(|w| w.is_some()));
+    let editable = Memo::new(move |_| store.wsl.with(|w| w.as_ref().is_some_and(|r| r.editable)));
+    // What "automatic" means, when the app rather than WSL picks it (macOS).
+    let auto_picks = Memo::new(move |_| store.wsl.with(|w| w.as_ref().map(|r| (r.auto_processors, r.auto_memory_mb)).unwrap_or((None, None))));
+    let mac = platform::is_mac();
+    let bundled = move || store.rd.with(|r| r.kind == BackendKind::Bundled);
 
     Effect::new(move |_| {
         let Some(res) = store.wsl.get() else { return };
@@ -549,9 +562,10 @@ fn WslCard() -> impl IntoView {
         let s = &res.settings;
         let host_gb = (res.host_memory as f64 / GIB).max(1.0);
         mem_auto.set(s.memory_mb.is_none());
-        mem.set(s.memory_mb.map(|m| m as f64 / 1024.0).unwrap_or((host_gb / 2.0).floor().max(2.0)));
+        let auto_gb = res.auto_memory_mb.map(|m| m as f64 / 1024.0).unwrap_or((host_gb / 2.0).floor().max(2.0));
+        mem.set(s.memory_mb.map(|m| m as f64 / 1024.0).unwrap_or(auto_gb));
         cpu_auto.set(s.processors.is_none());
-        cpu.set(s.processors.map(|p| p as f64).unwrap_or(res.host_cpus.max(1) as f64));
+        cpu.set(s.processors.map(|p| p as f64).unwrap_or(res.auto_processors.unwrap_or(res.host_cpus.max(1)) as f64));
         swap_auto.set(s.swap_mb.is_none());
         swap.set(s.swap_mb.map(|m| m as f64 / 1024.0).unwrap_or((host_gb / 4.0).floor()));
         reclaim.set(s.auto_memory_reclaim.clone().unwrap_or_default());
@@ -583,6 +597,8 @@ fn WslCard() -> impl IntoView {
             let result = if restart { api::wsl_apply(&settings).await } else { api::wsl_save(&settings).await };
             match result {
                 Ok(()) if restart => store.toast(ToastKind::Info, "Saved. Restarting the engine to apply the limits…"),
+                Ok(()) if mac && bundled() => store.toast(ToastKind::Ok, "Saved. The limits apply when the VM starts next."),
+                Ok(()) if mac => store.toast(ToastKind::Info, "Saved. Rancher Desktop restarts its VM to apply the limits…"),
                 Ok(()) => store.toast(ToastKind::Ok, "Saved to .wslconfig. The limits apply the next time WSL restarts."),
                 Err(e) => store.toast(ToastKind::Bad, e),
             }
@@ -596,23 +612,42 @@ fn WslCard() -> impl IntoView {
         <div class="card">
             <div class="card-head">
                 <h3>"Memory and CPU limits"</h3>
-                <span class="hint">{move || store.wsl.with(|w| w.as_ref().map(|r| format!("{} · WSL {}", r.config_path, r.wsl_version)).unwrap_or_default())}</span>
+                <span class="hint">{move || store.wsl.with(|w| w.as_ref().map(|r| {
+                    if mac { [r.wsl_version.as_str(), r.config_path.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ") } else { format!("{} · WSL {}", r.config_path, r.wsl_version) }
+                }).unwrap_or_default())}</span>
             </div>
             {move || {
                 if !loaded.get() {
                     return skeleton_rows(4).into_any();
                 }
+                if !editable.get() {
+                    let note = store.wsl.with(|w| w.as_ref().and_then(|r| r.note.clone())).unwrap_or_default();
+                    return view! { <p class="muted">{note}</p> }.into_any();
+                }
                 view! {
-                    <p class="muted" style="margin-bottom:6px">{format!("{} runs in one WSL 2 VM. These limits are written to your .wslconfig and shared by every WSL distribution on this PC.", engine_host(store))}</p>
+                    <p class="muted" style="margin-bottom:6px">{move || if mac {
+                        let note = store.wsl.with(|w| w.as_ref().and_then(|r| r.note.clone()));
+                        if bundled() {
+                            "The built-in backend runs in one Linux VM. These limits are kept by Container Desktop and apply when the VM starts.".to_string()
+                        } else {
+                            note.unwrap_or_default()
+                        }
+                    } else {
+                        format!("{} runs in one WSL 2 VM. These limits are written to your .wslconfig and shared by every WSL distribution on this PC.", engine_host(store))
+                    }}</p>
                     {move || {
                         let (host_cpus, host_mem) = host.get();
                         let host_gb = (host_mem as f64 / GIB).floor().max(2.0);
+                        let (auto_cpus, auto_mb) = auto_picks.get();
+                        let mem_label = auto_mb.map(|m| format!("{} GB", m / 1024)).unwrap_or_else(|| format!("{} GB", (host_gb / 2.0).floor()));
+                        let cpu_label = auto_cpus.map(|n| n.to_string()).unwrap_or_else(|| format!("all {host_cpus}"));
                         view! {
-                            {limit_row("memory", "Memory", "Upper bound for the whole VM", mem_auto, mem, (1.0, host_gb, 0.5), "GB", format!("{} GB", (host_gb / 2.0).floor()))}
-                            {limit_row("cpu", "Processors", "Logical CPUs the VM can use", cpu_auto, cpu, (1.0, host_cpus.max(1) as f64, 1.0), "CPUs", format!("all {host_cpus}"))}
-                            {limit_row("disk", "Swap", "Disk space used when memory runs out", swap_auto, swap, (0.0, (host_gb / 2.0).max(1.0), 0.5), "GB", format!("{} GB", (host_gb / 4.0).floor()))}
+                            {limit_row("memory", "Memory", "Upper bound for the whole VM", mem_auto, mem, (1.0, host_gb, if mac { 1.0 } else { 0.5 }), "GB", mem_label)}
+                            {limit_row("cpu", "Processors", "Logical CPUs the VM can use", cpu_auto, cpu, (1.0, host_cpus.max(1) as f64, 1.0), "CPUs", cpu_label)}
+                            {(!mac).then(|| limit_row("disk", "Swap", "Disk space used when memory runs out", swap_auto, swap, (0.0, (host_gb / 2.0).max(1.0), 0.5), "GB", format!("{} GB", (host_gb / 4.0).floor())))}
                         }
                     }}
+                    {(!mac).then(|| view! {
                     <div class="limit-row">
                         <div class="limit-head">
                             <span class="names"><strong class="cell-main"><Icon name="gauge" size=16/>"Give memory back to Windows"</strong><span class="faint">"Lets WSL return unused memory instead of holding on to it"</span></span>
@@ -624,9 +659,10 @@ fn WslCard() -> impl IntoView {
                             </select>
                         </div>
                     </div>
+                    })}
                     // WSL makes only the disks it creates itself sparse; the full edition's disks are Container Desktop's
                     // own, so there the setting would change nothing of its engine. It is still kept in .wslconfig.
-                    {move || (store.rd.with(|r| r.kind) != BackendKind::Bundled).then(|| view! {
+                    {move || (!mac && store.rd.with(|r| r.kind) != BackendKind::Bundled).then(|| view! {
                         <div class="limit-row">
                             <div class="limit-head">
                                 <span class="names"><strong class="cell-main"><Icon name="disk" size=16/>"Sparse virtual disks"</strong><span class="faint">"New disks shrink automatically when files are deleted"</span></span>
@@ -639,13 +675,19 @@ fn WslCard() -> impl IntoView {
                         </div>
                     })}
                     <div class="limit-foot">
-                        <span class="faint">{move || if changed.get() { "Unsaved changes" } else { "Matches your .wslconfig" }}</span>
+                        <span class="faint">{move || if changed.get() { "Unsaved changes" } else if mac { "Matches the saved limits" } else { "Matches your .wslconfig" }}</span>
                         <span style="display:inline-flex;gap:10px">
-                            <button class="btn" disabled=move || working.get() || !changed.get() on:click=move |_| save(false)><Icon name="save" size=15/>"Save"</button>
+                            {move || (!mac || bundled()).then(|| view! {
+                                <button class="btn" disabled=move || working.get() || !changed.get() on:click=move |_| save(false)><Icon name="save" size=15/>"Save"</button>
+                            })}
                             <button class="btn primary" disabled=move || working.get() || !changed.get() on:click=move |_| {
                                 store.confirm(
                                     "Apply and restart the engine?",
-                                    format!("{} and every WSL distribution shut down so the new limits take effect. Running containers stop and restart automatically only if they have a restart policy.", engine_host(store)),
+                                    if mac {
+                                        format!("{} restarts its VM so the new limits take effect. Running containers stop and restart automatically only if they have a restart policy.", engine_host(store))
+                                    } else {
+                                        format!("{} and every WSL distribution shut down so the new limits take effect. Running containers stop and restart automatically only if they have a restart policy.", engine_host(store))
+                                    },
                                     "Save and restart",
                                     true,
                                     move || save(true),
@@ -664,10 +706,10 @@ fn DisksCard() -> impl IntoView {
     let store = expect_context::<Store>();
     view! {
         <div class="card">
-            <div class="card-head"><h3>"Virtual disks"</h3><span class="hint">"WSL disk images on this PC"</span></div>
+            <div class="card-head"><h3>"Virtual disks"</h3><span class="hint">{if platform::is_mac() { "disk images of the engine's VM on this Mac" } else { "WSL disk images on this PC" }}</span></div>
             {move || match store.wsl.get() {
                 None => skeleton_rows(2).into_any(),
-                Some(w) if w.disks.is_empty() => view! { <p class="muted">"No WSL disk images of the container engine were found."</p> }.into_any(),
+                Some(w) if w.disks.is_empty() => view! { <p class="muted">{if platform::is_mac() { "No disk images of the container engine's VM were found." } else { "No WSL disk images of the container engine were found." }}</p> }.into_any(),
                 Some(w) => view! {
                     <div style="display:grid;gap:8px">
                         {w.disks.into_iter().map(|d| {
@@ -677,7 +719,7 @@ fn DisksCard() -> impl IntoView {
                                     <span class="names"><strong>{d.name.clone()}</strong><span class="mono faint" style="font-size:12px">{d.path.clone()}</span></span>
                                     <span class="cell-main">
                                         <span class="chip tone-slate">{fmt::bytes_iec(d.size as f64)}</span>
-                                        <button class="btn ghost icon-only sm" title="Show in Explorer" on:click=move |_| {
+                                        <button class="btn ghost icon-only sm" title=format!("Show in {}", platform::file_manager()) on:click=move |_| {
                                             let path = reveal.clone();
                                             leptos::task::spawn_local(async move { let _ = api::reveal_path(&path).await; });
                                         }><Icon name="folder" size=15/></button>

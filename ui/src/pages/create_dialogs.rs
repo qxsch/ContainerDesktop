@@ -417,7 +417,7 @@ fn CreateContainerDialog(image: String) -> impl IntoView {
                                             </select>
                                         }.into_any(),
                                         MountKind::Bind => view! {
-                                            <input class="input mono" placeholder="C:\\Users\\you\\project" prop:value=move || row.source.get() on:input=move |ev| row.source.set(event_target_value(&ev))/>
+                                            <input class="input mono" placeholder=crate::platform::example_folder() prop:value=move || row.source.get() on:input=move |ev| row.source.set(event_target_value(&ev))/>
                                         }.into_any(),
                                     }}
                                     <input class="input mono" placeholder="/data" prop:value=move || row.target.get() on:input=move |ev| row.target.set(event_target_value(&ev))/>

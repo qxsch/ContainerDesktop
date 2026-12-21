@@ -1,5 +1,7 @@
-//! The Windows notification for a pending update. It carries the app's name and icon through the
-//! AppUserModelID that the MSI's Start menu shortcut registers (the bundle identifier).
+//! The notification for a pending update. On Windows it carries the app's name and icon through the
+//! AppUserModelID that the MSI's Start menu shortcut registers (the bundle identifier), with Update now and
+//! What's new buttons. On macOS it is a plain notification of the app; the window and the menu bar icon offer
+//! the update.
 
 use tauri::AppHandle;
 
@@ -8,7 +10,17 @@ use tauri::AppHandle;
 pub fn show_update(app: &AppHandle, version: &str, current: &str) {
     #[cfg(windows)]
     let _ = imp::show(app, version, current);
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        use tauri_plugin_notification::NotificationExt as _;
+        let _ = app
+            .notification()
+            .builder()
+            .title(format!("Container Desktop {version} is available"))
+            .body(format!("You have {current}. Open Container Desktop to update or to see what's new."))
+            .show();
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = (app, version, current);
 }
 

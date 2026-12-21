@@ -1,5 +1,8 @@
 //! Reads and edits `%USERPROFILE%\.wslconfig` (memory, CPU, swap, reclaim) without disturbing
 //! comments or settings this app does not know about.
+//!
+//! On macOS there is no WSL: [`resources`] and [`save_limits`] work on the VM of the engine host instead, the full
+//! edition's own Lima VM or Rancher Desktop's.
 
 use anyhow::{anyhow, Result};
 use cd_models::{VmDisk, WslResources, WslSettings};
@@ -214,6 +217,7 @@ pub fn parse_wsl_version(output: &str) -> String {
         .to_string()
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 async fn wsl_version() -> String {
     let mut cmd = tokio::process::Command::new("wsl.exe");
     cmd.arg("--version").kill_on_drop(true);
@@ -225,6 +229,7 @@ async fn wsl_version() -> String {
     }
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn disks() -> Vec<VmDisk> {
     let Some(base) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) else { return Vec::new() };
     let root = base.join("rancher-desktop");
@@ -256,6 +261,46 @@ pub fn host_resources() -> (u32, u64) {
 }
 
 pub async fn resources() -> WslResources {
+    #[cfg(target_os = "macos")]
+    return mac_resources().await;
+    #[cfg(not(target_os = "macos"))]
+    wsl_resources().await
+}
+
+#[cfg(target_os = "macos")]
+async fn mac_resources() -> WslResources {
+    if crate::backend::is_bundled() {
+        return crate::backend::vm_resources().await;
+    }
+    if let Some(resources) = crate::rancher::vm_resources().await {
+        return resources;
+    }
+    let (host_cpus, host_memory) = host_resources();
+    WslResources {
+        host_cpus,
+        host_memory,
+        editable: false,
+        note: Some("Your engine (Docker Desktop, Colima, OrbStack or another) keeps the memory and CPU limits of its VM in its own settings.".to_string()),
+        ..Default::default()
+    }
+}
+
+/// Validates and saves the VM's limits: to `.wslconfig` on Windows; on macOS to the full edition's own VM, which takes
+/// them at its next start, or to Rancher Desktop, which restarts to apply them.
+pub async fn save_limits(settings: &WslSettings) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        if crate::backend::is_bundled() {
+            return crate::backend::save_limits(settings);
+        }
+        return crate::rancher::set_vm_limits(settings).await;
+    }
+    #[cfg(not(target_os = "macos"))]
+    save(settings)
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+async fn wsl_resources() -> WslResources {
     let path = config_path();
     let text = std::fs::read_to_string(&path);
     let (host_cpus, host_memory) = host_resources();
@@ -267,10 +312,12 @@ pub async fn resources() -> WslResources {
         host_memory,
         disks: disks(),
         wsl_version: wsl_version().await,
+        ..Default::default()
     }
 }
 
 /// Validates and writes the settings, keeping a one-time backup of the original file.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn save(settings: &WslSettings) -> Result<()> {
     let (cpus, memory) = host_resources();
     validate(settings, cpus, memory / (1024 * 1024))?;

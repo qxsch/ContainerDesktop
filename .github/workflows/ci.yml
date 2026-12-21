@@ -43,6 +43,36 @@ jobs:
       - name: Check the UI (wasm)
         run: cargo check -p cd-ui --target wasm32-unknown-unknown --locked
 
+  # The macOS editions: the same code, with the Lima backend of the full edition instead of WSL.
+  macos:
+    name: Tests (macOS)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/setup-macos
+
+      - name: Check the guest script and the download script
+        run: |
+          sh -n backend/macos/cd-provision
+          bash -n scripts/fetch-macos-tools.sh
+
+      - name: Tests
+        run: cargo test --locked
+
+      - name: Check the UI (wasm)
+        run: cargo check -p cd-ui --target wasm32-unknown-unknown --locked
+
+      # Downloads what the full edition bundles, with the checksums from versions.json, for both processors.
+      - name: Download the full edition's tools
+        run: |
+          ./scripts/fetch-macos-tools.sh --arch arm64 --output "$RUNNER_TEMP/dist-arm64"
+          ./scripts/fetch-macos-tools.sh --arch x64 --output "$RUNNER_TEMP/dist-x64"
+          for dir in "$RUNNER_TEMP"/dist-*; do
+            jq -e '.format == 1 and .platform == "macos"' "$dir/backend/manifest.json"
+            test -x "$dir/lima/bin/limactl" -a -x "$dir/bin/docker" -a -x "$dir/bin/cli-plugins/docker-compose"
+          done
+
   # The full edition's backend: builds the system disk and its notices, among them the links to the source code. The
   # Dockerfile itself checks that what the app relies on (cd-init, the engine, the data disk tools, the emulators) is
   # in the root file system.

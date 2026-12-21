@@ -23,7 +23,7 @@ pub fn install(store: Store) {
     });
 }
 
-/// Checks now. An answer shows up like a scheduled check's: the banner and the Windows
+/// Checks now. An answer shows up like a scheduled check's: the banner and the system
 /// notification for an update, a toast when there is none. No answer changes nothing.
 pub fn check_now(store: Store, checking: RwSignal<bool>) {
     let before = store.update.with_untracked(|s| s.checked);
@@ -188,7 +188,11 @@ pub fn UpdateDialog() -> impl IntoView {
                             }
                         })}
                         <div class="release-notes">{notes}</div>
-                        <p class="update-how">"The installer comes from the GitHub release and is checked against the SHA-256 checksum published with it. Container Desktop then closes, Windows asks for permission to install, and the app starts again when the update is done. Running containers keep running."</p>
+                        <p class="update-how">{if crate::platform::is_mac() {
+                            "The disk image comes from the GitHub release and is checked against the SHA-256 checksum published with it. Container Desktop then closes, replaces itself with the new version and starts again. Running containers keep running."
+                        } else {
+                            "The installer comes from the GitHub release and is checked against the SHA-256 checksum published with it. Container Desktop then closes, Windows asks for permission to install, and the app starts again when the update is done. Running containers keep running."
+                        }}</p>
                     </div>
                     <div class="modal-actions pad">
                         <button class="btn ghost" on:click=move |_| {

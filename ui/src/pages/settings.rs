@@ -134,21 +134,21 @@ pub fn Settings() -> impl IntoView {
             </div>
 
             <div class="card" style="margin-top:16px">
-                <div class="card-head"><h3>"Desktop app"</h3><span class="hint">"tray icon and window behaviour"</span></div>
+                <div class="card-head"><h3>"Desktop app"</h3><span class="hint">{format!("{} icon and window behaviour", crate::platform::tray())}</span></div>
                 <div class="stack">
                     <div class="row-between">
-                        <span class="names"><strong>"Keep running in the tray when the window is closed"</strong><span class="faint">"The tray icon shows the engine state and has Open and Quit. Turn this off to quit when the window closes."</span></span>
+                        <span class="names"><strong>{format!("Keep running in the {} when the window is closed", crate::platform::tray())}</strong><span class="faint">{format!("The {} icon shows the engine state and has Open and Quit. Turn this off to quit when the window closes.", crate::platform::tray())}</span></span>
                         <button
                             class=move || if store.prefs.with(|p| p.close_to_tray) { "switch on" } else { "switch" }
-                            title="Close to tray"
+                            title=format!("Close to the {}", crate::platform::tray())
                             on:click=move |_| save_prefs(store, |p| p.close_to_tray = !p.close_to_tray)
                         ></button>
                     </div>
                     <div class="row-between">
-                        <span class="names"><strong>"Pause live statistics while in the tray"</strong><span class="faint">"CPU, memory, network and disk metrics and the periodic refresh stop while the window is hidden in the tray, and resume when you open it."</span></span>
+                        <span class="names"><strong>{format!("Pause live statistics while in the {}", crate::platform::tray())}</strong><span class="faint">{format!("CPU, memory, network and disk metrics and the periodic refresh stop while the window is hidden in the {}, and resume when you open it.", crate::platform::tray())}</span></span>
                         <button
                             class=move || if store.prefs.with(|p| p.close_to_tray && p.pause_stats_in_tray) { "switch on" } else { "switch" }
-                            title="Pause live statistics in the tray"
+                            title=format!("Pause live statistics in the {}", crate::platform::tray())
                             disabled=move || !store.prefs.with(|p| p.close_to_tray)
                             on:click=move |_| save_prefs(store, |p| p.pause_stats_in_tray = !p.pause_stats_in_tray)
                         ></button>

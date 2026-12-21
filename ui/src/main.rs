@@ -11,6 +11,7 @@ mod fmt;
 mod icons;
 mod markdown;
 mod pages;
+mod platform;
 mod store;
 
 use leptos::prelude::*;

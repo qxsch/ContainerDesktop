@@ -155,15 +155,23 @@ pub fn open_shell(install: bool) -> Result<()> {
     } else {
         "Connect-AzAccount; Write-Host 'Signed in. Return to Container Desktop and refresh.'"
     };
-    let mut cmd = std::process::Command::new(exe);
-    cmd.args(["-NoLogo", "-NoExit", "-Command", script]);
-    #[cfg(windows)]
+    #[cfg(target_os = "macos")]
     {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0000_0010); // CREATE_NEW_CONSOLE
+        let command = format!("{} -NoLogo -NoExit -Command {}", crate::platform::shell_quote(&exe.to_string_lossy()), crate::platform::shell_quote(script));
+        crate::platform::open_terminal(&command).map_err(|e| anyhow!("could not open Terminal: {e}"))
     }
-    cmd.spawn().map_err(|e| anyhow!("could not open PowerShell: {e}"))?;
-    Ok(())
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut cmd = std::process::Command::new(exe);
+        cmd.args(["-NoLogo", "-NoExit", "-Command", script]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0000_0010); // CREATE_NEW_CONSOLE
+        }
+        cmd.spawn().map_err(|e| anyhow!("could not open PowerShell: {e}"))?;
+        Ok(())
+    }
 }
 
 fn token_cache() -> &'static Mutex<HashMap<String, (String, u64)>> {
