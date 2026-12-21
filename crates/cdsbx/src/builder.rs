@@ -166,6 +166,7 @@ impl Host {
     /// Run explicitly approved argv steps in one disposable VM. The caller supplies the build
     /// network policy, not the future sandbox's grants. The default build user is guest root.
     pub fn build_image(&self, config: &Config, commands: &[Vec<String>]) -> Result<String> {
+        config.network.check_build()?;
         ensure!(
             config.mounts.is_empty() && config.workspace.is_none(),
             "image builds cannot use host mounts or a workspace"
@@ -211,7 +212,7 @@ impl Host {
         let scratch = stage.path().join("build.ext4");
         let limit = config.disk_bytes();
         store::disk(&scratch, limit)?;
-        let gateway = Gateway::bind(&config.network)?;
+        let gateway = Gateway::for_config(self, &config, None)?;
         let (mut vm, _) = self.launch(
             &config,
             Launch::Cold,

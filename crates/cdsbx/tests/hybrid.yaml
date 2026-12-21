@@ -1,0 +1,22 @@
+network:
+  mode: hybrid
+  default: deny
+  rules:
+    - action: allow
+      protocol: https
+      domains: [github.com]
+
+    - action: allow
+      protocol: tcp
+      destinations: [10.20.40.15]
+      ports: [5432]
+      private: true
+
+    - action: allow
+      protocol: udp
+      destinations: [10.20.40.20]
+      ports: [123]
+      private: true
+
+    - action: deny
+      destinations: [192.168.0.0/16]

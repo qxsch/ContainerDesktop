@@ -24,6 +24,12 @@ pub struct Setup {
     #[serde(default)]
     pub dns: Option<std::net::Ipv4Addr>,
     #[serde(default)]
+    pub policy_dns: bool,
+    #[serde(default)]
+    pub transparent: bool,
+    #[serde(default)]
+    pub trust_pem: String,
+    #[serde(default)]
     pub builder: bool,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
@@ -38,6 +44,7 @@ pub enum Message {
     Hello(String),
     Ready(Option<[u8; 16]>),
     Capture,
+    #[serde(alias = "AdvancedSetup")]
     Setup(Setup),
     Exec(u64, Exec),
     Port(u64, Packet),
@@ -69,6 +76,17 @@ pub enum Exec {
 
 impl Message {
     pub fn encode(&self) -> io::Result<Vec<u8>> {
+        // Older v2 agents ignore unknown Setup fields. Require them to reject the
+        // entire message instead of acknowledging settings they cannot honor.
+        if let Self::Setup(cfg) = self {
+            if cfg.policy_dns || cfg.transparent || !cfg.trust_pem.is_empty() {
+                #[derive(Serialize)]
+                enum Wire<'a> {
+                    AdvancedSetup(&'a Setup),
+                }
+                return encode(&Wire::AdvancedSetup(cfg));
+            }
+        }
         // A leading NUL cannot start JSON. Keep bulk image transfers binary and frame-bounded.
         if let Self::ImageChunk(bytes) = self {
             let mut body = Vec::with_capacity(bytes.len() + 1);
@@ -152,6 +170,36 @@ impl Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn advanced_setup_requires_an_aware_guest_without_changing_plain_setup() {
+        #[derive(Deserialize)]
+        enum Legacy {
+            Setup(serde::de::IgnoredAny),
+        }
+        let plain = Message::Setup(Setup::default()).encode().unwrap();
+        assert!(serde_json::from_slice::<Legacy>(&plain[4..]).is_ok());
+        for config in [
+            Setup {
+                policy_dns: true,
+                ..Setup::default()
+            },
+            Setup {
+                transparent: true,
+                ..Setup::default()
+            },
+            Setup {
+                trust_pem: "certificate".into(),
+                ..Setup::default()
+            },
+        ] {
+            let encoded = Message::Setup(config).encode().unwrap();
+            assert!(serde_json::from_slice::<Legacy>(&encoded[4..]).is_err());
+            let mut decoder = Decoder::default();
+            decoder.push(&encoded).unwrap();
+            assert!(matches!(decoder.take().unwrap(), Some(Message::Setup(_))));
+        }
+    }
 
     #[test]
     fn binary_image_chunks_share_frame_boundaries_with_json() {

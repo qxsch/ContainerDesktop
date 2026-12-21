@@ -65,7 +65,17 @@ impl Record {
     ) -> Result<Vec<Message>> {
         let mut config = self.info.config.clone();
         match change {
-            PortChange::Publish(port) => config.publish.push(port),
+            PortChange::Publish(port) => {
+                let root = dir
+                    .parent()
+                    .and_then(Path::parent)
+                    .context("invalid sandbox directory")?;
+                ensure!(
+                    !root.join("network.block").try_exists()?,
+                    "network emergency block is active"
+                );
+                config.publish.push(port);
+            }
             PortChange::Unpublish(host) => {
                 let index = config
                     .publish
@@ -73,6 +83,7 @@ impl Record {
                     .position(|p| p.host == host)
                     .context("port not published")?;
                 config.publish.remove(index);
+                config.publish_auth.remove(&host);
             }
         }
         config.validate_ports()?;
@@ -551,7 +562,7 @@ impl Host {
         for m in &config.mounts {
             ensure!(local_dir(&m.host)? == m.host, "mount source changed");
         }
-        let gateway = Gateway::open(&config.network, Some(&dir))?;
+        let gateway = Gateway::for_config(self, config, Some(&dir))?;
         let server = if supervised
             || gateway.is_some()
             || !config.publish.is_empty()
@@ -731,14 +742,105 @@ impl Host {
             record.info.state == State::Stopped,
             "stop the sandbox before changing its network policy"
         );
-        record.info.config.network = policy;
-        record.info.config.check_grants()?;
+        let config = &mut record.info.config;
+        if config.project.is_some() || config.profile_name.is_some() {
+            config.restrict_network(policy.clone())?;
+            ensure!(
+                config.network == policy,
+                "the replacement policy must include inherited restrictions"
+            );
+        } else {
+            config.network = policy;
+        }
+        config.check_grants()?;
         save(&dir, &record)
+    }
+
+    /// Emergency stop without removing any saved sandbox, disk or approval.
+    pub fn block_network(&self) -> Result<()> {
+        let _lock = self.lock("network-block")?;
+        File::create(self.root.join("network.block"))?.sync_all()?;
+        let mut errors = Vec::new();
+        for entry in fs::read_dir(self.root.join("sessions"))? {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    errors.push(e.to_string());
+                    continue;
+                }
+            };
+            if let Some(name) = entry.file_name().to_string_lossy().strip_prefix("vm-") {
+                if let Err(e) = self.block_worker(name) {
+                    errors.push(format!("{name}: {e:#}"));
+                }
+            }
+        }
+        ensure!(
+            errors.is_empty(),
+            "network blocked; could not confirm shutdown: {}",
+            errors.join("; ")
+        );
+        Ok(())
+    }
+
+    fn block_worker(&self, name: &str) -> Result<()> {
+        let record = self.read(name)?;
+        if record.info.state == State::Stopped
+            || (!record.info.config.network.online() && record.info.config.publish.is_empty())
+        {
+            return Ok(());
+        }
+        let active = record.active.context("missing active worker")?;
+        let stop = || -> Result<()> {
+            let process = vm::verify(&active.saved()?, &active.runtime)?;
+            process.kill()?;
+            ensure!(
+                process
+                    .wait(Instant::now() + Duration::from_secs(5))?
+                    .is_some(),
+                "worker did not stop"
+            );
+            Ok(())
+        };
+        // The worker's own network guard may already have stopped it.
+        if let Err(e) = stop() {
+            if !matches!(Process::open(&active.process)?, Opened::Exited(_)) {
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn unblock_network(&self) -> Result<()> {
+        let _lock = self.lock("network-block")?;
+        // A rapid unblock must not erase the signal before a concurrent launch,
+        // disposable run or builder has observed it.
+        let active = self.lock_file("network-active")?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match active.try_lock() {
+                Ok(()) => break,
+                Err(fs::TryLockError::WouldBlock) => {
+                    ensure!(
+                        Instant::now() < deadline,
+                        "network still blocked: waiting for workers to exit"
+                    );
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        fs::remove_file(self.root.join("network.block")).context("removing network block")
     }
     pub fn ports(&self, name: &str) -> Result<Vec<PublishedPort>> {
         Ok(self.inspect(name)?.config.publish)
     }
     pub fn publish(&self, name: &str, port: PublishedPort) -> Result<()> {
+        let _lock = self.lock("network-block")?;
+        ensure!(
+            !self.root.join("network.block").try_exists()?,
+            "network emergency block is active"
+        );
         self.change_ports(name, PortChange::Publish(port))
     }
     pub fn unpublish(&self, name: &str, host: u16) -> Result<()> {
@@ -922,7 +1024,7 @@ impl Host {
                 return Ok((result?, Launch::Pool));
             }
         }
-        let gateway = Gateway::bind(&config.network)?;
+        let gateway = Gateway::for_config(self, &config, None)?;
         let import = if config.workspace.is_some() {
             let dir = tempfile::tempdir_in(&self.root)?;
             crate::workspace::stage(&config, dir.path())?;

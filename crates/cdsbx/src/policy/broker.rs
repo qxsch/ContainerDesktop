@@ -1,8 +1,8 @@
 //! Broker rules and decisions. The proxy runtime lives in `gateway.rs`.
 use super::{
-    check_domain_rule, check_len, check_name, domain, domain_matches, http, list,
+    check_domain_rule, check_len, check_name, domain, domain_matches, http, hybrid, list,
     net::{self, Class},
-    Action, Policy, Ports, MAX_RULES,
+    Action, Enforcement, FirewallRule, Inspection, Limits, Policy, Ports, MAX_RULES,
 };
 use anyhow::{bail, ensure, Context, Result};
 use ipnet::IpNet;
@@ -84,10 +84,10 @@ pub struct BrokerRule {
     /// Empty means 443 for https, 80 for http and every port for a deny rule.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ports: Vec<Ports>,
-    /// HTTP methods, such as GET. Only for protocol http.
+    /// HTTP methods, such as GET, for plain HTTP or inspected HTTPS.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub methods: Vec<String>,
-    /// Exact paths, or prefixes ending in `*`. Only for protocol http; the query is not matched.
+    /// Exact paths, or prefixes ending in `*`, for plain HTTP or inspected HTTPS.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<String>,
     /// IPv4 networks that the name must resolve into. Required with `private`.
@@ -96,6 +96,16 @@ pub struct BrokerRule {
     /// Explicitly grants the private networks in `destinations`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub private: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inspection: Option<Inspection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<Limits>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub host: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peers: Vec<String>,
 }
 
 pub(crate) fn check_method(method: &str) -> Result<()> {
@@ -111,7 +121,7 @@ pub(crate) fn check_method(method: &str) -> Result<()> {
 }
 
 impl BrokerRule {
-    fn validate(&self, at: &str) -> Result<()> {
+    pub(super) fn validate(&self, at: &str) -> Result<()> {
         check_name(&self.name, at)?;
         ensure!(
             !self.domains.is_empty(),
@@ -145,6 +155,7 @@ impl BrokerRule {
         if !self.methods.is_empty() || !self.paths.is_empty() {
             match self.protocol {
                 Some(BrokerProtocol::Http) => {}
+                Some(BrokerProtocol::Https) if self.inspection.is_some() => {}
                 Some(BrokerProtocol::Https) => bail!(
                     "{at}: HTTPS is encrypted end to end and the broker sees only the TLS server \
                      name, so methods and paths need protocol: http"
@@ -205,8 +216,23 @@ impl BrokerRule {
         }
     }
 
-    fn name_matches(&self, host: &str) -> bool {
+    pub(super) fn name_matches(&self, host: &str) -> bool {
         self.domains.iter().any(|d| domain_matches(d, host))
+    }
+
+    pub(super) fn overlaps_ports(&self, other: &Self) -> bool {
+        if self.ports.is_empty() {
+            return other.port_matches(443);
+        }
+        if other.ports.is_empty() {
+            return self.port_matches(443);
+        }
+        self.ports.iter().any(|a| {
+            other
+                .ports
+                .iter()
+                .any(|b| a.first <= b.last && b.first <= a.last)
+        })
     }
 
     fn describe(&self, label: &str) -> String {
@@ -233,6 +259,18 @@ impl BrokerRule {
         if self.private {
             text += " (private grant)";
         }
+        if self.host || !self.peers.is_empty() {
+            text += " (explicit local access)";
+        }
+        if let Some(end) = &self.expires {
+            text += &format!(" expires {end}");
+        }
+        if self.inspection.is_some() {
+            text += " (TLS inspection)";
+        }
+        if let Some(limits) = &self.limits {
+            text += &format!(" limits: {limits:?}");
+        }
         format!("{text} [{label}]")
     }
 }
@@ -244,6 +282,14 @@ impl Brokered {
             "network.rules has more than {MAX_RULES} rules"
         );
         for (i, rule) in self.rules.iter().enumerate() {
+            ensure!(
+                rule.inspection.is_none()
+                    && rule.limits.is_none()
+                    && rule.expires.is_none()
+                    && !rule.host
+                    && rule.peers.is_empty(),
+                "extended rules require hybrid mode"
+            );
             rule.validate(&format!("network.rules[{i}]"))?;
         }
         ensure!(
@@ -312,7 +358,9 @@ pub(crate) struct Verdict {
     pub protocol: BrokerProtocol,
     pub rule: String,
     pub reason: &'static str,
-    index: Option<usize>,
+    pub index: Option<usize>,
+    pub would_deny: bool,
+    port: u16,
 }
 
 const LEGACY_DEFAULTS: &[(BrokerProtocol, u16)] = &[(BrokerProtocol::Https, 443)];
@@ -326,6 +374,9 @@ pub(crate) struct Rules {
     default_ports: &'static [(BrokerProtocol, u16)],
     rules: Vec<BrokerRule>,
     pub logging: Logging,
+    pub hybrid: bool,
+    audit: bool,
+    ip_denies: Vec<FirewallRule>,
 }
 
 impl Rules {
@@ -337,6 +388,9 @@ impl Rules {
             default_ports,
             rules,
             logging: Logging::default(),
+            hybrid: false,
+            audit: false,
+            ip_denies: Vec::new(),
         };
         Some(match policy {
             Policy::None => base(Action::Deny, &[], Vec::new()),
@@ -367,6 +421,24 @@ impl Rules {
                 default_ports: BROKERED_DEFAULTS,
                 rules: b.rules.clone(),
                 logging: b.logging,
+                hybrid: false,
+                audit: false,
+                ip_denies: Vec::new(),
+            },
+            Policy::Hybrid(h) => Self {
+                default: Action::Deny,
+                default_ports: BROKERED_DEFAULTS,
+                rules: h.broker.rules.clone(),
+                logging: h.broker.logging,
+                hybrid: true,
+                audit: h.enforce == Enforcement::Audit,
+                ip_denies: h
+                    .firewall
+                    .rules
+                    .iter()
+                    .filter(|r| r.action == Action::Deny)
+                    .cloned()
+                    .collect(),
             },
             Policy::Firewall(_) | Policy::Services(_) => return None,
         })
@@ -383,11 +455,107 @@ impl Rules {
                 (false, None) => "no rule allows this destination",
             },
             index,
+            would_deny: false,
+            port: 0,
         }
     }
 
     /// Deny rules first, then allow rules, then the default. Raw TCP is never a default.
     pub fn decide(&self, req: &Request) -> Verdict {
+        let mut v = self.decide_name(req);
+        v.port = req.port;
+        if self.hybrid {
+            let local = self.rule(&v).is_some_and(|r| hybrid::local_target(r, req));
+            if hybrid::blocked_name(&req.host)
+                || matches!(req.port, 53 | 853)
+                || (req.host.ends_with(".cdsbx.internal") && !local)
+            {
+                v.allow = false;
+                v.reason = "protected resolver, port or internal alias";
+            } else if self.audit
+                && !v.allow
+                && v.index.is_none()
+                && domain(&req.host)
+                && BROKERED_DEFAULTS.contains(&(v.protocol, req.port))
+            {
+                v.allow = true;
+                v.would_deny = true;
+                v.reason = "audit: no allow rule";
+            }
+        }
+        v
+    }
+
+    pub fn rule(&self, v: &Verdict) -> Option<&BrokerRule> {
+        v.index.map(|i| &self.rules[i])
+    }
+
+    pub fn dns_request(&self, host: &str) -> Option<(Request, Verdict)> {
+        // Try the start of each allowed interval and the first port after a
+        // denial. Do not scan 65,535 ports or an unbounded method/path product.
+        let mut remaining = 1024usize;
+        let mut boundaries = vec![54, 854];
+        for deny in self
+            .rules
+            .iter()
+            .filter(|r| r.action == Action::Deny && r.name_matches(host))
+        {
+            boundaries.extend(deny.ports.iter().filter_map(|p| p.last.checked_add(1)));
+            if let Some(port) = deny.protocol.and_then(BrokerProtocol::default_port) {
+                boundaries.push(port + 1);
+            }
+        }
+        boundaries.sort_unstable();
+        boundaries.dedup();
+        for r in &self.rules {
+            if r.action != Action::Allow || !r.name_matches(host) {
+                continue;
+            }
+            let protocol = r.protocol?;
+            let ports = r
+                .ports
+                .iter()
+                .flat_map(|p| {
+                    let start = boundaries.partition_point(|&v| v <= p.first);
+                    std::iter::once(p.first).chain(
+                        boundaries[start..]
+                            .iter()
+                            .copied()
+                            .take_while(|&v| v <= p.last),
+                    )
+                })
+                .chain(protocol.default_port().filter(|_| r.ports.is_empty()));
+            for port in ports {
+                let mut request = Request::connect(host, port);
+                let http = protocol == BrokerProtocol::Http;
+                let methods = if http { r.methods.len().max(1) } else { 1 };
+                let paths = if http { r.paths.len().max(1) } else { 1 };
+                for m in 0..methods {
+                    for p in 0..paths {
+                        remaining = remaining.checked_sub(1)?;
+                        if http {
+                            request.kind = Kind::Http {
+                                method: r.methods.get(m).cloned().unwrap_or_else(|| "GET".into()),
+                                path: Some(
+                                    r.paths
+                                        .get(p)
+                                        .map_or("/", |s| s.trim_end_matches('*'))
+                                        .into(),
+                                ),
+                            };
+                        }
+                        let verdict = self.decide(&request);
+                        if verdict.allow && !verdict.would_deny {
+                            return Some((request, verdict));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn decide_name(&self, req: &Request) -> Verdict {
         let fallback = match &req.kind {
             Kind::Http { .. } => BrokerProtocol::Http,
             Kind::Connect if req.port == 443 => BrokerProtocol::Https,
@@ -428,6 +596,11 @@ impl Rules {
         };
         for &protocol in candidates {
             if let Some((i, _)) = allowed(protocol) {
+                if !hybrid::active(self.rules[i].expires.as_deref()) {
+                    let mut v = self.verdict(false, protocol, Some(i));
+                    v.reason = "grant expired";
+                    return v;
+                }
                 return self.verdict(true, protocol, Some(i));
             }
         }
@@ -439,8 +612,20 @@ impl Rules {
         self.verdict(false, fallback, None)
     }
 
+    pub fn denied_tcp(&self, ip: IpAddr, port: u16) -> bool {
+        self.ip_denies
+            .iter()
+            .any(|r| hybrid::denies_tcp(r, ip, port))
+    }
+
     /// Address vetting after the broker resolves a name itself.
     pub fn admits(&self, verdict: &Verdict, ip: IpAddr) -> Result<(), &'static str> {
+        if !verdict.allow {
+            return Err("name not allowed");
+        }
+        if self.hybrid && (hybrid::blocked_ip(ip) || self.denied_tcp(ip, verdict.port)) {
+            return Err("address denied by hybrid policy");
+        }
         let rule = verdict.index.map(|i| &self.rules[i]);
         let listed = |r: &BrokerRule| r.destinations.iter().any(|d| d.contains(&ip));
         match net::classify(ip) {
@@ -516,6 +701,26 @@ mod tests {
         });
         policy.validate().unwrap();
         Rules::compile(&policy).unwrap()
+    }
+
+    #[test]
+    fn policy_dns_can_use_a_later_allowed_port_method_and_path() {
+        let policy = Policy::from_yaml(serde_yaml::from_str(r#"
+mode: hybrid
+dns: policy
+rules:
+  - {action: allow, protocol: http, domains: [repo.example], ports: ["8000-8010"], methods: [POST, GET], paths: [/bad, /ok]}
+  - {action: deny, domains: [repo.example], ports: ["8000-8009"]}
+  - {action: deny, protocol: http, domains: [repo.example], ports: [8010], methods: [POST]}
+  - {action: deny, protocol: http, domains: [repo.example], ports: [8010], paths: [/bad]}
+"#).unwrap()).unwrap();
+        let rules = Rules::compile(&policy).unwrap();
+        let (request, _) = rules.dns_request("repo.example").unwrap();
+        assert_eq!(request.port, 8010);
+        assert!(
+            matches!(request.kind, Kind::Http { method, path: Some(path) } if method == "GET" && path == "/ok")
+        );
+        assert!(rules.dns_request("other.example").is_none());
     }
 
     #[test]

@@ -1,4 +1,10 @@
-//! Broker events: one JSON object per line in `network.log` inside the sandbox directory.
+//! Broker events in `network.log`, plus an optional chained OCSF audit journal.
+mod audit;
+mod learn;
+
+pub use audit::verify;
+pub use learn::learn;
+
 use super::BrokerProtocol;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -27,6 +33,10 @@ pub enum EventAction {
     /// A policy took effect.
     Apply,
     Error,
+    Dns,
+    #[serde(rename = "would-deny")]
+    WouldDeny,
+    Close,
 }
 
 impl EventAction {
@@ -37,6 +47,9 @@ impl EventAction {
             Self::Revoke => "revoke",
             Self::Apply => "apply",
             Self::Error => "error",
+            Self::Dns => "dns",
+            Self::WouldDeny => "would-deny",
+            Self::Close => "close",
         }
     }
 }
@@ -56,6 +69,16 @@ pub struct NetworkEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<IpAddr>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sni: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resolved: Vec<IpAddr>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub bytes_in: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub bytes_out: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub method: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
@@ -64,6 +87,10 @@ pub struct NetworkEvent {
     pub rule: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 impl NetworkEvent {
@@ -77,6 +104,11 @@ impl NetworkEvent {
             host: None,
             port: None,
             address: None,
+            sni: None,
+            resolved: Vec::new(),
+            bytes_in: 0,
+            bytes_out: 0,
+            duration_ms: 0,
             method: None,
             path: None,
             rule: None,
@@ -86,6 +118,46 @@ impl NetworkEvent {
     pub(crate) fn reason(mut self, reason: impl fmt::Display) -> Self {
         self.reason = Some(reason.to_string());
         self
+    }
+
+    // Refused requests can contain arbitrary text even in the authority or SNI.
+    fn sanitize(&mut self) {
+        if let Some(path) = &mut self.path {
+            if let Some(i) = path.find(['?', '#']) {
+                path.truncate(i);
+            }
+        }
+        if let Some(host) = &self.host {
+            if !super::domain(host) && host.parse::<IpAddr>().is_err() {
+                self.host = None;
+            }
+        }
+        if self.sni.as_deref().is_some_and(|s| !super::domain(s)) {
+            self.sni = None;
+        }
+        if self
+            .method
+            .as_deref()
+            .is_some_and(|m| super::broker::check_method(m).is_err())
+        {
+            self.method = None;
+        }
+        if self.reason.as_deref().is_some_and(|s| {
+            let lower = s.to_ascii_lowercase();
+            s.contains(['?', '@', '\r', '\n'])
+                || [
+                    "authorization:",
+                    "cookie:",
+                    "bearer ",
+                    "password=",
+                    "token=",
+                    "api-key:",
+                ]
+                .iter()
+                .any(|key| lower.contains(key))
+        }) {
+            self.reason = None;
+        }
     }
 }
 
@@ -129,6 +201,7 @@ pub(crate) struct Writer {
     dir: PathBuf,
     file: Option<File>,
     size: u64,
+    journal: Option<audit::Journal>,
 }
 
 fn open(dir: &Path) -> Result<(File, u64)> {
@@ -166,29 +239,51 @@ impl Writer {
 
 impl Sink {
     pub fn file(dir: &Path) -> Result<Self> {
+        Self::open(dir, None)
+    }
+
+    pub fn audited(dir: &Path, sandbox: &str, profile: &str, approval_hash: &str) -> Result<Self> {
+        let journal = audit::Journal::open(dir, sandbox, profile, approval_hash)?;
+        Self::open(dir, Some(journal))
+    }
+
+    fn open(dir: &Path, journal: Option<audit::Journal>) -> Result<Self> {
         let (file, size) = open(dir)?;
         Ok(Self::File(Mutex::new(Writer {
             dir: dir.to_owned(),
             file: Some(file),
             size,
+            journal,
         })))
     }
 
     pub fn record(&self, event: &NetworkEvent) {
+        let mut event = event.clone();
+        event.sanitize();
         match self {
             Self::Stderr => {
-                if event.action != EventAction::Allow {
+                if !matches!(
+                    event.action,
+                    EventAction::Allow | EventAction::Dns | EventAction::Close
+                ) {
                     eprintln!("cdsbx proxy: {event}");
                 }
             }
             Self::File(writer) => {
-                let Ok(mut line) = serde_json::to_vec(event) else {
+                let Ok(mut line) = serde_json::to_vec(&event) else {
                     return;
                 };
                 line.push(b'\n');
                 let mut writer = writer.lock().unwrap_or_else(|e| e.into_inner());
                 if let Err(e) = writer.write(&line) {
                     eprintln!("cdsbx proxy: cannot write network log: {e:#}");
+                }
+                if let Some(journal) = &mut writer.journal {
+                    if let Err(e) = journal.append(&event) {
+                        // Never append behind a potentially partial record.
+                        writer.journal = None;
+                        eprintln!("cdsbx proxy: network audit stopped: {e:#}");
+                    }
                 }
             }
         }
@@ -198,7 +293,11 @@ impl Sink {
 /// Events after byte offset `cursor` of the current log, and the cursor for the next call. A
 /// cursor beyond the end of the file means the log rotated, so reading restarts at its beginning.
 pub(crate) fn read(dir: &Path, cursor: u64) -> Result<(Vec<NetworkEvent>, u64)> {
-    let mut file = match File::open(dir.join(LOG)) {
+    read_file(&dir.join(LOG), cursor)
+}
+
+fn read_file(path: &Path, cursor: u64) -> Result<(Vec<NetworkEvent>, u64)> {
+    let mut file = match File::open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok((Vec::new(), 0)),
         Err(e) => return Err(e.into()),

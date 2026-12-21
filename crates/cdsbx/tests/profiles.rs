@@ -119,8 +119,40 @@ fn documented_profiles_and_project_are_valid() -> Result<()> {
     }
     assert_eq!(
         checked,
-        ["hello", "ghcp", "claude", "model-client", "webapp"]
+        [
+            "hello",
+            "ghcp",
+            "claude",
+            "model-client",
+            "project-tools",
+            "webapp"
+        ]
     );
+    Ok(())
+}
+
+#[test]
+#[cfg(windows)]
+fn documented_hybrid_policies_and_assertions_are_valid() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("network.yaml");
+    for guide in [
+        include_str!("../../../docs/cdsbx-firewall.md"),
+        include_str!("../../../docs/cdsbx-inspection.md"),
+        include_str!("../../../docs/cdsbx-upstream.md"),
+        include_str!("../../../docs/cdsbx-audit.md"),
+    ] {
+        let mut checked = false;
+        for example in guide.split("```yaml").skip(1) {
+            let yaml = example.split("```").next().unwrap().trim();
+            if yaml.contains("mode: hybrid") {
+                fs::write(&file, yaml)?;
+                assert!(matches!(cdsbx::read_policy(&file)?, Policy::Hybrid(_)));
+                checked = true;
+            }
+        }
+        assert!(checked);
+    }
     Ok(())
 }
 
@@ -172,6 +204,49 @@ fn project_approval_is_scoped_to_resolved_grants_and_path() -> Result<()> {
     host.reset_all()?;
     assert!(!host.approved(&plan)?);
     assert!(data.is_dir() && project.is_file());
+    Ok(())
+}
+
+#[test]
+fn hybrid_constraints_survive_profile_project_and_offline_overrides() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let host = host(&dir)?;
+    let path = dir.path().join("parent.yaml");
+    fs::write(
+        &path,
+        r#"
+version: 1
+kind: Profile
+name: parent
+extends: docker
+network:
+  mode: hybrid
+  domains: ["*.example.org"]
+  rules: [{action: deny, domains: [blocked.example.org]}]
+"#,
+    )?;
+    host.build_profile(host.plan_profile(&path, None, None)?, false)?;
+    let project = "version: 1\nkind: Sandbox\nname: demo\nprofile: parent\n";
+    fs::write(&path, format!("{project}network: {{mode: hybrid, domains: [allowed.example.org, blocked.example.org]}}"))?;
+    let plan = host.plan(&path)?;
+    assert!(plan.config.network.allows_https("allowed.example.org"));
+    assert!(!plan.config.network.allows_https("blocked.example.org"));
+    fs::write(
+        &path,
+        format!("{project}network: {{mode: allowlist, domains: [outside.example.com]}}"),
+    )?;
+    assert!(host.plan(&path).is_err());
+    fs::write(&path, format!("{project}network: {{mode: none}}"))?;
+    let offline = host.plan(&path)?;
+    host.create("demo", offline.config)?;
+    assert!(host
+        .apply_policy(
+            "demo",
+            Policy::Allowlist(vec!["outside.example.com".into()])
+        )
+        .is_err());
+    fs::write(&path, "version: 1\nkind: Profile\nname: builder\nextends: dev\nbuild:\n  network:\n    mode: hybrid\n    rules: [{action: allow, protocol: tcp, host: true, ports: [8080]}]\n")?;
+    assert!(host.plan_profile(&path, None, None).is_err());
     Ok(())
 }
 

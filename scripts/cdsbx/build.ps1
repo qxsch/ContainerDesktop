@@ -77,12 +77,15 @@ $commit = if ($env:GITHUB_SHA) { $env:GITHUB_SHA } else { git rev-parse HEAD }
 $linux = $pins.cdsbx.linux
 Fetch "https://cdn.kernel.org/pub/linux/kernel/v$($linux.Split('.')[0]).x/linux-$linux.tar.xz" "$cache/linux.tar.xz" $pins.cdsbx.linuxTarSha256
 $missingKernels = 'vmlinux', 'vmlinux-docker' | Where-Object { !(Test-Path "$cache/$_") -or !(Test-Path "$cache/$_.config") }
-if ($RebuildKernel -or $missingKernels) {
+$kernelFormat = (Get-FileHash scripts/cdsbx/kernel.sh).Hash
+$kernelStamp = "$cache/kernel-format"
+if ($RebuildKernel -or $missingKernels -or !(Test-Path $kernelStamp) -or (Get-Content $kernelStamp -Raw) -ne $kernelFormat) {
     if (!(Test-Path target/nvx-src)) {
         git clone --quiet --depth 1 --branch $release https://github.com/microsoft/nvx.git target/nvx-src
     }
     if ((git -C target/nvx-src rev-parse HEAD) -ne $pins.cdsbx.nvxCommit) { throw 'NVX source mismatch' }
     Linux scripts/cdsbx/kernel.sh
+    Set-Content $kernelStamp $kernelFormat -NoNewline
 }
 $missingImages = 'base', 'dev', 'docker' | Where-Object { !(Test-Path "$cache/$_.erofs") -or !(Test-Path "$cache/$_.apk-installed") }
 $imageFormat = (Get-FileHash scripts/cdsbx/images.sh).Hash

@@ -463,6 +463,249 @@ fn brokered_and_native_firewall_policies_on_a_real_guest() -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires WHP, the dev guest and public HTTPS"]
+fn hybrid_gateway_is_scoped_on_cold_and_restored_guests() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let host = host(&dir)?;
+    let policy = cdsbx::read_policy(
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("hybrid.yaml"),
+    )?;
+    let decoy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    decoy.set_nonblocking(true)?;
+    let port = decoy.local_addr()?.port();
+    let script = format!(
+        r#"
+        curl -fsS --max-time 25 https://github.com/ -o /dev/null -w 'received=%{{size_download}} speed=%{{speed_download}}\n'
+        test "$(curl -s --max-time 4 -o /dev/null -w '%{{http_connect}}' https://example.org || true)" = 403
+        test ! -s /etc/resolv.conf
+        for target in 10.0.0.1:{port} 10.0.0.1:53 169.254.169.254:80 192.168.0.1:443 1.1.1.1:443; do
+            if curl --noproxy '*' -s -o /dev/null --connect-timeout 1 --max-time 2 "http://$target"; then exit 1; fi
+        done
+    "#
+    );
+    host.prepare(Profile::Dev, true)?;
+    for mode in [Launch::Cold, Launch::Restore] {
+        let mut io = Output::default();
+        let (code, actual) = host.run(
+            Config {
+                profile: Profile::Dev,
+                network: policy.clone(),
+                ..Default::default()
+            },
+            mode,
+            &shell(&script),
+            &mut io,
+        )?;
+        ensure!(
+            actual == mode && code == 0,
+            "{mode:?} status {code}: {} {}",
+            String::from_utf8_lossy(&io.err),
+            String::from_utf8_lossy(&io.out)
+        );
+        eprintln!("{actual:?}: {}", String::from_utf8_lossy(&io.out));
+        assert_eq!(
+            decoy.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires WHP, rebuilt dev guest and public HTTPS"]
+fn hybrid_direct_tcp_is_independent_and_other_brokers_are_unreachable() -> Result<()> {
+    use std::net::ToSocketAddrs;
+    let dir = tempfile::tempdir()?;
+    let host = host(&dir)?;
+    let ip = ("example.org.", 443)
+        .to_socket_addrs()?
+        .find(|addr| addr.is_ipv4())
+        .context("example.org IPv4")?
+        .ip();
+    let first = Policy::from_yaml(serde_yaml::from_str(
+        "mode: hybrid\ndomains: [example.org]",
+    )?)?;
+    host.create(
+        "first",
+        Config {
+            profile: Profile::Dev,
+            network: first,
+            ..Default::default()
+        },
+    )?;
+    let guard = host.start_supervised("first", Launch::Cold)?;
+    let mut output = Output::default();
+    assert_eq!(
+        host.exec("first", &shell("printf '%s' \"$HTTPS_PROXY\""), &mut output)?,
+        0
+    );
+    let proxy = std::str::from_utf8(&output.out)?;
+    let port: u16 = proxy
+        .strip_prefix("http://10.0.0.1:")
+        .context("missing broker")?
+        .parse()?;
+    let second = Policy::from_yaml(serde_yaml::from_str(&format!(
+        r#"
+mode: hybrid
+dns: policy
+rules:
+  - {{action: allow, protocol: tcp, destinations: [{ip}], ports: [443]}}
+  - {{action: deny, domains: [example.org]}}
+"#
+    ))?)?;
+    let script = format!(
+        r#"
+        if nslookup example.org; then exit 1; fi
+        test "$(curl --max-time 3 -s -o /dev/null -w '%{{http_connect}}' https://example.org/ || true)" = 403
+        test "$(curl -x http://10.0.0.1:{port} --max-time 3 -s -o /dev/null -w '%{{http_connect}}' https://example.org/ || true)" = 000
+        curl --noproxy '*' --max-time 15 --resolve example.org:443:{ip} -fsS https://example.org/ -o /dev/null
+        if curl --noproxy '*' --max-time 3 -s http://{ip}/ -o /dev/null; then exit 1; fi
+        if curl --noproxy '*' --max-time 3 -s 'http://[::ffff:127.0.0.1]:{port}/' -o /dev/null; then exit 1; fi
+    "#
+    );
+    let mut io = Output::default();
+    let result = host.run(
+        Config {
+            profile: Profile::Dev,
+            network: second,
+            ..Default::default()
+        },
+        Launch::Cold,
+        &shell(&script),
+        &mut io,
+    );
+    host.stop("first")?;
+    guard.wait()?;
+    ensure!(result?.0 == 0, "{}", String::from_utf8_lossy(&io.err));
+    assert!(host
+        .network_events("first", 0)?
+        .0
+        .iter()
+        .all(|e| e.action == cdsbx::policy::EventAction::Apply));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires WHP and rebuilt guest"]
+fn hybrid_native_deadline_stops_worker_and_restarts_without_expired_grant() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let host = host(&dir)?;
+    let end = time::OffsetDateTime::now_utc() + time::Duration::seconds(9);
+    let network = Policy::from_yaml(serde_yaml::from_str(&format!(
+        r#"
+mode: hybrid
+rules:
+  - {{action: allow, protocol: udp, destinations: [10.20.40.20], ports: [123], private: true, expires: '{}'}}
+"#,
+        end.format(&time::format_description::well_known::Rfc3339)?
+    ))?)?;
+    host.create(
+        "lease",
+        Config {
+            network,
+            ..Default::default()
+        },
+    )?;
+    let guard = host.start_supervised("lease", Launch::Cold)?;
+    assert_eq!(host.inspect("lease")?.state, State::Running);
+    wait_for(|| {
+        host.inspect("lease")
+            .is_ok_and(|s| s.state == State::Stopped)
+    })?;
+    let _ = guard.wait();
+    assert!(time::OffsetDateTime::now_utc() >= end);
+    let guard = host.start_supervised("lease", Launch::Cold)?;
+    let rules = host
+        .inspect("lease")?
+        .config
+        .network
+        .native_rules()?
+        .unwrap();
+    assert!(!rules.allow.iter().any(|rule| rule.contains("10.20.40.20")));
+    host.stop("lease")?;
+    guard.wait()
+}
+
+#[test]
+#[ignore = "requires WHP, rebuilt dev guest and public HTTP/HTTPS"]
+fn hybrid_policy_dns_transparent_streams_and_inspection() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let host = host(&dir)?;
+    let network = Policy::from_yaml(serde_yaml::from_str(
+        r#"
+mode: hybrid
+dns: policy
+transparent: true
+auditLog: true
+rules:
+  - {name: tls, action: allow, protocol: https, domains: [github.com]}
+  - {name: basic, action: allow, protocol: http, domains: [example.com], methods: [GET], paths: ['/']}
+  - {name: inspect, action: allow, protocol: https, domains: [example.org], inspect: true, methods: [GET], paths: ['/']}
+  - {name: pin, action: allow, protocol: https, domains: [api.github.com], destinations: [93.184.216.0/24]}
+  - {action: deny, destinations: [192.168.0.0/16]}
+"#,
+    )?)?;
+    host.create(
+        "transparent",
+        Config {
+            profile: Profile::Dev,
+            network,
+            ..Config::default()
+        },
+    )?;
+    let guard = host.start_supervised("transparent", Launch::Cold)?;
+    let mut io = Output::default();
+    let script = r#"
+        set -x
+        grep -qx 'nameserver 10.0.0.53' /etc/resolv.conf
+        nslookup github.com | grep '198\.18\.'
+        if nslookup blocked.example; then exit 1; fi
+        if nslookup dns.google; then exit 1; fi
+        if nslookup api.github.com; then exit 1; fi
+        unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy
+        curl --max-time 20 -fsS https://github.com/ -o /dev/null
+        curl --max-time 20 -fsS http://example.com/ -o /dev/null
+        curl --max-time 20 -fsS https://example.org/ -o /dev/null
+        if curl --max-time 5 -fs https://example.org/private -o /dev/null; then exit 1; fi
+        if curl --max-time 5 -fs -H 'Host: example.com' https://example.org/ -o /dev/null; then exit 1; fi
+        if curl --max-time 5 -fs -H 'Host: example.org' http://example.com/ -o /dev/null; then exit 1; fi
+        if curl --max-time 5 -fks --connect-to denied.example:443:github.com:443 https://denied.example/ -o /dev/null; then exit 1; fi
+    "#;
+    let status = host.exec("transparent", &shell(script), &mut io);
+    host.stop("transparent")?;
+    guard.wait()?;
+    let events = host.network_events("transparent", 0)?.0;
+    assert_eq!(
+        host.verify_network_audit("transparent")?,
+        events.len() as u64
+    );
+    ensure!(
+        status? == 0,
+        "{}\n{}\n{:?}",
+        String::from_utf8_lossy(&io.err),
+        String::from_utf8_lossy(&io.out),
+        events
+            .iter()
+            .filter(|e| e.action != cdsbx::policy::EventAction::Apply)
+            .map(|e| e.to_string())
+            .collect::<Vec<_>>()
+    );
+    assert!(events
+        .iter()
+        .any(|e| e.action == cdsbx::policy::EventAction::Dns
+            && e.host.as_deref() == Some("blocked.example")
+            && e.reason
+                .as_deref()
+                .is_some_and(|s| s.starts_with("NXDOMAIN"))));
+    assert!(events
+        .iter()
+        .any(|e| e.rule.as_deref() == Some("inspect") && e.bytes_in > 0));
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires Windows WHP and a built guest"]
 fn persistent_disk_and_live_mounts() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -576,6 +819,266 @@ fn single_use_pool() -> Result<()> {
         server.join().unwrap()?;
         result
     })
+}
+
+#[test]
+#[ignore = "requires Windows WHP and rebuilt Docker guest"]
+fn hybrid_docker_bridge_reaches_only_the_granted_host_service() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let host = host(&dir)?;
+    let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    server.set_nonblocking(true)?;
+    let port = server.local_addr()?.port();
+    let network = Policy::from_yaml(serde_yaml::from_str(&format!(
+        r#"
+mode: hybrid
+transparent: true
+rules:
+  - name: local
+    action: allow
+    protocol: tcp
+    host: true
+    ports: [{port}]
+    limits: {{requestsPerMinute: 1, uploadBytes: 4096, bytesPerSecond: 8192}}
+"#
+    ))?)?;
+    let script = format!(
+        r#"
+        mkdir -p build/bin build/lib
+        cp /bin/busybox build/bin/busybox
+        cp /lib/ld-musl-x86_64.so.1 build/lib
+        printf 'FROM scratch\nCOPY . /\n' > build/Dockerfile
+        docker build -q --provenance=false -t local:1 build
+        docker run --rm local:1 /bin/busybox wget -T 5 -qO- http://host.cdsbx.internal:{port}/ | grep '^granted$'
+        if curl --max-time 5 -fs --noproxy '*' http://host.cdsbx.internal:{port}/; then exit 1; fi
+        if curl --max-time 3 -fs --noproxy '*' http://10.0.0.1:{port}/; then exit 1; fi
+    "#
+    );
+    let mut io = Output::default();
+    host.create(
+        "bridge",
+        Config {
+            profile: Profile::Docker,
+            network,
+            ..Default::default()
+        },
+    )?;
+    let guard = host.start_supervised("bridge", Launch::Cold)?;
+    let done = AtomicBool::new(false);
+    let status = std::thread::scope(|scope| -> Result<i32> {
+        let handler = scope.spawn(|| -> Result<usize> {
+            let mut count = 0;
+            while !done.load(Ordering::Acquire) {
+                match server.accept() {
+                    Ok((mut socket, _)) => {
+                        count += 1;
+                        socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+                        let mut data = [0; 1024];
+                        let n = socket.read(&mut data)?;
+                        ensure!(data[..n].starts_with(b"GET / "), "not HTTP");
+                        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\ngranted\n")?;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(10)),
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            Ok(count)
+        });
+        let code = host.exec("bridge", &shell(&script), &mut io);
+        done.store(true, Ordering::Release);
+        let count = handler.join().unwrap()?;
+        ensure!(
+            count == 1,
+            "{count} connections: {}",
+            String::from_utf8_lossy(&io.err)
+        );
+        code
+    });
+    host.stop("bridge")?;
+    guard.wait()?;
+    ensure!(status? == 0, "{}", String::from_utf8_lossy(&io.err));
+    assert!(host
+        .network_events("bridge", 0)?
+        .0
+        .iter()
+        .any(|e| e.reason.as_deref() == Some("request limit reached")));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Windows WHP, rebuilt dev guest and session-only test credential storage"]
+fn hybrid_authenticated_peer_reaches_only_the_named_publication() -> Result<()> {
+    use windows_sys::Win32::Security::Credentials::{
+        CredDeleteW, CredWriteW, CREDENTIALW, CRED_PERSIST_SESSION, CRED_TYPE_GENERIC,
+    };
+    struct TestCredential(Vec<u16>);
+    impl Drop for TestCredential {
+        fn drop(&mut self) {
+            if unsafe { CredDeleteW(self.0.as_ptr(), CRED_TYPE_GENERIC, 0) } == 0 {
+                eprintln!(
+                    "could not remove test credential: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+        }
+    }
+    let random = || -> Result<String> {
+        let mut bytes = [0u8; 16];
+        getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("{e}"))?;
+        Ok(format!("{:032x}", u128::from_ne_bytes(bytes)))
+    };
+    let alias = format!("test-{}", random()?);
+    let mut target: Vec<_> = format!("cdsbx:publish:{alias}\0").encode_utf16().collect();
+    let mut token = zeroize::Zeroizing::new(random()?.encode_utf16().collect::<Vec<_>>());
+    let entry = CREDENTIALW {
+        Type: CRED_TYPE_GENERIC,
+        TargetName: target.as_mut_ptr(),
+        CredentialBlob: token.as_mut_ptr().cast(),
+        CredentialBlobSize: (token.len() * 2) as u32,
+        Persist: CRED_PERSIST_SESSION,
+        ..Default::default()
+    };
+    if unsafe { CredWriteW(&entry, 0) } == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let _credential = TestCredential(target);
+    let dir = tempfile::tempdir()?;
+    let host = host(&dir)?;
+    let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?
+        .local_addr()?
+        .port();
+    let mut config = Config {
+        profile: Profile::Dev,
+        publish: vec![PublishedPort {
+            host: port,
+            guest: 3000,
+        }],
+        ..Default::default()
+    };
+    config.set_publish_auth(&format!("{port}:{alias}"))?;
+    host.create("web", config)?;
+    let publisher = host.start_supervised("web", Launch::Cold)?;
+    let mut io = Output::default();
+    assert_eq!(
+        host.exec(
+            "web",
+            &shell("echo peer-ok > /tmp/index.html; httpd -p 127.0.0.1:3000 -h /tmp"),
+            &mut io
+        )?,
+        0
+    );
+    let network = Policy::from_yaml(serde_yaml::from_str(&format!(
+        r#"
+mode: hybrid
+transparent: true
+rules:
+  - {{action: allow, protocol: tcp, peers: [web], ports: [{port}]}}
+"#
+    ))?)?;
+    let command = format!(
+        r#"
+        curl --noproxy '*' --max-time 8 -fsS http://web.peer.cdsbx.internal:{port}/ | grep '^peer-ok$'
+        if nslookup other.peer.cdsbx.internal; then exit 1; fi
+        if curl --noproxy '*' --max-time 3 -fs http://host.cdsbx.internal:{port}/; then exit 1; fi
+    "#
+    );
+    let result = host.run(
+        Config {
+            profile: Profile::Dev,
+            network,
+            ..Default::default()
+        },
+        Launch::Cold,
+        &shell(&command),
+        &mut io,
+    );
+    host.unpublish("web", port)?;
+    assert!(host.inspect("web")?.config.publish_auth.is_empty());
+    host.stop("web")?;
+    publisher.wait()?;
+    ensure!(result?.0 == 0, "{}", String::from_utf8_lossy(&io.err));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires WHP and rebuilt dev guest"]
+fn hybrid_expiring_broker_grant_revokes_an_open_stream_without_stopping_the_vm() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let host = host(&dir)?;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let port = listener.local_addr()?.port();
+    let end = time::OffsetDateTime::now_utc() + time::Duration::seconds(9);
+    let network = Policy::from_yaml(serde_yaml::from_str(&format!(
+        r#"
+mode: hybrid
+transparent: true
+rules:
+  - {{action: allow, protocol: tcp, host: true, ports: [{port}], expires: '{}'}}
+"#,
+        end.format(&time::format_description::well_known::Rfc3339)?
+    ))?)?;
+    host.create(
+        "lease",
+        Config {
+            profile: Profile::Dev,
+            network,
+            ..Default::default()
+        },
+    )?;
+    let guard = host.start_supervised("lease", Launch::Cold)?;
+    // Leave the test-owned listener unanswered. Only the broker should end the stream.
+    let script =
+        format!("curl --noproxy '*' --max-time 15 -fsS http://host.cdsbx.internal:{port}/");
+    let mut io = Output::default();
+    let status = host.exec("lease", &shell(&script), &mut io)?;
+    assert_ne!(status, 0);
+    assert_ne!(status, 28, "curl timed out instead of observing revocation");
+    assert!(time::OffsetDateTime::now_utc() >= end);
+    assert_eq!(host.inspect("lease")?.state, State::Running);
+    host.stop("lease")?;
+    guard.wait()?;
+    assert!(host
+        .network_events("lease", 0)?
+        .0
+        .iter()
+        .any(|event| event.action == cdsbx::policy::EventAction::Revoke));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Windows WHP and rebuilt guest"]
+fn hybrid_emergency_block_covers_paused_vm_and_preserves_offline_access() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let host = host(&dir)?;
+    let network = Policy::from_yaml(serde_yaml::from_str(
+        "mode: hybrid\ndomains: [example.org]",
+    )?)?;
+    host.create(
+        "online",
+        Config {
+            network,
+            ..Default::default()
+        },
+    )?;
+    host.create("offline", Config::default())?;
+    let guard = host.start_supervised("online", Launch::Cold)?;
+    host.pause("online")?;
+    host.block_network()?;
+    wait_for(|| {
+        host.inspect("online")
+            .is_ok_and(|s| s.state == State::Stopped)
+    })?;
+    // An emergency kill can disconnect the supervisor before normal shutdown.
+    let _ = guard.wait();
+    assert!(host.start("online", Launch::Cold).is_err());
+    let offline = host.start_supervised("offline", Launch::Cold)?;
+    assert!(host.publish("offline", "8999:8000".parse()?).is_err());
+    host.stop("offline")?;
+    offline.wait()?;
+    host.unblock_network()?;
+    let guard = host.start_supervised("online", Launch::Cold)?;
+    host.stop("online")?;
+    guard.wait()
 }
 
 #[test]
