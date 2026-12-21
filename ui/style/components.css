@@ -694,17 +694,18 @@ tr.row:hover .row-actions,
 }
 
 /* Top consumers: the name takes what the usage leaves and is cut with an ellipsis, so a long
-   image name never pushes the numbers out of the card. */
+   image name never pushes the numbers out of the card. The rows share the list's columns, so the
+   bars line up and the usage column grows past its share when its longest line needs the room. */
 .top-list {
   display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 14px;
+  grid-template-columns: minmax(0, 1fr) minmax(max-content, 46%);
+  gap: 14px 16px;
 }
 .top-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(120px, 46%);
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
   align-items: center;
-  gap: 16px;
   width: 100%;
   min-width: 0;
   padding: 0;
