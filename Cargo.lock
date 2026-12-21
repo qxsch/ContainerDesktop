@@ -628,14 +628,18 @@ dependencies = [
  "crossterm",
  "ctrlc",
  "getrandom 0.4.4",
+ "httparse",
  "nvx",
+ "reqwest",
  "rustls",
  "serde",
  "serde_json",
+ "serde_yaml",
  "sha2 0.10.9",
  "tar",
  "tempfile",
  "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]
@@ -3910,6 +3914,7 @@ checksum = "16a1cfa75cc186dd73d5818e510e042e40927bccc9c236b061cea97e1eb08029"
 dependencies = [
  "base64 0.23.1",
  "bytes",
+ "futures-channel",
  "futures-core",
  "futures-util",
  "http",

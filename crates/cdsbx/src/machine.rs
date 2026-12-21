@@ -529,23 +529,39 @@ impl Host {
             options: Default::default(),
         })
     }
-    fn template(&self, profile: Profile, network: bool) -> PathBuf {
+    fn template(&self, config: &Config, network: bool) -> PathBuf {
         self.root.join("templates").join(format!(
             "{}-{}",
-            profile.name(),
+            config.template_key(),
             if network { "nic" } else { "offline" }
         ))
     }
     pub fn prepare(&self, profile: Profile, network: bool) -> Result<()> {
-        self.doctor(profile)?;
-        let path = self.template(profile, network);
-        let _lock = self.lock(&format!("prepare-{}-{network}", profile.name()))?;
-        let config = Config {
-            profile,
+        self.prepare_config(
+            &Config {
+                profile,
+                ..Default::default()
+            },
+            network,
+        )
+    }
+    pub fn prepare_config(&self, config: &Config, network: bool) -> Result<()> {
+        config.check_grants()?;
+        ensure!(
+            !config.lockdown || !network,
+            "lockdown requires an offline template"
+        );
+        let clean = Config {
+            profile: config.profile,
+            resources: config.resources.clone(),
+            image: config.image.clone(),
             ..Default::default()
         };
+        self.doctor(config.profile)?;
+        let path = self.template(config, network);
+        let _lock = self.lock(&format!("prepare-{}-{network}", config.template_key()))?;
         let (mut vm, ctx) = self.launch(
-            &config,
+            &clean,
             Launch::Cold,
             None,
             network.then_some(0),
@@ -571,7 +587,7 @@ impl Host {
             fs::rename(vm.dir.join(name), stage.join(name))?;
         }
         Snapshot::open(&stage)?;
-        let publish = self.lock_file(&format!("template-{}-{network}", profile.name()))?;
+        let publish = self.lock_file(&format!("template-{}-{network}", config.template_key()))?;
         publish.lock()?;
         let previous = vm.dir.join("previous");
         if path.try_exists()? {
@@ -597,10 +613,13 @@ impl Host {
         let capture = matches!(purpose, Purpose::Capture);
         let profile = config.profile;
         let runtime = self.runtime(profile, false)?;
-        let template = self.template(profile, port.is_some());
+        let template = self.template(config, port.is_some());
         let read_lock = if matches!(mode, Launch::Auto | Launch::Restore) {
-            let file =
-                self.lock_file(&format!("template-{}-{}", profile.name(), port.is_some()))?;
+            let file = self.lock_file(&format!(
+                "template-{}-{}",
+                config.template_key(),
+                port.is_some()
+            ))?;
             file.lock_shared()?;
             Some(file)
         } else {
@@ -625,8 +644,8 @@ impl Host {
             }
         };
         let image = self.image(profile);
-        let memory = profile.memory_mib();
-        let cpus = profile.cpus();
+        let memory = config.memory_mib();
+        let cpus = config.cpus();
         let capacity = |boot| Capacity {
             boot,
             capacity: boot,
@@ -635,7 +654,7 @@ impl Host {
             Some(CaptureConfig {
                 disks: DiskCapture::Fresh {
                     image: geometry(image.metadata()?.len()),
-                    scratch: geometry(profile.disk_bytes()),
+                    scratch: geometry(config.disk_bytes()),
                 },
                 processors: capacity(cpus.into()),
                 memory: capacity(memory),
@@ -750,6 +769,7 @@ impl Host {
                     format: disk.is_some_and(|(_, new)| new),
                     docker: profile == Profile::Docker,
                     import: config.workspace.is_some(),
+                    git_clone: config.git_clone && config.workspace.is_some(),
                 }),
                 deadline,
             )?;

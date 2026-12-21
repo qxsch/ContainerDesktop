@@ -141,6 +141,17 @@ fn disk(path: &Path, bytes: u64) -> Result<()> {
 }
 
 pub(crate) fn local_dir(path: &Path) -> Result<PathBuf> {
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        if let Some(Component::Prefix(prefix)) = path.components().next() {
+            ensure!(
+                matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+                    && path.is_absolute(),
+                "use an absolute local drive path, not a UNC, device or drive-relative path"
+            );
+        }
+    }
     let full = path.canonicalize()?;
     ensure!(full.is_dir(), "not a directory: {}", path.display());
     #[cfg(windows)]
@@ -170,7 +181,7 @@ pub(crate) fn sort_mounts(mounts: &mut [crate::Mount]) {
     });
 }
 
-fn valid(name: &str) -> Result<()> {
+pub(crate) fn valid(name: &str) -> Result<()> {
     ensure!(
         (1..=48).contains(&name.len())
             && name
@@ -355,8 +366,8 @@ impl Host {
         valid(name)?;
         Ok(self.root.join("sessions").join(format!("vm-{name}")))
     }
-    fn validate(&self, config: &mut Config) -> Result<()> {
-        config.network.validate()?;
+    pub(crate) fn validate(&self, config: &mut Config) -> Result<()> {
+        config.check_grants()?;
         let root = local_dir(&self.root)?;
         let pack = local_dir(&self.pack)?;
         if let Some(path) = &mut config.workspace {
@@ -443,14 +454,25 @@ impl Host {
     pub fn create(&self, name: &str, mut config: Config) -> Result<()> {
         let dir = self.resolve(name)?;
         let _lock = self.lock(&format!("vm-{name}"))?;
+        let _images = config
+            .image
+            .as_ref()
+            .map(|_| self.lock("profiles"))
+            .transpose()?;
+        if let Some(id) = &config.image {
+            ensure!(
+                self.list_images()?.contains(id),
+                "profile image is no longer available"
+            );
+        }
         self.validate(&mut config)?;
         ensure!(!dir.try_exists()?, "sandbox already exists");
         let stage = tempfile::tempdir_in(self.root.join("sessions"))?;
         crate::workspace::stage(&config, stage.path())?;
-        disk(&stage.path().join("data.ext4"), config.profile.disk_bytes())?;
+        disk(&stage.path().join("data.ext4"), config.disk_bytes())?;
         let info = Info {
             name: name.into(),
-            memory_mib: config.profile.memory_mib(),
+            memory_mib: config.memory_mib(),
             config,
             state: State::Stopped,
             launch: None,
@@ -478,6 +500,7 @@ impl Host {
             }
         }
         let config = &record.info.config;
+        config.check_grants()?;
         for m in &config.mounts {
             ensure!(local_dir(&m.host)? == m.host, "mount source changed");
         }
@@ -618,6 +641,18 @@ impl Host {
         record.info.pid = None;
         save(&dir, &record)
     }
+    pub fn apply_policy(&self, name: &str, policy: crate::Policy) -> Result<()> {
+        let dir = self.resolve(name)?;
+        let _lock = self.lock(&format!("vm-{name}"))?;
+        let mut record = self.read(name)?;
+        ensure!(
+            record.info.state == State::Stopped,
+            "stop the sandbox before changing its network policy"
+        );
+        record.info.config.network = policy;
+        record.info.config.check_grants()?;
+        save(&dir, &record)
+    }
     pub fn remove(&self, name: &str) -> Result<()> {
         let dir = self.resolve(name)?;
         let _lock = self.lock(&format!("vm-{name}"))?;
@@ -711,7 +746,7 @@ impl Host {
                     .with_context(|| format!("stopping VM in {}", path.display()))?;
             }
 
-            for name in ["sessions", "templates", "runs"] {
+            for name in ["sessions", "templates", "runs", "profiles", "approvals"] {
                 let dir = self.root.join(name);
                 for entry in fs::read_dir(&dir)? {
                     let path = entry?.path();
@@ -739,6 +774,7 @@ impl Host {
         self.validate(&mut config)?;
         if matches!(mode, Launch::Auto | Launch::Pool)
             && config.profile == Profile::Base
+            && config.is_plain_base()
             && !config.network.online()
             && config.mounts.is_empty()
             && config.workspace.is_none()
@@ -780,7 +816,7 @@ impl Host {
         }
         let scratch = if config.profile == Profile::Docker {
             let file = tempfile::tempdir_in(self.root.join("runs"))?;
-            disk(&file.path().join("data.ext4"), config.profile.disk_bytes())?;
+            disk(&file.path().join("data.ext4"), config.disk_bytes())?;
             Some(file)
         } else {
             None

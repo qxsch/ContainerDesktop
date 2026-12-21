@@ -73,6 +73,30 @@ pub(crate) fn stage(config: &Config, dir: &Path) -> Result<()> {
     fs::create_dir(&import)?;
     let mut baseline = Index::new();
     let mut total = 0u64;
+    if config.git_clone {
+        let prefix = Command::new("git")
+            .args(["rev-parse", "--show-prefix"])
+            .current_dir(&source)
+            .output()?;
+        ensure!(
+            prefix.status.success() && prefix.stdout.iter().all(u8::is_ascii_whitespace),
+            "clone requires the repository root"
+        );
+        let bundle = import.join(".cdsbx-history.bundle");
+        let result = Command::new("git")
+            .args(["-c", "core.fsmonitor=false", "bundle", "create"])
+            .arg(&bundle)
+            .arg("HEAD")
+            .current_dir(&source)
+            .output()?;
+        ensure!(
+            result.status.success(),
+            "cannot bundle HEAD: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        total = bundle.metadata()?.len();
+        ensure!(total <= LIMIT, "Git history exceeds 1 GiB");
+    }
     for path in listing.stdout.split(|&b| b == 0).filter(|p| !p.is_empty()) {
         let name = relative(std::str::from_utf8(path)?)?;
         let from = source.join(name);
@@ -139,14 +163,38 @@ impl Streams for Archive {
 }
 
 impl Host {
-    fn collect(&self, name: &str, to: Option<&Path>) -> Result<Index> {
+    pub fn export_commits(&self, name: &str, to: &Path) -> Result<()> {
         ensure!(
-            !self
-                .inspect(name)?
-                .config
-                .mounts
-                .iter()
-                .any(|m| m.guest == "/workspace"),
+            self.inspect(name)?.config.git_clone,
+            "use clone mode for Git history"
+        );
+        let path = std::path::absolute(to)?;
+        let mut output =
+            tempfile::NamedTempFile::new_in(path.parent().context("invalid bundle path")?)?;
+        let mut bundle = Archive {
+            file: output.as_file().try_clone()?,
+            written: 0,
+            error: Vec::new(),
+        };
+        let status = self.exec(
+            name,
+            &["git", "-C", "/workspace", "bundle", "create", "-", "HEAD"].map(String::from),
+            &mut bundle,
+        )?;
+        ensure!(
+            status == 0 && bundle.file.metadata()?.len() > 0,
+            "Git export failed: {}",
+            String::from_utf8_lossy(&bundle.error)
+        );
+        drop(bundle);
+        output.flush()?;
+        output.persist_noclobber(path)?;
+        Ok(())
+    }
+    fn collect(&self, name: &str, to: Option<&Path>) -> Result<Index> {
+        let config = self.inspect(name)?.config;
+        ensure!(
+            !config.mounts.iter().any(|m| m.guest == "/workspace"),
             "a mounted workspace is already on the host"
         );
         let mut archive = Archive {
@@ -154,9 +202,14 @@ impl Host {
             written: 0,
             error: Vec::new(),
         };
+        let mut args = vec!["/bin/tar", "-C", "/workspace", "-cf", "-"];
+        if config.git_clone {
+            args.extend(["--exclude", "./.git"]);
+        }
+        args.push(".");
         let status = self.exec(
             name,
-            &["/bin/tar".into(), "-cf".into(), "-".into(), ".".into()],
+            &args.into_iter().map(String::from).collect::<Vec<_>>(),
             &mut archive,
         )?;
         ensure!(

@@ -116,7 +116,7 @@ Rancher Desktop does not need to be on `PATH` for the app itself: the backend lo
 
 ## Standalone microVM CLI (experimental)
 
-[cdsbx.exe](docs/cdsbx.md) runs a separate Linux kernel per sandbox on Windows Hypervisor Platform. It supports disposable or persistent guests, fast restores, pause/resume, explicit filesystem sharing, no network by default or domain allowlists and denylists for HTTPS, and an optional private 8 GiB Docker guest. It is experimental: commands, options and on-disk state may change between releases.
+[cdsbx.exe](docs/cdsbx.md) runs a separate Linux kernel per sandbox on Windows Hypervisor Platform. It supports disposable or persistent guests, fast restores, pause/resume, explicit filesystem sharing, [host-enforced firewall policies](docs/cdsbx-firewall.md) and an optional private 8 GiB Docker guest. Networking is off by default. [Build your own YAML profiles](docs/cdsbx-profiles.md) on top of any installed profile, including Docker. No agent software or vendor allowlists are preinstalled. It is experimental: commands, options and on-disk state may change between releases.
 
 `cdsbx.exe` comes bundled with the full edition only. The full MSI installs it in `<install>\bin`, on the system `PATH`, with its runtime in `<install>\bin\cdsbx-runtime`; the UI-only MSI never includes it. It is independent of the app and the engine: it does not use WSL or the app at run time, and it needs the Windows feature `HypervisorPlatform`, which the installer does not enable. The Rust library in `crates/cdsbx` lets the app embed the same code later instead of forking the CLI.
 

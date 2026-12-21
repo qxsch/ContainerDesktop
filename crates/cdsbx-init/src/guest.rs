@@ -216,7 +216,34 @@ fn setup(config: &Setup) -> Result<()> {
                 "/guest/mnt/cdsbx-input/.",
                 "/guest/workspace/",
             ]))?;
-            checked(Command::new("chown").args(["-R", "1000:1000", "/guest/workspace"]))?;
+            if config.git_clone {
+                // Import only reachable HEAD history, not host remotes, hooks or credentials.
+                for args in [
+                    &["init", "-q", "-b", "sandbox"][..],
+                    &["fetch", "--no-tags", ".cdsbx-history.bundle", "HEAD"],
+                    &["reset", "-q", "--mixed", "FETCH_HEAD"],
+                ] {
+                    checked(
+                        Command::new("chroot")
+                            .args([
+                                "/guest",
+                                "/usr/bin/git",
+                                "-c",
+                                "safe.directory=/workspace",
+                                "-C",
+                                "/workspace",
+                            ])
+                            .args(args),
+                    )?;
+                }
+                fs::remove_file("/guest/workspace/.cdsbx-history.bundle")?;
+            }
+            let owner = if config.docker && config.git_clone {
+                "0:0"
+            } else {
+                "1000:1000"
+            };
+            checked(Command::new("chown").args(["-R", owner, "/guest/workspace"]))?;
             checked(Command::new("umount").arg(&dst))?;
         }
     }

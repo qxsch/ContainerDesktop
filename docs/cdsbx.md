@@ -51,6 +51,8 @@ Keep `target\release\cdsbx.exe` and the entire sibling `target\release\cdsbx-run
 
 ## Profiles and launch modes
 
+**[Build your first YAML profile](cdsbx-profiles.md)** to add tools, an agent of your choice, required HTTPS hosts or custom resources to any of the following built-in environments. [Local image building](cdsbx-builder.md) happens inside a separate guest; build permissions are independent of runtime permissions. `cdsbx reset` removes locally built profiles, images and project approvals along with the sandbox state.
+
 | `--profile` | vCPUs | RAM | Named disk capacity | Guest |
 |---|---:|---:|---:|---|
 | `base` (default) | 1 | 512 MiB | 2 GiB | Alpine, BusyBox, unprivileged user |
@@ -80,7 +82,7 @@ For the lowest first-command latency, run `& $sbx pool serve` in a separate term
 & $sbx start demo
 & $sbx exec demo -- /bin/sh -ec 'echo hello > note.txt'
 & $sbx shell demo
-# Exit the shell before issuing another exec, diff or export.
+# Exit the shell or use a second console.
 & $sbx diff demo
 & $sbx export demo --to .\review
 & $sbx pause demo
@@ -93,7 +95,7 @@ For the lowest first-command latency, run `& $sbx pool serve` in a separate term
 
 `pause` freezes the workload cgroup, including an active command, the private engine and its normal containers. The kernel, control agent and assigned RAM remain live. `resume` continues those processes; it cannot prevent network timeouts. This is a resource control, not a security boundary against guest root. `stop` releases the VM and RAM, retaining the disk but not processes, `/tmp` or `/run`. `rm --yes` permanently deletes the stopped sandbox and its unexported work.
 
-Only one foreground execution owns the guest channel. Use another terminal to pause or resume it. Finish or interrupt that command before stopping the VM. Offline `start` returns after setup. A networked `start` **stays in the foreground** to run its policy gateway; use `exec` and `stop` from another terminal. Losing the gateway terminates that worker rather than leaving its localhost port available for reuse. After abrupt termination, `inspect` checks the saved worker identity; `stop` or the next `start` reconciles an exited worker.
+`start` launches an on-demand supervisor for the named sandbox, including its network gateway and [published ports](cdsbx-ports.md). It returns after startup; no permanent Windows service is installed. Use `exec`, `shell`, `pause`, `resume` or `stop` from another console. After abrupt termination, `inspect` checks the saved worker identity; `stop` or the next `start` reconciles an exited worker.
 
 `--workspace PATH` defaults to `copy`: import existing Git-tracked regular files from the selected directory, not `.git`, untracked files or the user's home. Tracked secrets are still included. The baseline is captured at `create`; changes persist privately across restarts. `diff` reports added, modified and deleted paths by content, not Git patches. `export` writes the complete workspace to a **new** directory. File transfer is limited to 1 GiB and 50,000 entries; links, devices, ambiguous Windows names and collisions are refused. It is not a metadata-preserving backup.
 
@@ -106,14 +108,14 @@ Only one foreground execution owns the guest channel. Use another terminal to pa
 
 ## Network boundary
 
-The default `--network none` attaches no network adapter at all, so the guest has no IP networking; only the cdsbx control channel and the filesystem grants you pass connect it to Windows. `allowlist` and `denylist` require one or more `--domain` rules. Exact names are case-insensitive. `*.example.org` matches subdomains, **not** the apex; add that separately. A denylist permits other public domains, so use an allowlist for untrusted projects.
+The built-in profiles default to `--network none`: no virtual adapter, but Linux loopback still works. `--publish 8080:3000` lets Windows connect to a guest service through the VM channel without enabling outbound networking. `--lockdown` also forbids published ports and live mounts. Custom profiles can declare required HTTPS hosts; conflicting overrides are rejected. `allowlist` and `denylist` require one or more `--domain` rules. Exact names are case-insensitive. `*.example.org` matches subdomains, **not** the apex; add that separately. A denylist permits other public domains, so use an allowlist for untrusted projects.
 
 ```powershell
 & $sbx run --profile dev --network allowlist --domain example.org -- curl -fsS https://example.org
 & $sbx run --profile dev --network denylist --domain example.com --domain '*.example.com' -- curl -fsS https://example.org
 ```
 
-OpenVMM allows only the designated proxy endpoint, not arbitrary outbound connections, Windows loopback, inbound listeners or direct DNS. The Windows broker accepts HTTPS CONNECT to port 443, checks the requested DNS name and TLS ClientHello SNI, resolves once and connects to a vetted public IPv4 address. It rejects literal IPs and private, link-local, metadata and other special ranges. Tools must honor the proxy environment. Plain HTTP, SSH, UDP, general DNS, IPv6 destinations and Windows port forwarding are not supported.
+For these two HTTPS modes, OpenVMM allows only the designated proxy endpoint, not arbitrary outbound connections, Windows loopback, inbound listeners or direct DNS. The Windows broker accepts HTTPS CONNECT to port 443, checks the requested DNS name and TLS ClientHello SNI, resolves once and connects to a vetted public IPv4 address. It rejects literal IPs and private, link-local, metadata and other special ranges. Tools must honor the proxy environment. For other protocols, see [firewall policies](cdsbx-firewall.md). For exact HTTPS operations and host-side bearer credentials, see [service grants](cdsbx-profiles.md#restrict-https-to-one-operation-instead-of-an-entire-domain).
 
 This filters destinations, not encrypted HTTP content. It does not inspect URLs, authenticate the remote site on behalf of the client, prevent data transfer to permitted services, or distinguish all VPN routes, shared endpoints or relays. The broker listens on Windows loopback; local processes are not isolated from each other. Do not treat a denylist as data-loss prevention.
 
@@ -128,7 +130,7 @@ Registries may redirect to additional domains. Approve only the endpoints you ne
 
 ## Embedding and validation
 
-Depend on `crates/cdsbx` with `default-features = false` to omit the CLI, console and signal handler. Open `cdsbx::Host` with an explicit state root and runtime directory, pass `Config` and a `Streams` implementation to `run` or `exec`, and keep the `Guard` returned by networked `start` alive until the VM exits. These APIs block; run them off the UI thread. The embedding application need not launch `cdsbx.exe`. `cdsbx-protocol` owns bounded frames; `cdsbx-init` is the static Linux PID 1, not a Windows command.
+Depend on `crates/cdsbx` with `default-features = false` to omit the CLI, console and signal handler. Open `cdsbx::Host` with an explicit state root and runtime directory. Use `plan_profile` and `plan` to show resolved grants before `build_profile` or `create`. Pass `Config` and a `Streams` implementation to `run` or `exec`, and keep the `Guard` returned by `start_supervised` or networked `start` alive until the VM exits. These APIs block; run them off the UI thread. The embedding application need not launch `cdsbx.exe`. `cdsbx-protocol` owns bounded frames; `cdsbx-init` is the static Linux PID 1, not a Windows command.
 
 ```powershell
 cargo test --locked -p cdsbx -p cdsbx-protocol

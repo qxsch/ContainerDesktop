@@ -1,0 +1,209 @@
+# Building and using cdsbx profiles
+
+A **profile** is a reusable Linux environment. A **sandbox** is one private instance of it. Building a profile once lets you start many sandboxes without reinstalling its tools. A named sandbox keeps its own changes when you stop it; a `run` discards them.
+
+The full installer provides `base` (small Alpine environment), `dev` (adds Git and curl) and `docker` (private Docker Engine, 4 CPUs, 8 GiB RAM and a 32 GiB sparse disk). **There are no built-in agents, vendor permissions or downloaded agent catalogs.** `ghcp`, `claude` and every other example name below are names you choose. You own the YAML, choose the parent, and decide which software and destinations to trust.
+
+See [installation and isolation](cdsbx.md), [firewall rules](cdsbx-firewall.md), [local builds](cdsbx-builder.md) and [port publishing](cdsbx-ports.md). Use PowerShell with the full-edition `cdsbx.exe` and its matching runtime. Profiles are experimental.
+
+## Start here: a completely offline profile
+
+Save this as `hello.yaml`. It needs neither a package registry nor an account.
+
+```yaml
+version: 1
+kind: Profile
+name: hello
+extends: dev
+resources:
+  memory: 1GiB
+environment:
+  GREETING: Hello
+runtime:
+  command: [/bin/sh, -ec, 'echo "$GREETING from Linux"; git --version']
+lockdown: true
+```
+
+```powershell
+cdsbx profile plan .\hello.yaml
+cdsbx profile build .\hello.yaml
+cdsbx run --profile hello
+cdsbx run --profile hello -- /bin/ls /sys/class/net
+```
+
+`plan` shows exactly what you are being asked to approve. `build` asks before registering the profile. The first `run` uses `runtime.command`. The second replaces it for that invocation; you should see only `lo`, the guest's internal loopback interface. A recipe without build steps reuses its parent's image.
+
+**`lockdown: true` means no virtual NIC, no live host mounts, no published ports and no online build.** It is inherited and cannot be switched off by a child. A private workspace copy is still possible; omit `workspace` to share nothing. For a disconnected guest with a specifically published local port, use `network: {mode: none}` instead of lockdown.
+
+## Attach one tool to different parents
+
+Start a recipe with `cdsbx profile init ghcp --extends docker > ghcp.yaml`, or save the example below. It illustrates how to install a user-selected npm tool and declare the exact HTTPS hosts it needs. The **build** VM can fetch Alpine packages and npm dependencies. The **running** sandbox does not inherit those registry permissions.
+
+```yaml
+version: 1
+kind: Profile
+name: ghcp
+extends: docker
+description: My development environment with Copilot CLI
+build:
+  network:
+    mode: allowlist
+    domains: [dl-cdn.alpinelinux.org, registry.npmjs.org]
+  packages: [bash, nodejs, npm, openssl, ripgrep]
+  npm: ['@github/copilot']
+runtime:
+  command: [copilot]
+requiredHttps:
+  - github.com
+  - api.github.com
+  - api.githubcopilot.com
+```
+
+```powershell
+cdsbx profile plan .\ghcp.yaml
+cdsbx profile build .\ghcp.yaml
+cdsbx profile build .\ghcp.yaml --extends dev --name ghcp-dev
+cdsbx profile ls
+cdsbx profile inspect ghcp
+cdsbx create assistant --profile ghcp --workspace . --mode copy
+cdsbx start assistant
+cdsbx attach assistant
+```
+
+The first build is **docker → ghcp**. It keeps the private engine and Docker's resource defaults. The second is **dev → ghcp-dev**: the very same recipe, without Docker. `--extends` can also name an installed custom profile. Omit `extends` from the file to require the person building it to select a parent. `--name` controls the registered name, not the executable. Building a different recipe under an existing name replaces that registration after approval; it never upgrades a running sandbox in place.
+
+**Do not treat the example host list as a universal vendor allowlist.** `github.com` covers GitHub's OAuth login host, `api.github.com` covers account APIs and `api.githubcopilot.com` is an example inference destination. Your plan, enterprise routing, login redirects, update checks and package installation can require other hosts. Check [GitHub's allowlist](https://docs.github.com/en/copilot/reference/copilot-allowlist-reference) and [Linux prerequisites](https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/install-copilot-cli) first. Review denials, then add just the destinations you need to the correct section. For a company registry, use its hostname and set `build.environment.NPM_CONFIG_REGISTRY` to its HTTPS URL. Do not put credentials in URLs or environment variables.
+
+For a different agent, change the install instructions, command and required hosts. For example, this separate user recipe illustrates an npm-based Claude Code environment. Confirm current [installation](https://code.claude.com/docs/en/setup) and [network requirements](https://code.claude.com/docs/en/network-config) for your provider and authentication method. Nothing in `cdsbx` interprets the tool name.
+
+```yaml
+version: 1
+kind: Profile
+name: claude
+extends: dev
+resources: {memory: 4GiB}
+build:
+  network: {mode: allowlist, domains: [dl-cdn.alpinelinux.org, registry.npmjs.org]}
+  packages: [bash, nodejs, npm, ripgrep]
+  npm: ['@anthropic-ai/claude-code']
+runtime:
+  command: [claude]
+requiredHttps: [api.anthropic.com, claude.ai]
+```
+
+Sign in **inside the named sandbox** if the vendor supports it. The tool and other code with access to its files can read any login state it saves there. Never sign in during a profile build: files left by build commands become part of the shared image. Neither Git history nor live directories should be assumed secret-free.
+
+## Restrict HTTPS to one operation instead of an entire domain
+
+Normal HTTPS tunnels are encrypted: allowing `github.com` allows more than its login path. For a client whose request URL you control, choose **services** instead. In this mode there is no general-purpose tunnel. The host constructs one HTTPS request to the configured destination, method and exact path. The guest cannot supply a different host, URL, query string or authorization header. This is not transparent to arbitrary vendor clients.
+
+```yaml
+version: 1
+kind: Profile
+name: model-client
+extends: dev
+network:
+  mode: services
+  services:
+    - name: MODEL
+      method: POST
+      domain: api.example.org
+      path: /v1/inference
+      bearer: work
+```
+
+Replace the example destination with your trusted API. `bearer` is an optional alias, **never a token**. Build the recipe and create a sandbox. Run `cdsbx network inspect NAME` to see the exact Windows Credential Manager target. For authenticated requests, create a Generic Credential for that target with a descriptive username and the scoped bearer token as the password. The target is bound to the alias, domain, method and path. Windows credentials remain external to cdsbx and are not deleted by `reset`.
+
+Inside the guest, use `curl --noproxy '*' -d '{}' "$CDSBX_MODEL_URL"`. The URL is an ephemeral capability for this VM’s permitted operation. Do not print it, save it to a shared directory or forward it. The internal HTTP hop goes only to the host broker; the broker validates TLS upstream. It accepts `GET` or fixed-length `POST` (JSON, at most 4 MiB), forwards no guest headers, follows no redirects and returns the response body. Only grant access to services you trust not to reflect authentication information. Any code in this VM may exercise the granted operation and incur costs. Service access is not available to profile builds.
+
+## How permissions and inheritance work
+
+| Field | What it does |
+|---|---|
+| `version`, `kind`, `name` | Use `1`, `Profile`, and a lowercase name up to 48 characters using letters, digits and `-`. Built-in names cannot be replaced. |
+| `extends` | Use one installed parent. The resolved parent is captured at build time. A later parent update requires rebuilding the child to pick it up. |
+| `resources` | Override individual `cpus`, `memory`, `disk` values; omitted values are inherited. Sizes use `MiB` or `GiB`; bare integers are MiB. The host must be able to supply the requested resources. |
+| `build.packages`, `build.npm`, `build.commands` | Run in this order in the builder only. Packages and npm entries are strings. Each command is a list of arguments, e.g. `[['/bin/sh', '-ec', 'mkdir -p /opt/tools']]`. Use exact package versions where possible. |
+| `build.network`, `build.environment` | Builder-only grants and non-secret settings. The builder defaults to offline and never inherits runtime network permissions, workspaces, live mounts or login state. |
+| `runtime.command` | Default argument list for `run` and `attach`. `start` boots a VM; `attach` starts the configured command, not a replay of a previous terminal. |
+| `runtime.user`, `runtime.workdir` | Guest `user` or `root`, and an absolute Linux directory. Default directory `/workspace`. Docker access is effectively guest root. |
+| `environment` | Non-secret guest environment values, merged by key. Quote strings like `"1"`. Plans, records and inspection output are not secret stores. |
+| `requiredHttps` | Exact DNS names, not URLs, paths, wildcards or IP addresses. Requirements accumulate across parents. They declare mandatory HTTPS on port 443, not a guarantee that a service is online. |
+| `network` | Replaces, rather than appends to, the inherited runtime policy. Omitting it inherits the policy. For a previously offline or simple allowlisted parent, newly required HTTPS names are included in the proposed allowlist before approval. |
+| `lockdown` | Inherited hard restriction. An incompatible request fails instead of silently granting access. |
+
+For example, a profile can require `login.example.org` and additionally permit `*.example.org`. To specify the network yourself, include all mandatory endpoints in the effective policy:
+
+```yaml
+requiredHttps: [login.example.org]
+network:
+  mode: allowlist
+  domains: [login.example.org, api.example.org]
+```
+
+An explicit `network: {mode: none}`, a conflicting deny, a missing required domain or an IP-only firewall is rejected for that profile. `--network none` and `--lockdown` do **not** bypass the check. To work offline without a tool's network requirements, use its parent or a separate offline profile. `*.example.org` matches subdomains, not `example.org` itself. A permitted endpoint can receive data; a firewall cannot tell whether an authorized API call was intended by you.
+
+## Project file: a private working directory for each project
+
+Save `cdsbx.yaml` at the root of a Git repository. Relative paths resolve from this file, not the shell's current directory. This example uses `dev` so it works without either of the agent recipes above.
+
+```yaml
+version: 1
+kind: Sandbox
+name: webapp
+profile: dev
+resources: {cpus: 2, memory: 2GiB, disk: 8GiB}
+workspace: {source: ., mode: copy}
+runtime:
+  command: [/bin/sh, -i]
+network:
+  mode: none
+publish:
+  - {host: 8080, guest: 3000, protocol: tcp}
+lifecycle:
+  idle: {after: 15m, action: pause}
+  stopAfter: 2h
+```
+
+```powershell
+cdsbx plan
+cdsbx up
+cdsbx attach
+cdsbx diff webapp
+cdsbx export webapp --to .\review
+cdsbx down
+```
+
+`up` creates or restarts the named VM. `attach` runs its configured command. No web server is installed by this example; start your own service on guest port 3000 before browsing to `http://127.0.0.1:8080`. `down` stops the VM and releases memory without removing its private disk. `pause` keeps RAM and processes; `stop` does not keep processes.
+
+`copy` imports tracked working files once, excluding `.git` and untracked files. `clone` additionally includes the commit history reachable from `HEAD`; use a Git-capable parent and select the repository root. The guest can make private commits. `cdsbx bundle webapp --to .\changes.bundle` exports guest `HEAD` to a **new** file; review it before importing commits. `diff` and `export` operate on working files, not Git history. Never import untrusted Git objects into a privileged repository without review.
+
+`ro` and `rw` expose a **live** directory, including hidden and untracked files. `rw` changes Windows files immediately. Use separate mounts for additional directories, for example:
+
+```yaml
+mounts:
+  - {source: 'C:\Shared\Docs', target: /mnt/docs, mode: ro}
+  - {source: 'C:\BuildOutput', target: /mnt/results, mode: rw}
+```
+
+Treat a repository's YAML as untrusted. Check resolved host paths, the base image, build commands, credential references, agents, ports and network grants. Approval is tied to the resolved configuration and project file path, **not** the contents of files shared with the VM. A changed configuration requires another review. `up` refuses to silently replace a different configuration. Export any work, stop the old VM, then use `cdsbx rebuild --yes` only if its private disk can be discarded. Use `-f PATH` for a different project file.
+
+For VS Code Remote-SSH, install and configure your own SSH server in a guest profile, use key-based access, generate unique host keys **after** creating each sandbox, and publish its loopback port (for example `--publish 2222:22`). `cdsbx ssh-config webapp` prints an OpenSSH entry using the published port. Review it, add it to your SSH configuration and verify the guest's host key before connecting. The command does not copy host keys, start an SSH server or enable agent forwarding.
+
+For unattended execution, review the plan once and pass its exact printed SHA-256 via `--approve HASH` to `profile build` or `up`. Do not blindly pipe untrusted plan output into approval. A changed plan will fail. The hash is an approval identifier, not a signature from a trusted publisher.
+
+## Updating and removing profiles
+
+```powershell
+cdsbx profile lock ghcp > ghcp.lock.yaml
+cdsbx profile update ghcp
+cdsbx image ls
+cdsbx df
+cdsbx profile rm ghcp
+cdsbx prune --dry-run
+cdsbx prune --unused --older-than 7d
+```
+
+The lock report identifies the runtime, parent, build commands, plan and resulting image. It is an audit record, not a package-manager lock or an importable recipe. Unpinned package names can resolve differently on a future rebuild. `profile update` rereads the original local recipe and rebuilds; ordinary launches never update packages. Keep the source YAML outside the managed state directory.
+
+Removing a registration does not delete sandboxes made from it. `prune` removes only unreferenced local images. `df` shows logical bytes including sparse disk capacity, not actual NTFS allocation. `cdsbx reset` removes all managed user state including sandboxes, images, profiles, templates and approvals, but keeps the installed runtime and your external YAML files.

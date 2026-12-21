@@ -1,6 +1,8 @@
 //! Native microVM control. UI consumers can depend on this library with default-features = false.
 mod machine;
 mod policy;
+mod profiles;
+mod services;
 mod store;
 mod workspace;
 
@@ -10,6 +12,10 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 pub use policy::Policy;
+pub use profiles::{
+    parse_size, plan_id, profile_example, read_policy, BuildPlan, ProjectPlan, Resources,
+};
+pub use services::{Service, Services};
 pub use store::{Guard, Info, State};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,12 +79,20 @@ pub struct Mount {
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Config {
     pub profile: Profile,
     pub mounts: Vec<Mount>,
     pub network: Policy,
     #[serde(default)]
     pub workspace: Option<PathBuf>,
+    pub resources: Resources,
+    pub profile_name: Option<String>,
+    pub command: Vec<String>,
+    pub required_https: Vec<String>,
+    pub lockdown: bool,
+    pub project: Option<PathBuf>,
+    pub git_clone: bool,
 }
 
 pub enum Input {
@@ -108,7 +122,14 @@ impl Host {
     pub fn open(root: &Path, pack: &Path) -> Result<Self> {
         let root = std::path::absolute(root)?;
         vm::create_private_dir(&root)?;
-        for name in ["sessions", "templates", "runs", "locks"] {
+        for name in [
+            "sessions",
+            "templates",
+            "runs",
+            "locks",
+            "profiles",
+            "approvals",
+        ] {
             vm::create_private_dir(&root.join(name))?;
         }
         Ok(Self {

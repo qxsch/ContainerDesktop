@@ -12,6 +12,7 @@ pub struct Setup {
     pub persistent: bool,
     pub format: bool,
     pub import: bool,
+    pub git_clone: bool,
     pub docker: bool,
 }
 

@@ -396,6 +396,144 @@ fn reset_recovers_after_interruption() -> Result<()> {
 
 #[test]
 #[ignore = "requires Windows WHP and a built guest"]
+fn profile_cli_approves_one_plan_and_launches_its_exact_configuration() -> Result<()> {
+    use std::{fs, process::Command};
+    let dir = tempfile::tempdir()?;
+    let home = dir.path().join("state");
+    let cli = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_cdsbx"))
+            .current_dir(dir.path())
+            .env("CDSBX_HOME", &home)
+            .env(
+                "CDSBX_RUNTIME",
+                std::path::absolute(
+                    std::env::var_os("CDSBX_RUNTIME").context("set CDSBX_RUNTIME")?,
+                )?,
+            )
+            .args(args)
+            .output()
+            .map_err(anyhow::Error::from)
+    };
+    let recipe = dir.path().join("local.yaml");
+    let yaml = r#"
+version: 1
+kind: Profile
+name: local
+extends: base
+lockdown: true
+resources: {cpus: 2, memory: 768MiB}
+environment: {EXPECTED: approved}
+runtime:
+  command: [/bin/sh, -ec, 'test ! -e /sys/class/net/eth0; test "$(grep -c ^processor /proc/cpuinfo)" = 2; echo "$EXPECTED"']
+"#;
+    fs::write(&recipe, yaml)?;
+    let plan = cli(&["profile", "plan", "local.yaml"])?;
+    let output = String::from_utf8(plan.stderr)?;
+    let hash = output
+        .rsplit_once("Plan SHA256: ")
+        .context(output.clone())?
+        .1
+        .trim();
+    fs::write(&recipe, yaml.replace("approved", "changed"))?;
+    assert!(
+        !cli(&["profile", "build", "local.yaml", "--approve", hash])?
+            .status
+            .success()
+    );
+    fs::write(&recipe, yaml)?;
+    let build = cli(&["profile", "build", "local.yaml", "--approve", hash])?;
+    ensure!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    for args in [
+        &["prepare", "local"][..],
+        &["run", "--profile", "local", "--launch", "restore"],
+    ] {
+        let result = cli(args)?;
+        ensure!(
+            result.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        if args[0] == "run" {
+            assert_eq!(result.stdout, b"approved\n");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Windows WHP and Git"]
+fn clone_keeps_history_private_and_exports_without_host_changes() -> Result<()> {
+    use std::{fs, process::Command};
+    let dir = tempfile::tempdir()?;
+    let host = host(&dir)?;
+    let repo = dir.path().join("repo");
+    fs::create_dir(&repo)?;
+    fs::write(repo.join("tracked"), "first")?;
+    for args in [
+        &["init", "-q"][..],
+        &["add", "tracked"],
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "-qm",
+            "initial",
+        ],
+    ] {
+        ensure!(
+            Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .status()?
+                .success(),
+            "Git setup failed"
+        );
+    }
+    fs::write(repo.join("tracked"), "modified")?;
+    fs::write(repo.join("private"), "not tracked")?;
+    let mut config = Config {
+        profile: Profile::Dev,
+        ..Default::default()
+    };
+    config.workspace_mode(repo.clone(), "clone")?;
+    host.create("clone", config)?;
+    host.start("clone", Launch::Cold)?;
+    let result = (|| -> Result<()> {
+        let mut io = Output::default();
+        let command = "test ! -e private; test ! -e .cdsbx-history.bundle; git show HEAD:tracked | grep first; grep modified tracked; echo guest > tracked; git -c user.name=Test -c user.email=test@example.org commit -qam guest";
+        ensure!(
+            host.exec("clone", &shell(command), &mut io)? == 0,
+            "{}",
+            String::from_utf8_lossy(&io.err)
+        );
+        assert_eq!(host.diff("clone")?, ["M tracked"]);
+        let target = dir.path().join("changes.bundle");
+        host.export_commits("clone", &target)?;
+        ensure!(
+            Command::new("git")
+                .current_dir(&repo)
+                .args(["bundle", "verify"])
+                .arg(target)
+                .output()?
+                .status
+                .success(),
+            "invalid bundle"
+        );
+        assert_eq!(fs::read(repo.join("tracked"))?, b"modified");
+        Ok(())
+    })();
+    host.stop("clone")?;
+    result
+}
+
+#[test]
+#[ignore = "requires Windows WHP and a built guest"]
 fn full_reset_stops_sandboxes_and_pool() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let host = host(&dir)?;
