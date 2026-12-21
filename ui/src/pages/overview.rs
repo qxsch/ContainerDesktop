@@ -50,6 +50,17 @@ impl Metric {
             Metric::Network | Metric::DiskIo => 8_000.0,
         }
     }
+    /// The top of the y axis. CPU is a share of the whole machine, so it never needs more than 100%.
+    fn top(self, peak: f64) -> f64 {
+        let top = charts::nice_max(peak.max(self.floor()));
+        if self == Metric::Cpu { top.min(100.0) } else { top }
+    }
+}
+
+/// A container's CPU as a share of the whole machine, and how many cores that is. The engine
+/// counts 100% per core, so 16 busy cores arrive as 1600%.
+fn machine_share(cpu_percent: f64, ncpu: f64) -> (f64, String) {
+    (cpu_percent / ncpu.max(1.0), format!("{:.2} cores", cpu_percent / 100.0))
 }
 
 fn trim(v: f64) -> String {
@@ -112,7 +123,7 @@ fn build_chart(store: Store, metric: Metric) -> ChartData {
         }
     }
     let peak = sums.iter().cloned().fold(0.0, f64::max);
-    let ymax = charts::nice_max(peak.max(metric.floor()));
+    let ymax = metric.top(peak);
     let labels = (0..=4).map(|i| (i as f64 * 25.0, metric.axis(ymax * (1.0 - i as f64 / 4.0)))).collect();
     ChartData { svg: charts::stacked_area(&series, ymax, HISTORY_LEN), labels, legend }
 }
@@ -121,7 +132,7 @@ fn spark(store: Store, metric: Metric) -> String {
     let ncpu = store.status.with(|s| s.info.as_ref().map(|i| i.ncpu).unwrap_or(1)).max(1) as f64;
     let values: Vec<f64> = store.history.with(|h| h.totals.iter().map(|p| metric.value(p, ncpu)).collect());
     let peak = values.iter().cloned().fold(0.0, f64::max);
-    charts::sparkline(&values, Some(charts::nice_max(peak.max(metric.floor()))), HISTORY_LEN)
+    charts::sparkline(&values, Some(metric.top(peak)), HISTORY_LEN)
 }
 
 fn split_unit(s: &str) -> (String, String) {
@@ -231,6 +242,7 @@ pub fn Overview() -> impl IntoView {
                                 <div class="top-list">
                                     {rows.into_iter().map(|(c, s)| {
                                         let id = c.id.clone();
+                                        let (cpu_share, cores) = machine_share(s.cpu_percent, ncpu());
                                         let mem_pct = if s.mem_limit > 0 { s.mem_usage as f64 / s.mem_limit as f64 * 100.0 } else { 0.0 };
                                         view! {
                                             <button class="top-row" on:click=move |_| store.drawer.set(Some(id.clone()))>
@@ -239,8 +251,8 @@ pub fn Overview() -> impl IntoView {
                                                     <span class="names"><strong>{container_label(&c)}</strong><span>{c.compose_project.clone().unwrap_or_else(|| c.image.clone())}</span></span>
                                                 </span>
                                                 <span class="top-usage">
-                                                    {meter_neutral(s.cpu_percent.min(100.0), fmt::percent(s.cpu_percent))}
-                                                    <span class="faint num">{format!("{} · {}", fmt::bytes_iec(s.mem_usage as f64), fmt::percent(mem_pct))}</span>
+                                                    {meter_neutral(cpu_share, fmt::percent(cpu_share))}
+                                                    <span class="faint num">{format!("{cores} · {} · {}", fmt::bytes_iec(s.mem_usage as f64), fmt::percent(mem_pct))}</span>
                                                 </span>
                                             </button>
                                         }
@@ -329,5 +341,26 @@ fn ActivityCard() -> impl IntoView {
                 }
             }}
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{machine_share, Metric};
+
+    #[test]
+    fn top_consumers_show_the_share_of_the_machine() {
+        let (share, cores) = machine_share(1535.0, 16.0);
+        assert_eq!((share, cores.as_str()), (95.9375, "15.35 cores"));
+        let (share, cores) = machine_share(391.07, 16.0);
+        assert!((share - 24.441875).abs() < 1e-9);
+        assert_eq!(cores, "3.91 cores");
+    }
+
+    #[test]
+    fn the_cpu_axis_ends_at_the_whole_machine() {
+        assert_eq!(Metric::Cpu.top(95.9), 100.0);
+        assert_eq!(Metric::Cpu.top(24.4), 50.0);
+        assert_eq!(Metric::Network.top(95_900.0), 200_000.0);
     }
 }
