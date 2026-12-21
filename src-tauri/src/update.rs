@@ -83,7 +83,9 @@ impl Edition {
 }
 
 /// Reads GitHub's latest release. `None` when it is nothing to install, for example while the
-/// release workflow is still building the MSI.
+/// release workflow is still building the MSI. Pre-releases are never offered, whether GitHub
+/// marks them as one or only their version says so (1.3.0-1), so every update leads to a stable
+/// release, also from a pre-release.
 fn parse_release(json: &str, edition: Edition) -> Result<Option<Release>, String> {
     let gh: GhRelease = serde_json::from_str(json).map_err(|e| format!("GitHub sent an unexpected answer ({e})"))?;
     if gh.draft || gh.prerelease {
@@ -92,6 +94,9 @@ fn parse_release(json: &str, edition: Edition) -> Result<Option<Release>, String
     let Ok(version) = Version::parse(gh.tag_name.trim_start_matches('v')) else {
         return Ok(None);
     };
+    if !version.pre.is_empty() {
+        return Ok(None);
+    }
     let Some(msi) = gh.assets.iter().find(|a| is_installer_name(&a.name, edition)) else {
         return Ok(None);
     };
@@ -620,6 +625,23 @@ mod tests {
         assert!(newer(&Version::new(0, 10, 0), release()).is_none());
         assert!(newer(&Version::new(1, 0, 0), release()).is_none());
         assert!(Version::parse("1.0.0-1").unwrap() < Version::new(1, 0, 0));
+    }
+
+    #[test]
+    fn never_offers_a_pre_release() {
+        let stable = ["ContainerDesktop-1.3.0-x64-ui.msi", "ContainerDesktop-1.3.0-x64-ui.msi.sha256"];
+        let marked = release_json("v1.3.0", &stable).replace(r#""prerelease":false"#, r#""prerelease":true"#);
+        assert!(parse_release(&marked, Edition::UiOnly).unwrap().is_none());
+        // Published without GitHub's pre-release mark, so it would be the latest release.
+        let unmarked = release_json("v1.3.0-1", &["ContainerDesktop-1.3.0-1-x64-ui.msi", "ContainerDesktop-1.3.0-1-x64-ui.msi.sha256"]);
+        assert!(parse_release(&unmarked, Edition::UiOnly).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_pre_release_is_offered_the_next_stable_release() {
+        let release = || parse_release(&release_json("v1.3.0", &["ContainerDesktop-1.3.0-x64-ui.msi", "ContainerDesktop-1.3.0-x64-ui.msi.sha256"]), Edition::UiOnly).unwrap();
+        assert!(newer(&Version::parse("1.3.0-2").unwrap(), release()).is_some());
+        assert!(newer(&Version::parse("1.4.0-1").unwrap(), release()).is_none());
     }
 
     #[test]
