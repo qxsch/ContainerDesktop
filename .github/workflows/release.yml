@@ -16,8 +16,8 @@ name: Release
 #
 # The tag sets the app version (Cargo.toml [workspace.package]), so the MSI, the exe and Settings
 # all show 1.0.0 for v1.0 or v1.0.0. To promote the same tag later, mark it as a pre-release on
-# GitHub (gh release create v1.0.0 --prerelease). The updater checks only Latest and never offers
-# a tag with a pre-release suffix such as v1.0.0-1. Invalid MSI versions fail before the build.
+# GitHub (gh release create v1.0.0 --prerelease). The updater checks only Latest and ignores releases
+# marked as pre-releases. Tags must be stable MAJOR.MINOR or MAJOR.MINOR.PATCH versions.
 #
 # Run the workflow by hand with a version for a dry run: it builds the MSIs as workflow artifacts
 # and touches no release.
@@ -127,11 +127,8 @@ jobs:
         shell: pwsh
         run: ./scripts/fetch-cli-tools.ps1 -Output backend/dist
 
-      # Without this override WiX would record 0.81.0-1 as 0.81.0.1 instead of 0.81.0.
       - name: Build the MSI
-        shell: pwsh
-        run: |
-          cargo tauri build --ci ${{ matrix.tauri-config }} --config '{"bundle":{"windows":{"wix":{"version":"${{ steps.version.outputs.msi_version }}"}}}}'
+        run: cargo tauri build --ci ${{ matrix.tauri-config }}
 
       - name: Name the MSI and its checksum
         id: msi

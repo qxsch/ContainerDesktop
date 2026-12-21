@@ -94,7 +94,7 @@ fn stable_version(text: &str) -> Option<Version> {
     parts.next().is_none().then(|| Version::new(major, minor, patch))
 }
 
-/// Only GitHub's current Latest counts. A pre-release with a numeric tag can later be promoted.
+/// Only GitHub's current Latest counts. A pre-release can later be promoted without changing its stable tag.
 fn parse_release(json: &str, edition: Edition) -> Result<Option<Release>, String> {
     let gh: GhRelease = serde_json::from_str(json).map_err(|e| format!("GitHub sent an unexpected answer ({e})"))?;
     if gh.draft || gh.prerelease {
@@ -650,17 +650,15 @@ mod tests {
             assert_eq!(found.info.version, "0.80.0");
             assert!(newer(&Version::new(0, 80, 0), Some(found)).is_none());
         }
-        for tag in ["v0", "v0.", "v0..0", "v0.80.", "v0.80.0.0", "v0.80.0+1", "vv0.80.0", "0.80.0"] {
+        for tag in ["v0", "v0.", "v0..0", "v0.80.", "v0.80.0.0", "v0.80.0+1", "vv0.80.0", "V0.80.0", "0.80.0"] {
             assert!(parse_release(&ui_release(tag, "0.80.0"), Edition::UiOnly).unwrap().is_none(), "{tag}");
         }
     }
 
     #[test]
     fn never_offers_a_pre_release() {
-        for tag in ["v1.3.0-1", "v1.3.0-rc.1", "v1.3-2"] {
-            assert!(parse_release(&ui_release(tag, "1.3.0"), Edition::UiOnly).unwrap().is_none(), "{tag}");
-        }
-        for msi in ["1.3.0-1", "1.4.0"] {
+        assert!(parse_release(&ui_release("v1.3.0-rc.1", "1.3.0"), Edition::UiOnly).unwrap().is_none());
+        for msi in ["1.3.0-rc.1", "1.4.0"] {
             assert!(parse_release(&ui_release("v1.3.0", msi), Edition::UiOnly).unwrap().is_none());
         }
     }
@@ -673,9 +671,8 @@ mod tests {
 
         let release = || parse_release(&stable, Edition::UiOnly).unwrap();
         assert!(newer(&Version::new(1, 2, 9), release()).is_some());
-        assert!(newer(&Version::parse("1.3.0-2").unwrap(), release()).is_some());
         assert!(newer(&Version::new(1, 3, 0), release()).is_none());
-        assert!(newer(&Version::parse("1.4.0-1").unwrap(), release()).is_none());
+        assert!(newer(&Version::new(1, 4, 0), release()).is_none());
     }
 
     #[test]
