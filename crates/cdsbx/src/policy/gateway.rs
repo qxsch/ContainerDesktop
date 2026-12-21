@@ -1636,6 +1636,16 @@ mod tests {
         line
     }
 
+    fn wait_for_proxy_workers(gateway: &Gateway) {
+        // Both broker and service workers can send the response before recording the event.
+        let shared = gateway.shared.as_ref().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while shared.connections.load(Ordering::Acquire) != 0 {
+            assert!(Instant::now() < deadline, "proxy workers did not finish");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     #[test]
     #[cfg(windows)]
     fn windows_interface_check_refuses_a_mixed_local_answer() -> Result<()> {
@@ -1751,6 +1761,7 @@ mod tests {
                 "{request:?}: {line}"
             );
         }
+        wait_for_proxy_workers(&gateway);
         let (events, _) = log::read(dir.path(), 0).unwrap();
         assert_eq!(events[0].action, EventAction::Apply);
         let denied: Vec<_> = events
@@ -1799,6 +1810,7 @@ mod tests {
             let line = proxy(port, &request);
             assert!(line.starts_with("HTTP/1.1 403"), "{request:?}: {line}");
         }
+        wait_for_proxy_workers(&gateway);
         let (events, _) = log::read(dir.path(), 0).unwrap();
         assert!(events
             .iter()
