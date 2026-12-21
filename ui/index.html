@@ -4,6 +4,9 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Container Desktop</title>
+    <!-- No WebView menu (Back, Refresh, Save as, Print), also before the app has loaded. Only the default action is
+         cancelled, so a component can still listen for contextmenu and open its own menu. -->
+    <script>window.addEventListener("contextmenu", (e) => e.preventDefault(), true);</script>
     <link data-trunk rel="css" href="style/base.css" />
     <link data-trunk rel="css" href="style/layout.css" />
     <link data-trunk rel="css" href="style/components.css" />
