@@ -402,6 +402,54 @@ fn proxy_policies_on_restored_guest() -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires Windows WHP, the dev guest and public HTTP and HTTPS"]
+fn brokered_and_native_firewall_policies_on_a_real_guest() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let host = host(&dir)?;
+    host.prepare(Profile::Dev, true)?;
+    let yaml = |text: &str| Policy::from_yaml(serde_yaml::from_str(text).unwrap());
+    let brokered = yaml(
+        "{mode: brokered, default: deny, rules: [
+            {action: allow, protocol: https, domains: [example.org]},
+            {action: allow, protocol: http, domains: [example.com], ports: [80], methods: [GET], paths: ['/']}]}",
+    )?;
+    let brokered_script = r#"
+        curl -fsS --max-time 15 https://example.org -o /dev/null
+        curl -fsS --max-time 15 http://example.com/ -o /dev/null
+        test "$(curl -s --max-time 10 -o /dev/null -w '%{http_code}' http://example.com/blocked)" = 403
+        test "$(curl -s --max-time 10 -o /dev/null -w '%{http_code}' -X POST http://example.com/)" = 403
+        test "$(curl -s --max-time 5 -o /dev/null -w '%{http_connect}' https://example.com || true)" = 403
+        if curl --noproxy '*' --max-time 2 -ks https://1.1.1.1 -o /dev/null; then exit 1; fi
+    "#;
+    let firewall = yaml(
+        "{mode: firewall, default: deny, dns: true, rules: [
+            {name: https, action: allow, protocol: tcp, ports: [443]}]}",
+    )?;
+    let firewall_script = r#"
+        test -z "${HTTPS_PROXY:-}"
+        grep -qx 'nameserver 10.0.0.1' /etc/resolv.conf
+        curl -fsS --max-time 15 https://example.org -o /dev/null
+        if curl --max-time 4 -s http://example.org -o /dev/null; then exit 1; fi
+        if curl --max-time 4 -ks https://192.168.0.1 -o /dev/null; then exit 1; fi
+    "#;
+    for (network, script) in [(brokered, brokered_script), (firewall, firewall_script)] {
+        let mut io = Output::default();
+        let (code, _) = host.run(
+            Config {
+                profile: Profile::Dev,
+                network,
+                ..Default::default()
+            },
+            Launch::Auto,
+            &shell(script),
+            &mut io,
+        )?;
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&io.err));
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires Windows WHP and a built guest"]
 fn persistent_disk_and_live_mounts() -> Result<()> {
     let dir = tempfile::tempdir()?;
