@@ -80,35 +80,6 @@ fn deny_wins_over_required_endpoints_and_no_implicit_build_access() -> Result<()
         assert!(host.plan_profile(&path, None, None).is_err(), "{extra}");
     }
 
-    #[test]
-    fn documented_profiles_and_project_are_valid() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let host = host(&dir)?;
-        let file = dir.path().join("cdsbx.yaml");
-        let guide = include_str!("../../../docs/cdsbx-profiles.md");
-        let mut checked = vec![];
-        for example in guide.split("```yaml").skip(1) {
-            let yaml = example.split("```").next().unwrap().trim();
-            if !yaml.starts_with("version:") {
-                continue;
-            }
-            fs::write(&file, yaml)?;
-            if yaml.contains("kind: Profile") {
-                let plan = host.plan_profile(&file, None, None)?;
-                checked.push(plan.name);
-            } else {
-                let plan = host.plan(&file)?;
-                assert!(matches!(plan.config.network, Policy::None));
-                assert_eq!(plan.config.publish[0].host, 8080);
-                checked.push(plan.name);
-            }
-        }
-        assert_eq!(
-            checked,
-            ["hello", "ghcp", "claude", "model-client", "webapp"]
-        );
-        Ok(())
-    }
     fs::write(
         &path,
         format!("{header}build:\n  packages: [nodejs, npm]\n  npm: ['@org/tool@1.0.0']\n"),
@@ -120,6 +91,36 @@ fn deny_wins_over_required_endpoints_and_no_implicit_build_access() -> Result<()
     );
     assert!(matches!(plan.builder.network, Policy::None));
     assert!(plan.config.network.allows_https("login.example.org"));
+    Ok(())
+}
+
+#[test]
+fn documented_profiles_and_project_are_valid() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let host = host(&dir)?;
+    let file = dir.path().join("cdsbx.yaml");
+    let guide = include_str!("../../../docs/cdsbx-profiles.md");
+    let mut checked = vec![];
+    for example in guide.split("```yaml").skip(1) {
+        let yaml = example.split("```").next().unwrap().trim();
+        if !yaml.starts_with("version:") {
+            continue;
+        }
+        fs::write(&file, yaml)?;
+        if yaml.contains("kind: Profile") {
+            let plan = host.plan_profile(&file, None, None)?;
+            checked.push(plan.name);
+        } else {
+            let plan = host.plan(&file)?;
+            assert!(matches!(plan.config.network, Policy::None));
+            assert_eq!(plan.config.publish[0].host, 8080);
+            checked.push(plan.name);
+        }
+    }
+    assert_eq!(
+        checked,
+        ["hello", "ghcp", "claude", "model-client", "webapp"]
+    );
     Ok(())
 }
 

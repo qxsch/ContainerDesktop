@@ -10,3 +10,4 @@ cdsbx-protocol = { path = "../cdsbx-protocol" }
 libc = "0.2"
 nix = { version = "0.31", default-features = false, features = ["mount","hostname"] }
 nvx = { version = "=0.2.0-alpha.29", default-features = false, features = ["guest"] }
+sha2 = "0.10"

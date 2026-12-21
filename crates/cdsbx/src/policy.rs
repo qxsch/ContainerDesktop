@@ -36,6 +36,8 @@ pub enum Policy {
     Brokered(Brokered),
     /// IP, CIDR, protocol and port rules enforced natively by OpenVMM.
     Firewall(Firewall),
+    /// Exact HTTPS operations performed by the host on the guest's behalf; no tunnel at all.
+    Services(crate::services::Services),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -218,6 +220,11 @@ fn list(items: &[impl fmt::Display]) -> String {
         .join(", ")
 }
 
+/// Whether `ip` is an ordinary public address, outside every private and reserved range.
+pub(crate) fn public(ip: std::net::Ipv4Addr) -> bool {
+    matches!(net::classify(ip.into()), net::Class::Public)
+}
+
 impl Policy {
     /// Reads the `network:` block of a profile or sandbox file:
     /// `{mode: none|allowlist|denylist|brokered|firewall, default: deny|allow, domains: [...],
@@ -242,6 +249,7 @@ impl Policy {
             }
             Self::Brokered(b) => b.validate(),
             Self::Firewall(f) => f.validate(),
+            Self::Services(s) => s.validate(),
         }
     }
 
@@ -257,6 +265,7 @@ impl Policy {
             Self::Denylist(_) => "denylist",
             Self::Brokered(_) => "brokered",
             Self::Firewall(_) => "firewall",
+            Self::Services(_) => "services",
         }
     }
 
@@ -270,8 +279,8 @@ impl Policy {
 
     /// Whether HTTPS CONNECT to port 443 of `host` passes the name-level rules. Use this to check
     /// that a profile's required endpoints remain reachable. Address vetting still happens when a
-    /// connection resolves, so `true` is necessary, not sufficient. Always `false` for `none` and
-    /// `firewall`, which cannot express DNS names.
+    /// connection resolves, so `true` is necessary, not sufficient. Always `false` for `none`,
+    /// `firewall`, which cannot express DNS names, and `services`, which has no tunnel.
     pub fn allows_https(&self, host: &str) -> bool {
         broker::Rules::compile(self)
             .is_some_and(|rules| rules.decide(&broker::Request::connect(host, 443)).allow)
@@ -305,6 +314,7 @@ impl Policy {
             }
             Self::Brokered(b) => b.describe(&mut lines),
             Self::Firewall(f) => f.describe(&mut lines),
+            Self::Services(s) => s.describe(&mut lines),
         }
         if self.online() {
             lines.push(

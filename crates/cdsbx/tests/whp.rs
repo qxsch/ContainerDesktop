@@ -471,6 +471,21 @@ fn single_use_pool() -> Result<()> {
     std::thread::scope(|scope| -> Result<()> {
         let server = scope.spawn(|| host.serve_pool(|| quit.load(Ordering::Acquire)));
         let result = (|| -> Result<()> {
+            wait_for(|| host.pool_ready().unwrap_or(false))?;
+            let mut io = Output::default();
+            let (code, mode) = host.run(
+                Config {
+                    env: [("CUSTOM".into(), "ok".into())].into(),
+                    ..Default::default()
+                },
+                Launch::Auto,
+                &shell(r#"test "$CUSTOM" = ok"#),
+                &mut io,
+            )?;
+            ensure!(
+                code == 0 && mode == Launch::Restore,
+                "pool ignored command settings"
+            );
             let mut ids = Vec::new();
             for _ in 0..3 {
                 let start = Instant::now();
@@ -528,6 +543,172 @@ fn private_engine_and_compose() -> Result<()> {
         },
         Launch::Restore,
         &shell(script),
+        &mut io,
+    )?;
+    assert_eq!(status, 0, "{}", String::from_utf8_lossy(&io.err));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Windows WHP and the Docker guest with erofs-utils"]
+fn built_docker_image_retains_private_engine_offline() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let host = host(&dir)?;
+    let build = Config {
+        profile: Profile::Docker,
+        env: [("MARKER".into(), "ready".into())].into(),
+        ..Default::default()
+    };
+    let id = host.build_image(
+        &build,
+        &[
+            shell(r#"test ! -e /sys/class/net/eth0; printf '#!/bin/sh\necho %s\n' "$MARKER" > /usr/local/bin/marker"#),
+            vec!["chmod".into(), "+x".into(), "/usr/local/bin/marker".into()],
+        ],
+    )?;
+    let mut io = Output::default();
+    let (status, actual) = host.run(
+        Config {
+            profile: Profile::Docker,
+            image: Some(id),
+            ..Default::default()
+        },
+        Launch::Auto,
+        &shell(
+            r#"
+            test ! -e /sys/class/net/eth0
+            test -z "${HTTPS_PROXY-}${MARKER-}"
+            test "$(marker)" = ready
+            docker info >/dev/null
+        "#,
+        ),
+        &mut io,
+    )?;
+    assert_eq!(actual, Launch::Cold);
+    assert_eq!(status, 0, "{}", String::from_utf8_lossy(&io.err));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Windows WHP and a built guest with erofs-utils"]
+fn built_images_are_cached_immutable_and_chainable() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let host = host(&dir)?;
+    let err = host
+        .build_image(&Config::default(), &[shell("touch partial; exit 23")])
+        .unwrap_err();
+    assert!(err.to_string().contains("status 23"), "{err:#}");
+    for subdir in ["images", "runs"] {
+        assert!(std::fs::read_dir(dir.path().join("state").join(subdir))?
+            .next()
+            .is_none());
+    }
+
+    let commands = [shell(
+        "test ! -e partial; echo base > /usr/local/bin/mark; touch /tmp/transient",
+    )];
+    let id = host.build_image(&Config::default(), &commands)?;
+    let modified = host.image_modified(&id)?;
+    assert_eq!(host.build_image(&Config::default(), &commands)?, id);
+    assert_eq!(host.image_modified(&id)?, modified);
+    host.remove_image(&id)?;
+    assert_eq!(host.build_image(&Config::default(), &commands)?, id);
+    let child = host.build_image(
+        &Config {
+            image: Some(id.clone()),
+            user: Some("user".into()),
+            workdir: Some("/home/user".into()),
+            ..Default::default()
+        },
+        &[shell(
+            "test $(id -u) = 1000; cat /usr/local/bin/mark > saved",
+        )],
+    )?;
+    host.remove_image(&id)?;
+    assert_eq!(host.list_images()?, std::slice::from_ref(&child));
+    let config = Config {
+        image: Some(child),
+        workdir: Some("/home/user".into()),
+        env: [("VALUE".into(), "two words".into())].into(),
+        ..Default::default()
+    };
+    host.create("built", config.clone())?;
+    host.start("built", Launch::Auto)?;
+    let result = (|| -> Result<()> {
+        let mut io = Output::default();
+        let script = r#"
+            test "$(id -u):$HOME:$PWD:$VALUE" = '1000:/home/user:/home/user:two words'
+            test ! -e /tmp/transient
+            grep -q base saved
+            echo changed > saved
+            echo project > /workspace/project
+        "#;
+        assert_eq!(
+            host.exec("built", &shell(script), &mut io)?,
+            0,
+            "{}",
+            String::from_utf8_lossy(&io.err)
+        );
+        assert_eq!(host.diff("built")?, ["A project"]);
+        host.stop("built")?;
+        host.start("built", Launch::Cold)?;
+        assert_eq!(
+            host.exec("built", &shell("grep -q changed saved"), &mut io)?,
+            0
+        );
+        Ok(())
+    })();
+    host.stop("built")?;
+    result?;
+    let mut io = Output::default();
+    let (status, _) = host.run(
+        config,
+        Launch::Cold,
+        &shell("grep -q base saved; test ! -e /workspace/project"),
+        &mut io,
+    )?;
+    assert_eq!(status, 0, "{}", String::from_utf8_lossy(&io.err));
+    host.reset_all()?;
+    assert!(host.list_images()?.is_empty());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Windows WHP, the dev guest and public Alpine/npm HTTPS"]
+fn built_packages_work_without_build_network() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let host = host(&dir)?;
+    let registry = std::env::var("CDSBX_TEST_NPM_REGISTRY")
+        .unwrap_or_else(|_| "https://registry.npmjs.org/".into());
+    let domain = registry
+        .strip_prefix("https://")
+        .and_then(|url| url.split('/').next())
+        .context("use an HTTPS test registry")?;
+    let mut domains = vec!["dl-cdn.alpinelinux.org".into(), domain.into()];
+    if let Ok(extra) = std::env::var("CDSBX_TEST_NPM_DOMAINS") {
+        domains.extend(extra.split(',').map(str::to_owned));
+    }
+    let id = host.build_image(
+        &Config {
+            profile: Profile::Dev,
+            network: Policy::Allowlist(domains),
+            env: [("npm_config_registry".into(), registry)].into(),
+            ..Default::default()
+        },
+        &[
+            shell("apk add --no-cache nodejs npm"),
+            shell("npm install --ignore-scripts --no-audit --no-fund --fetch-retries=0 --fetch-timeout=15000 is-number@7.0.0"),
+        ],
+    )?;
+    let mut io = Output::default();
+    let (status, _) = host.run(
+        Config {
+            profile: Profile::Dev,
+            image: Some(id),
+            ..Default::default()
+        },
+        Launch::Auto,
+        &shell("test ! -e /sys/class/net/eth0; node --version; test -f node_modules/is-number/index.js"),
         &mut io,
     )?;
     assert_eq!(status, 0, "{}", String::from_utf8_lossy(&io.err));

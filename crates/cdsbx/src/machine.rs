@@ -24,10 +24,11 @@ use nvx::{
         view::{MachineIdMode, View},
     },
 };
-use sha2::{Digest, Sha256};
+#[cfg(windows)]
+use std::io;
 use std::{
     collections::BTreeMap,
-    fs, io,
+    fs,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -35,6 +36,7 @@ use std::{
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(45);
 pub(crate) enum Purpose<'a> {
     Capture,
+    Build,
     Ephemeral,
     Pool(&'a str),
     Run,
@@ -534,10 +536,8 @@ impl Host {
             let path = self.pack.join(name);
             ensure!(path.is_file(), "missing {}", path.display());
             if check {
-                let mut h = Sha256::new();
-                io::copy(&mut fs::File::open(path)?, &mut h)?;
                 ensure!(
-                    digest == &format!("{:x}", h.finalize()),
+                    digest == &crate::hash(fs::File::open(path)?)?,
                     "integrity check failed for {name}"
                 );
             }
@@ -649,7 +649,20 @@ impl Host {
         network: Option<Attachment>,
         purpose: Purpose<'_>,
     ) -> Result<(Machine, Option<snapshot::CaptureContext>)> {
+        config.validate_command()?;
         let capture = matches!(purpose, Purpose::Capture);
+        let builder = matches!(purpose, Purpose::Build);
+        // A stock snapshot has the bundled disk geometry, not this image's.
+        let mode = if config.image.is_some() {
+            ensure!(
+                matches!(mode, Launch::Auto | Launch::Cold),
+                "managed images require cold or auto launch"
+            );
+            Launch::Cold
+        } else {
+            mode
+        };
+        let image = self.root_image(config)?;
         let profile = config.profile;
         let runtime = self.runtime(profile, false)?;
         let template = self.template(config, network.is_some());
@@ -682,7 +695,6 @@ impl Host {
                 }
             }
         };
-        let image = self.image(profile);
         let memory = config.memory_mib();
         let cpus = config.cpus();
         let capacity = |boot| Capacity {
@@ -784,7 +796,7 @@ impl Host {
                 .process,
             name,
         )?);
-        if matches!(purpose, Purpose::Ephemeral) {
+        if matches!(purpose, Purpose::Ephemeral | Purpose::Build) {
             crate::store::track_ephemeral(&machine, profile)?;
         }
         let deadline = Instant::now() + TIMEOUT;
@@ -808,9 +820,19 @@ impl Host {
                     dns: network.as_ref().and_then(|n| n.dns),
                     persistent: disk.is_some(),
                     format: disk.is_some_and(|(_, new)| new),
-                    docker: profile == Profile::Docker,
+                    docker: profile == Profile::Docker && !builder,
+                    builder,
                     import: config.workspace.is_some(),
                     git_clone: config.git_clone && config.workspace.is_some(),
+                    env: {
+                        let mut env = config.env.clone();
+                        if let Some(network) = &network {
+                            env.extend(network.env.clone());
+                        }
+                        env
+                    },
+                    user: config.user.clone(),
+                    workdir: config.workdir.clone(),
                 }),
                 deadline,
             )?;

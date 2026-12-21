@@ -11,6 +11,7 @@ Every cdsbx sandbox starts with no network. A network policy grants exactly the 
 | `denylist` | Windows broker | HTTPS 443 to public DNS names except listed ones | Yes | Yes |
 | `brokered` | Windows broker | DNS names, HTTPS (SNI), plain HTTP methods and paths, raw TCP ports, destination networks | Yes | Yes |
 | `firewall` | OpenVMM native rules | IPv4 and IPv6 addresses and CIDRs, TCP, UDP and ICMP, ports and port ranges | Restart required | No |
+| `services` | Windows host client | Only listed exact HTTPS operations (domain, method, path); no tunnel. See [service grants](cdsbx-profiles.md#restrict-https-to-one-operation-instead-of-an-entire-domain) | Restart required | Allowed and refused operations, without the capability key |
 
 NVX cannot combine its proxy-only adapter with native egress rules, so a sandbox uses exactly one backend. The broker modes see DNS names and, for plain HTTP, requests. The firewall sees only packets: addresses, protocols and ports.
 

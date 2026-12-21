@@ -13,8 +13,10 @@ use nvx::{
     },
     protocol::root::{DISTRO_MMIO_BASE, SCRATCH_MMIO_BASE},
 };
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, VecDeque},
+    ffi::CString,
     fs::{self, File},
     io::{self, Read, Write},
     net::{Ipv4Addr, TcpStream},
@@ -91,6 +93,16 @@ fn bind(src: &str, dst: &str, recursive: bool) -> Result<()> {
 }
 
 fn setup(config: &Setup) -> Result<()> {
+    if config.builder {
+        ensure!(
+            config.persistent
+                && config.format
+                && config.mounts.is_empty()
+                && !config.import
+                && !config.docker,
+            "a builder requires a fresh private disk and no exports"
+        );
+    }
     let restricted = Flags::MS_NODEV | Flags::MS_NOSUID;
     for dir in ["/dev/pts", "/dev/shm", "/guest", "/lower", "/upper"] {
         fs::create_dir_all(dir)?;
@@ -286,6 +298,13 @@ fn freeze(value: bool) -> Result<()> {
 }
 
 fn command(config: &Setup, argv: &[String], tty: bool) -> Result<Command> {
+    let root = match config.user.as_deref() {
+        None => config.docker,
+        Some("root") => true,
+        Some("user") => false,
+        _ => bail!("invalid guest user"),
+    };
+    let cwd = CString::new(config.workdir.as_deref().unwrap_or("/workspace"))?;
     let mut cmd = Command::new(argv.first().context("missing executable")?);
     cmd.args(&argv[1..])
         .env_clear()
@@ -294,7 +313,8 @@ fn command(config: &Setup, argv: &[String], tty: bool) -> Result<Command> {
             "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
         )
         .env("TERM", "xterm-256color")
-        .env("HOME", if config.docker { "/root" } else { "/home/user" });
+        .env("HOME", if root { "/root" } else { "/home/user" })
+        .envs(&config.env);
     if let Some(port) = config.proxy {
         for key in ["HTTPS_PROXY", "https_proxy", "http_proxy", "HTTP_PROXY"] {
             cmd.env(key, format!("http://10.0.0.1:{port}"));
@@ -304,7 +324,6 @@ fn command(config: &Setup, argv: &[String], tty: bool) -> Result<Command> {
     let group = File::options()
         .write(true)
         .open(format!("{GROUP}/agent/cgroup.procs"))?;
-    let root = config.docker;
     // No allocation or locks after fork. Enter the workload cgroup before dropping privilege.
     unsafe {
         cmd.pre_exec(move || {
@@ -312,12 +331,13 @@ fn command(config: &Setup, argv: &[String], tty: bool) -> Result<Command> {
                 || libc::setsid() < 0
                 || (tty && libc::ioctl(0, libc::TIOCSCTTY, 0) < 0)
                 || libc::chroot(c"/guest".as_ptr()) != 0
-                || libc::chdir(c"/workspace".as_ptr()) != 0
+                || libc::chdir(c"/".as_ptr()) != 0
                 || (!root
                     && (libc::setgroups(0, std::ptr::null()) != 0
                         || libc::setgid(1000) != 0
                         || libc::setuid(1000) != 0
                         || libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0))
+                || libc::chdir(cwd.as_ptr()) != 0
             {
                 return Err(io::Error::last_os_error());
             }
@@ -329,7 +349,13 @@ fn command(config: &Setup, argv: &[String], tty: bool) -> Result<Command> {
 
 fn start_engine(config: &Setup) -> Result<Child> {
     let log = File::create("/guest/run/dockerd.log")?;
-    let mut child = command(config, &["/usr/local/bin/dockerd".into()], false)?
+    // Profile command overrides must never become the daemon's root environment.
+    let engine = Setup {
+        docker: true,
+        proxy: config.proxy,
+        ..Default::default()
+    };
+    let mut child = command(&engine, &["/usr/local/bin/dockerd".into()], false)?
         .args([
             "--host=unix:///run/docker.sock",
             "--cgroup-parent=/workloads",
@@ -484,6 +510,51 @@ type Link = Connection<Terminal>;
 fn send(link: &mut Link, msg: Message) -> Result<()> {
     link.send(&msg.encode()?)?;
     Ok(())
+}
+
+fn seal(link: &mut Link) -> Result<()> {
+    fs::write(format!("{GROUP}/cgroup.kill"), "1")?;
+    let end = Instant::now() + Duration::from_secs(5);
+    while !fs::read_to_string(format!("{GROUP}/cgroup.events"))?
+        .lines()
+        .any(|line| line == "populated 0")
+    {
+        ensure!(Instant::now() < end, "builder workloads still running");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // A non-recursive bind sees the merged root, not its live /dev, /proc, /sys, /run or /tmp.
+    fs::create_dir("/image")?;
+    bind("/guest", "/image", false)?;
+    let path = "/upper/root.erofs";
+    checked(Command::new("/usr/bin/mkfs.erofs").args([
+        "-T",
+        "0",
+        "-U",
+        "11111111-1111-1111-1111-111111111111",
+        "-z",
+        "lz4",
+        "-d0",
+        "--quiet",
+        "--exclude-path=etc/machine-id",
+        "--exclude-path=etc/hosts",
+        path,
+        "/image",
+    ]))?;
+    checked(Command::new("/usr/bin/fsck.erofs").args(["--extract", path]))?;
+
+    let mut image = File::open(path)?;
+    let mut hash = Sha256::new();
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        let size = image.read(&mut buffer)?;
+        if size == 0 {
+            break;
+        }
+        hash.update(&buffer[..size]);
+        send(link, Message::ImageChunk(buffer[..size].to_vec()))?;
+    }
+    send(link, Message::Sealed(format!("{:x}", hash.finalize())))
 }
 
 fn stream(file: &mut Option<File>, stderr: bool) -> Result<Option<Exec>> {
@@ -664,6 +735,14 @@ impl Session {
                 setup(&cfg)?;
                 self.config = Some(cfg);
                 send(link, Message::Ok)?;
+            }
+            Message::Seal
+                if self.config.as_ref().is_some_and(|cfg| cfg.builder)
+                    && self.execs.is_empty()
+                    && self.ports.is_empty()
+                    && !self.paused =>
+            {
+                seal(link)?;
             }
             Message::Exec(id, exec) => {
                 if let Err(e) = self.execution(link, id, exec) {

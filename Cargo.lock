@@ -652,6 +652,7 @@ dependencies = [
  "libc",
  "nix 0.31.4",
  "nvx",
+ "sha2 0.10.9",
 ]
 
 [[package]]

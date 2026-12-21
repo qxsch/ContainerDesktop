@@ -7,14 +7,14 @@ use super::{
     net::GATEWAY,
     Policy,
 };
-use crate::{Host, State};
+use crate::{services::Services, Host, State};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use nvx::host::network::{Access, NetworkPolicy, NetworkProxy, ProxyScheme};
 use rustls::server::Acceptor;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fs::{self, File, TryLockError},
     io::{self, BufReader, ErrorKind, Read, Write},
     net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
@@ -43,6 +43,8 @@ pub(crate) struct Attachment {
     pub policy: NetworkPolicy,
     pub proxy: Option<u16>,
     pub dns: Option<Ipv4Addr>,
+    /// Guest variables, such as the capability URLs of a `services` policy.
+    pub env: BTreeMap<String, String>,
 }
 
 impl Attachment {
@@ -52,6 +54,7 @@ impl Attachment {
             policy: NetworkPolicy::new(Access::Deny),
             proxy: None,
             dns: None,
+            env: BTreeMap::new(),
         }
     }
 }
@@ -129,6 +132,7 @@ struct Shared {
     sink: Sink,
     stopping: AtomicBool,
     connections: AtomicUsize,
+    services: Option<Services>,
 }
 
 /// An established connection stays only while the current rules still permit it in the same
@@ -596,10 +600,30 @@ impl Ctx<'_> {
     }
 }
 
+/// A `services` policy has no tunnel: only its exact operations, performed by the host.
+fn serve_service(shared: &Shared, services: &Services, reader: BufReader<TcpStream>, raw: &[u8]) {
+    let Ok(client) = reader.get_ref().try_clone() else {
+        return;
+    };
+    let event = match services.serve(reader, raw) {
+        Ok(()) => NetworkEvent::new(EventAction::Allow).reason("service operation performed"),
+        Err(e) => {
+            reply(&client, "403 Forbidden");
+            NetworkEvent::new(EventAction::Deny).reason(format!("service: {e:#}"))
+        }
+    };
+    let _ = client.shutdown(Shutdown::Both);
+    shared.sink.record(&event);
+}
+
 fn serve(shared: &Shared, client: TcpStream) -> Result<()> {
     timeout(&client, HANDSHAKE)?;
     let mut reader = BufReader::new(client);
     let raw = http::read_head(&mut reader, http::MAX_HEAD)?;
+    if let Some(services) = &shared.services {
+        serve_service(shared, services, reader, &raw);
+        return Ok(());
+    }
     let (rules, generation) = shared.snapshot();
     let ctx = Ctx {
         shared,
@@ -770,7 +794,21 @@ impl Gateway {
             dir: dir.map(Path::to_owned),
             _lock: lock,
         };
-        let Some(rules) = Rules::compile(policy) else {
+        let services = match policy {
+            Policy::Services(s) => {
+                let mut s = s.clone();
+                s.activate()?;
+                Some(s)
+            }
+            _ => None,
+        };
+        // A service gateway denies every tunnel; only its exact operations pass.
+        let compiled = if services.is_some() {
+            Rules::compile(&Policy::None)
+        } else {
+            Rules::compile(policy)
+        };
+        let Some(rules) = compiled else {
             let Policy::Firewall(firewall) = policy else {
                 bail!("unsupported network policy");
             };
@@ -778,6 +816,7 @@ impl Gateway {
                 policy: firewall.compile()?,
                 proxy: None,
                 dns: firewall.dns.then_some(GATEWAY),
+                env: BTreeMap::new(),
             };
             sink.record(&NetworkEvent::new(EventAction::Apply).reason(
                 "firewall policy applied natively by OpenVMM; per-connection logging is unavailable",
@@ -797,15 +836,21 @@ impl Gateway {
             sink,
             stopping: AtomicBool::new(false),
             connections: AtomicUsize::new(0),
+            services: services.clone(),
         });
         gateway.port = port;
         gateway.shared = Some(shared.clone());
+        let mut env = BTreeMap::new();
+        if let Some(services) = &services {
+            services.variables(port, &mut env)?;
+        }
         gateway.attachment = Attachment {
             policy: NetworkPolicy::proxy_only(
                 NetworkProxy::new(port).with_scheme(ProxyScheme::Http),
             ),
-            proxy: Some(port),
+            proxy: services.is_none().then_some(port),
             dns: None,
+            env,
         };
         let worker = shared.clone();
         gateway.listener = Some(
@@ -813,7 +858,7 @@ impl Gateway {
                 .name("cdsbx-gateway".into())
                 .spawn(move || accept(worker, socket))?,
         );
-        if let Some(dir) = dir {
+        if let Some(dir) = dir.filter(|_| policy.uses_broker()) {
             let (worker, dir) = (shared.clone(), dir.to_owned());
             gateway.watcher = Some(
                 thread::Builder::new()
@@ -998,6 +1043,53 @@ mod tests {
             .any(|e| e.path.as_deref() == Some("/no") && e.method.as_deref() == Some("GET")));
         drop(gateway);
         assert!(!dir.path().join(STATE).exists());
+    }
+
+    #[test]
+    fn services_expose_only_capability_routes_without_a_tunnel() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = Policy::from_yaml(
+            serde_yaml::from_str(
+                "{mode: services, services: [{name: MODEL, method: POST, domain: api.example.org, path: /v1/run}]}",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(!policy.allows_https("api.example.org"));
+        assert!(Policy::from_yaml(
+            serde_yaml::from_str("{mode: services, domains: [a.org], services: []}").unwrap()
+        )
+        .is_err());
+        let gateway = Gateway::open(&policy, Some(dir.path())).unwrap().unwrap();
+        let attachment = gateway.attachment();
+        assert!(attachment.proxy.is_none());
+        let port = attachment.policy.proxy.unwrap().port;
+        let url = &attachment.env["CDSBX_MODEL_URL"];
+        let path = url
+            .strip_prefix(&format!("http://10.0.0.1:{port}"))
+            .unwrap();
+        assert!(path.ends_with("/MODEL/v1/run") && path.len() > 40);
+        assert!(!running_gateway(dir.path()).unwrap().unwrap().broker);
+        for request in [
+            "CONNECT api.example.org:443 HTTP/1.1\r\n\r\n".to_owned(),
+            "POST /MODEL/v1/run HTTP/1.1\r\n\r\n".to_owned(),
+            format!("GET {path} HTTP/1.1\r\n\r\n"),
+            format!("POST {path}?x=1 HTTP/1.1\r\n\r\n"),
+        ] {
+            let line = proxy(port, &request);
+            assert!(line.starts_with("HTTP/1.1 403"), "{request:?}: {line}");
+        }
+        let (events, _) = log::read(dir.path(), 0).unwrap();
+        assert!(events
+            .iter()
+            .all(|e| !format!("{e}").contains(&path[1..33])));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.action == EventAction::Deny)
+                .count(),
+            4
+        );
     }
 
     #[test]

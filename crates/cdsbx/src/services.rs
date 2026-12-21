@@ -10,7 +10,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Service {
     pub name: String,
@@ -86,7 +86,37 @@ pub struct Services {
     key: Capability,
 }
 
+impl PartialEq for Services {
+    fn eq(&self, other: &Self) -> bool {
+        self.services == other.services
+    }
+}
+
+impl Eq for Services {}
+
 impl Services {
+    pub fn new(services: Vec<Service>) -> Self {
+        Self {
+            services,
+            key: Capability::default(),
+        }
+    }
+    pub(crate) fn describe(&self, lines: &mut Vec<String>) {
+        lines.push("No tunnel: the host performs only these HTTPS operations".into());
+        for s in &self.services {
+            lines.push(format!(
+                "Service {}: {} https://{}{}{}",
+                s.name,
+                s.method,
+                s.domain,
+                s.path,
+                s.bearer
+                    .as_ref()
+                    .map(|alias| format!(" with bearer credential {alias}"))
+                    .unwrap_or_default()
+            ));
+        }
+    }
     pub(crate) fn validate(&self) -> Result<()> {
         ensure!(
             (1..=32).contains(&self.services.len()),
@@ -234,8 +264,10 @@ fn credential(target: &str) -> Result<Zeroizing<String>> {
     );
     let wide = Zeroizing::new(
         bytes
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
             .collect::<Vec<_>>(),
     );
     let secret = Zeroizing::new(String::from_utf16(&wide)?);

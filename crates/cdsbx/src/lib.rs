@@ -1,4 +1,5 @@
 //! Native microVM control. UI consumers can depend on this library with default-features = false.
+mod builder;
 mod machine;
 pub mod policy;
 mod ports;
@@ -11,7 +12,12 @@ mod workspace;
 use anyhow::{ensure, Context, Result};
 use nvx::host::vm;
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    io,
+    path::{Path, PathBuf},
+};
 
 pub use policy::Policy;
 pub use ports::PublishedPort;
@@ -20,6 +26,12 @@ pub use profiles::{
 };
 pub use services::{Service, Services};
 pub use store::{Guard, Info, State};
+
+fn hash(mut input: impl io::Read) -> Result<String> {
+    let mut digest = Sha256::new();
+    io::copy(&mut input, &mut digest)?;
+    Ok(format!("{:x}", digest.finalize()))
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -99,6 +111,45 @@ pub struct Config {
     pub publish: Vec<PublishedPort>,
     pub idle_pause_secs: Option<u64>,
     pub idle_stop_secs: Option<u64>,
+    /// A managed image ID, never a host path. None selects the bundled profile.
+    pub image: Option<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub user: Option<String>,
+    #[serde(default)]
+    pub workdir: Option<String>,
+}
+
+impl Config {
+    fn validate_command(&self) -> Result<()> {
+        ensure!(
+            matches!(self.user.as_deref(), None | Some("user" | "root")),
+            "guest user must be user or root"
+        );
+        if let Some(path) = &self.workdir {
+            ensure!(
+                path.starts_with('/')
+                    && !path.contains(['\\', '\0'])
+                    && !path.split('/').any(|part| matches!(part, ".." | ".")),
+                "workdir must be an absolute guest path without . or .. components"
+            );
+        }
+        for (key, value) in &self.env {
+            ensure!(
+                !key.is_empty()
+                    && !key.as_bytes()[0].is_ascii_digit()
+                    && key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                    && !value.contains('\0'),
+                "invalid guest environment variable {key:?}"
+            );
+        }
+        Ok(())
+    }
+
+    fn default_command(&self) -> bool {
+        self.env.is_empty() && self.user.is_none() && self.workdir.is_none()
+    }
 }
 
 pub enum Input {
@@ -135,6 +186,7 @@ impl Host {
             "locks",
             "profiles",
             "approvals",
+            "images",
         ] {
             vm::create_private_dir(&root.join(name))?;
         }

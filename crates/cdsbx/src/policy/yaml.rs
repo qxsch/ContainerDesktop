@@ -17,6 +17,7 @@ enum Mode {
     Denylist,
     Brokered,
     Firewall,
+    Services,
 }
 
 #[derive(Deserialize)]
@@ -28,6 +29,7 @@ struct Spec {
     dns: Option<bool>,
     rules: Option<Vec<RuleSpec>>,
     logging: Option<Logging>,
+    services: Option<Vec<crate::services::Service>>,
 }
 
 #[derive(Deserialize)]
@@ -139,7 +141,29 @@ pub(super) fn parse(value: serde_yaml::Value) -> Result<Policy> {
         bail!("network.presets is not supported; list each required endpoint as a rule");
     }
     let spec: Spec = serde_yaml::from_value(value).map_err(|e| anyhow!("network: {e}"))?;
+    ensure!(
+        spec.services.is_none() || matches!(spec.mode, Mode::Services),
+        "network.services needs mode: services"
+    );
     match spec.mode {
+        Mode::Services => {
+            for (present, field) in [
+                (spec.default.is_some(), "default"),
+                (spec.domains.is_some(), "domains"),
+                (spec.dns.is_some(), "dns"),
+                (spec.rules.is_some(), "rules"),
+                (spec.logging.is_some(), "logging"),
+            ] {
+                ensure!(
+                    !present,
+                    "network.{field} does not apply to mode: services; everything else is denied"
+                );
+            }
+            Ok(Policy::Services(crate::services::Services::new(
+                spec.services
+                    .context("mode: services needs network.services")?,
+            )))
+        }
         Mode::None => {
             for (present, field) in [
                 (spec.domains.is_some(), "domains"),

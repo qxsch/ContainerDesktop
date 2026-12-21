@@ -159,7 +159,7 @@ pub(crate) fn protect(_: &[u8], _: bool) -> Result<Vec<u8>> {
     anyhow::bail!("Windows DPAPI required")
 }
 
-fn disk(path: &Path, bytes: u64) -> Result<()> {
+pub(crate) fn disk(path: &Path, bytes: u64) -> Result<()> {
     let file = File::create_new(path)?;
     #[cfg(windows)]
     {
@@ -400,6 +400,8 @@ impl Host {
     }
     pub(crate) fn validate(&self, config: &mut Config) -> Result<()> {
         config.check_grants()?;
+        config.validate_command()?;
+        config.network.validate()?;
         let root = local_dir(&self.root)?;
         let pack = local_dir(&self.pack)?;
         if let Some(path) = &mut config.workspace {
@@ -499,6 +501,7 @@ impl Host {
             );
         }
         self.validate(&mut config)?;
+        self.root_image(&config)?;
         ensure!(!dir.try_exists()?, "sandbox already exists");
         let stage = tempfile::tempdir_in(self.root.join("sessions"))?;
         crate::workspace::stage(&config, stage.path())?;
@@ -848,7 +851,14 @@ impl Host {
                     .with_context(|| format!("stopping VM in {}", path.display()))?;
             }
 
-            for name in ["sessions", "templates", "runs", "profiles", "approvals"] {
+            for name in [
+                "sessions",
+                "templates",
+                "runs",
+                "profiles",
+                "approvals",
+                "images",
+            ] {
                 let dir = self.root.join(name);
                 for entry in fs::read_dir(&dir)? {
                     let path = entry?.path();
@@ -882,6 +892,8 @@ impl Host {
         if matches!(mode, Launch::Auto | Launch::Pool)
             && config.profile == Profile::Base
             && config.is_plain_base()
+            && config.image.is_none()
+            && config.default_command()
             && !config.network.online()
             && config.mounts.is_empty()
             && config.workspace.is_none()

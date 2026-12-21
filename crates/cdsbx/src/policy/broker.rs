@@ -368,7 +368,7 @@ impl Rules {
                 rules: b.rules.clone(),
                 logging: b.logging,
             },
-            Policy::Firewall(_) => return None,
+            Policy::Firewall(_) | Policy::Services(_) => return None,
         })
     }
 

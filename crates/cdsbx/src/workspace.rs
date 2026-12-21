@@ -1,6 +1,5 @@
-use crate::{Config, Host, Mount, Streams};
+use crate::{hash, Config, Host, Mount, Streams};
 use anyhow::{ensure, Context, Result};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
@@ -39,12 +38,6 @@ fn relative(name: &str) -> Result<&str> {
         );
     }
     Ok(name)
-}
-
-fn hash(input: &mut impl io::Read) -> Result<String> {
-    let mut digest = Sha256::new();
-    io::copy(input, &mut digest)?;
-    Ok(format!("{:x}", digest.finalize()))
 }
 
 pub(crate) fn stage(config: &Config, dir: &Path) -> Result<()> {
