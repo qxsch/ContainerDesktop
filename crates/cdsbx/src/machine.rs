@@ -1,4 +1,4 @@
-use crate::{ports::Ports, Config, Host, Input, Launch, Profile, Streams};
+use crate::{policy::Attachment, ports::Ports, Config, Host, Input, Launch, Profile, Streams};
 use anyhow::{bail, ensure, Context, Result};
 use cdsbx_protocol::{Decoder, Exec, Message, Setup, ABI};
 use nvx::{
@@ -9,7 +9,7 @@ use nvx::{
             Invariants, LayeredRoot, NetworkConfig, RootConfig, UpperConfig, VmConfig,
         },
         filesystem::{Bind, ExportChild, ExportPlan, Owner},
-        network::{Access, NetworkPolicy, NetworkProxy, ProxyScheme},
+        network::{Access, NetworkPolicy},
         process::Process,
         restore::{RestoreAction, RestoreInput, RestoreMachine},
         runtime::{
@@ -603,7 +603,7 @@ impl Host {
             &clean,
             Launch::Cold,
             None,
-            network.then_some(0),
+            network.then(Attachment::capture),
             Purpose::Capture,
         )?;
         // The worker has to commit up to 8 GiB of RAM before exiting.
@@ -646,18 +646,18 @@ impl Host {
         config: &Config,
         mode: Launch,
         disk: Option<(&Path, bool)>,
-        port: Option<u16>,
+        network: Option<Attachment>,
         purpose: Purpose<'_>,
     ) -> Result<(Machine, Option<snapshot::CaptureContext>)> {
         let capture = matches!(purpose, Purpose::Capture);
         let profile = config.profile;
         let runtime = self.runtime(profile, false)?;
-        let template = self.template(config, port.is_some());
+        let template = self.template(config, network.is_some());
         let read_lock = if matches!(mode, Launch::Auto | Launch::Restore) {
             let file = self.lock_file(&format!(
                 "template-{}-{}",
                 config.template_key(),
-                port.is_some()
+                network.is_some()
             ))?;
             file.lock_shared()?;
             Some(file)
@@ -709,12 +709,12 @@ impl Host {
                 hostname: b"cdsbx".to_vec(),
                 machine_id: MachineIdMode::Generated,
             },
-            network: port.map(|p| NetworkConfig {
+            network: network.as_ref().map(|n| NetworkConfig {
                 guest_network: None,
                 policy: if capture {
                     NetworkPolicy::new(Access::Deny)
                 } else {
-                    NetworkPolicy::proxy_only(NetworkProxy::new(p).with_scheme(ProxyScheme::Http))
+                    n.policy.clone()
                 },
             }),
             root: if capture {
@@ -803,7 +803,9 @@ impl Host {
                         .into_iter()
                         .map(|m| (m.source, m.target, m.read_only))
                         .collect(),
-                    proxy: port,
+                    proxy: network.as_ref().and_then(|n| n.proxy),
+                    nic: network.is_some(),
+                    dns: network.as_ref().and_then(|n| n.dns),
                     persistent: disk.is_some(),
                     format: disk.is_some_and(|(_, new)| new),
                     docker: profile == Profile::Docker,

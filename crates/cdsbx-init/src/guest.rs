@@ -120,7 +120,7 @@ fn setup(config: &Setup) -> Result<()> {
         None::<&str>,
     )?;
     checked(Command::new("ip").args(["link", "set", "lo", "up"]))?;
-    if config.proxy.is_some() {
+    if config.proxy.is_some() || config.nic {
         checked(Command::new("ip").args(["addr", "add", "10.0.0.2/24", "dev", "eth0"]))?;
         checked(Command::new("ip").args(["link", "set", "eth0", "up"]))?;
         checked(Command::new("ip").args(["route", "add", "default", "via", "10.0.0.1"]))?;
@@ -183,6 +183,20 @@ fn setup(config: &Setup) -> Result<()> {
         "/guest/etc/hosts",
         format!("127.0.0.1 localhost {hostname}\n"),
     )?;
+    if let Some(dns) = config.dns {
+        // A persistent upper layer may hold a link here; never write through it.
+        let path = "/guest/etc/resolv.conf";
+        match fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+        use std::io::Write;
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)?
+            .write_all(format!("nameserver {dns}\n").as_bytes())?;
+    }
     if config.docker {
         fs::create_dir_all("/upper/docker")?;
         bind("/upper/docker", "/guest/var/lib/docker", false)?;

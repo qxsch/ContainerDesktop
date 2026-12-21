@@ -1,6 +1,6 @@
 //! Native microVM control. UI consumers can depend on this library with default-features = false.
 mod machine;
-mod policy;
+pub mod policy;
 mod ports;
 mod profiles;
 mod services;

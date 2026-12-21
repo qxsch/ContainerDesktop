@@ -1,27 +1,157 @@
-use anyhow::{bail, ensure, Context, Result};
-use rustls::server::Acceptor;
-use serde::{Deserialize, Serialize};
-use std::{
-    io::{self, BufRead, BufReader, Read, Write},
-    net::{Ipv4Addr, Shutdown, TcpListener, TcpStream, ToSocketAddrs},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
-    thread,
-    time::Duration,
-};
+//! Network policies: no network, the legacy domain lists, the application-aware Windows broker and
+//! the native OpenVMM firewall. See docs/cdsbx-firewall.md.
+//!
+//! NVX cannot combine its proxy-only posture with native egress rules, so a sandbox uses exactly
+//! one backend: the broker (`allowlist`, `denylist`, `brokered`) or the native firewall
+//! (`firewall`). Every backend denies host loopback, ingress from the LAN and the reserved ranges
+//! in [`net`], and reaches private networks only through rules marked `private: true`.
+mod broker;
+mod firewall;
+mod gateway;
+mod http;
+mod log;
+mod net;
+mod yaml;
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+use anyhow::{ensure, Result};
+use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
+use std::{fmt, str::FromStr};
+
+pub use broker::{BrokerProtocol, BrokerRule, Brokered, Logging};
+pub use firewall::{Firewall, FirewallRule, IpProtocol, NativeRules};
+pub use gateway::LiveApply;
+pub(crate) use gateway::{Attachment, Gateway};
+pub use log::{EventAction, NetworkEvent};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Policy {
     #[default]
     None,
+    /// HTTPS to port 443 of these DNS names only, through the broker.
     Allowlist(Vec<String>),
+    /// HTTPS to port 443 of public DNS names except these, through the broker.
     Denylist(Vec<String>),
+    /// Domain, protocol, port, method and path rules enforced by the Windows broker.
+    Brokered(Brokered),
+    /// IP, CIDR, protocol and port rules enforced natively by OpenVMM.
+    Firewall(Firewall),
 }
 
-fn domain(name: &str) -> bool {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Action {
+    #[default]
+    Deny,
+    Allow,
+}
+
+impl Action {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Deny => "deny",
+        }
+    }
+}
+
+/// One TCP or UDP port, or an inclusive range. Serialized as `443` or `"8000-8100"`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Ports {
+    pub first: u16,
+    pub last: u16,
+}
+
+impl Ports {
+    pub const fn one(port: u16) -> Self {
+        Self {
+            first: port,
+            last: port,
+        }
+    }
+    pub fn contains(&self, port: u16) -> bool {
+        (self.first..=self.last).contains(&port)
+    }
+    fn check(&self) -> Result<()> {
+        ensure!(
+            self.first >= 1 && self.first <= self.last,
+            "port range {self} must lie between 1 and 65535 and not end below its start"
+        );
+        Ok(())
+    }
+}
+
+impl fmt::Display for Ports {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.first == self.last {
+            write!(f, "{}", self.first)
+        } else {
+            write!(f, "{}-{}", self.first, self.last)
+        }
+    }
+}
+
+impl FromStr for Ports {
+    type Err = anyhow::Error;
+    fn from_str(text: &str) -> Result<Self> {
+        let number = |s: &str| -> Result<u16> {
+            ensure!(
+                !s.is_empty() && s.len() <= 5 && s.bytes().all(|b| b.is_ascii_digit()),
+                "invalid port {text:?}; use 443 or \"8000-8100\""
+            );
+            Ok(s.parse()?)
+        };
+        let ports = match text.split_once('-') {
+            Some((first, last)) => Self {
+                first: number(first)?,
+                last: number(last)?,
+            },
+            None => Self::one(number(text)?),
+        };
+        ports.check()?;
+        Ok(ports)
+    }
+}
+
+impl Serialize for Ports {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.first == self.last {
+            serializer.serialize_u16(self.first)
+        } else {
+            serializer.collect_str(self)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Ports {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl de::Visitor<'_> for Visitor {
+            type Value = Ports;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a port such as 443 or a range such as \"8000-8100\"")
+            }
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Ports, E> {
+                let port = u16::try_from(v)
+                    .ok()
+                    .filter(|&p| p >= 1)
+                    .ok_or_else(|| E::custom(format!("port {v} must be between 1 and 65535")))?;
+                Ok(Ports::one(port))
+            }
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Ports, E> {
+                u64::try_from(v)
+                    .map_err(|_| E::custom(format!("port {v} must be between 1 and 65535")))
+                    .and_then(|v| self.visit_u64(v))
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Ports, E> {
+                v.parse().map_err(|e: anyhow::Error| E::custom(e))
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+pub(crate) fn domain(name: &str) -> bool {
     name.len() <= 253
         && name.contains('.')
         && name
@@ -38,250 +168,165 @@ fn domain(name: &str) -> bool {
         })
 }
 
-impl Policy {
-    pub fn validate(&self) -> Result<()> {
-        let rules = match self {
-            Self::None => return Ok(()),
-            Self::Allowlist(v) | Self::Denylist(v) => v,
-        };
-        ensure!(
-            !rules.is_empty(),
-            "supply at least one --domain for this network policy"
-        );
-        for rule in rules {
-            ensure!(
-                domain(rule.strip_prefix("*.").unwrap_or(rule)),
-                "invalid DNS rule {rule:?}; use example.org or *.example.org"
-            );
+fn check_domain_rule(rule: &str) -> Result<()> {
+    ensure!(
+        domain(rule.strip_prefix("*.").unwrap_or(rule)),
+        "invalid DNS rule {rule:?}; use example.org or *.example.org"
+    );
+    Ok(())
+}
+
+/// `*.example.org` matches subdomains, not the apex. Matching is ASCII case-insensitive.
+pub(crate) fn domain_matches(rule: &str, host: &str) -> bool {
+    match rule.strip_prefix('*') {
+        Some(suffix) => {
+            host.len() > suffix.len()
+                && host
+                    .get(host.len() - suffix.len()..)
+                    .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
         }
-        Ok(())
+        None => host.eq_ignore_ascii_case(rule),
     }
+}
+
+pub(crate) fn check_name(name: &Option<String>, at: &str) -> Result<()> {
+    if let Some(name) = name {
+        ensure!(
+            (1..=64).contains(&name.len())
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_. ".contains(&b)),
+            "{at}.name must be 1-64 letters, digits, spaces, '.', '-' or '_'"
+        );
+    }
+    Ok(())
+}
+
+pub(crate) const MAX_RULES: usize = 256;
+pub(crate) const MAX_ITEMS: usize = 256;
+
+pub(crate) fn check_len(len: usize, at: &str) -> Result<()> {
+    ensure!(len <= MAX_ITEMS, "{at} has more than {MAX_ITEMS} entries");
+    Ok(())
+}
+
+fn list(items: &[impl fmt::Display]) -> String {
+    items
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+impl Policy {
+    /// Reads the `network:` block of a profile or sandbox file:
+    /// `{mode: none|allowlist|denylist|brokered|firewall, default: deny|allow, domains: [...],
+    /// dns: bool, rules: [...], logging: {allowed, denied}}`. Unknown keys and combinations that
+    /// the chosen backend cannot enforce are refused, never ignored.
+    pub fn from_yaml(value: serde_yaml::Value) -> Result<Self> {
+        let policy = yaml::parse(value)?;
+        policy.validate()?;
+        Ok(policy)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::None => Ok(()),
+            Self::Allowlist(rules) | Self::Denylist(rules) => {
+                ensure!(
+                    !rules.is_empty(),
+                    "supply at least one --domain for this network policy"
+                );
+                check_len(rules.len(), "domains")?;
+                rules.iter().try_for_each(|r| check_domain_rule(r))
+            }
+            Self::Brokered(b) => b.validate(),
+            Self::Firewall(f) => f.validate(),
+        }
+    }
+
+    /// Whether the guest gets a network adapter at all.
     pub fn online(&self) -> bool {
         !matches!(self, Self::None)
     }
-    pub fn permits(&self, host: &str) -> bool {
-        if !domain(host) {
-            return false;
-        }
-        let host = host.to_ascii_lowercase();
-        let matches = |rule: &String| {
-            if let Some(suffix) = rule.strip_prefix('*') {
-                host.ends_with(&suffix.to_ascii_lowercase())
-            } else {
-                host.eq_ignore_ascii_case(rule)
-            }
-        };
+
+    pub fn mode(&self) -> &'static str {
         match self {
-            Self::None => false,
-            Self::Allowlist(v) => v.iter().any(matches),
-            Self::Denylist(v) => !v.iter().any(matches),
+            Self::None => "none",
+            Self::Allowlist(_) => "allowlist",
+            Self::Denylist(_) => "denylist",
+            Self::Brokered(_) => "brokered",
+            Self::Firewall(_) => "firewall",
         }
     }
-}
 
-// Use IPv4 only, and pin the exact vetted address when connecting. Never resolve twice.
-fn public(ip: Ipv4Addr) -> bool {
-    let [a, b, c, _] = ip.octets();
-    !ip.is_private()
-        && !ip.is_loopback()
-        && !ip.is_link_local()
-        && !ip.is_documentation()
-        && a != 0
-        && a < 224
-        && !(a == 100 && (64..=127).contains(&b))
-        && !(a == 192 && ((b == 0 && c == 0) || (b == 88 && c == 99)))
-        && !(a == 198 && (18..=19).contains(&b))
-        && ip != Ipv4Addr::new(168, 63, 129, 16)
-}
+    /// Whether the Windows broker enforces this policy. Only broker policies can change live.
+    pub fn uses_broker(&self) -> bool {
+        matches!(
+            self,
+            Self::Allowlist(_) | Self::Denylist(_) | Self::Brokered(_)
+        )
+    }
 
-fn destination(header: &[u8], policy: &Policy) -> Result<String> {
-    let text = std::str::from_utf8(header)?;
-    let mut lines = text.split("\r\n");
-    let mut request = lines.next().context("missing request")?.split(' ');
-    ensure!(
-        request.next() == Some("CONNECT"),
-        "only CONNECT is supported"
-    );
-    let authority = request.next().context("missing host")?;
-    ensure!(
-        matches!(request.next(), Some("HTTP/1.0" | "HTTP/1.1")) && request.next().is_none(),
-        "invalid request line"
-    );
-    let host = authority
-        .strip_suffix(":443")
-        .context("only HTTPS on port 443 is permitted")?;
-    ensure!(policy.permits(host), "domain not permitted");
-    let mut seen_host = false;
-    for line in lines.filter(|s| !s.is_empty()) {
-        let (key, value) = line.split_once(':').context("malformed header")?;
-        ensure!(
-            !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
-            "invalid header name"
-        );
-        if key.eq_ignore_ascii_case("host") {
-            ensure!(
-                !seen_host && value.trim().eq_ignore_ascii_case(authority),
-                "ambiguous host"
+    /// Whether HTTPS CONNECT to port 443 of `host` passes the name-level rules. Use this to check
+    /// that a profile's required endpoints remain reachable. Address vetting still happens when a
+    /// connection resolves, so `true` is necessary, not sufficient. Always `false` for `none` and
+    /// `firewall`, which cannot express DNS names.
+    pub fn allows_https(&self, host: &str) -> bool {
+        broker::Rules::compile(self)
+            .is_some_and(|rules| rules.decide(&broker::Request::connect(host, 443)).allow)
+    }
+
+    /// The legacy name check, kept for existing callers: identical to [`Self::allows_https`].
+    pub fn permits(&self, host: &str) -> bool {
+        self.allows_https(host)
+    }
+
+    /// The OpenVMM rules that a `firewall` policy compiles to, for inspection.
+    pub fn native_rules(&self) -> Result<Option<NativeRules>> {
+        match self {
+            Self::Firewall(f) => f.native_rules().map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    /// Human-readable lines for approval prompts and `network inspect`.
+    pub fn describe(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        match self {
+            Self::None => lines.push("No network adapter".into()),
+            Self::Allowlist(d) => {
+                lines.push(format!("Broker: allow HTTPS 443 to {}", list(d)));
+                lines.push("Broker: deny everything else".into());
+            }
+            Self::Denylist(d) => {
+                lines.push(format!("Broker: deny {}", list(d)));
+                lines.push("Broker: allow HTTPS 443 to other public DNS names".into());
+            }
+            Self::Brokered(b) => b.describe(&mut lines),
+            Self::Firewall(f) => f.describe(&mut lines),
+        }
+        if self.online() {
+            lines.push(
+                "Always denied: Windows loopback, inbound connections, link-local, metadata and \
+                 other reserved ranges; private networks need a rule marked private"
+                    .into(),
             );
-            seen_host = true;
         }
-    }
-    Ok(host.to_owned())
-}
-
-fn timeout(stream: &TcpStream, seconds: u64) -> io::Result<()> {
-    let t = Some(Duration::from_secs(seconds));
-    stream.set_read_timeout(t)?;
-    stream.set_write_timeout(t)
-}
-
-fn proxy(client: TcpStream, policy: &Policy) -> Result<()> {
-    timeout(&client, 8)?;
-    let mut client = BufReader::new(client);
-    let mut header = Vec::new();
-    while !header.ends_with(b"\r\n\r\n") {
-        ensure!(header.len() < 8192, "header too long");
-        let n = client
-            .by_ref()
-            .take((8192 - header.len()) as u64)
-            .read_until(b'\n', &mut header)?;
-        ensure!(n > 0, "closed request");
-    }
-    let host = match destination(&header, policy) {
-        Ok(host) => host,
-        Err(e) => {
-            client
-                .get_mut()
-                .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")?;
-            return Err(e);
-        }
-    };
-    // Do not let a Windows DNS search suffix change the authorized destination.
-    let absolute = format!("{host}.");
-    let addresses = (absolute.as_str(), 443)
-        .to_socket_addrs()?
-        .filter(|a| a.is_ipv4())
-        .collect::<Vec<_>>();
-    ensure!(
-        !addresses.is_empty()
-            && addresses
-                .iter()
-                .all(|a| matches!(a.ip(),std::net::IpAddr::V4(ip) if public(ip))),
-        "destination is not public IPv4"
-    );
-    client
-        .get_mut()
-        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
-    // A CONNECT authority alone would permit a different TLS site on the same address.
-    let mut acceptor = Acceptor::default();
-    let mut hello = Vec::new();
-    loop {
-        let mut buf = [0; 4096];
-        let n = client.read(&mut buf)?;
-        ensure!(n > 0 && hello.len() + n <= 65536, "invalid TLS hello");
-        hello.extend_from_slice(&buf[..n]);
-        let mut chunk = &buf[..n];
-        while !chunk.is_empty() {
-            ensure!(acceptor.read_tls(&mut chunk)? > 0, "incomplete TLS record");
-        }
-        if let Some(accepted) = acceptor.accept().map_err(|(e, _)| e)? {
-            ensure!(
-                accepted
-                    .client_hello()
-                    .server_name()
-                    .is_some_and(|s| s.eq_ignore_ascii_case(&host)),
-                "TLS name differs from CONNECT"
-            );
-            break;
-        }
-    }
-    let mut remote = TcpStream::connect_timeout(&addresses[0], Duration::from_secs(8))?;
-    ensure!(
-        remote.local_addr()?.ip() != remote.peer_addr()?.ip(),
-        "host destination denied"
-    );
-    timeout(&remote, 60)?;
-    timeout(client.get_ref(), 60)?;
-    remote.write_all(&hello)?;
-    let mut downstream = client.get_ref().try_clone()?;
-    let mut upstream = remote.try_clone()?;
-    thread::scope(|s| -> Result<()> {
-        let copy = s.spawn(move || {
-            let result = io::copy(&mut client, &mut upstream);
-            let _ = upstream.shutdown(Shutdown::Write);
-            result
-        });
-        let result = io::copy(&mut remote, &mut downstream);
-        let _ = downstream.shutdown(Shutdown::Both);
-        result?;
-        copy.join()
-            .map_err(|_| anyhow::anyhow!("proxy thread failed"))??;
-        Ok(())
-    })
-}
-
-pub(crate) struct Gateway {
-    pub port: u16,
-    stopping: Arc<AtomicBool>,
-    listener: Option<thread::JoinHandle<()>>,
-}
-
-impl Gateway {
-    pub fn bind(policy: &Policy) -> Result<Option<Self>> {
-        policy.validate()?;
-        if !policy.online() {
-            return Ok(None);
-        }
-        let policy = Arc::new(policy.clone());
-        let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-        let port = socket.local_addr()?.port();
-        if port == 53 {
-            bail!("reserved DNS port");
-        }
-        let stopping = Arc::new(AtomicBool::new(false));
-        let stop = stopping.clone();
-        let listener = thread::Builder::new()
-            .name("cdsbx-gateway".into())
-            .spawn(move || {
-                for connection in socket.incoming() {
-                    if stop.load(Ordering::Acquire) {
-                        break;
-                    }
-                    match connection {
-                        Ok(client) if Arc::strong_count(&policy) <= 32 => {
-                            let rules = policy.clone();
-                            thread::spawn(move || {
-                                if let Err(err) = proxy(client, &rules) {
-                                    eprintln!("cdsbx proxy: {err}");
-                                }
-                            });
-                        }
-                        Ok(_) => eprintln!("cdsbx proxy: connection limit reached"),
-                        Err(err) => eprintln!("cdsbx proxy: accept: {err}"),
-                    }
-                }
-            })?;
-        Ok(Some(Self {
-            port,
-            stopping,
-            listener: Some(listener),
-        }))
+        lines
     }
 }
 
-impl Drop for Gateway {
-    fn drop(&mut self) {
-        self.stopping.store(true, Ordering::Release);
-        let _ = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port));
-        if let Some(listener) = self.listener.take() {
-            let _ = listener.join();
-        }
+impl fmt::Display for Policy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.mode())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn names_are_label_bounded_and_case_insensitive() {
         let p = Policy::Allowlist(vec!["*.Example.org".into(), "github.com".into()]);
@@ -295,45 +340,18 @@ mod tests {
             "127.0.0.1",
             "[::1]",
         ] {
-            assert!(!p.permits(host));
+            assert!(!p.permits(host), "{host}");
         }
         let p = Policy::Denylist(vec!["*.example.org".into()]);
         assert!(!p.permits("bad.Example.org"));
         assert!(p.permits("other.org"));
         assert!(!p.permits("0x7f000001"));
+        assert!(!Policy::None.allows_https("example.org"));
     }
+
     #[test]
-    fn blocks_special_addresses_and_mismatched_authorities() {
-        for ip in [
-            "127.0.0.1",
-            "169.254.169.254",
-            "192.168.1.1",
-            "10.0.0.1",
-            "100.64.0.2",
-            "168.63.129.16",
-            "224.1.1.1",
-        ] {
-            assert!(!public(ip.parse().unwrap()));
-        }
-        let p = Policy::Allowlist(vec!["example.org".into()]);
-        assert!(destination(
-            b"CONNECT example.org:443 HTTP/1.1\r\nHost: other.org:443\r\n\r\n",
-            &p
-        )
-        .is_err());
-        assert!(destination(b"CONNECT example.org:80 HTTP/1.1\r\n\r\n", &p).is_err());
-        assert!(destination(b"CONNECT example.org:443 HTTP/1.1\r\nHost: example.org:443\r\nHost: example.org:443\r\n\r\n",&p).is_err());
-        assert!(destination(b"GET http://example.org HTTP/1.1\r\n\r\n", &p).is_err());
-        assert!(destination(
-            b"CONNECT example.org:443 HTTP/1.1\r\nHost: example.org:443\r\n\r\n",
-            &p
-        )
-        .is_ok());
-    }
-    #[test]
-    fn invalid_rules_cannot_open_a_listener() {
-        assert!(Gateway::bind(&Policy::None).unwrap().is_none());
-        assert!(Gateway::bind(&Policy::Denylist(Vec::new())).is_err());
+    fn invalid_legacy_rules_are_refused() {
+        assert!(Policy::Denylist(Vec::new()).validate().is_err());
         for rule in [
             "*",
             "*.org",
@@ -345,9 +363,44 @@ mod tests {
             "https://example.org",
         ] {
             assert!(
-                Gateway::bind(&Policy::Allowlist(vec![rule.into()])).is_err(),
+                Policy::Allowlist(vec![rule.into()]).validate().is_err(),
                 "{rule}"
             );
+        }
+    }
+
+    #[test]
+    fn legacy_json_is_unchanged() {
+        let p = Policy::Allowlist(vec!["example.org".into()]);
+        assert_eq!(
+            serde_json::to_string(&p).unwrap(),
+            r#"{"allowlist":["example.org"]}"#
+        );
+        assert_eq!(serde_json::to_string(&Policy::None).unwrap(), r#""none""#);
+        let back: Policy = serde_json::from_str(r#"{"denylist":["a.org"]}"#).unwrap();
+        assert_eq!(back, Policy::Denylist(vec!["a.org".into()]));
+    }
+
+    #[test]
+    fn ports_round_trip() {
+        let p: Vec<Ports> = serde_json::from_str(r#"[443, "8000-8100", "22"]"#).unwrap();
+        assert_eq!(
+            p,
+            [
+                Ports::one(443),
+                Ports {
+                    first: 8000,
+                    last: 8100
+                },
+                Ports::one(22)
+            ]
+        );
+        assert_eq!(
+            serde_json::to_string(&p).unwrap(),
+            r#"[443,"8000-8100",22]"#
+        );
+        for bad in ["0", "70000", r#""90-80""#, r#""-5""#, r#""a""#, "-1"] {
+            assert!(serde_json::from_str::<Ports>(bad).is_err(), "{bad}");
         }
     }
 }

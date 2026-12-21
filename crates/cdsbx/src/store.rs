@@ -548,7 +548,7 @@ impl Host {
         for m in &config.mounts {
             ensure!(local_dir(&m.host)? == m.host, "mount source changed");
         }
-        let gateway = Gateway::bind(&config.network)?;
+        let gateway = Gateway::open(&config.network, Some(&dir))?;
         let server = if supervised
             || gateway.is_some()
             || !config.publish.is_empty()
@@ -573,7 +573,7 @@ impl Host {
             &boot,
             mode,
             Some((&dir.join("data.ext4"), !record.formatted)),
-            gateway.as_ref().map(|g| g.port),
+            gateway.as_ref().map(Gateway::attachment),
             Purpose::Run,
         )?;
         let active = Active::from_vm(&machine)?;
@@ -933,7 +933,7 @@ impl Host {
             &config,
             mode,
             path.as_deref().map(|p| (p, true)),
-            gateway.as_ref().map(|g| g.port),
+            gateway.as_ref().map(Gateway::attachment),
             Purpose::Ephemeral,
         )?;
         drop(gate);

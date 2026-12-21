@@ -19,6 +19,10 @@ pub struct Setup {
     pub import: bool,
     pub git_clone: bool,
     pub docker: bool,
+    #[serde(default)]
+    pub nic: bool,
+    #[serde(default)]
+    pub dns: Option<std::net::Ipv4Addr>,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
