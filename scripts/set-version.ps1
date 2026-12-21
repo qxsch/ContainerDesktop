@@ -1,9 +1,7 @@
 <#
-  Sets the app version from a release tag such as v1.2.3 (or 1.2.3).
+  Accepts a version tag in the form vX.Y or vX.Y.Z. A missing patch means 0.
 
-  The version lives in [workspace.package] in Cargo.toml. Every crate inherits it, and so do the
-  exe, the version shown in Settings and the MSI. MSI versions allow MAJOR and MINOR up to 255,
-  PATCH up to 65535 and an optional numeric pre-release (v1.2.3-1).
+  Every crate and the MSI inherit the stable version from [workspace.package] in Cargo.toml.
 
     pwsh scripts\set-version.ps1 -Tag v1.0.0
 #>
@@ -13,17 +11,16 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 
-if ($Tag -notmatch '^v?(?<major>0|[1-9]\d*)\.(?<minor>0|[1-9]\d*)\.(?<patch>0|[1-9]\d*)(?:-(?<pre>0|[1-9]\d*))?$') {
-  throw "'$Tag' is not a release version. Use semantic versioning like v1.2.3 (an MSI also allows a numeric pre-release such as v1.2.3-1)."
+if ($Tag -cnotmatch '^v(?<major>[0-9]+)\.(?<minor>[0-9]+)(?:\.(?<patch>[0-9]+))?\z') {
+  throw "'$Tag' is not a stable release version. Use v1.2 or v1.2.3 without a pre-release suffix."
 }
 $major = [int64] $Matches.major
 $minor = [int64] $Matches.minor
-$patch = [int64] $Matches.patch
-$pre = if ($Matches.pre) { [int64] $Matches.pre } else { $null }
-if ($major -gt 255 -or $minor -gt 255 -or $patch -gt 65535 -or ($null -ne $pre -and $pre -gt 65535)) {
-  throw "'$Tag' does not fit an MSI version: major and minor go up to 255, patch and pre-release up to 65535."
+$patch = if ($Matches.patch) { [int64] $Matches.patch } else { 0 }
+if ($major -gt 255 -or $minor -gt 255 -or $patch -gt 65535) {
+  throw "'$Tag' does not fit an MSI version: major and minor go up to 255, patch up to 65535."
 }
-$version = $Tag -replace '^v', ''
+$version = "$major.$minor.$patch"
 
 $text = Get-Content $Manifest -Raw
 $pattern = '(?ms)(^\[workspace\.package\][^\[]*?^version\s*=\s*)"[^"]*"'

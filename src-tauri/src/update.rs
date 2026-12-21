@@ -82,17 +82,32 @@ impl Edition {
     }
 }
 
-/// Reads GitHub's latest release. `None` when it is nothing to install, for example while the
-/// release workflow is still building the MSI.
+/// Only numeric MAJOR.MINOR[.PATCH] is stable, even if GitHub's pre-release flag is missing.
+fn stable_version(text: &str) -> Option<Version> {
+    if !text.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return None;
+    }
+    let mut parts = text.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next().unwrap_or("0").parse().ok()?;
+    parts.next().is_none().then(|| Version::new(major, minor, patch))
+}
+
+/// Only GitHub's current Latest counts. A pre-release can later be promoted without changing its stable tag.
 fn parse_release(json: &str, edition: Edition) -> Result<Option<Release>, String> {
     let gh: GhRelease = serde_json::from_str(json).map_err(|e| format!("GitHub sent an unexpected answer ({e})"))?;
     if gh.draft || gh.prerelease {
         return Ok(None);
     }
-    let Ok(version) = Version::parse(gh.tag_name.trim_start_matches('v')) else {
+    let Some(version) = gh.tag_name.strip_prefix('v').and_then(stable_version) else {
         return Ok(None);
     };
-    let Some(msi) = gh.assets.iter().find(|a| is_installer_name(&a.name, edition)) else {
+    let Some(msi) = gh
+        .assets
+        .iter()
+        .find(|a| installer_version(&a.name, edition).as_ref() == Some(&version))
+    else {
         return Ok(None);
     };
     let checksum_name = format!("{}.sha256", msi.name);
@@ -120,18 +135,19 @@ fn parse_release(json: &str, edition: Edition) -> Result<Option<Release>, String
 /// edition and `ContainerDesktop-<version>-x64-full.msi` for the full one, made of characters that are safe in a file
 /// name. Updaters before 0.8.0 take the first `ContainerDesktop-*-x64.msi` of a release; neither edition's name ends
 /// that way any more, so they cannot pick the full edition by mistake.
-fn is_installer_name(name: &str, edition: Edition) -> bool {
+fn installer_version(name: &str, edition: Edition) -> Option<Version> {
     let lower = name.to_ascii_lowercase();
-    let edition_ok = match edition {
-        Edition::UiOnly => lower.ends_with("-x64-ui.msi") || lower.ends_with("-x64.msi"),
-        Edition::Full => lower.ends_with("-x64-full.msi"),
-    };
-    lower.starts_with("containerdesktop-") && edition_ok && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
+    let rest = lower.strip_prefix("containerdesktop-")?;
+    let version = match edition {
+        Edition::UiOnly => rest.strip_suffix("-x64-ui.msi").or_else(|| rest.strip_suffix("-x64.msi")),
+        Edition::Full => rest.strip_suffix("-x64-full.msi"),
+    }?;
+    stable_version(version)
 }
 
 /// The release, if it is newer than the running version.
 fn newer(current: &Version, release: Option<Release>) -> Option<Release> {
-    release.filter(|r| r.version > *current)
+    release.filter(|r| r.version.cmp_precedence(current).is_gt())
 }
 
 /// The hash from the release's `<sha256>  <file name>` line, when the line is for `file`.
@@ -546,6 +562,11 @@ mod tests {
         )
     }
 
+    fn ui_release(tag: &str, version: &str) -> String {
+        let msi = format!("ContainerDesktop-{version}-x64-ui.msi");
+        release_json(tag, &[&msi, &format!("{msi}.sha256")])
+    }
+
     #[test]
     fn reads_a_release_with_an_installer_and_its_checksum() {
         let json = release_json("v0.6.0", &["ContainerDesktop-0.6.0-x64.msi", "ContainerDesktop-0.6.0-x64.msi.sha256"]);
@@ -571,11 +592,11 @@ mod tests {
 
     #[test]
     fn only_plain_installer_names_count() {
-        let ui = |name| is_installer_name(name, Edition::UiOnly);
-        let full = |name| is_installer_name(name, Edition::Full);
+        let ui = |name| installer_version(name, Edition::UiOnly).is_some();
+        let full = |name| installer_version(name, Edition::Full).is_some();
         assert!(ui("ContainerDesktop-1.2.3-x64-ui.msi"));
         assert!(ui("ContainerDesktop-1.2.3-x64.msi"));
-        assert!(ui("ContainerDesktop-1.2.3-4-x64.msi"));
+        assert!(!ui("ContainerDesktop-1.2.3-4-x64.msi"));
         assert!(full("ContainerDesktop-1.2.3-x64-full.msi"));
         assert!(!ui("ContainerDesktop-1.2.3-x64-full.msi"));
         assert!(!full("ContainerDesktop-1.2.3-x64-ui.msi"));
@@ -619,7 +640,39 @@ mod tests {
         assert!(newer(&Version::new(0, 9, 9), release()).is_some());
         assert!(newer(&Version::new(0, 10, 0), release()).is_none());
         assert!(newer(&Version::new(1, 0, 0), release()).is_none());
-        assert!(Version::parse("1.0.0-1").unwrap() < Version::new(1, 0, 0));
+    }
+
+    #[test]
+    fn compares_numeric_components_and_defaults_the_patch_to_zero() {
+        for tag in ["v0.80", "v0.80.0"] {
+            let release = parse_release(&ui_release(tag, "0.80.0"), Edition::UiOnly).unwrap();
+            let found = newer(&Version::new(0, 8, 0), release).unwrap();
+            assert_eq!(found.info.version, "0.80.0");
+            assert!(newer(&Version::new(0, 80, 0), Some(found)).is_none());
+        }
+        for tag in ["v0", "v0.", "v0..0", "v0.80.", "v0.80.0.0", "v0.80.0+1", "vv0.80.0", "V0.80.0", "0.80.0"] {
+            assert!(parse_release(&ui_release(tag, "0.80.0"), Edition::UiOnly).unwrap().is_none(), "{tag}");
+        }
+    }
+
+    #[test]
+    fn never_offers_a_pre_release() {
+        assert!(parse_release(&ui_release("v1.3.0-rc.1", "1.3.0"), Edition::UiOnly).unwrap().is_none());
+        for msi in ["1.3.0-rc.1", "1.4.0"] {
+            assert!(parse_release(&ui_release("v1.3.0", msi), Edition::UiOnly).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn promoted_release_is_offered_only_to_older_builds() {
+        let stable = ui_release("v1.3", "1.3.0");
+        let marked = stable.replace(r#""prerelease":false"#, r#""prerelease":true"#);
+        assert!(parse_release(&marked, Edition::UiOnly).unwrap().is_none());
+
+        let release = || parse_release(&stable, Edition::UiOnly).unwrap();
+        assert!(newer(&Version::new(1, 2, 9), release()).is_some());
+        assert!(newer(&Version::new(1, 3, 0), release()).is_none());
+        assert!(newer(&Version::new(1, 4, 0), release()).is_none());
     }
 
     #[test]

@@ -156,7 +156,9 @@ The UI-only edition does not bundle an engine. The wizard artwork is generated b
 
 ### Updates
 
-The app looks for a newer [release](https://github.com/qxsch/ContainerDesktop/releases) a few seconds after it starts, then every 22 hours plus a random delay of up to two hours (time asleep counts). It ignores drafts and pre-releases, and offers a release only once the release workflow has attached its MSI and checksum. If GitHub can't be reached, the check fails silently: the app keeps what it last knew and asks again at the next scheduled time.
+The app checks only the [release GitHub marks as Latest](https://github.com/qxsch/ContainerDesktop/releases/latest) a few seconds after startup, then every 22 hours plus a random delay of up to two hours (time asleep counts). It never offers drafts, releases marked as pre-releases, or tags that are not stable `MAJOR.MINOR` or `MAJOR.MINOR.PATCH` versions. If Latest is ineligible or lacks the matching MSI and checksum, the app offers nothing rather than searching older releases. If GitHub can't be reached, the check fails silently: the app keeps what it last knew and asks again at the next scheduled time.
+
+Stable and pre-release builds both get an offer only when Latest has a `vMAJOR.MINOR` or `vMAJOR.MINOR.PATCH` tag and is strictly newer. Versions are compared component by component: `v0.80` means `0.80.0`, which is newer than `0.8.0`. If you publish `v0.81.0` as a pre-release and later promote that same tag, testers already running `0.81.0` won't be prompted to reinstall it, while users on older versions will be offered the update. Testers on newer builds only get an update when a stable Latest has a higher version.
 
 When there is a newer version, the window shows a banner whose What's new button opens the release notes, the tray menu gets an "Update to version X…" entry, and Windows shows a notification with Update now and What's new buttons. The notification uses the Start menu shortcut that the MSI creates for the app's name and icon, and a new one replaces the last. "Check for updates" in Settings asks again at any time and restarts the schedule; when it finds a newer version it shows the banner and the notification the same way.
 
@@ -173,7 +175,7 @@ Two workflows run on Windows runners, sharing the toolchain setup in `.github\ac
   gh release create v1.0.0 --generate-notes
   ```
 
-  Pushing a tag on its own does nothing. The tag sets the app version for the exe, the Settings page and the MSI, so there is no version to edit by hand. `scripts\set-version.ps1` validates the tag first: `vMAJOR.MINOR.PATCH` with an optional numeric pre-release (`v1.0.0-1`). Windows Installer limits major and minor to 255 and patch to 65535. Run the workflow manually with a version for a dry run that uploads the MSIs as workflow artifacts and touches no release.
+  Pushing a tag on its own does nothing. `scripts\set-version.ps1` accepts only stable `vMAJOR.MINOR` or `vMAJOR.MINOR.PATCH` tags and fills in a missing patch with zero. To test a release before production, publish the version you'll eventually promote, such as `v1.0.0`, with GitHub's pre-release flag (`gh release create v1.0.0 --prerelease`); GitHub's pre-release flag is separate from the tag. Promoting it later keeps the same version for the app and MSI. The release script limits major and minor to 255 and patch to 65535. Run the workflow manually with a version for a dry run that uploads the MSIs as workflow artifacts and touches no release.
 
 ## Verify the engine
 

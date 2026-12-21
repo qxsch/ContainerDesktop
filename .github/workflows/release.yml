@@ -15,8 +15,9 @@ name: Release
 # switch an installation to the other edition.
 #
 # The tag sets the app version (Cargo.toml [workspace.package]), so the MSI, the exe and Settings
-# all show 1.0.0. A numeric pre-release such as v1.0.0-1 works too. A tag that is not a version an
-# MSI can carry fails before anything is built.
+# all show 1.0.0 for v1.0 or v1.0.0. To promote the same tag later, mark it as a pre-release on
+# GitHub (gh release create v1.0.0 --prerelease). The updater checks only Latest and ignores releases
+# marked as pre-releases. Tags must be stable MAJOR.MINOR or MAJOR.MINOR.PATCH versions.
 #
 # Run the workflow by hand with a version for a dry run: it builds the MSIs as workflow artifacts
 # and touches no release.
