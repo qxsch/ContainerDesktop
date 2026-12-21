@@ -1,0 +1,425 @@
+//! Run with CDSBX_RUNTIME pointing at the built pack and `cargo test -p cdsbx --test whp -- --ignored`.
+#![cfg(windows)]
+use anyhow::{ensure, Context, Result};
+use cdsbx::{Config, Host, Input, Launch, Mount, Policy, Profile, State, Streams};
+use std::{
+    path::PathBuf,
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
+};
+
+#[derive(Default)]
+struct Output {
+    out: Vec<u8>,
+    err: Vec<u8>,
+    terminal: bool,
+    input: Option<Input>,
+}
+impl Streams for Output {
+    fn terminal(&self) -> Option<(u16, u16)> {
+        self.terminal.then_some((80, 24))
+    }
+    fn poll(&mut self) -> Result<Option<Input>> {
+        Ok(self.input.take())
+    }
+    fn output(&mut self, stderr: bool, bytes: &[u8]) -> Result<()> {
+        if stderr {
+            self.err.extend(bytes);
+        } else {
+            self.out.extend(bytes);
+        }
+        Ok(())
+    }
+}
+
+fn host(dir: &tempfile::TempDir) -> Result<Host> {
+    Host::open(
+        &dir.path().join("state"),
+        &PathBuf::from(std::env::var_os("CDSBX_RUNTIME").context("set CDSBX_RUNTIME")?),
+    )
+}
+fn shell(s: &str) -> Vec<String> {
+    vec!["/bin/sh".into(), "-ec".into(), s.into()]
+}
+
+fn wait_for(mut condition: impl FnMut() -> bool) -> Result<()> {
+    let end = Instant::now() + Duration::from_secs(10);
+    while !condition() {
+        ensure!(Instant::now() < end, "timed out waiting for guest activity");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Windows WHP and a built guest"]
+fn private_clones_and_terminal() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let host = host(&dir)?;
+    host.prepare(Profile::Base, false)?;
+    let mut ids = vec![];
+    for mode in [Launch::Cold, Launch::Restore, Launch::Restore] {
+        let mut io = Output::default();
+        let (status,actual)=host.run(Config::default(),mode,&shell("test ! -e mark; test ! -e /sys/class/net/eth0; touch mark; cat /etc/machine-id; printf '\\000\\377' >&2; exit 23"),&mut io)?;
+        assert_eq!((status, actual), (23, mode));
+        assert_eq!(io.err, [0, 255]);
+        assert_eq!(io.out.len(), 33);
+        assert!(!ids.contains(&io.out));
+        ids.push(io.out);
+    }
+    let mut io = Output {
+        terminal: true,
+        input: Some(Input::Keys(b"echo tty-ok; exit 29\r".to_vec())),
+        ..Default::default()
+    };
+    let (status, _) = host.run(
+        Config::default(),
+        Launch::Restore,
+        &["/bin/sh".into(), "-i".into()],
+        &mut io,
+    )?;
+    assert_eq!(status, 29);
+    assert!(String::from_utf8_lossy(&io.out).contains("tty-ok"));
+    let mut io = Output {
+        input: Some(Input::Cancel),
+        ..Default::default()
+    };
+    assert_eq!(
+        host.run(Config::default(), Launch::Auto, &shell("sleep 15"), &mut io)?
+            .0,
+        130
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Windows WHP and a built guest"]
+fn pause_resume_and_cancel_active_command() -> Result<()> {
+    use std::sync::atomic::AtomicUsize;
+    #[derive(Default)]
+    struct Counter {
+        bytes: AtomicUsize,
+        cancel: AtomicBool,
+    }
+    impl Streams for &Counter {
+        fn output(&mut self, _: bool, bytes: &[u8]) -> Result<()> {
+            self.bytes.fetch_add(bytes.len(), Ordering::Relaxed);
+            Ok(())
+        }
+        fn poll(&mut self) -> Result<Option<Input>> {
+            Ok(self.cancel.load(Ordering::Relaxed).then_some(Input::Cancel))
+        }
+    }
+    let dir = tempfile::tempdir()?;
+    let host = host(&dir)?;
+    host.create("active", Config::default())?;
+    host.start("active", Launch::Cold)?;
+    let counter = Counter::default();
+    let bytes = || counter.bytes.load(Ordering::Relaxed);
+    let result = std::thread::scope(|scope| -> Result<()> {
+        let exec = scope.spawn(|| {
+            host.exec(
+                "active",
+                &shell("while :; do echo tick; sleep 0.05; done"),
+                &mut &counter,
+            )
+        });
+        let check = (|| -> Result<()> {
+            wait_for(|| bytes() > 0)?;
+            host.pause("active")?;
+            ensure!(
+                host.inspect("active")?.state == State::Paused,
+                "pause not persisted"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+            let paused = bytes();
+            std::thread::sleep(Duration::from_millis(300));
+            ensure!(bytes() == paused, "workload ran while paused");
+            host.resume("active")?;
+            wait_for(|| bytes() > paused)?;
+            host.pause("active")
+        })();
+        counter.cancel.store(true, Ordering::Relaxed);
+        ensure!(exec.join().unwrap()? == 130, "command not cancelled");
+        check?;
+        host.resume("active")?;
+        ensure!(
+            host.exec("active", &shell("true"), &mut Output::default())? == 0,
+            "guest no longer usable"
+        );
+        Ok(())
+    });
+    host.stop("active")?;
+    result
+}
+
+#[test]
+#[ignore = "requires Windows WHP, Git and a built guest"]
+fn copied_workspace_is_private_and_export_is_explicit() -> Result<()> {
+    use std::{fs, process::Command};
+    let dir = tempfile::tempdir()?;
+    let host = host(&dir)?;
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(repo.join("src"))?;
+    fs::write(repo.join("src").join("file"), "original")?;
+    fs::write(repo.join("untracked"), "private")?;
+    for args in [["init", "-q"], ["add", "src"]] {
+        ensure!(
+            Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .status()?
+                .success(),
+            "git failed"
+        );
+    }
+    host.create(
+        "copy",
+        Config {
+            workspace: Some(repo.clone()),
+            ..Default::default()
+        },
+    )?;
+    host.start("copy", Launch::Cold)?;
+    let result = (|| -> Result<()> {
+        let mut io = Output::default();
+        ensure!(host.exec("copy",&shell("test ! -e untracked; test ! -e .git; grep original src/file; echo changed > src/file; touch added"),&mut io)?==0,"{}",String::from_utf8_lossy(&io.err));
+        ensure!(
+            host.diff("copy")? == ["A added", "M src/file"],
+            "unexpected diff"
+        );
+        ensure!(
+            host.export("copy", &repo).is_err(),
+            "overwrote existing target"
+        );
+        let export = dir.path().join("review");
+        host.export("copy", &export)?;
+        ensure!(
+            fs::read(repo.join("src").join("file"))? == b"original",
+            "host changed"
+        );
+        ensure!(
+            fs::read(export.join("src").join("file"))? == b"changed\n",
+            "export missing"
+        );
+        ensure!(
+            host.exec("copy", &shell("ln -s src/file link"), &mut io)? == 0,
+            "symlink creation failed"
+        );
+        let unsafe_target = dir.path().join("bad");
+        ensure!(
+            host.export("copy", &unsafe_target).is_err() && !unsafe_target.exists(),
+            "export accepted a link"
+        );
+        Ok(())
+    })();
+    host.stop("copy")?;
+    result
+}
+
+#[test]
+#[ignore = "requires Windows WHP, the dev guest and public HTTPS"]
+fn proxy_policies_on_restored_guest() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let host = host(&dir)?;
+    host.prepare(Profile::Dev, true)?;
+    for network in [
+        Policy::Allowlist(vec!["example.org".into()]),
+        Policy::Denylist(vec!["example.com".into()]),
+    ] {
+        let mut io = Output::default();
+        let script = r#"
+            curl -fsS --max-time 15 https://example.org -o /dev/null
+            test "$(curl -s --max-time 5 -o /dev/null -w '%{http_connect}' https://example.com || true)" = 403
+            if curl --noproxy '*' --max-time 2 -ks https://1.1.1.1 -o /dev/null; then exit 1; fi
+        "#;
+        let (code, _) = host.run(
+            Config {
+                profile: Profile::Dev,
+                network,
+                ..Default::default()
+            },
+            Launch::Restore,
+            &shell(script),
+            &mut io,
+        )?;
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&io.err));
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Windows WHP and a built guest"]
+fn persistent_disk_and_live_mounts() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let host = host(&dir)?;
+    let ro = dir.path().join("source");
+    let rw = dir.path().join("result");
+    std::fs::create_dir(&ro)?;
+    std::fs::create_dir(&rw)?;
+    std::fs::write(ro.join("file"), "data")?;
+    host.create(
+        "example",
+        Config {
+            mounts: vec![
+                Mount {
+                    host: ro.clone(),
+                    guest: "/mnt/input".into(),
+                    writable: false,
+                },
+                Mount {
+                    host: rw.clone(),
+                    guest: "/mnt/output".into(),
+                    writable: true,
+                },
+            ],
+            ..Default::default()
+        },
+    )?;
+    host.start("example", Launch::Cold)?;
+    let mut io = Output::default();
+    let test = (|| -> Result<()> {
+        assert_eq!(
+            host.exec(
+                "example",
+                &shell(
+                    "! touch /mnt/input/no; cp /mnt/input/file /mnt/output/file; echo saved > mark"
+                ),
+                &mut io
+            )?,
+            0
+        );
+        assert!(!ro.join("no").exists());
+        assert_eq!(std::fs::read(rw.join("file"))?, b"data");
+        host.pause("example")?;
+        assert_eq!(host.inspect("example")?.state, State::Paused);
+        assert!(host.exec("example", &shell("true"), &mut io).is_err());
+        host.resume("example")?;
+        host.stop("example")?;
+        host.start("example", Launch::Cold)?;
+        assert_eq!(
+            host.exec("example", &shell("grep -q saved mark"), &mut io)?,
+            0
+        );
+        Ok(())
+    })();
+    host.stop("example")?;
+    host.remove("example")?;
+    test
+}
+
+#[test]
+#[ignore = "requires Windows WHP and a built guest"]
+fn single_use_pool() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let host = host(&dir)?;
+    host.prepare(Profile::Base, false)?;
+    let quit = AtomicBool::new(false);
+    std::thread::scope(|scope| -> Result<()> {
+        let server = scope.spawn(|| host.serve_pool(|| quit.load(Ordering::Acquire)));
+        let result = (|| -> Result<()> {
+            let mut ids = Vec::new();
+            for _ in 0..3 {
+                let start = Instant::now();
+                while !host.pool_ready()? {
+                    ensure!(
+                        start.elapsed() < Duration::from_secs(10) && !server.is_finished(),
+                        "pool unavailable"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let mut io = Output::default();
+                let (code, mode) = host.run(
+                    Config::default(),
+                    Launch::Auto,
+                    &shell("test ! -f mark; touch mark; cat /etc/machine-id"),
+                    &mut io,
+                )?;
+                ensure!(
+                    code == 0 && mode == Launch::Pool && !ids.contains(&io.out),
+                    "pool guest not fresh"
+                );
+                ids.push(io.out);
+            }
+            Ok(())
+        })();
+        quit.store(true, Ordering::Release);
+        server.join().unwrap()?;
+        result
+    })
+}
+
+#[test]
+#[ignore = "requires Windows WHP and the Docker guest"]
+fn private_engine_and_compose() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let host = host(&dir)?;
+    host.prepare(Profile::Docker, false)?;
+    let mut io = Output::default();
+    let script = r#"
+        mkdir -p build/bin build/lib
+        cp /bin/busybox build/bin/sh
+        cp /lib/ld-musl-x86_64.so.1 build/lib
+        printf 'FROM scratch\nCOPY . /\nCMD ["/bin/sh","-c","echo ok"]\n' > build/Dockerfile
+        docker build -q --provenance=false -t local:1 build
+        docker run --rm -p 8080 local:1
+        printf 'services:\n  first:\n    image: local:1\n  second:\n    image: local:1\n' > compose.yaml
+        docker compose up --no-build --pull never
+        test "$(docker compose ps -aq --filter status=exited | wc -l)" = 2
+        docker compose down
+    "#;
+    let (status, _) = host.run(
+        Config {
+            profile: Profile::Docker,
+            ..Default::default()
+        },
+        Launch::Restore,
+        &shell(script),
+        &mut io,
+    )?;
+    assert_eq!(status, 0, "{}", String::from_utf8_lossy(&io.err));
+    Ok(())
+}
+
+#[test]
+fn reset_recovers_after_interruption() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let state = dir.path().join("state");
+    let host = Host::open(&state, &dir.path().join("missing-runtime"))?;
+    std::fs::write(state.join("reset.requested"), b"")?;
+    std::fs::write(state.join("templates/partial"), b"")?;
+    host.reset_all()?;
+    assert!(!state.join("reset.requested").exists());
+    assert!(!state.join("templates/partial").exists());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Windows WHP and a built guest"]
+fn full_reset_stops_sandboxes_and_pool() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let host = host(&dir)?;
+    host.prepare(Profile::Base, false)?;
+    host.create("reset-me", Config::default())?;
+    host.start("reset-me", Launch::Cold)?;
+
+    let pool_host = host.clone();
+    let pool = std::thread::spawn(move || pool_host.serve_pool(|| false));
+    wait_for(|| host.pool_ready().unwrap_or(false))?;
+    host.reset_all()?;
+    pool.join().expect("pool thread panicked")?;
+
+    ensure!(host.list()?.is_empty(), "sandboxes remain after full reset");
+    ensure!(!host.pool_ready()?, "pool slot remains after full reset");
+    ensure!(
+        !dir.path().join("state/templates/base-offline").exists(),
+        "snapshot remains after full reset"
+    );
+    ensure!(
+        std::fs::read_dir(dir.path().join("state/runs"))?
+            .next()
+            .is_none(),
+        "VM run files remain after full reset"
+    );
+    Ok(())
+}

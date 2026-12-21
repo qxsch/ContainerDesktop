@@ -25,6 +25,17 @@ jobs:
       - name: Tests
         run: cargo test --locked
 
+      - name: Sandbox host and protocol
+        run: cargo test --locked -p cdsbx -p cdsbx-protocol
+
+      - name: Sandbox library without CLI dependencies
+        run: cargo check --locked -p cdsbx --lib --no-default-features
+
+      - name: Sandbox Linux guest
+        run: |
+          rustup target add x86_64-unknown-linux-musl
+          cargo check --locked -p cdsbx-init --target x86_64-unknown-linux-musl
+
       # The UI crate is not a default member (trunk builds it for wasm), so its unit tests run on their own.
       - name: UI tests
         run: cargo test -p cd-ui --locked
@@ -46,6 +57,7 @@ jobs:
           sh -n backend/rootfs/usr/local/sbin/cd-init
           sh -n backend/rootfs/usr/local/sbin/cd-stop
           sh -n backend/third-party.sh
+          for script in scripts/cdsbx/*.sh; do bash -n "$script"; done
 
       - name: Build the system disk
         shell: pwsh

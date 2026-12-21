@@ -10,13 +10,14 @@ Both are built from the same code and look the same. Pick the one that fits wher
 
 **Start small: the UI edition.** Already running [Rancher Desktop](https://rancherdesktop.io/) with the dockerd (moby) engine, or Docker Desktop? Install the small UI edition on top of it and keep the engine you have. Container Desktop starts and stops Rancher Desktop for you and shows its WSL limits and disks; installing, updating and configuring the engine stays with you.
 
-**Unified stack: the full edition.** Want one installer and nothing else? The full edition brings the UI and its own engine: Docker Engine in a WSL 2 distribution, with the `docker` CLI, Compose, buildx and multi-platform builds on the `PATH`. The app sets the engine up on first start, keeps images, containers and volumes on their own data disk, and updates engine and UI together.
+**Unified stack: the full edition.** Want one installer and nothing else? The full edition brings the UI and its own engine: Docker Engine in a WSL 2 distribution, with the `docker` CLI, Compose, buildx and multi-platform builds on the `PATH`. The app sets the engine up on first start, keeps images, containers and volumes on their own data disk, and updates engine and UI together. It also bundles [cdsbx](docs/cdsbx.md), an experimental microVM CLI.
 
 | | UI edition | Full edition |
 | --- | --- | --- |
-| Installer | `ContainerDesktop-<version>-x64-ui.msi` (about 5 MB) | `ContainerDesktop-<version>-x64-full.msi` (about 160 MB) |
+| Installer | `ContainerDesktop-<version>-x64-ui.msi` (about 5 MB) | `ContainerDesktop-<version>-x64-full.msi` (about 313 MB / 298 MiB) |
 | Engine | One you install yourself: Rancher Desktop with dockerd (moby), or Docker Desktop | Built in: Docker Engine in WSL 2 |
 | `docker` CLI, Compose, buildx | From your engine | Included, on the system `PATH` |
+| `cdsbx` microVM CLI (experimental) | Not included | Included, on the system `PATH` |
 | Updates | The app updates itself; the engine updates on its own | App and engine update together |
 | Good for | Trying it next to the setup you already have | One stack for everything, with no other engine to install |
 
@@ -43,7 +44,7 @@ Both install to the same place and share the upgrade code, so installing the oth
 </tr>
 <tr>
 <td width="50%" valign="top"><b>Networks</b><br>Create, inspect, connect and prune networks, with subnets, gateways and Compose projects at a glance.<br><br><a href="docs/img/networks.png"><img src="docs/img/networks.png" alt="Networks"></a></td>
-<td width="50%" valign="top"><b>Azure site-to-site</b><br>Connect a Docker network to an Azure virtual network over a VPN tunnel, with traffic, DNS and snippets ready to paste.<br><br><a href="docs/img/azure.png"><img src="docs/img/azure.png" alt="Azure site-to-site connection"></a></td>
+<td width="50%" valign="top"><b>Azure site-to-site (experimental)</b><br>Connect a Docker network to an Azure virtual network over a VPN tunnel, with traffic, DNS and snippets ready to paste.<br><br><a href="docs/img/azure.png"><img src="docs/img/azure.png" alt="Azure site-to-site connection"></a></td>
 </tr>
 <tr>
 <td width="50%" valign="top"><b>Builds and cache</b><br>Every buildx builder with its platforms, and the build cache with what it holds and how much you can prune.<br><br><a href="docs/img/builds.png"><img src="docs/img/builds.png" alt="Builds and cache"></a></td>
@@ -113,6 +114,12 @@ The full edition is detected at run time: its installer carries `backend\manifes
 
 Rancher Desktop does not need to be on `PATH` for the app itself: the backend looks for the `docker` CLI on `PATH` first and then in the Rancher Desktop and Docker Desktop install locations.
 
+## Standalone microVM CLI (experimental)
+
+[cdsbx.exe](docs/cdsbx.md) runs a separate Linux kernel per sandbox on Windows Hypervisor Platform. It supports disposable or persistent guests, fast restores, pause/resume, explicit filesystem sharing, no network by default or domain allowlists and denylists for HTTPS, and an optional private 8 GiB Docker guest. It is experimental: commands, options and on-disk state may change between releases.
+
+`cdsbx.exe` comes bundled with the full edition only. The full MSI installs it in `<install>\bin`, on the system `PATH`, with its runtime in `<install>\bin\cdsbx-runtime`; the UI-only MSI never includes it. It is independent of the app and the engine: it does not use WSL or the app at run time, and it needs the Windows feature `HypervisorPlatform`, which the installer does not enable. The Rust library in `crates/cdsbx` lets the app embed the same code later instead of forking the CLI.
+
 ## Run it
 
 ```powershell
@@ -136,11 +143,13 @@ Open http://127.0.0.1:1420 in a browser. Without the Tauri bridge the UI uses th
 cargo tauri build
 ```
 
-Produces the UI-only MSI under `target\release\bundle\msi`. The full edition needs the backend in `backend\dist` first (a Docker engine with buildx on the build machine, any edition of this app will do):
+Produces the UI-only MSI under `target\release\bundle\msi`. The full edition needs the backend in `backend\dist` first (a Docker engine with buildx on the build machine, any edition of this app will do, and for cdsbx the WSL distribution `Ubuntu` with the build tools listed in [docs/cdsbx.md](docs/cdsbx.md)):
 
 ```powershell
 pwsh -File backend\build-rootfs.ps1          # backend\dist\backend: system disk and manifest
 pwsh -File scripts\fetch-cli-tools.ps1       # backend\dist\bin: docker.exe, Compose, buildx, credential helper (checksums verified)
+pwsh -File scripts\cdsbx\build.ps1 -Runtime backend\dist\bin\cdsbx-runtime -Licenses backend\dist\licenses   # experimental cdsbx runtime and its notices
+pwsh -File scripts\cdsbx\stage.ps1           # backend\dist\bin\cdsbx.exe, and the runtime's source links in licenses\sources.txt
 cargo tauri build --config src-tauri\tauri.full.conf.json
 ```
 
@@ -150,9 +159,9 @@ Both MSIs install per machine with the usual wizard, and:
 - upgrade an older version in place (the upgrade code stays the same) and refuse to downgrade;
 - add Start menu and desktop shortcuts, and register in Apps and Features.
 
-The full MSI also installs the backend and the CLI next to the app, adds `<install>\bin` to the system `PATH` (removed again on uninstall) and refuses Windows builds older than 19041. For a development build of the full edition without installing, set `CD_BACKEND_DIR` to `backend\dist\backend` and `CD_CLI_DIR` to `backend\dist\bin` before `cargo tauri dev`. Uninstalling leaves the WSL distribution and the data disk in `%LOCALAPPDATA%\dev.qxsch.containerdesktop\wsl`; a full reset on the Resources page removes them first.
+The full MSI also installs the backend and the CLIs next to the app (`docker` and the experimental `cdsbx`), adds `<install>\bin` to the system `PATH` (removed again on uninstall) and refuses Windows builds older than 19041. For a development build of the full edition without installing, set `CD_BACKEND_DIR` to `backend\dist\backend` and `CD_CLI_DIR` to `backend\dist\bin` before `cargo tauri dev`. Uninstalling leaves the WSL distribution and the data disk in `%LOCALAPPDATA%\dev.qxsch.containerdesktop\wsl`; a full reset on the Resources page removes them first. It also leaves cdsbx's sandboxes and templates in `%LOCALAPPDATA%\cdsbx`; run `cdsbx reset` before uninstalling to stop all microVMs and delete every sandbox disk, Docker image and volume, profile template, snapshot and pool slot. The command prompts for `RESET`; `cdsbx reset --yes` is for explicitly approved scripts. It keeps the installed executable and runtime for the uninstaller to remove.
 
-The UI-only edition does not bundle an engine. The wizard artwork is generated by `src-tauri\installer\make-art.ps1` (Windows PowerShell 5.1), and the extra WiX parts and texts live in `src-tauri\installer` (`full.wxs` and `en-US.full.wxl` for the full edition). The MSIs are not code-signed, so Windows SmartScreen may warn on first run.
+The UI-only edition does not bundle an engine or cdsbx. The wizard artwork is generated by `src-tauri\installer\make-art.ps1` (Windows PowerShell 5.1), and the extra WiX parts and texts live in `src-tauri\installer` (`full.wxs` and `en-US.full.wxl` for the full edition). The MSIs are not code-signed, so Windows SmartScreen may warn on first run.
 
 ### Updates
 
@@ -213,7 +222,9 @@ The Containers page has a **New container** button (it is also in the empty stat
 
 The New volume dialog takes an optional name (the engine picks one when it is empty), a driver, driver options and labels.
 
-## Azure site-to-site networks
+## Azure site-to-site networks (experimental)
+
+Azure site-to-site support is experimental: its behavior and requirements may change between releases.
 
 A Docker network can be joined to an Azure virtual network over a site-to-site VPN, so containers reach private Azure resources (private endpoints, VMs, databases) at their private addresses. It is opt-in per network: tick **Azure** when you create a network, or use the Azure column on the Networks page. Nothing runs until you connect a network.
 
@@ -260,6 +271,8 @@ The feed is the only internet request the app itself sends, and only while the K
 
 ```
 crates/models    shared serde types
+crates/cdsbx     the experimental cdsbx microVM CLI and the library behind it (full edition only);
+                 cdsbx-protocol is its host-guest protocol, cdsbx-init its Linux guest agent
 crates/engine    Docker Engine API client, stats, logs, events, buildx discovery, files, exec, networks,
                  container and volume creation, Azure site-to-site tunnel, k3s cluster and release feed,
                  Rancher Desktop control, .wslconfig, the full edition's backend (backend/: WSL distro,
@@ -269,8 +282,9 @@ src-tauri        Tauri 2 shell, commands, tray, updater and notifications; tauri
 backend          the full edition's engine: Dockerfile, guest scripts (rootfs/), pinned versions, build script, third-party notices and source links
 ui               Leptos frontend (components, pages, charts, demo backend, CSS design system)
 ui/assets/xterm  xterm.js 5.5.0 (MIT), vendored
-scripts          engine verification, release version from a tag, CLI download for the full edition
-docs/img         README screenshots (demo mode, light theme)
+scripts          engine verification, release version from a tag, CLI download for the full edition;
+                 scripts/cdsbx builds and stages cdsbx with its runtime
+docs             cdsbx guide (cdsbx.md); docs/img holds the README screenshots (demo mode, light theme)
 .github          CI and release workflows, shared Windows toolchain setup
 ```
 

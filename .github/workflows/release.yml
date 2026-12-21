@@ -5,7 +5,8 @@ name: Release
 # and attaches each MSI, with a SHA-256 checksum, to that release:
 #
 #   ContainerDesktop-1.0.0-x64-ui.msi    the app alone, for Rancher Desktop or Docker Desktop
-#   ContainerDesktop-1.0.0-x64-full.msi  the app with its own engine in WSL 2 and the docker CLI
+#   ContainerDesktop-1.0.0-x64-full.msi  the app with its own engine in WSL 2, the docker CLI and the
+#                                        experimental cdsbx microVM CLI
 #   ContainerDesktop-1.0.0-sources.txt   where to download the source code of everything the full
 #                                        installer bundles, pinned to the versions in it (the full
 #                                        installer carries the same file in licenses\sources.txt)
@@ -69,20 +70,41 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-      - name: Attach the source links to the release
-        if: github.event_name == 'release'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          VERSION: ${{ steps.version.outputs.version }}
+  # The runtime of cdsbx, the experimental microVM CLI that only the full edition bundles: OpenVMM,
+  # Linux kernels, initramfs and guest images, built on Linux, and their third-party notices. The
+  # full MSI puts it in bin\cdsbx-runtime next to cdsbx.exe; the UI-only MSI never carries either.
+  cdsbx:
+    name: cdsbx runtime (full edition, experimental)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build tools
         run: |
-          mkdir -p dist-release
-          cp backend/dist/licenses/sources.txt "dist-release/ContainerDesktop-$VERSION-sources.txt"
-          gh release upload "$RELEASE_TAG" "dist-release/ContainerDesktop-$VERSION-sources.txt" --clobber
+          sudo apt-get update
+          sudo apt-get install -y build-essential flex bison bc libssl-dev libelf-dev cpio erofs-utils libncurses-dev kmod rsync dwarves
+          rustup target add x86_64-unknown-linux-musl
+
+      - name: Build the runtime and its notices
+        shell: pwsh
+        run: ./scripts/cdsbx/build.ps1 -Runtime backend/dist/bin/cdsbx-runtime -Licenses backend/dist/licenses
+
+      # Holds bin/cdsbx-runtime/ and licenses/cdsbx/, with the source links that stage.ps1 adds to
+      # licenses/sources.txt.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cdsbx-runtime
+          path: |
+            backend/dist/bin/cdsbx-runtime/
+            backend/dist/licenses/cdsbx/
+          if-no-files-found: error
+          retention-days: 7
 
   windows:
     name: Windows MSI (${{ matrix.edition }})
-    needs: rootfs
+    needs: [rootfs, cdsbx]
+    # A failed cdsbx runtime fails only the full edition, which bundles it.
+    if: ${{ !cancelled() && needs.rootfs.result == 'success' }}
     runs-on: windows-latest
     strategy:
       # One edition failing still ships the other.
@@ -113,9 +135,9 @@ jobs:
         if: matrix.edition == 'ui'
         run: cargo test
 
-      # tauri.full.conf.json bundles backend\dist: the system disk with its notices and, from
-      # versions.json with verified checksums, docker.exe with the Compose and buildx plugins and
-      # their license files.
+      # tauri.full.conf.json bundles backend\dist: the system disk with its notices, from versions.json
+      # with verified checksums, docker.exe with the Compose and buildx plugins and their license
+      # files and, experimental, cdsbx.exe with its runtime.
       - uses: actions/download-artifact@v4
         if: matrix.edition == 'full'
         with:
@@ -126,6 +148,25 @@ jobs:
         if: matrix.edition == 'full'
         shell: pwsh
         run: ./scripts/fetch-cli-tools.ps1 -Output backend/dist
+
+      - name: Require the cdsbx runtime
+        if: matrix.edition == 'full' && needs.cdsbx.result != 'success'
+        run: |
+          echo "::error::The cdsbx runtime was not built, and the full edition bundles it."
+          exit 1
+
+      - uses: actions/download-artifact@v4
+        if: matrix.edition == 'full'
+        with:
+          name: cdsbx-runtime
+          path: backend/dist
+
+      # Experimental, full edition only: cdsbx.exe next to docker.exe and its runtime, and the
+      # runtime's source links at the end of licenses\sources.txt.
+      - name: Add the cdsbx CLI
+        if: matrix.edition == 'full'
+        shell: pwsh
+        run: ./scripts/cdsbx/stage.ps1 -Output backend/dist
 
       - name: Build the MSI
         run: cargo tauri build --ci ${{ matrix.tauri-config }}
@@ -147,6 +188,10 @@ jobs:
           "$hash  $name" | Out-File -FilePath "$msi.sha256" -Encoding ascii -NoNewline
           Write-Host "$name ($([math]::Round((Get-Item $msi).Length / 1MB, 2)) MiB) sha256 $hash"
           "name=$name" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          # The source links describe what the full MSI bundles, the cdsbx runtime included.
+          if ($env:EDITION -eq 'full') {
+            Copy-Item backend/dist/licenses/sources.txt (Join-Path $out "ContainerDesktop-$env:VERSION-sources.txt")
+          }
 
       - uses: actions/upload-artifact@v4
         with:

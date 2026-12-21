@@ -1,0 +1,872 @@
+use crate::{
+    machine::{self, Channel, Machine, Purpose, TIMEOUT},
+    policy::Gateway,
+    Config, Host, Launch, Profile, Streams,
+};
+use anyhow::{ensure, Context, Result};
+use cdsbx_protocol::Message;
+use nvx::host::{
+    process::{Opened, Process, ProcessRef},
+    runtime::RuntimeIdentity,
+    vm::{self, SavedVm, VmDir, VmOutputs},
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, File},
+    io::Write,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum State {
+    Stopped,
+    Running,
+    Paused,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Info {
+    pub name: String,
+    pub config: Config,
+    pub memory_mib: u64,
+    pub state: State,
+    pub launch: Option<Launch>,
+    pub pid: Option<u32>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Active {
+    dir: PathBuf,
+    endpoint: String,
+    secret: Vec<u8>,
+    process: ProcessRef,
+    runtime: RuntimeIdentity,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Record {
+    info: Info,
+    formatted: bool,
+    active: Option<Active>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Slot {
+    active: Active,
+    job: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Ephemeral {
+    profile: Profile,
+    active: Active,
+}
+
+#[cfg(windows)]
+fn protect(bytes: &[u8], encrypt: bool) -> Result<Vec<u8>> {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::{Foundation::LocalFree, Security::Cryptography::*};
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: bytes.len().try_into()?,
+        pbData: bytes.as_ptr().cast_mut(),
+    };
+    let mut out = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: null_mut(),
+    };
+    // DPAPI allocates the result with LocalAlloc and binds it to the signed-in user.
+    unsafe {
+        let ok = if encrypt {
+            CryptProtectData(
+                &input,
+                null(),
+                null(),
+                null(),
+                null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out,
+            )
+        } else {
+            CryptUnprotectData(
+                &input,
+                null_mut(),
+                null(),
+                null(),
+                null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let value = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
+        LocalFree(out.pbData.cast());
+        Ok(value)
+    }
+}
+
+#[cfg(not(windows))]
+fn protect(_: &[u8], _: bool) -> Result<Vec<u8>> {
+    anyhow::bail!("Windows DPAPI required")
+}
+
+fn disk(path: &Path, bytes: u64) -> Result<()> {
+    let file = File::create_new(path)?;
+    #[cfg(windows)]
+    {
+        use std::{os::windows::io::AsRawHandle, ptr::null_mut};
+        use windows_sys::Win32::System::{Ioctl::FSCTL_SET_SPARSE, IO::DeviceIoControl};
+        let mut returned = 0;
+        if unsafe {
+            DeviceIoControl(
+                file.as_raw_handle(),
+                FSCTL_SET_SPARSE,
+                null_mut(),
+                0,
+                null_mut(),
+                0,
+                &mut returned,
+                null_mut(),
+            )
+        } == 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    file.set_len(bytes)?;
+    Ok(())
+}
+
+pub(crate) fn local_dir(path: &Path) -> Result<PathBuf> {
+    let full = path.canonicalize()?;
+    ensure!(full.is_dir(), "not a directory: {}", path.display());
+    #[cfg(windows)]
+    {
+        let local = PathBuf::from(
+            full.to_str()
+                .and_then(|s| s.strip_prefix(r"\\?\"))
+                .context("local drive required")?,
+        );
+        ensure!(
+            local.is_absolute() && local.canonicalize()? == full,
+            "ambiguous Windows directory"
+        );
+        Ok(local)
+    }
+    #[cfg(not(windows))]
+    Ok(full)
+}
+
+pub(crate) fn sort_mounts(mounts: &mut [crate::Mount]) {
+    mounts.sort_by(|left, right| {
+        left.guest
+            .matches('/')
+            .count()
+            .cmp(&right.guest.matches('/').count())
+            .then(left.guest.cmp(&right.guest))
+    });
+}
+
+fn valid(name: &str) -> Result<()> {
+    ensure!(
+        (1..=48).contains(&name.len())
+            && name
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-'),
+        "use a lowercase sandbox name (a-z, 0-9 or -, up to 48 characters)"
+    );
+    Ok(())
+}
+
+fn save(dir: &Path, record: &Record) -> Result<()> {
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    file.write_all(&serde_json::to_vec(record)?)?;
+    file.as_file().sync_all()?;
+    file.persist(dir.join("state.json"))?;
+    Ok(())
+}
+
+impl Active {
+    fn validate_dir(&self, host: &Host) -> Result<()> {
+        let parent = self.dir.parent().context("invalid run path")?;
+        ensure!(
+            self.dir.file_name().is_some_and(|name| name == "vm")
+                && parent.parent() == Some(&host.root.join("runs"))
+                && parent
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with(".tmp")),
+            "invalid run directory"
+        );
+        Ok(())
+    }
+    fn from_vm(machine: &Machine) -> Result<Self> {
+        let vm = machine.launched.as_ref().context("not running")?;
+        Ok(Self {
+            dir: machine.dir.clone(),
+            process: vm.process.reference().clone(),
+            endpoint: vm.outputs.endpoint.clone(),
+            runtime: machine.identity.clone(),
+            secret: protect(vm.capability.as_bytes(), true)?,
+        })
+    }
+    fn saved(&self) -> Result<SavedVm> {
+        Ok(SavedVm {
+            vm_dir: VmDir::open(&self.dir)?,
+            endpoint: self.endpoint.clone(),
+            process: self.process.clone(),
+            capability: protect(&self.secret, false)?
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("invalid credential length"))?,
+            runtime: self.runtime.clone(),
+        })
+    }
+    fn connect(&self, host: &Host, profile: Profile) -> Result<Channel> {
+        let runtime = host.runtime(profile, false)?;
+        Ok(Channel::new(
+            vm::attach(&self.saved()?, &runtime, Instant::now() + TIMEOUT)?.connection,
+        ))
+    }
+    fn stop(&self, host: &Host, profile: Profile) -> Result<()> {
+        let Opened::Running(process) = Process::open(&self.process)? else {
+            return Ok(());
+        };
+        let outputs = VmOutputs {
+            endpoint: self.endpoint.clone(),
+            log: self.dir.join("openvmm.log"),
+            outcome: self.dir.join("outcome.json"),
+            console: None,
+        };
+        let mut channel = self
+            .connect(host, profile)
+            .map_err(|err| eprintln!("cdsbx: cannot attach for shutdown: {err:#}"))
+            .ok();
+        machine::stop(&process, &outputs, channel.as_mut())
+    }
+
+    fn stop_for_reset(&self, host: &Host, profile: Profile) -> Result<()> {
+        self.validate_dir(host)?;
+        match self.stop(host, profile) {
+            Ok(()) => Ok(()),
+            Err(_) if matches!(Process::open(&self.process)?, Opened::Exited(_)) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+pub(crate) fn track_ephemeral(machine: &Machine, profile: Profile) -> Result<()> {
+    let active = Active::from_vm(machine)?;
+    save_ephemeral(&active, profile)
+}
+
+fn save_ephemeral(active: &Active, profile: Profile) -> Result<()> {
+    let parent = active.dir.parent().context("invalid ephemeral run path")?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.write_all(&serde_json::to_vec(&Ephemeral {
+        profile,
+        active: Active {
+            dir: active.dir.clone(),
+            endpoint: active.endpoint.clone(),
+            secret: active.secret.clone(),
+            process: active.process.clone(),
+            runtime: active.runtime.clone(),
+        },
+    })?)?;
+    file.as_file().sync_all()?;
+    file.persist(parent.join("ephemeral.json"))?;
+    Ok(())
+}
+
+/// Keep this guard alive for the lifetime of a networked sandbox. Embedders need no CLI process.
+pub struct Guard {
+    process: Process,
+    _job: Option<machine::Job>,
+    _gateway: Gateway,
+}
+
+pub(crate) struct OperationLock {
+    _gate: File,
+    _operation: File,
+}
+
+struct ResetAware<'a> {
+    root: &'a Path,
+    inner: &'a mut dyn Streams,
+}
+impl Streams for ResetAware<'_> {
+    fn terminal(&self) -> Option<(u16, u16)> {
+        self.inner.terminal()
+    }
+    fn poll(&mut self) -> Result<Option<crate::Input>> {
+        if self.root.join("reset.requested").exists() {
+            Ok(Some(crate::Input::Cancel))
+        } else {
+            self.inner.poll()
+        }
+    }
+    fn output(&mut self, stderr: bool, bytes: &[u8]) -> Result<()> {
+        self.inner.output(stderr, bytes)
+    }
+}
+impl Guard {
+    pub fn exited(&self, timeout: Duration) -> Result<bool> {
+        Ok(self.process.wait(Instant::now() + timeout)?.is_some())
+    }
+    pub fn wait(self) -> Result<()> {
+        while !self.exited(Duration::from_secs(60))? {}
+        Ok(())
+    }
+}
+
+impl Host {
+    pub(crate) fn lock_file(&self, key: &str) -> Result<File> {
+        Ok(File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.root.join("locks").join(key))?)
+    }
+    fn read_gate(&self) -> Result<File> {
+        let gate = self.lock_file("reset")?;
+        gate.lock_shared()?;
+        ensure!(
+            !self.root.join("reset.requested").exists(),
+            "a full reset is in progress"
+        );
+        Ok(gate)
+    }
+    pub(crate) fn lock(&self, key: &str) -> Result<OperationLock> {
+        let gate = self.read_gate()?;
+        let operation = self.lock_file(key)?;
+        operation.try_lock().context("sandbox busy")?;
+        ensure!(
+            !self.root.join("reset.requested").exists(),
+            "a full reset is in progress"
+        );
+        Ok(OperationLock {
+            _gate: gate,
+            _operation: operation,
+        })
+    }
+    pub(crate) fn resolve(&self, name: &str) -> Result<PathBuf> {
+        valid(name)?;
+        Ok(self.root.join("sessions").join(format!("vm-{name}")))
+    }
+    fn validate(&self, config: &mut Config) -> Result<()> {
+        config.network.validate()?;
+        let root = local_dir(&self.root)?;
+        let pack = local_dir(&self.pack)?;
+        if let Some(path) = &mut config.workspace {
+            *path = local_dir(path)?;
+            ensure!(
+                !path.starts_with(&root),
+                "workspace cannot be inside cdsbx state"
+            );
+            ensure!(
+                !config
+                    .mounts
+                    .iter()
+                    .any(|m| matches!(m.guest.as_str(), "/workspace" | "/mnt/cdsbx-input")),
+                "conflicting workspace mount"
+            );
+        }
+        sort_mounts(&mut config.mounts);
+        for m in &mut config.mounts {
+            m.host = local_dir(&m.host).context("invalid mount source")?;
+            ensure!(
+                m.host.is_dir() && m.host.parent().is_some(),
+                "share an existing subdirectory, not a drive"
+            );
+            ensure!(
+                !root.starts_with(&m.host) && !m.host.starts_with(&root),
+                "a mount must not expose cdsbx state"
+            );
+            ensure!(
+                !pack.starts_with(&m.host) && !m.host.starts_with(&pack),
+                "a mount must not expose the runtime"
+            );
+            ensure!(
+                m.guest == "/workspace" || m.guest.starts_with("/mnt/"),
+                "mount to /workspace or below /mnt"
+            );
+        }
+        for (i, m) in config.mounts.iter().enumerate() {
+            for other in &config.mounts[..i] {
+                ensure!(
+                    !Path::new(&m.guest).starts_with(&other.guest),
+                    "overlapping mount targets"
+                );
+                ensure!(
+                    !(m.host.starts_with(&other.host) || other.host.starts_with(&m.host))
+                        || !(m.writable || other.writable),
+                    "overlapping writable mount sources"
+                );
+            }
+        }
+        if let Some(plan) = machine::exports(&config.mounts) {
+            plan.check(nvx::host::filesystem::ReservedTargets::CONTAINER_ROOT)?;
+        }
+        Ok(())
+    }
+    fn read(&self, name: &str) -> Result<Record> {
+        let dir = self.resolve(name)?;
+        let mut record: Record = serde_json::from_slice(
+            &fs::read(dir.join("state.json"))
+                .with_context(|| format!("cannot read sandbox {name}"))?,
+        )?;
+        if let Some(active) = &record.active {
+            active.validate_dir(self)?;
+            if matches!(Process::open(&active.process)?, Opened::Exited(_)) {
+                record.info.state = State::Stopped;
+                record.info.pid = None;
+            }
+        }
+        Ok(record)
+    }
+    pub fn inspect(&self, name: &str) -> Result<Info> {
+        Ok(self.read(name)?.info)
+    }
+    pub fn list(&self) -> Result<Vec<Info>> {
+        let mut all = Vec::new();
+        for path in fs::read_dir(self.root.join("sessions"))? {
+            let entry = path?;
+            if let Some(name) = entry.file_name().to_string_lossy().strip_prefix("vm-") {
+                all.push(self.inspect(name)?);
+            }
+        }
+        all.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(all)
+    }
+    pub fn create(&self, name: &str, mut config: Config) -> Result<()> {
+        let dir = self.resolve(name)?;
+        let _lock = self.lock(&format!("vm-{name}"))?;
+        self.validate(&mut config)?;
+        ensure!(!dir.try_exists()?, "sandbox already exists");
+        let stage = tempfile::tempdir_in(self.root.join("sessions"))?;
+        crate::workspace::stage(&config, stage.path())?;
+        disk(&stage.path().join("data.ext4"), config.profile.disk_bytes())?;
+        let info = Info {
+            name: name.into(),
+            memory_mib: config.profile.memory_mib(),
+            config,
+            state: State::Stopped,
+            launch: None,
+            pid: None,
+        };
+        save(
+            stage.path(),
+            &Record {
+                info,
+                active: None,
+                formatted: false,
+            },
+        )?;
+        fs::rename(stage.path(), dir)?;
+        Ok(())
+    }
+    pub fn start(&self, name: &str, mode: Launch) -> Result<Option<Guard>> {
+        let dir = self.resolve(name)?;
+        let _lock = self.lock(&format!("vm-{name}"))?;
+        let mut record = self.read(name)?;
+        ensure!(record.info.state == State::Stopped, "already running");
+        if let Some(old) = record.active.take() {
+            if old.dir.try_exists()? {
+                machine::remove_run(&old.dir)?;
+            }
+        }
+        let config = &record.info.config;
+        for m in &config.mounts {
+            ensure!(local_dir(&m.host)? == m.host, "mount source changed");
+        }
+        let gateway = Gateway::bind(&config.network)?;
+        let mut boot = if !record.formatted {
+            crate::workspace::with_import(config, &dir)?
+        } else {
+            config.clone()
+        };
+        if record.formatted {
+            boot.workspace = None;
+        }
+        let (mut machine, _) = self.launch(
+            &boot,
+            mode,
+            Some((&dir.join("data.ext4"), !record.formatted)),
+            gateway.as_ref().map(|g| g.port),
+            Purpose::Run,
+        )?;
+        let active = Active::from_vm(&machine)?;
+        record.info.state = State::Running;
+        record.info.launch = Some(machine.mode);
+        record.info.pid = Some(active.process.pid);
+        record.active = Some(active);
+        record.formatted = true;
+        save(&dir, &record)?;
+        // Only a persisted, reattachable offline guest may outlive its creator.
+        if gateway.is_none() {
+            machine.detach_offline()?;
+        }
+        let launched = machine.launched.take().context("lost process")?;
+        Ok(gateway.map(|g| Guard {
+            process: launched.process,
+            _job: machine.job.take(),
+            _gateway: g,
+        }))
+    }
+    pub fn exec(&self, name: &str, argv: &[String], io: &mut dyn Streams) -> Result<i32> {
+        let dir = self.resolve(name)?;
+        let _lock = self.lock(&format!("vm-{name}"))?;
+        let mut record = self.read(name)?;
+        ensure!(
+            record.info.state == State::Running,
+            "sandbox is not running"
+        );
+        let active = record.active.as_ref().context("missing worker")?;
+        let mut channel = active.connect(self, record.info.config.profile)?;
+        let request = active.dir.join("freeze");
+        let mut io = ResetAware {
+            root: &self.root,
+            inner: io,
+        };
+        channel.execute_controlled(
+            argv,
+            &mut io,
+            || match fs::read(&request) {
+                Ok(data) => Ok(Some(serde_json::from_slice(&data)?)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e.into()),
+            },
+            |paused| {
+                record.info.state = if paused {
+                    State::Paused
+                } else {
+                    State::Running
+                };
+                save(&dir, &record)?;
+                fs::remove_file(&request)?;
+                Ok(())
+            },
+        )
+    }
+    pub fn pause(&self, name: &str) -> Result<()> {
+        self.freeze(name, true)
+    }
+    pub fn resume(&self, name: &str) -> Result<()> {
+        self.freeze(name, false)
+    }
+    fn freeze(&self, name: &str, value: bool) -> Result<()> {
+        let dir = self.resolve(name)?;
+        let _control = self.lock(&format!("control-{name}"))?;
+        let mut record = self.read(name)?;
+        ensure!(record.info.state != State::Stopped, "sandbox is stopped");
+        let active = record.active.as_ref().context("missing worker")?;
+        let expected = if value { State::Paused } else { State::Running };
+        let deadline = Instant::now() + TIMEOUT;
+        // NVX permits only one control connection. An active exec services the request on
+        // its existing stream, publishing the state only after the cgroup acknowledges it.
+        let request = active.dir.join("freeze");
+        let mut tmp = tempfile::NamedTempFile::new_in(&active.dir)?;
+        tmp.write_all(&serde_json::to_vec(&value)?)?;
+        tmp.persist(&request)?;
+        let lock = self.lock_file(&format!("vm-{name}"))?;
+        loop {
+            if !request.try_exists()? {
+                ensure!(
+                    self.inspect(name)?.state == expected,
+                    "guest state changed during pause/resume"
+                );
+                return Ok(());
+            }
+            match lock.try_lock() {
+                Ok(()) => {
+                    if request.try_exists()? {
+                        fs::remove_file(&request)?;
+                    }
+                    ensure!(
+                        self.inspect(name)?.pid == record.info.pid,
+                        "guest stopped during pause/resume"
+                    );
+                    active
+                        .connect(self, record.info.config.profile)?
+                        .request(Message::Freeze(value), deadline)?;
+                    record.info.state = expected;
+                    return save(&dir, &record);
+                }
+                Err(fs::TryLockError::WouldBlock) => {}
+                Err(e) => return Err(e.into()),
+            }
+            if Instant::now() >= deadline {
+                fs::remove_file(&request)?;
+                anyhow::bail!("pause/resume was not confirmed");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    pub fn stop(&self, name: &str) -> Result<()> {
+        let dir = self.resolve(name)?;
+        let _lock = self.lock(&format!("vm-{name}"))?;
+        let mut record = self.read(name)?;
+        if let Some(active) = record.active.take() {
+            active.stop(self, record.info.config.profile)?;
+            if active.dir.try_exists()? {
+                machine::remove_run(&active.dir)?;
+            }
+        }
+        record.info.state = State::Stopped;
+        record.info.pid = None;
+        save(&dir, &record)
+    }
+    pub fn remove(&self, name: &str) -> Result<()> {
+        let dir = self.resolve(name)?;
+        let _lock = self.lock(&format!("vm-{name}"))?;
+        let record = self.read(name)?;
+        ensure!(
+            record.info.state == State::Stopped,
+            "stop the sandbox first"
+        );
+        if let Some(active) = record.active {
+            if active.dir.try_exists()? {
+                machine::remove_run(&active.dir)?;
+            }
+        }
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    pub fn reset_all(&self) -> Result<()> {
+        // The OS releases ownership on exit, so a new reset can recover a stale marker.
+        let owner = self.lock_file("reset-owner")?;
+        owner
+            .try_lock()
+            .context("another full reset is already in progress")?;
+        let marker = self.root.join("reset.requested");
+        File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&marker)?;
+
+        let result = (|| {
+            let gate = self.lock_file("reset")?;
+            let deadline = Instant::now() + Duration::from_secs(120);
+            loop {
+                match gate.try_lock() {
+                    Ok(()) => break,
+                    Err(std::fs::TryLockError::WouldBlock) => {
+                        ensure!(
+                            Instant::now() < deadline,
+                            "timed out waiting for active cdsbx operations"
+                        );
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            let pool_lock = self.lock_file("pool")?;
+            let deadline = Instant::now() + Duration::from_secs(120);
+            loop {
+                match pool_lock.try_lock() {
+                    Ok(()) => break,
+                    Err(std::fs::TryLockError::WouldBlock) => {
+                        ensure!(
+                            Instant::now() < deadline,
+                            "timed out stopping the warm pool"
+                        );
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            let pool = self.root.join("pool.json");
+            if pool.try_exists()? {
+                let slot: Slot = serde_json::from_slice(&fs::read(&pool)?)?;
+                slot.active.stop_for_reset(self, Profile::Base)?;
+                fs::remove_file(pool)?;
+            }
+
+            for info in self.list()? {
+                let dir = self.resolve(&info.name)?;
+                let _lock = self.lock_file(&format!("vm-{}", info.name))?;
+                _lock.lock()?;
+                let record = self.read(&info.name)?;
+                if let Some(active) = record.active {
+                    active.stop_for_reset(self, record.info.config.profile)?;
+                }
+                fs::remove_dir_all(dir)?;
+            }
+
+            for entry in fs::read_dir(self.root.join("runs"))? {
+                let path = entry?.path();
+                let bytes = match fs::read(path.join("ephemeral.json")) {
+                    Ok(bytes) => bytes,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e.into()),
+                };
+                let ephemeral: Ephemeral = serde_json::from_slice(&bytes)?;
+                ephemeral
+                    .active
+                    .stop_for_reset(self, ephemeral.profile)
+                    .with_context(|| format!("stopping VM in {}", path.display()))?;
+            }
+
+            for name in ["sessions", "templates", "runs"] {
+                let dir = self.root.join(name);
+                for entry in fs::read_dir(&dir)? {
+                    let path = entry?.path();
+                    if path.is_dir() {
+                        fs::remove_dir_all(path)?;
+                    } else {
+                        fs::remove_file(path)?;
+                    }
+                }
+            }
+            Ok(())
+        })();
+        let remove_marker = fs::remove_file(marker);
+        result.and(remove_marker.map_err(Into::into))
+    }
+
+    pub fn run(
+        &self,
+        mut config: Config,
+        mode: Launch,
+        argv: &[String],
+        io: &mut dyn Streams,
+    ) -> Result<(i32, Launch)> {
+        let gate = self.read_gate()?;
+        self.validate(&mut config)?;
+        if matches!(mode, Launch::Auto | Launch::Pool)
+            && config.profile == Profile::Base
+            && !config.network.online()
+            && config.mounts.is_empty()
+            && config.workspace.is_none()
+        {
+            if let Some((active, _job)) = self.claim()? {
+                save_ephemeral(&active, Profile::Base)?;
+                drop(gate);
+                let mut channel = match active.connect(self, Profile::Base) {
+                    Ok(link) => link,
+                    Err(e) => {
+                        active.stop(self, Profile::Base)?;
+                        machine::remove_run(&active.dir)?;
+                        return Err(e);
+                    }
+                };
+                let process = vm::verify(&active.saved()?, &active.runtime)?;
+                let result = channel.execute(argv, io);
+                let outputs = VmOutputs {
+                    endpoint: active.endpoint,
+                    log: active.dir.join("openvmm.log"),
+                    outcome: active.dir.join("outcome.json"),
+                    console: None,
+                };
+                machine::stop(&process, &outputs, Some(&mut channel))?;
+                machine::remove_run(&active.dir)?;
+                return Ok((result?, Launch::Pool));
+            }
+        }
+        let gateway = Gateway::bind(&config.network)?;
+        let import = if config.workspace.is_some() {
+            let dir = tempfile::tempdir_in(&self.root)?;
+            crate::workspace::stage(&config, dir.path())?;
+            Some(dir)
+        } else {
+            None
+        };
+        if let Some(dir) = &import {
+            config = crate::workspace::with_import(&config, dir.path())?;
+        }
+        let scratch = if config.profile == Profile::Docker {
+            let file = tempfile::tempdir_in(self.root.join("runs"))?;
+            disk(&file.path().join("data.ext4"), config.profile.disk_bytes())?;
+            Some(file)
+        } else {
+            None
+        };
+        let path = scratch.as_ref().map(|dir| dir.path().join("data.ext4"));
+        let (mut vm, _) = self.launch(
+            &config,
+            mode,
+            path.as_deref().map(|p| (p, true)),
+            gateway.as_ref().map(|g| g.port),
+            Purpose::Ephemeral,
+        )?;
+        drop(gate);
+        let result = vm.channel()?.execute(argv, io);
+        vm.shutdown()?;
+        Ok((result?, vm.mode))
+    }
+
+    /// Advisory only. A competing consumer can claim the slot before `run`.
+    pub fn pool_ready(&self) -> Result<bool> {
+        Ok(self.root.join("pool.json").try_exists()?)
+    }
+
+    fn claim(&self) -> Result<Option<(Active, machine::Job)>> {
+        let ready = self.root.join("pool.json");
+        if !ready.try_exists()? {
+            return Ok(None);
+        }
+        let lock = self.lock_file("claim")?;
+        lock.lock()?;
+        if !ready.try_exists()? {
+            return Ok(None);
+        }
+        let Slot { active, job } = serde_json::from_slice(&fs::read(&ready)?)?;
+        active.validate_dir(self)?;
+        if matches!(Process::open(&active.process)?, Opened::Exited(_)) {
+            fs::remove_file(ready)?;
+            machine::remove_run(&active.dir)?;
+            return Ok(None);
+        }
+        let job = machine::acquire_job(&job)?;
+        fs::remove_file(ready)?;
+        Ok(Some((active, job)))
+    }
+
+    /// Publish a single unused offline base guest. A claim transfers ownership, never returns it.
+    pub fn serve_pool(&self, cancel: impl Fn() -> bool) -> Result<()> {
+        let _owner = self.lock("pool")?;
+        let ready = self.root.join("pool.json");
+        let reset = self.root.join("reset.requested");
+        if let Some((stale, _job)) = self.claim()? {
+            stale.stop(self, Profile::Base)?;
+            machine::remove_run(&stale.dir)?;
+        }
+        while !cancel() && !reset.exists() {
+            let job = format!(
+                "Local\\cdsbx-{:032x}",
+                u128::from_le_bytes(machine::random()?)
+            );
+            let (mut machine, _) = self.launch(
+                &Config::default(),
+                Launch::Auto,
+                None,
+                None,
+                Purpose::Pool(&job),
+            )?;
+            let active = Active::from_vm(&machine)?;
+            machine.channel.take();
+            let slot = Slot { active, job };
+            let mut file = tempfile::NamedTempFile::new_in(&self.root)?;
+            file.write_all(&serde_json::to_vec(&slot)?)?;
+            file.persist_noclobber(&ready)?;
+            let expires = Instant::now() + Duration::from_secs(300);
+            while ready.try_exists()? && !cancel() && !reset.exists() && Instant::now() < expires {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            let claim = self.lock_file("claim")?;
+            claim.lock()?;
+            if ready.try_exists()? {
+                fs::remove_file(&ready)?;
+                machine.channel = Some(slot.active.connect(self, Profile::Base)?);
+                machine.shutdown()?;
+            } else {
+                machine.launched.take();
+            }
+        }
+        Ok(())
+    }
+}

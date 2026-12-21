@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
-members = ["crates/models", "crates/engine", "src-tauri", "ui"]
-# The UI is a wasm32 crate built by trunk, so plain `cargo build` skips it.
+members = ["crates/models", "crates/engine", "crates/cdsbx", "crates/cdsbx-protocol", "crates/cdsbx-init", "src-tauri", "ui"]
+# Trunk builds the wasm UI; scripts/cdsbx builds the independent host and Linux guest.
 default-members = ["crates/models", "crates/engine", "src-tauri"]
 
 [workspace.package]

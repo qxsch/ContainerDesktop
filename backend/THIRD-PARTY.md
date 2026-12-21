@@ -40,6 +40,20 @@ The Alpine packages come from the Alpine release named in `backend/versions.json
 
 `backend/third-party.sh` writes them when the system disk is built (`backend/build-rootfs.ps1`). The exact disk content is reproducible with `backend/build-rootfs.ps1`.
 
+## Experimental cdsbx microVM CLI (`bin\cdsbx.exe`, `bin\cdsbx-runtime`)
+
+Only the full installer bundles [cdsbx](../docs/cdsbx.md), and it is experimental. `cdsbx.exe` and the guest agent `cdsbx-init` are built from this repository. The runtime next to it contains:
+
+| Component | License | Source | License files |
+| --- | --- | --- | --- |
+| NVX (the library in `cdsbx.exe`, `nvx-exit` and the Alpine guest that the images start from) | MIT | https://github.com/microsoft/nvx | `licenses\cdsbx\nvx` (LICENSE, THIRD_PARTY_NOTICES.md, SOURCE-MANIFEST.json, provenance) |
+| OpenVMM (`openvmm.exe`), the NVX release build | MIT | https://github.com/microsoft/openvmm | `licenses\cdsbx\nvx\licenses` |
+| Linux (`vmlinux` from the NVX release, and `vmlinux-docker`, built by `scripts/cdsbx/kernel.sh` with the NVX patches) | GPL-2.0 WITH Linux-syscall-note | https://kernel.org | `licenses\cdsbx\linux` (COPYING, LICENSES, both kernel configurations) |
+| Alpine Linux packages in `base.erofs`, `dev.erofs` (adds Git and curl) and `docker.erofs` (adds iptables) | various, mostly MIT, GPL-2.0 and BSD | https://gitlab.alpinelinux.org/alpine/aports | `licenses\cdsbx\packages.txt` |
+| Docker Engine static build, Compose and Buildx for Linux in `docker.erofs`, the same releases as above | Apache-2.0, MIT (tini) | see above | `licenses\system`, `licenses\windows` |
+
+`scripts/cdsbx/notices.sh` writes `licenses\cdsbx` when the runtime is built (`scripts/cdsbx/build.ps1 -Licenses`), with the source links that `scripts/cdsbx/stage.ps1` appends to `licenses\sources.txt`.
+
 ## Source code
 
-`licenses\sources.txt` in the installation folder lists where to download the source code of everything the full installer bundles, pinned to the versions in it: the Docker Engine components, QEMU and the tonistiigi/binfmt revision that built the emulators (with the patches it applies to QEMU), the Windows command line tools and, for every Alpine package in the system disk, its recipe in aports at the commit the package was built from, its upstream sources (with Alpine's copies of them, where Alpine's distfiles mirror has one) and Alpine's patches. `backend/third-party.sh` writes it with the notices, and every release carries the same file next to its installers as `ContainerDesktop-<version>-sources.txt`.
+`licenses\sources.txt` in the installation folder lists where to download the source code of everything the full installer bundles, pinned to the versions in it: the Docker Engine components, QEMU and the tonistiigi/binfmt revision that built the emulators (with the patches it applies to QEMU), the Windows command line tools and, for every Alpine package in the system disk, its recipe in aports at the commit the package was built from, its upstream sources (with Alpine's copies of them, where Alpine's distfiles mirror has one) and Alpine's patches. Its last sections cover the experimental cdsbx runtime the same way: this repository's commit, NVX, OpenVMM, Linux, the Docker components of the docker image and every Alpine package in the guest images. `backend/third-party.sh` and `scripts/cdsbx/notices.sh` write it with the notices, and every release carries the same file next to its installers as `ContainerDesktop-<version>-sources.txt`.

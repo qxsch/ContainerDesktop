@@ -10,8 +10,8 @@
     </Property>
     <Condition Message="!(loc.CdNeedsWindowsForWsl2)">Installed OR (CDWINDOWSBUILD AND CDWINDOWSBUILD &gt;= 19041)</Condition>
 
-    <!-- docker, docker compose, docker buildx and the credential helper in every new console. Appended, so a docker
-         that is already on PATH keeps working; uninstalling removes the entry again. -->
+    <!-- docker, docker compose, docker buildx, the credential helper and the experimental cdsbx microVM CLI in every new
+         console. Appended, so a docker that is already on PATH keeps working; uninstalling removes the entry again. -->
     <DirectoryRef Id="INSTALLDIR">
       <Component Id="CdCliOnPath" Guid="B3F8B2D8-E6D3-4A0B-A33C-11B73A45FDA5">
         <RegistryValue Root="HKLM" Key="Software\qxsch\Container Desktop" Name="CliOnPath" Type="integer" Value="1" KeyPath="yes" />

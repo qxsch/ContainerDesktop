@@ -8,11 +8,13 @@
   },
   "compose": {
     "version": "v5.8.1",
-    "windowsSha256": "7a0e8c884521adfb5dbf7c6250f89172cd7f5cb68ce284c401cc3fe1a116f988"
+    "windowsSha256": "7a0e8c884521adfb5dbf7c6250f89172cd7f5cb68ce284c401cc3fe1a116f988",
+    "linuxSha256": "cf2713394ca63900da5d00e0be12045634cea93a504e1ab2f2ae24eed7f2d359"
   },
   "buildx": {
     "version": "v0.39.1",
-    "windowsSha256": "4a665d2c71f6f87a42313cb8847b8e834e2dfb1626a1b57fcdbaacf41a6c8387"
+    "windowsSha256": "4a665d2c71f6f87a42313cb8847b8e834e2dfb1626a1b57fcdbaacf41a6c8387",
+    "linuxSha256": "903090816da68f8bc1a2ff5346dd163a5adacfce4548d003c75df42cd47a9bf4"
   },
   "credentialHelper": {
     "version": "v0.9.14",
@@ -21,5 +23,12 @@
   "binfmt": {
     "image": "tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0",
     "platforms": "arm64,arm,riscv64,ppc64le,s390x"
+  },
+  "cdsbx": {
+    "nvxRelease": "v0.1.0-dev.ce29402fe272",
+    "nvxCommit": "ce29402fe272736fb2edb30e6e27a1ea84d7794e",
+    "nvxWindowsZipSha256": "b815c3838f3a5888e80f1b8bf7ea6ab6869a311e6e5a4dfac10767a055e9b121",
+    "linux": "7.3.7",
+    "linuxTarSha256": "c4cbb90c12f90d59e49320b9ab0b5e7b7de0c15dd56ede5bc0c81ba16b30e59d"
   }
 }

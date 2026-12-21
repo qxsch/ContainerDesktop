@@ -1,0 +1,31 @@
+[package]
+name = "cdsbx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = "1"
+cdsbx-protocol = { path = "../cdsbx-protocol" }
+clap = { version = "4", features = ["derive"], optional = true }
+crossterm = { version = "0.29", optional = true }
+ctrlc = { version = "3", optional = true }
+getrandom = "0.4"
+nvx = "=0.2.0-alpha.29"
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+rustls = { version = "0.23", default-features = false, features = ["std"] }
+tempfile = "3"
+tar = { version = "0.4", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Security_Cryptography", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_JobObjects", "Win32_System_SystemServices", "Win32_System_Threading"] }
+
+[features]
+default = ["cli"]
+cli = ["dep:clap", "dep:crossterm", "dep:ctrlc"]
+
+[[bin]]
+name = "cdsbx"
+required-features = ["cli"]
