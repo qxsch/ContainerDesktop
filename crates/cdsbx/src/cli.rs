@@ -422,6 +422,48 @@ fn show_plan(value: &impl serde::Serialize) -> Result<String> {
     Ok(id)
 }
 
+fn describe(config: &Config) {
+    eprintln!(
+        "{} ({}): {} CPUs, {} MiB RAM, {} MiB disk, guest {}",
+        config.name(),
+        config.profile.name(),
+        config.cpus(),
+        config.memory_mib(),
+        config.disk_bytes() >> 20,
+        config
+            .user
+            .as_deref()
+            .unwrap_or(if config.profile == Profile::Docker {
+                "root"
+            } else {
+                "user"
+            }),
+    );
+    if config.lockdown {
+        eprintln!("Lockdown: no NIC, live mounts or published ports.");
+    }
+    if config.git_clone {
+        eprintln!("Clone includes tracked files and the entire history reachable from HEAD.");
+    }
+    for mount in &config.mounts {
+        eprintln!(
+            "{} {:?} -> {:?}",
+            if mount.writable { "WRITE" } else { "READ" },
+            mount.host,
+            mount.guest
+        );
+    }
+    for port in &config.publish {
+        eprintln!(
+            "TCP 127.0.0.1:{} -> guest 127.0.0.1:{}",
+            port.host, port.guest
+        );
+    }
+    for endpoint in &config.required_https {
+        eprintln!("Required HTTPS: {endpoint}:443");
+    }
+}
+
 fn confirm(value: &impl serde::Serialize, approved: Option<&str>) -> Result<()> {
     let id = show_plan(value)?;
     if let Some(expected) = approved {
@@ -447,7 +489,9 @@ fn profiles(host: &Host, action: Profiles) -> Result<()> {
             return Ok(());
         }
         Profiles::Plan(args) => {
-            show_plan(&host.plan_profile(&args.file, args.extends, args.name)?)?;
+            let plan = host.plan_profile(&args.file, args.extends, args.name)?;
+            describe(&plan.config);
+            show_plan(&plan)?;
             return Ok(());
         }
         Profiles::Build(args) => (
@@ -480,6 +524,7 @@ fn profiles(host: &Host, action: Profiles) -> Result<()> {
         Profiles::Rm { name } => return host.remove_profile(&name),
         Profiles::Prune(args) => return prune(host, args),
     };
+    describe(&plan.config);
     confirm(&plan, approval.as_deref())?;
     let config = host.build_profile(plan, refresh)?;
     println!(
@@ -504,6 +549,7 @@ fn prune(host: &Host, args: Prune) -> Result<()> {
 fn project_up(host: &Host, project: ProjectFile, rebuild: bool) -> Result<()> {
     let plan = host.plan(&project.file)?;
     if project.approve.is_some() || !host.approved(&plan)? {
+        describe(&plan.config);
         confirm(&plan, project.approve.as_deref())?;
         host.approve(&plan)?;
     }
@@ -652,7 +698,9 @@ pub fn run() -> Result<i32> {
     match args.command {
         Action::Profile { action } => profiles(&host, action)?,
         Action::Plan(project) => {
-            show_plan(&host.plan(&project.file)?)?;
+            let plan = host.plan(&project.file)?;
+            describe(&plan.config);
+            show_plan(&plan)?;
         }
         Action::Up(project) => project_up(&host, project, false)?,
         Action::Rebuild { project, yes } => {

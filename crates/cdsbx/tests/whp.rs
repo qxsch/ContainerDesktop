@@ -579,6 +579,58 @@ fn fixed_https_operation_does_not_grant_a_general_proxy() -> Result<()> {
 
 #[test]
 #[ignore = "requires Windows WHP and a built guest"]
+fn docker_profile_layers_preserve_engine_and_lockdown() -> Result<()> {
+    use std::fs;
+    let dir = tempfile::tempdir()?;
+    let host = host(&dir)?;
+    let file = dir.path().join("layer.yaml");
+    fs::write(
+        &file,
+        r#"
+version: 1
+kind: Profile
+name: local-agent
+build:
+  commands:
+    - [/bin/sh, -ec, 'echo installed >/opt-marker']
+runtime:
+  command: [/bin/sh, -ec, 'test ! -e /sys/class/net/eth0; grep installed /opt-marker; docker info >/dev/null']
+lockdown: true
+"#,
+    )?;
+    let plan = host.plan_profile(&file, Some("docker".into()), None)?;
+    let built = host.build_profile(plan, false)?;
+    assert_eq!(built.memory_mib(), 8192);
+    let id = built.image.clone().context("missing image")?;
+    host.create("demo", built.clone())?;
+    host.remove_profile("local-agent")?;
+    ensure!(
+        host.prune_images(None, true, None)?.is_empty(),
+        "named guest lost image reference"
+    );
+    let guard = host.start_supervised("demo", Launch::Cold)?;
+    let result = (|| -> Result<()> {
+        ensure!(
+            host.publish("demo", "8100:3000".parse()?).is_err(),
+            "live publish bypassed lockdown"
+        );
+        let mut io = Output::default();
+        let code = host.exec("demo", &built.command, &mut io)?;
+        ensure!(code == 0, "{}", String::from_utf8_lossy(&io.err));
+        Ok(())
+    })();
+    host.stop("demo")?;
+    guard.wait()?;
+    result?;
+    host.remove("demo")?;
+    assert_eq!(host.prune_images(None, false, None)?, [id]);
+    assert!(host.list_images()?.is_empty());
+    Ok(())
+}
+
+#[cfg(feature = "cli")]
+#[test]
+#[ignore = "requires Windows WHP and a built guest"]
 fn profile_cli_approves_one_plan_and_launches_its_exact_configuration() -> Result<()> {
     use std::{fs, process::Command};
     let dir = tempfile::tempdir()?;
