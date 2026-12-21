@@ -1,9 +1,14 @@
-use serde::{Deserialize, Serialize};
-use std::io;
+mod tcp;
 
-pub const ABI: &str = "cdsbx-v1";
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::io;
+pub use tcp::{Forward, Packet, MAX_CONNECTIONS};
+
+pub const ABI: &str = "cdsbx-v2";
 pub const MAX_FRAME: usize = 256 * 1024;
 pub const CHUNK: usize = 16 * 1024;
+pub const WINDOW: usize = 4;
+pub const MAX_EXECS: usize = 16;
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Setup {
@@ -22,7 +27,17 @@ pub enum Message {
     Ready(Option<[u8; 16]>),
     Capture,
     Setup(Setup),
-    Exec {
+    Exec(u64, Exec),
+    Port(u64, Packet),
+    Freeze(bool),
+    Stop,
+    Ok,
+    Error(String),
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub enum Exec {
+    Start {
         argv: Vec<String>,
         terminal: Option<(u16, u16)>,
     },
@@ -31,26 +46,28 @@ pub enum Message {
     Cancel,
     Stdout(Vec<u8>),
     Stderr(Vec<u8>),
+    Ack,
     Exit(i32),
-    Freeze(bool),
-    Stop,
-    Ok,
     Error(String),
 }
 
 impl Message {
     pub fn encode(&self) -> io::Result<Vec<u8>> {
-        let body = serde_json::to_vec(self)?;
-        if body.len() > MAX_FRAME {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "message too large",
-            ));
-        }
-        let mut frame = (body.len() as u32).to_le_bytes().to_vec();
-        frame.extend(body);
-        Ok(frame)
+        encode(self)
     }
+}
+
+pub fn encode(msg: &impl Serialize) -> io::Result<Vec<u8>> {
+    let body = serde_json::to_vec(msg)?;
+    if body.len() > MAX_FRAME {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "message too large",
+        ));
+    }
+    let mut frame = (body.len() as u32).to_le_bytes().to_vec();
+    frame.extend(body);
+    Ok(frame)
 }
 
 #[derive(Default)]
@@ -69,6 +86,10 @@ impl Decoder {
     }
 
     pub fn take(&mut self) -> io::Result<Option<Message>> {
+        self.take_as()
+    }
+
+    pub fn take_as<T: DeserializeOwned>(&mut self) -> io::Result<Option<T>> {
         let Some(header) = self.0.get(..4) else {
             return Ok(None);
         };
@@ -94,13 +115,21 @@ mod tests {
     #[test]
     fn fragmented_and_concatenated_binary_output() {
         let mut d = Decoder::default();
-        let buf = Message::Stdout(vec![0, 255]).encode().unwrap();
+        let buf = Message::Exec(7, Exec::Stdout(vec![0, 255]))
+            .encode()
+            .unwrap();
         d.push(&buf[..3]).unwrap();
         assert!(d.take().unwrap().is_none());
         d.push(&buf[3..]).unwrap();
-        d.push(&Message::Exit(17).encode().unwrap()).unwrap();
-        assert!(matches!(d.take().unwrap(), Some(Message::Stdout(x)) if x == [0,255]));
-        assert!(matches!(d.take().unwrap(), Some(Message::Exit(17))));
+        d.push(&Message::Exec(3, Exec::Exit(17)).encode().unwrap())
+            .unwrap();
+        assert!(
+            matches!(d.take().unwrap(), Some(Message::Exec(7, Exec::Stdout(x))) if x == [0,255])
+        );
+        assert!(matches!(
+            d.take().unwrap(),
+            Some(Message::Exec(3, Exec::Exit(17)))
+        ));
         d.push(&u32::MAX.to_le_bytes()).unwrap();
         assert!(d.take().is_err());
     }

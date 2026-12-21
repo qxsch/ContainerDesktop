@@ -1,7 +1,7 @@
 use anyhow::{ensure, Context, Result};
 use cdsbx::{
     parse_size, plan_id, read_policy, Config, Host, Input, Launch, Mount, Policy, Profile,
-    Resources, State, Streams,
+    PublishedPort, Resources, State, Streams,
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use crossterm::{
@@ -121,11 +121,42 @@ enum Action {
         name: String,
         #[command(flatten)]
         config: Options,
+        /// Freeze after this many seconds without an exec or published connection.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        idle_pause_secs: Option<u64>,
+        /// Stop after this many idle seconds (including time automatically paused).
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        idle_stop_secs: Option<u64>,
     },
+    /// Start a named VM and its per-user supervisor in the background.
     Start {
         name: String,
         #[arg(long, value_enum, default_value = "auto")]
         launch: Launch,
+    },
+    #[command(hide = true)]
+    Supervise {
+        name: String,
+        #[arg(long, value_enum)]
+        launch: Launch,
+    },
+    /// List configured loopback TCP mappings.
+    Ports {
+        name: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Forward a Windows loopback TCP port to guest loopback.
+    Publish {
+        name: String,
+        #[arg(value_name = "HOST:GUEST")]
+        port: PublishedPort,
+    },
+    /// Remove a mapping and close its active connections.
+    Unpublish {
+        name: String,
+        #[arg(value_parser = clap::value_parser!(u16).range(1..))]
+        host: u16,
     },
     Exec {
         name: String,
@@ -311,6 +342,9 @@ struct Options {
     /// A DNS name or *.example.org. Repeat for multiple domains.
     #[arg(long)]
     domain: Vec<String>,
+    /// Map Windows 127.0.0.1 to guest 127.0.0.1 over the control channel; repeatable.
+    #[arg(long, value_name = "HOST:GUEST")]
+    publish: Vec<PublishedPort>,
     /// Host directory, guest directory, and optional access, e.g. C:\src,/workspace,ro.
     #[arg(long,value_name="HOST,GUEST[,ro|rw]",value_parser=parse_mount)]
     mount: Vec<Mount>,
@@ -369,6 +403,7 @@ impl Options {
             let (key, value) = entry.split_once('=').context("use --env KEY=VALUE")?;
             config.env.insert(key.into(), value.into());
         }
+        config.publish = self.publish;
         config.mounts = self.mount;
         if let Some(workspace) = self.workspace {
             config.workspace_mode(workspace, self.mode.as_deref().unwrap_or("copy"))?;
@@ -556,6 +591,59 @@ impl Streams for Console {
     }
 }
 
+fn start_detached(host: &Host, name: &str, launch: Launch) -> Result<()> {
+    use std::{
+        io::{BufRead, BufReader},
+        process::{Command, Stdio},
+    };
+    ensure!(
+        host.inspect(name)?.state == cdsbx::State::Stopped,
+        "already running"
+    );
+    let mode = launch.to_possible_value().context("invalid launch mode")?;
+    let mut command = Command::new(std::env::current_exe()?);
+    #[cfg(windows)]
+    {
+        use std::os::windows::{io::AsRawHandle, process::CommandExt};
+        use windows_sys::Win32::Foundation::{
+            SetHandleInformation, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+        };
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+        // Windows also passes inheritable handles other than the requested stdio.
+        // A caller capturing `start` must get EOF without waiting for the VM to stop.
+        for handle in [
+            io::stdin().as_raw_handle(),
+            io::stdout().as_raw_handle(),
+            io::stderr().as_raw_handle(),
+        ] {
+            if !handle.is_null()
+                && handle != INVALID_HANDLE_VALUE
+                && unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } == 0
+            {
+                return Err(io::Error::last_os_error().into());
+            }
+        }
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = command
+        .args(["supervise", name, "--launch", mode.get_name()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut response = String::new();
+    BufReader::new(child.stdout.take().context("missing startup pipe")?)
+        .read_line(&mut response)?;
+    if response.trim_end() != "READY" {
+        let status = child.wait()?;
+        anyhow::bail!(
+            "supervisor startup failed ({status}): {}",
+            response.trim_end()
+        );
+    }
+    Ok(())
+}
+
 pub fn run() -> Result<i32> {
     let args = Cli::parse();
     let host = Host::local()?;
@@ -697,19 +785,38 @@ pub fn run() -> Result<i32> {
             };
             return Ok(host.run(config, launch, &command, &mut console)?.0);
         }
-        Action::Create { name, config } => host.create(&name, config.config(&host)?)?,
-        Action::Start { name, launch } => {
-            if let Some(guard) = host.start(&name, launch)? {
-                eprintln!("cdsbx: network gateway active; use Ctrl+C or cdsbx stop {name} to exit");
-                while !guard.exited(Duration::from_millis(250))? {
-                    if INTERRUPTED.swap(false, Ordering::Relaxed) {
-                        if let Err(err) = host.stop(&name) {
-                            eprintln!("cdsbx: stop {name}: {err:#}");
-                        }
-                    }
+        Action::Create {
+            name,
+            config,
+            idle_pause_secs,
+            idle_stop_secs,
+        } => {
+            let mut config = config.config(&host)?;
+            config.idle_pause_secs = idle_pause_secs;
+            config.idle_stop_secs = idle_stop_secs;
+            host.create(&name, config)?;
+        }
+        Action::Start { name, launch } => start_detached(&host, &name, launch)?,
+        Action::Supervise { name, launch } => {
+            let guard = host.start_supervised(&name, launch).inspect_err(|e| {
+                println!("ERROR: {e:#}");
+            })?;
+            writeln!(io::stdout(), "READY")?;
+            io::stdout().flush()?;
+            guard.wait()?;
+        }
+        Action::Ports { name, json } => {
+            let ports = host.ports(&name)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&ports)?);
+            } else {
+                for port in ports {
+                    println!("{port}");
                 }
             }
         }
+        Action::Publish { name, port } => host.publish(&name, port)?,
+        Action::Unpublish { name, host: port } => host.unpublish(&name, port)?,
         Action::Exec { name, argv } => return host.exec(&name, &argv, &mut console),
         Action::Shell { name } => {
             terminal::enable_raw_mode()?;

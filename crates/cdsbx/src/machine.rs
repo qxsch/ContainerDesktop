@@ -1,6 +1,6 @@
-use crate::{Config, Host, Input, Launch, Profile, Streams};
+use crate::{ports::Ports, Config, Host, Input, Launch, Profile, Streams};
 use anyhow::{bail, ensure, Context, Result};
-use cdsbx_protocol::{Decoder, Message, Setup, ABI};
+use cdsbx_protocol::{Decoder, Exec, Message, Setup, ABI};
 use nvx::{
     guest_restore::{GuestRestoreReady, TransactionId},
     host::{
@@ -61,11 +61,11 @@ impl Channel {
             decoder: Decoder::default(),
         }
     }
-    fn send(&mut self, msg: Message, deadline: Instant) -> Result<()> {
+    pub fn send(&mut self, msg: Message, deadline: Instant) -> Result<()> {
         self.link.send(&msg.encode()?, Some(deadline))?;
         Ok(())
     }
-    fn read(&mut self, deadline: Instant) -> Result<Option<Message>> {
+    pub fn read(&mut self, deadline: Instant) -> Result<Option<Message>> {
         loop {
             if let Some(msg) = self.decoder.take()? {
                 if let Message::Error(err) = msg {
@@ -90,29 +90,42 @@ impl Channel {
         })
     }
     pub fn request(&mut self, msg: Message, deadline: Instant) -> Result<()> {
+        let stopping = matches!(msg, Message::Stop);
         self.send(msg, deadline)?;
-        ensure!(
-            matches!(self.read(deadline)?, Some(Message::Ok)),
-            "missing guest acknowledgement"
-        );
-        Ok(())
+        loop {
+            match self.read(deadline)? {
+                Some(Message::Ok) => return Ok(()),
+                Some(Message::Exec(..) | Message::Port(..))
+                    if stopping && Instant::now() < deadline => {}
+                _ => bail!("missing guest acknowledgement"),
+            }
+        }
     }
-    pub fn execute(&mut self, argv: &[String], io: &mut dyn Streams) -> Result<i32> {
-        self.execute_controlled(argv, io, || Ok(None), |_| Ok(()))
+    pub fn execute(
+        &mut self,
+        argv: &[String],
+        io: &mut dyn Streams,
+        ports: &mut Ports,
+    ) -> Result<i32> {
+        self.execute_controlled(argv, io, ports, || Ok(None), |_| Ok(()))
     }
     pub fn execute_controlled(
         &mut self,
         argv: &[String],
         io: &mut dyn Streams,
+        ports: &mut Ports,
         mut freeze: impl FnMut() -> Result<Option<bool>>,
         mut applied: impl FnMut(bool) -> Result<()>,
     ) -> Result<i32> {
         ensure!(!argv.is_empty(), "missing guest command");
         self.send(
-            Message::Exec {
-                argv: argv.to_vec(),
-                terminal: io.terminal(),
-            },
+            Message::Exec(
+                0,
+                Exec::Start {
+                    argv: argv.to_vec(),
+                    terminal: io.terminal(),
+                },
+            ),
             Instant::now() + TIMEOUT,
         )?;
         let mut cancelled = None;
@@ -121,6 +134,9 @@ impl Channel {
         let mut paused = false;
         let mut exited = None;
         loop {
+            for packet in ports.pump()? {
+                self.send(packet, Instant::now() + TIMEOUT)?;
+            }
             if pending.is_none() && cancelled.is_none() && Instant::now() >= next {
                 next = Instant::now() + Duration::from_millis(50);
                 if let Some(value) = freeze()? {
@@ -150,24 +166,47 @@ impl Channel {
                 other => Some(other),
             }) {
                 let msg = match event {
-                    Input::Keys(bytes) => Message::Input(bytes),
-                    Input::Resize(c, r) => Message::Resize(c, r),
+                    Input::Keys(bytes) => Exec::Input(bytes),
+                    Input::Resize(c, r) => Exec::Resize(c, r),
                     Input::Cancel => {
                         cancelled = Some(Instant::now() + Duration::from_secs(5));
-                        Message::Cancel
+                        Exec::Cancel
                     }
                 };
-                self.send(msg, Instant::now() + Duration::from_secs(5))?;
+                self.send(
+                    Message::Exec(0, msg),
+                    Instant::now() + Duration::from_secs(5),
+                )?;
             }
             match self.read(
                 Instant::now()
-                    + Duration::from_millis(if io.terminal().is_some() { 5 } else { 50 }),
+                    + Duration::from_millis(if ports.active() {
+                        2
+                    } else if io.terminal().is_some() {
+                        5
+                    } else {
+                        50
+                    }),
             )? {
                 None => continue,
-                Some(Message::Stdout(b)) => io.output(false, &b)?,
-                Some(Message::Stderr(b)) => io.output(true, &b)?,
-                Some(Message::Exit(code)) if pending.is_some() => exited = Some(code),
-                Some(Message::Exit(code)) => return Ok(code),
+                Some(Message::Port(id, packet)) => {
+                    if let Some(close) = ports.receive(id, packet) {
+                        self.send(close, Instant::now() + TIMEOUT)?;
+                    }
+                }
+                Some(Message::Exec(0, data @ (Exec::Stdout(_) | Exec::Stderr(_)))) => {
+                    match data {
+                        Exec::Stdout(b) => io.output(false, &b)?,
+                        Exec::Stderr(b) => io.output(true, &b)?,
+                        _ => unreachable!(),
+                    }
+                    self.send(Message::Exec(0, Exec::Ack), Instant::now() + TIMEOUT)?;
+                }
+                Some(Message::Exec(0, Exec::Error(err))) => bail!("guest: {err}"),
+                Some(Message::Exec(0, Exec::Exit(code))) if pending.is_some() => {
+                    exited = Some(code)
+                }
+                Some(Message::Exec(0, Exec::Exit(code))) => return Ok(code),
                 Some(Message::Ok) => {
                     paused = pending
                         .take()

@@ -103,6 +103,7 @@ impl Config {
             && !self.git_clone
     }
     pub fn check_grants(&self) -> Result<()> {
+        self.validate_ports()?;
         ensure!((1..=64).contains(&self.cpus()), "cpus must be 1..64");
         ensure!(
             (512..=262144).contains(&self.memory_mib()),

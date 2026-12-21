@@ -1,8 +1,10 @@
 //! Run with CDSBX_RUNTIME pointing at the built pack and `cargo test -p cdsbx --test whp -- --ignored`.
 #![cfg(windows)]
 use anyhow::{ensure, Context, Result};
-use cdsbx::{Config, Host, Input, Launch, Mount, Policy, Profile, State, Streams};
+use cdsbx::{Config, Host, Input, Launch, Mount, Policy, Profile, PublishedPort, State, Streams};
 use std::{
+    io::{Read, Write},
+    net::{Ipv4Addr, Shutdown, TcpListener, TcpStream},
     path::PathBuf,
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
@@ -49,6 +51,157 @@ fn wait_for(mut condition: impl FnMut() -> bool) -> Result<()> {
         std::thread::sleep(Duration::from_millis(20));
     }
     Ok(())
+}
+
+fn http(port: u16) -> Result<Vec<u8>> {
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))?;
+    stream.set_read_timeout(Some(Duration::from_secs(8)))?;
+    stream.write_all(b"GET / HTTP/1.0\r\n\r\n")?;
+    stream.shutdown(Shutdown::Write)?;
+    let mut reply = Vec::new();
+    stream.read_to_end(&mut reply)?;
+    Ok(reply)
+}
+
+#[test]
+#[ignore = "requires Windows WHP and a built dev guest"]
+fn offline_publish_concurrent_terminal_and_lifecycle() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let host = host(&dir)?;
+    let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?
+        .local_addr()?
+        .port();
+    let mapping = PublishedPort {
+        host: port,
+        guest: 3000,
+    };
+    host.create(
+        "web",
+        Config {
+            profile: Profile::Dev,
+            publish: vec![mapping],
+            ..Default::default()
+        },
+    )?;
+    let guard = host.start("web", Launch::Cold)?.context("no supervisor")?;
+    let mut output = Output::default();
+    let script = "test ! -e /sys/class/net/eth0; dd if=/dev/zero of=index.html bs=65536 count=4; httpd -p 127.0.0.1:3000 -h /workspace";
+    ensure!(
+        host.exec("web", &shell(script), &mut output)? == 0,
+        "{}",
+        String::from_utf8_lossy(&output.err)
+    );
+
+    // Stall one consumer past its output window while a terminal and a socket run.
+    struct Slow {
+        ready: std::sync::mpsc::SyncSender<()>,
+        resume: std::sync::mpsc::Receiver<()>,
+        bytes: usize,
+    }
+    impl Streams for Slow {
+        fn output(&mut self, _: bool, bytes: &[u8]) -> Result<()> {
+            if self.bytes == 0 {
+                self.ready.send(())?;
+                self.resume.recv_timeout(Duration::from_secs(15))?;
+            }
+            self.bytes += bytes.len();
+            Ok(())
+        }
+    }
+    std::thread::scope(|scope| -> Result<()> {
+        let (ready, started) = std::sync::mpsc::sync_channel(1);
+        let (release, resume) = std::sync::mpsc::sync_channel(1);
+        let mut slow = Slow {
+            ready,
+            resume,
+            bytes: 0,
+        };
+        let other = &host;
+        let exec = scope.spawn(move || -> Result<_> {
+            let code = other.exec("web", &shell("cat index.html"), &mut slow)?;
+            Ok((code, slow.bytes))
+        });
+        started.recv_timeout(Duration::from_secs(5))?;
+        let mut terminal = Output {
+            terminal: true,
+            input: Some(Input::Keys(b"echo interactive; exit 19\r".to_vec())),
+            ..Default::default()
+        };
+        assert_eq!(
+            host.exec("web", &["/bin/sh".into(), "-i".into()], &mut terminal)?,
+            19
+        );
+        assert!(String::from_utf8_lossy(&terminal.out).contains("interactive"));
+        assert!(http(port)?.ends_with(&vec![0; 262144]));
+        release.send(())?;
+        assert_eq!(exec.join().unwrap()?, (0, 262144));
+        Ok(())
+    })?;
+
+    host.pause("web")?;
+    let collision = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
+    assert!(host.resume("web").is_err());
+    assert_eq!(host.inspect("web")?.state, State::Paused);
+    drop(collision);
+    host.resume("web")?;
+    assert!(http(port)?.ends_with(&vec![0; 262144]));
+    host.unpublish("web", port)?;
+    let collision = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
+    assert!(host.publish("web", mapping).is_err());
+    assert!(host.ports("web")?.is_empty());
+    drop(collision);
+    host.publish("web", mapping)?;
+    assert!(http(port)?.ends_with(&vec![0; 262144]));
+    host.stop("web")?;
+    guard.wait()?;
+    assert_eq!(host.ports("web")?, [mapping]);
+    assert_eq!(host.inspect("web")?.state, State::Stopped);
+    TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
+    Ok(())
+}
+
+#[cfg(feature = "cli")]
+#[test]
+#[ignore = "requires Windows WHP and a built guest"]
+fn detached_networked_start_and_idle_shutdown() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let host = host(&dir)?;
+    host.create(
+        "idle",
+        Config {
+            network: Policy::Allowlist(vec!["example.org".into()]),
+            idle_pause_secs: Some(1),
+            idle_stop_secs: Some(3),
+            ..Default::default()
+        },
+    )?;
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_cdsbx"))
+        .env("CDSBX_HOME", dir.path().join("state"))
+        .args(["start", "idle", "--launch", "cold"])
+        .output()?;
+    ensure!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let check = (|| -> Result<()> {
+        assert_eq!(
+            host.exec(
+                "idle",
+                &shell("test -e /sys/class/net/eth0"),
+                &mut Output::default()
+            )?,
+            0
+        );
+        wait_for(|| host.inspect("idle").is_ok_and(|i| i.state == State::Paused))?;
+        wait_for(|| {
+            host.inspect("idle")
+                .is_ok_and(|i| i.state == State::Stopped)
+        })?;
+        Ok(())
+    })();
+    host.reset_all()?;
+    check
 }
 
 #[test]

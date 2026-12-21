@@ -1,9 +1,11 @@
 //! Native microVM control. UI consumers can depend on this library with default-features = false.
 mod machine;
 mod policy;
+mod ports;
 mod profiles;
 mod services;
 mod store;
+mod supervisor;
 mod workspace;
 
 use anyhow::{ensure, Context, Result};
@@ -12,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 pub use policy::Policy;
+pub use ports::PublishedPort;
 pub use profiles::{
     parse_size, plan_id, profile_example, read_policy, BuildPlan, ProjectPlan, Resources,
 };
@@ -93,6 +96,9 @@ pub struct Config {
     pub lockdown: bool,
     pub project: Option<PathBuf>,
     pub git_clone: bool,
+    pub publish: Vec<PublishedPort>,
+    pub idle_pause_secs: Option<u64>,
+    pub idle_stop_secs: Option<u64>,
 }
 
 pub enum Input {
