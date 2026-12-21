@@ -1,0 +1,633 @@
+use anyhow::{bail, ensure, Context, Result};
+use cdsbx_protocol::{Decoder, Message, Setup, ABI, CHUNK};
+use nix::mount::{mount as attach, MsFlags as Flags};
+use nvx::{
+    guest::{
+        control::{Connection, Event},
+        restore::{GuestRestore, GuestRestoreAction, GuestRestoreInput},
+        snapshot::{capture, Captured, Devices, Disks},
+        terminal::Terminal,
+        time::TimeAbi,
+    },
+    protocol::root::{DISTRO_MMIO_BASE, SCRATCH_MMIO_BASE},
+};
+use std::{
+    fs::{self, File},
+    io::{self, Read, Write},
+    os::{
+        fd::{AsFd, AsRawFd, FromRawFd},
+        unix::process::{CommandExt, ExitStatusExt},
+    },
+    path::Path,
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
+};
+
+const GROUP: &str = "/sys/fs/cgroup/workloads";
+
+fn checked(cmd: &mut Command) -> Result<()> {
+    let out = cmd.output().with_context(|| format!("running {cmd:?}"))?;
+    ensure!(
+        out.status.success(),
+        "{cmd:?}: {} {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(())
+}
+
+fn mount(kind: &str, target: &str) -> Result<()> {
+    attach(
+        Some("none"),
+        target,
+        Some(kind),
+        Flags::empty(),
+        None::<&str>,
+    )
+    .with_context(|| format!("mounting {target}"))
+}
+
+// Probe by MMIO address rather than assuming the two virtio disks enumerate in order.
+fn disk(base: u64) -> Result<String> {
+    let iomem = fs::read_to_string("/proc/iomem")?;
+    let window = iomem
+        .lines()
+        .find_map(|line| {
+            let (range, name) = line.trim().split_once(" : ")?;
+            let addr = u64::from_str_radix(range.split_once('-')?.0, 16).ok()?;
+            (addr == base && name.starts_with("virtio-mmio.")).then_some(name)
+        })
+        .context("missing virtio MMIO window")?;
+    let end = Instant::now() + Duration::from_secs(3);
+    loop {
+        for entry in fs::read_dir("/sys/block")? {
+            let entry = entry?;
+            if !entry.file_name().as_encoded_bytes().starts_with(b"vd") {
+                continue;
+            }
+            let path = entry.path().canonicalize()?;
+            let node = format!("/dev/{}", entry.file_name().to_string_lossy());
+            if path.iter().any(|part| part == window) && Path::new(&node).exists() {
+                return Ok(node);
+            }
+        }
+        ensure!(Instant::now() < end, "missing disk at {base:x}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn bind(src: &str, dst: &str, recursive: bool) -> Result<()> {
+    let flags = if recursive {
+        Flags::MS_BIND | Flags::MS_REC
+    } else {
+        Flags::MS_BIND
+    };
+    attach(Some(src), dst, None::<&str>, flags, None::<&str>)
+        .with_context(|| format!("binding {dst}"))
+}
+
+fn setup(config: &Setup) -> Result<()> {
+    let restricted = Flags::MS_NODEV | Flags::MS_NOSUID;
+    for dir in ["/dev/pts", "/dev/shm", "/guest", "/lower", "/upper"] {
+        fs::create_dir_all(dir)?;
+    }
+    mount("devpts", "/dev/pts")?;
+    attach(
+        Some("tmpfs"),
+        "/dev/shm",
+        Some("tmpfs"),
+        restricted,
+        Some("mode=1777"),
+    )?;
+    mount("cgroup2", "/sys/fs/cgroup")?;
+    fs::create_dir_all(format!("{GROUP}/agent"))?;
+    let controllers = fs::read_to_string("/sys/fs/cgroup/cgroup.controllers")?
+        .split_whitespace()
+        .map(|c| format!("+{c}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    fs::write("/sys/fs/cgroup/cgroup.subtree_control", &controllers)?;
+    fs::write(format!("{GROUP}/cgroup.subtree_control"), &controllers)?;
+    attach(
+        Some(disk(DISTRO_MMIO_BASE)?.as_str()),
+        "/lower",
+        Some("erofs"),
+        Flags::MS_RDONLY,
+        None::<&str>,
+    )?;
+    checked(Command::new("ip").args(["link", "set", "lo", "up"]))?;
+    if config.proxy.is_some() {
+        checked(Command::new("ip").args(["addr", "add", "10.0.0.2/24", "dev", "eth0"]))?;
+        checked(Command::new("ip").args(["link", "set", "eth0", "up"]))?;
+        checked(Command::new("ip").args(["route", "add", "default", "via", "10.0.0.1"]))?;
+    }
+    if config.persistent {
+        let scratch = disk(SCRATCH_MMIO_BASE)?;
+        if config.format {
+            checked(Command::new("mkfs.ext4").args([
+                "-q",
+                "-F",
+                "-m",
+                "0",
+                "-E",
+                "lazy_itable_init=1,lazy_journal_init=1,nodiscard",
+                &scratch,
+            ]))?;
+        }
+        attach(
+            Some(scratch.as_str()),
+            "/upper",
+            Some("ext4"),
+            Flags::empty(),
+            None::<&str>,
+        )?;
+    } else {
+        mount("tmpfs", "/upper")?;
+    }
+    for dir in ["/upper/data", "/upper/work"] {
+        fs::create_dir_all(dir)?;
+    }
+    attach(
+        Some("overlay"),
+        "/guest",
+        Some("overlay"),
+        Flags::empty(),
+        Some("lowerdir=/lower,upperdir=/upper/data,workdir=/upper/work"),
+    )?;
+    for dir in ["/dev", "/sys", "/proc"] {
+        bind(dir, &format!("/guest{dir}"), true)?;
+    }
+    attach(
+        Some("tmpfs"),
+        "/guest/run",
+        Some("tmpfs"),
+        restricted,
+        None::<&str>,
+    )?;
+    attach(
+        Some("tmpfs"),
+        "/guest/tmp",
+        Some("tmpfs"),
+        restricted,
+        Some("mode=1777"),
+    )?;
+    let id = fs::read_to_string("/proc/sys/kernel/random/uuid")?.replace('-', "");
+    fs::write("/guest/etc/machine-id", &id)?;
+    let hostname = format!("cdsbx-{}", &id[..12]);
+    nix::unistd::sethostname(&hostname)?;
+    fs::write(
+        "/guest/etc/hosts",
+        format!("127.0.0.1 localhost {hostname}\n"),
+    )?;
+    if config.docker {
+        fs::create_dir_all("/upper/docker")?;
+        bind("/upper/docker", "/guest/var/lib/docker", false)?;
+    }
+    if !config.mounts.is_empty() {
+        fs::create_dir_all("/exports")?;
+        attach(
+            Some("microvm"),
+            "/exports",
+            Some("virtiofs"),
+            restricted,
+            None::<&str>,
+        )?;
+    }
+    for (source, target, ro) in &config.mounts {
+        let dst = format!("/guest{target}");
+        fs::create_dir_all(&dst)?;
+        ensure!(
+            fs::canonicalize(&dst)? == Path::new(&dst),
+            "mount target is a link"
+        );
+        bind(&format!("/exports/{source}"), &dst, false)?;
+        if *ro {
+            attach(
+                None::<&str>,
+                dst.as_str(),
+                None::<&str>,
+                Flags::MS_REMOUNT | Flags::MS_BIND | Flags::MS_RDONLY | restricted,
+                None::<&str>,
+            )?;
+        }
+        if config.import && target == "/mnt/cdsbx-input" {
+            checked(Command::new("cp").args([
+                "-R",
+                "/guest/mnt/cdsbx-input/.",
+                "/guest/workspace/",
+            ]))?;
+            checked(Command::new("chown").args(["-R", "1000:1000", "/guest/workspace"]))?;
+            checked(Command::new("umount").arg(&dst))?;
+        }
+    }
+    Ok(())
+}
+
+fn freeze(value: bool) -> Result<()> {
+    fs::write(
+        format!("{GROUP}/cgroup.freeze"),
+        if value { "1" } else { "0" },
+    )?;
+    let expected = if value { "frozen 1" } else { "frozen 0" };
+    let end = Instant::now() + Duration::from_secs(3);
+    while !fs::read_to_string(format!("{GROUP}/cgroup.events"))?
+        .lines()
+        .any(|line| line == expected)
+    {
+        ensure!(Instant::now() < end, "cgroup freeze deadline");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
+}
+
+fn command(config: &Setup, argv: &[String], tty: bool) -> Result<Command> {
+    let mut cmd = Command::new(argv.first().context("missing executable")?);
+    cmd.args(&argv[1..])
+        .env_clear()
+        .env(
+            "PATH",
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        )
+        .env("TERM", "xterm-256color")
+        .env("HOME", if config.docker { "/root" } else { "/home/user" });
+    if let Some(port) = config.proxy {
+        for key in ["HTTPS_PROXY", "https_proxy", "http_proxy", "HTTP_PROXY"] {
+            cmd.env(key, format!("http://10.0.0.1:{port}"));
+        }
+        cmd.env("NO_PROXY", "127.0.0.1,localhost");
+    }
+    let group = File::options()
+        .write(true)
+        .open(format!("{GROUP}/agent/cgroup.procs"))?;
+    let root = config.docker;
+    // No allocation or locks after fork. Enter the workload cgroup before dropping privilege.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::write(group.as_raw_fd(), c"0".as_ptr().cast(), 1) != 1
+                || libc::setsid() < 0
+                || (tty && libc::ioctl(0, libc::TIOCSCTTY, 0) < 0)
+                || libc::chroot(c"/guest".as_ptr()) != 0
+                || libc::chdir(c"/workspace".as_ptr()) != 0
+                || (!root
+                    && (libc::setgroups(0, std::ptr::null()) != 0
+                        || libc::setgid(1000) != 0
+                        || libc::setuid(1000) != 0
+                        || libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0))
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    Ok(cmd)
+}
+
+fn start_engine(config: &Setup) -> Result<Child> {
+    let log = File::create("/guest/run/dockerd.log")?;
+    let mut child = command(config, &["/usr/local/bin/dockerd".into()], false)?
+        .args([
+            "--host=unix:///run/docker.sock",
+            "--cgroup-parent=/workloads",
+            "--exec-opt=native.cgroupdriver=cgroupfs",
+        ])
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log)
+        .spawn()?;
+    let end = Instant::now() + Duration::from_secs(30);
+    while std::os::unix::net::UnixStream::connect("/guest/run/docker.sock").is_err() {
+        if child.try_wait()?.is_some() || Instant::now() > end {
+            if child.try_wait()?.is_none() {
+                child.kill()?;
+                child.wait()?;
+            }
+            let log = fs::read_to_string("/guest/run/dockerd.log")?;
+            bail!(
+                "dockerd failed: {}",
+                log.lines().rev().take(6).collect::<Vec<_>>().join("\n")
+            );
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    Ok(child)
+}
+
+fn window(cols: u16, rows: u16) -> libc::winsize {
+    libc::winsize {
+        ws_col: cols,
+        ws_row: rows,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    }
+}
+
+struct Execution {
+    child: Child,
+    out: Option<File>,
+    err: Option<File>,
+    terminal: bool,
+}
+
+impl Execution {
+    fn spawn(config: &Setup, argv: &[String], terminal: Option<(u16, u16)>) -> Result<Self> {
+        let mut cmd = command(config, argv, terminal.is_some())?;
+        if let Some((cols, rows)) = terminal {
+            let (mut m, mut s) = (-1, -1);
+            let (master, slave) = unsafe {
+                if libc::openpty(
+                    &mut m,
+                    &mut s,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    &window(cols, rows),
+                ) != 0
+                    || libc::fcntl(m, libc::F_SETFD, libc::FD_CLOEXEC) < 0
+                    || libc::fcntl(s, libc::F_SETFD, libc::FD_CLOEXEC) < 0
+                {
+                    return Err(io::Error::last_os_error().into());
+                }
+                (File::from_raw_fd(m), File::from_raw_fd(s))
+            };
+            let child = cmd
+                .stdin(slave.try_clone()?)
+                .stdout(slave.try_clone()?)
+                .stderr(slave)
+                .spawn()?;
+            Ok(Self {
+                child,
+                out: Some(master),
+                err: None,
+                terminal: true,
+            })
+        } else {
+            let mut child = cmd
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            let out = child
+                .stdout
+                .take()
+                .map(|x| File::from(std::os::fd::OwnedFd::from(x)));
+            let err = child
+                .stderr
+                .take()
+                .map(|x| File::from(std::os::fd::OwnedFd::from(x)));
+            Ok(Self {
+                child,
+                out,
+                err,
+                terminal: false,
+            })
+        }
+    }
+
+    fn cancel(&mut self) -> Result<()> {
+        unsafe { libc::kill(-(self.child.id() as i32), libc::SIGKILL) };
+        self.child.wait()?;
+        Ok(())
+    }
+}
+
+type Link = Connection<Terminal>;
+fn send(link: &mut Link, msg: Message) -> Result<()> {
+    link.send(&msg.encode()?)?;
+    Ok(())
+}
+
+fn stream(link: &mut Link, file: &mut Option<File>, stderr: bool) -> Result<()> {
+    let mut b = [0; CHUNK];
+    let f = file.as_mut().context("missing stream")?;
+    match f.read(&mut b) {
+        Ok(0) => *file = None,
+        Err(e) if e.raw_os_error() == Some(libc::EIO) => *file = None,
+        Err(e) => return Err(e.into()),
+        Ok(n) => send(
+            link,
+            if stderr {
+                Message::Stderr(b[..n].to_vec())
+            } else {
+                Message::Stdout(b[..n].to_vec())
+            },
+        )?,
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct Session {
+    config: Option<Setup>,
+    engine: Option<Child>,
+    exec: Option<Execution>,
+    paused: bool,
+    restore: Option<GuestRestore>,
+}
+
+impl Session {
+    fn request(&mut self, link: &mut Link, msg: Message) -> Result<bool> {
+        match msg {
+            Message::Hello(version) => {
+                ensure!(version == ABI, "protocol mismatch");
+                let mut tx = None;
+                if let Some(restore) = &mut self.restore {
+                    let GuestRestoreAction::Ready(ready) =
+                        restore.input(Instant::now(), GuestRestoreInput::Ready)?
+                    else {
+                        bail!("restore not ready")
+                    };
+                    tx = ready.transaction.map(|x| *x.as_bytes());
+                }
+                send(link, Message::Ready(tx))?;
+            }
+            Message::Capture if self.config.is_none() && self.restore.is_none() => {
+                let devices = Devices {
+                    distro: DISTRO_MMIO_BASE,
+                    scratch: SCRATCH_MMIO_BASE,
+                    filesystem_tag: "microvm".into(),
+                };
+                send(link, Message::Ok)?;
+                let timeout = Duration::from_secs(30);
+                let Captured::Restored(repaired) =
+                    capture(&devices, Disks::Fresh, Instant::now() + timeout)?
+                else {
+                    bail!("capture did not commit")
+                };
+                let mut restore = GuestRestore::new(&repaired, timeout, Instant::now());
+                let record = restore.accept(Instant::now(), repaired.activation_record())?;
+                ensure!(record.restore().is_some(), "missing activation");
+                restore.complete(Instant::now(), Ok(()))?;
+                self.restore = Some(restore);
+            }
+            Message::Setup(cfg) if self.config.is_none() => {
+                setup(&cfg)?;
+                self.config = Some(cfg);
+                send(link, Message::Ok)?;
+            }
+            Message::Exec { argv, terminal } if !self.paused && self.exec.is_none() => {
+                let cfg = self.config.as_ref().context("not configured")?;
+                if cfg.docker && self.engine.is_none() {
+                    self.engine = Some(start_engine(cfg)?);
+                }
+                self.exec = Some(Execution::spawn(cfg, &argv, terminal)?);
+            }
+            Message::Input(bytes) => {
+                if let Some(e) = &mut self.exec {
+                    ensure!(e.terminal, "no terminal");
+                    if let Some(f) = &mut e.out {
+                        f.write_all(&bytes)?;
+                    }
+                }
+            }
+            Message::Resize(c, r) => {
+                if let Some(e) = &self.exec {
+                    if let Some(f) = &e.out {
+                        if unsafe { libc::ioctl(f.as_raw_fd(), libc::TIOCSWINSZ, &window(c, r)) }
+                            < 0
+                        {
+                            return Err(io::Error::last_os_error().into());
+                        }
+                    }
+                }
+            }
+            Message::Cancel => {
+                if let Some(mut e) = self.exec.take() {
+                    e.cancel()?;
+                    send(link, Message::Exit(130))?;
+                }
+            }
+            Message::Freeze(value) => {
+                freeze(value)?;
+                self.paused = value;
+                send(link, Message::Ok)?;
+            }
+            Message::Stop => {
+                if self.paused {
+                    freeze(false)?;
+                }
+                if let Some(mut e) = self.exec.take() {
+                    e.cancel()?;
+                }
+                if let Some(engine) = &mut self.engine {
+                    unsafe { libc::kill(engine.id() as i32, libc::SIGTERM) };
+                    engine.wait()?;
+                }
+                if self.config.is_some() {
+                    fs::write(format!("{GROUP}/cgroup.kill"), "1")?;
+                }
+                send(link, Message::Ok)?;
+                return Ok(true);
+            }
+            _ => bail!("request not valid in this state"),
+        }
+        Ok(false)
+    }
+}
+
+pub fn run() -> Result<()> {
+    ensure!(std::process::id() == 1, "must be PID 1");
+    std::env::set_var("PATH", "/lower/sbin:/bin:/usr/sbin:/usr/bin");
+    mount("proc", "/proc")?;
+    mount("sysfs", "/sys")?;
+    mount("devtmpfs", "/dev")?;
+    mount("tmpfs", "/run")?;
+    fs::write("/proc/sys/kernel/modules_disabled", "1")?;
+    let time = TimeAbi::new();
+    let daemon = time.start_daemon(time.cold_boot()?)?;
+    let tty = Terminal::open(Path::new("/dev/hvc2"))?;
+    tty.configure_raw()?;
+    let mut link = Connection::attach(tty)?;
+    let mut decoder = Decoder::default();
+    let mut session = Session::default();
+    loop {
+        let poll = |fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let fd = |file: Option<&File>| file.map_or(-1, AsRawFd::as_raw_fd);
+        let mut fds = [
+            poll(link.get_ref().as_fd().as_raw_fd()),
+            poll(fd(session.exec.as_ref().and_then(|e| e.out.as_ref()))),
+            poll(fd(session.exec.as_ref().and_then(|e| e.err.as_ref()))),
+        ];
+        let draining = session
+            .exec
+            .as_ref()
+            .is_some_and(|e| e.out.is_none() && e.err.is_none());
+        if unsafe { libc::poll(fds.as_mut_ptr(), 3, if draining { 10 } else { 1000 }) } < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err.into());
+        }
+        if let Some(exec) = &mut session.exec {
+            if fds[1].revents != 0 {
+                stream(&mut link, &mut exec.out, false)?;
+            }
+            if fds[2].revents != 0 {
+                stream(&mut link, &mut exec.err, true)?;
+            }
+            if exec.out.is_none() && exec.err.is_none() {
+                if let Some(status) = exec.child.try_wait()? {
+                    send(
+                        &mut link,
+                        Message::Exit(
+                            status
+                                .code()
+                                .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)),
+                        ),
+                    )?;
+                    session.exec = None;
+                }
+            }
+        }
+        if fds[0].revents != 0 {
+            match link.receive()? {
+                Event::Reset => {
+                    if let Some(mut exec) = session.exec.take() {
+                        exec.cancel()?;
+                    }
+                    if let Some(restore) = &mut session.restore {
+                        restore.input(Instant::now(), GuestRestoreInput::Reset)?;
+                    }
+                    decoder = Decoder::default();
+                    link.acknowledge()?;
+                }
+                Event::Data(bytes) => decoder.push(&bytes)?,
+            }
+            while let Some(msg) = decoder.take()? {
+                let critical = matches!(
+                    msg,
+                    Message::Capture | Message::Setup(_) | Message::Hello(_)
+                );
+                match session.request(&mut link, msg) {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => {}
+                    Err(e) => {
+                        send(&mut link, Message::Error(format!("{e:#}")))?;
+                        if critical {
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+        }
+        if session.exec.is_none() {
+            loop {
+                let pid = unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) };
+                if pid <= 0 {
+                    break;
+                }
+                ensure!(pid as u32 != daemon, "time daemon exited");
+                if session
+                    .engine
+                    .as_ref()
+                    .is_some_and(|e| e.id() == pid as u32)
+                {
+                    session.engine = None;
+                }
+            }
+        }
+    }
+}

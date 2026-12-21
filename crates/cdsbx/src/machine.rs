@@ -1,0 +1,778 @@
+use crate::{Config, Host, Input, Launch, Profile, Streams};
+use anyhow::{bail, ensure, Context, Result};
+use cdsbx_protocol::{Decoder, Message, Setup, ABI};
+use nvx::{
+    guest_restore::{GuestRestoreReady, TransactionId},
+    host::{
+        config::{
+            BlockGeometry, Boot, Capacity, CaptureConfig, ConsoleAttachment, DiskCapture,
+            Invariants, LayeredRoot, NetworkConfig, RootConfig, UpperConfig, VmConfig,
+        },
+        filesystem::{Bind, ExportChild, ExportPlan, Owner},
+        network::{Access, NetworkPolicy, NetworkProxy, ProxyScheme},
+        process::Process,
+        restore::{RestoreAction, RestoreInput, RestoreMachine},
+        runtime::{
+            probe_hypervisor, ArtifactIdentity, CompatibilityIdentity, Hypervisor, Runtime,
+            RuntimeIdentity,
+        },
+        snapshot::{self, Snapshot},
+        vm::{self, Connection, ConnectionErrorKind, Launched, VmDir, VmOutputs},
+    },
+    protocol::{
+        root::{Journal, OverlayMode, RootImage},
+        view::{MachineIdMode, View},
+    },
+};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs, io,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+pub(crate) const TIMEOUT: Duration = Duration::from_secs(45);
+pub(crate) enum Purpose<'a> {
+    Capture,
+    Ephemeral,
+    Pool(&'a str),
+    Run,
+}
+
+pub(crate) fn probe() -> Result<()> {
+    probe_hypervisor(Hypervisor::Whp).context("Windows Hypervisor Platform is unavailable")
+}
+
+pub(crate) fn random() -> Result<[u8; 16]> {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(bytes)
+}
+
+pub(crate) struct Channel {
+    link: Connection,
+    decoder: Decoder,
+}
+impl Channel {
+    pub fn new(link: Connection) -> Self {
+        Self {
+            link,
+            decoder: Decoder::default(),
+        }
+    }
+    fn send(&mut self, msg: Message, deadline: Instant) -> Result<()> {
+        self.link.send(&msg.encode()?, Some(deadline))?;
+        Ok(())
+    }
+    fn read(&mut self, deadline: Instant) -> Result<Option<Message>> {
+        loop {
+            if let Some(msg) = self.decoder.take()? {
+                if let Message::Error(err) = msg {
+                    bail!("guest: {err}")
+                }
+                return Ok(Some(msg));
+            }
+            match self.link.receive(Some(deadline)) {
+                Ok(bytes) => self.decoder.push(&bytes)?,
+                Err(e) if e.kind() == ConnectionErrorKind::TimedOut => return Ok(None),
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+    fn hello(&mut self, deadline: Instant) -> Result<GuestRestoreReady> {
+        self.send(Message::Hello(ABI.into()), deadline)?;
+        let Some(Message::Ready(tx)) = self.read(deadline)? else {
+            bail!("guest failed readiness handshake")
+        };
+        Ok(GuestRestoreReady {
+            transaction: tx.map(TransactionId::from_bytes),
+        })
+    }
+    pub fn request(&mut self, msg: Message, deadline: Instant) -> Result<()> {
+        self.send(msg, deadline)?;
+        ensure!(
+            matches!(self.read(deadline)?, Some(Message::Ok)),
+            "missing guest acknowledgement"
+        );
+        Ok(())
+    }
+    pub fn execute(&mut self, argv: &[String], io: &mut dyn Streams) -> Result<i32> {
+        self.execute_controlled(argv, io, || Ok(None), |_| Ok(()))
+    }
+    pub fn execute_controlled(
+        &mut self,
+        argv: &[String],
+        io: &mut dyn Streams,
+        mut freeze: impl FnMut() -> Result<Option<bool>>,
+        mut applied: impl FnMut(bool) -> Result<()>,
+    ) -> Result<i32> {
+        ensure!(!argv.is_empty(), "missing guest command");
+        self.send(
+            Message::Exec {
+                argv: argv.to_vec(),
+                terminal: io.terminal(),
+            },
+            Instant::now() + TIMEOUT,
+        )?;
+        let mut cancelled = None;
+        let mut next = Instant::now() + Duration::from_millis(50);
+        let mut pending = None;
+        let mut paused = false;
+        let mut exited = None;
+        loop {
+            if pending.is_none() && cancelled.is_none() && Instant::now() >= next {
+                next = Instant::now() + Duration::from_millis(50);
+                if let Some(value) = freeze()? {
+                    self.send(
+                        Message::Freeze(value),
+                        Instant::now() + Duration::from_secs(5),
+                    )?;
+                    pending = Some((value, Instant::now() + TIMEOUT));
+                }
+            }
+            if let Some((_, deadline)) = pending {
+                ensure!(
+                    Instant::now() < deadline,
+                    "pause/resume acknowledgement timed out"
+                );
+            }
+            let blocked = paused || matches!(pending, Some((true, _)));
+            if let Some(deadline) = cancelled {
+                ensure!(
+                    Instant::now() < deadline,
+                    "guest did not cancel the command"
+                );
+            } else if let Some(event) = io.poll()?.and_then(|event| match event {
+                Input::Keys(bytes) if blocked && bytes == [3] => Some(Input::Cancel),
+                Input::Cancel => Some(Input::Cancel),
+                _ if blocked => None,
+                other => Some(other),
+            }) {
+                let msg = match event {
+                    Input::Keys(bytes) => Message::Input(bytes),
+                    Input::Resize(c, r) => Message::Resize(c, r),
+                    Input::Cancel => {
+                        cancelled = Some(Instant::now() + Duration::from_secs(5));
+                        Message::Cancel
+                    }
+                };
+                self.send(msg, Instant::now() + Duration::from_secs(5))?;
+            }
+            match self.read(
+                Instant::now()
+                    + Duration::from_millis(if io.terminal().is_some() { 5 } else { 50 }),
+            )? {
+                None => continue,
+                Some(Message::Stdout(b)) => io.output(false, &b)?,
+                Some(Message::Stderr(b)) => io.output(true, &b)?,
+                Some(Message::Exit(code)) if pending.is_some() => exited = Some(code),
+                Some(Message::Exit(code)) => return Ok(code),
+                Some(Message::Ok) => {
+                    paused = pending
+                        .take()
+                        .context("unsolicited pause acknowledgement")?
+                        .0;
+                    applied(paused)?;
+                    if let Some(code) = exited {
+                        return Ok(code);
+                    }
+                }
+                _ => bail!("unexpected guest response"),
+            }
+        }
+    }
+}
+
+pub(crate) fn stop(
+    process: &Process,
+    outputs: &VmOutputs,
+    mut channel: Option<&mut Channel>,
+) -> Result<()> {
+    let grace = Instant::now()
+        + if channel.is_some() {
+            Duration::from_secs(15)
+        } else {
+            Duration::ZERO
+        };
+    let mut failure = None;
+    let stopped = vm::stop(
+        process,
+        outputs,
+        |d| {
+            if let Some(link) = channel.as_mut() {
+                match link.request(Message::Stop, d) {
+                    Ok(()) => return true,
+                    Err(e) => failure = Some(e),
+                }
+            }
+            false
+        },
+        grace,
+        grace + Duration::from_secs(15),
+    )?;
+    if let Some(e) = failure {
+        return Err(e.context("stopping guest"));
+    }
+    ensure!(
+        !stopped.forced,
+        "guest did not exit cleanly; forced termination"
+    );
+    let report = stopped.report?.context("missing VM outcome")?;
+    ensure!(
+        report.status_code == Some(0) && report.teardown_complete == Some(true),
+        "guest failed: {report:?}"
+    );
+    Ok(())
+}
+
+pub(crate) struct Machine {
+    pub dir: PathBuf,
+    pub launched: Option<Launched>,
+    pub channel: Option<Channel>,
+    pub identity: RuntimeIdentity,
+    pub mode: Launch,
+    pub job: Option<Job>,
+}
+
+#[cfg(windows)]
+pub(crate) type Job = std::os::windows::io::OwnedHandle;
+#[cfg(not(windows))]
+pub(crate) type Job = ();
+
+// A live network grant must not outlast the listener: another process could acquire its port.
+#[cfg(windows)]
+fn bind_lifetime(process: &Process, name: Option<&str>) -> Result<Job> {
+    use std::{
+        os::windows::io::{AsRawHandle, FromRawHandle},
+        ptr::null,
+    };
+    use windows_sys::Win32::{
+        Foundation::{CompareObjectHandles, GetLastError, ERROR_ALREADY_EXISTS},
+        System::{
+            JobObjects::*,
+            Threading::{
+                OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
+                PROCESS_TERMINATE,
+            },
+        },
+    };
+    let verified = process.exit_handle()?.context("missing VM handle")?;
+    let name = name.map(wide);
+    // Both handles are owned locally. Compare the process objects before assigning the job.
+    unsafe {
+        let handle = OpenProcess(
+            PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+            0,
+            process.reference().pid,
+        );
+        if handle.is_null() {
+            return Err(io::Error::last_os_error().into());
+        }
+        let worker = Job::from_raw_handle(handle);
+        ensure!(
+            CompareObjectHandles(verified.as_raw_handle(), worker.as_raw_handle()) != 0,
+            "VM process changed"
+        );
+        let raw = CreateJobObjectW(null(), name.as_ref().map_or(null(), |s| s.as_ptr()));
+        if raw.is_null() {
+            return Err(io::Error::last_os_error().into());
+        }
+        let existed = name.is_some() && GetLastError() == ERROR_ALREADY_EXISTS;
+        let job = Job::from_raw_handle(raw);
+        ensure!(!existed, "job name already in use");
+        kill_on_close(&job, true)?;
+        if AssignProcessToJobObject(raw, worker.as_raw_handle()) == 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        Ok(job)
+    }
+}
+
+#[cfg(windows)]
+fn kill_on_close(job: &Job, enabled: bool) -> Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::JobObjects::*;
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    if enabled {
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    }
+    if unsafe {
+        SetInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectExtendedLimitInformation,
+            (&raw const limits).cast(),
+            std::mem::size_of_val(&limits) as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn kill_on_close(_: &Job, _: bool) -> Result<()> {
+    bail!("Windows required")
+}
+
+#[cfg(not(windows))]
+fn bind_lifetime(_: &Process, _: Option<&str>) -> Result<Job> {
+    bail!("Windows required")
+}
+
+#[cfg(windows)]
+fn wide(name: &str) -> Vec<u16> {
+    name.encode_utf16().chain([0]).collect()
+}
+
+#[cfg(windows)]
+pub(crate) fn acquire_job(name: &str) -> Result<Job> {
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::System::{
+        JobObjects::OpenJobObjectW, SystemServices::JOB_OBJECT_QUERY,
+    };
+    // The pool holds the first handle until the claimant has opened this one.
+    let handle = unsafe { OpenJobObjectW(JOB_OBJECT_QUERY, 0, wide(name).as_ptr()) };
+    if handle.is_null() {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok(unsafe { Job::from_raw_handle(handle) })
+}
+
+#[cfg(not(windows))]
+pub(crate) fn acquire_job(_: &str) -> Result<Job> {
+    bail!("Windows required")
+}
+
+impl Drop for Machine {
+    fn drop(&mut self) {
+        if let Some(vm) = &self.launched {
+            if !vm.process.has_exited().unwrap_or(false) {
+                if let Err(e) = stop(&vm.process, &vm.outputs, self.channel.as_mut()) {
+                    eprintln!("cdsbx cleanup: {e:#}");
+                }
+            }
+            if vm.process.has_exited().unwrap_or(false) {
+                self.channel.take();
+                self.launched.take();
+                if self.dir.exists() {
+                    if let Err(e) = remove_run(&self.dir) {
+                        eprintln!("cdsbx cleanup {}: {e}", self.dir.display());
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn remove_run(dir: &Path) -> Result<()> {
+    let parent = dir.parent().context("no run directory")?;
+    fs::remove_dir_all(dir)?;
+    let ephemeral = parent.join("ephemeral.json");
+    if ephemeral.try_exists()? {
+        fs::remove_file(ephemeral)?;
+    }
+    fs::remove_dir(parent)?;
+    Ok(())
+}
+
+impl Machine {
+    pub fn detach_offline(&self) -> Result<()> {
+        kill_on_close(self.job.as_ref().context("missing worker job")?, false)
+    }
+    pub fn channel(&mut self) -> Result<&mut Channel> {
+        self.channel.as_mut().context("guest is disconnected")
+    }
+    pub fn shutdown(&mut self) -> Result<()> {
+        let vm = self.launched.as_ref().context("not running")?;
+        stop(&vm.process, &vm.outputs, self.channel.as_mut())
+    }
+    fn handshake(&mut self, mut restore: Option<RestoreMachine>, deadline: Instant) -> Result<()> {
+        let vm = self.launched.as_mut().context("missing VM")?;
+        if let Some(machine) = &mut restore {
+            machine.input(RestoreInput::Spawned(vm.process.reference().clone()));
+            while let Some(action) = machine.next_action() {
+                let input = match action {
+                    RestoreAction::Done => return Ok(()),
+                    RestoreAction::Fail(error) => return Err(error.into()),
+                    RestoreAction::AwaitReadyEvent => {
+                        let mut bytes = vec![];
+                        let listener = vm.ready.as_mut().context("missing restore listener")?;
+                        while bytes.len() < 26
+                            && listener.receive(
+                                &vm.process,
+                                &mut bytes,
+                                26,
+                                deadline.saturating_duration_since(Instant::now()),
+                            )?
+                        {
+                            ensure!(Instant::now() < deadline, "restore timed out");
+                        }
+                        RestoreInput::ReadyEvent(bytes)
+                    }
+                    RestoreAction::Connect => {
+                        self.channel = Some(Channel::new(vm.connect(deadline)?));
+                        RestoreInput::Connected
+                    }
+                    RestoreAction::RequestReady => RestoreInput::GuestReady(
+                        self.channel
+                            .as_mut()
+                            .context("no connection")?
+                            .hello(deadline)?,
+                    ),
+                    _ => bail!("unsupported restore action"),
+                };
+                machine.input(input);
+            }
+            bail!("restore ended before readiness")
+        }
+        let mut link = Channel::new(vm.connect(deadline)?);
+        ensure!(
+            link.hello(deadline)?.transaction.is_none(),
+            "unexpected restored guest"
+        );
+        self.channel = Some(link);
+        Ok(())
+    }
+}
+
+pub(crate) fn exports(mounts: &[crate::Mount]) -> Option<ExportPlan> {
+    if mounts.is_empty() {
+        return None;
+    }
+    Some(ExportPlan {
+        owner: Owner::Vmm,
+        children: mounts
+            .iter()
+            .map(|m| ExportChild {
+                root: m.host.clone(),
+                file: false,
+                writable: m.writable,
+                denied: vec![],
+                allowed: vec![],
+                write: vec![],
+            })
+            .collect(),
+        binds: mounts
+            .iter()
+            .enumerate()
+            .map(|(child, m)| Bind {
+                child,
+                source: String::new(),
+                target: m.guest.clone(),
+                read_only: !m.writable,
+            })
+            .collect(),
+    })
+}
+
+fn geometry(length: u64) -> BlockGeometry {
+    BlockGeometry {
+        length,
+        logical_block_size: 512,
+        physical_block_size: 4096,
+    }
+}
+
+impl Host {
+    pub(crate) fn image(&self, profile: Profile) -> PathBuf {
+        self.pack.join(format!("{}.erofs", profile.name()))
+    }
+    pub(crate) fn runtime(&self, profile: Profile, check: bool) -> Result<Runtime> {
+        let sums: BTreeMap<String, String> = serde_json::from_slice(
+            &fs::read(self.pack.join("runtime.json")).with_context(|| {
+                format!(
+                    "missing runtime at {}; run scripts\\cdsbx\\build.ps1",
+                    self.pack.display()
+                )
+            })?,
+        )?;
+        let artifact = |name: &str| -> Result<ArtifactIdentity> {
+            let digest = sums
+                .get(name)
+                .with_context(|| format!("missing {name} in runtime manifest"))?;
+            let path = self.pack.join(name);
+            ensure!(path.is_file(), "missing {}", path.display());
+            if check {
+                let mut h = Sha256::new();
+                io::copy(&mut fs::File::open(path)?, &mut h)?;
+                ensure!(
+                    digest == &format!("{:x}", h.finalize()),
+                    "integrity check failed for {name}"
+                );
+            }
+            Ok(ArtifactIdentity::sha256(digest)?)
+        };
+        let kernel = if profile == Profile::Docker {
+            "vmlinux-docker"
+        } else {
+            "vmlinux"
+        };
+        let image = artifact(&format!("{}.erofs", profile.name()))?;
+        Ok(Runtime {
+            openvmm: self.pack.join("openvmm.exe"),
+            kernel: self.pack.join(kernel),
+            initramfs: self.pack.join("initramfs.gz"),
+            identity: RuntimeIdentity::new(
+                artifact("openvmm.exe")?,
+                artifact(kernel)?,
+                artifact("initramfs.gz")?,
+                CompatibilityIdentity::new(format!(
+                    "{ABI}-{}",
+                    image.as_str().trim_start_matches("sha256:")
+                ))?,
+            ),
+            hypervisor: Hypervisor::Whp,
+            cpu_profile: None,
+            windows_breakaway: false,
+            options: Default::default(),
+        })
+    }
+    fn template(&self, profile: Profile, network: bool) -> PathBuf {
+        self.root.join("templates").join(format!(
+            "{}-{}",
+            profile.name(),
+            if network { "nic" } else { "offline" }
+        ))
+    }
+    pub fn prepare(&self, profile: Profile, network: bool) -> Result<()> {
+        self.doctor(profile)?;
+        let path = self.template(profile, network);
+        let _lock = self.lock(&format!("prepare-{}-{network}", profile.name()))?;
+        let config = Config {
+            profile,
+            ..Default::default()
+        };
+        let (mut vm, ctx) = self.launch(
+            &config,
+            Launch::Cold,
+            None,
+            network.then_some(0),
+            Purpose::Capture,
+        )?;
+        // The worker has to commit up to 8 GiB of RAM before exiting.
+        let deadline = Instant::now() + Duration::from_secs(180);
+        vm.channel()?.request(Message::Capture, deadline)?;
+        let process = &vm.launched.as_ref().context("missing capture VM")?.process;
+        let exited = process.wait(deadline)?.context("capture did not exit")?;
+        snapshot::finish_capture(
+            &VmDir::open(&vm.dir)?,
+            &ctx.context("no capture context")?,
+            &exited,
+        )?;
+        let stage = vm.dir.join("template");
+        vm::create_private_dir(&stage)?;
+        for name in [
+            snapshot::KEY_FILE,
+            snapshot::DESCRIPTION_FILE,
+            snapshot::OPENVMM_DIR,
+        ] {
+            fs::rename(vm.dir.join(name), stage.join(name))?;
+        }
+        Snapshot::open(&stage)?;
+        let publish = self.lock_file(&format!("template-{}-{network}", profile.name()))?;
+        publish.lock()?;
+        let previous = vm.dir.join("previous");
+        if path.try_exists()? {
+            fs::rename(&path, &previous)?;
+        }
+        if let Err(e) = fs::rename(stage, &path) {
+            if previous.try_exists()? {
+                fs::rename(previous, path)?;
+            }
+            return Err(e.into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn launch(
+        &self,
+        config: &Config,
+        mode: Launch,
+        disk: Option<(&Path, bool)>,
+        port: Option<u16>,
+        purpose: Purpose<'_>,
+    ) -> Result<(Machine, Option<snapshot::CaptureContext>)> {
+        let capture = matches!(purpose, Purpose::Capture);
+        let profile = config.profile;
+        let runtime = self.runtime(profile, false)?;
+        let template = self.template(profile, port.is_some());
+        let read_lock = if matches!(mode, Launch::Auto | Launch::Restore) {
+            let file =
+                self.lock_file(&format!("template-{}-{}", profile.name(), port.is_some()))?;
+            file.lock_shared()?;
+            Some(file)
+        } else {
+            None
+        };
+        let snapshot = match mode {
+            Launch::Pool => bail!("no matching warm guest"),
+            Launch::Cold => None,
+            Launch::Auto if !template.try_exists()? => None,
+            _ => {
+                let snapshot = Snapshot::open(&template)
+                    .context("open template; run cdsbx prepare for this profile and network")?;
+                if snapshot.key().runtime() != &runtime.identity {
+                    ensure!(
+                        mode == Launch::Auto,
+                        "runtime changed; run cdsbx prepare for this profile and network"
+                    );
+                    None
+                } else {
+                    Some(snapshot)
+                }
+            }
+        };
+        let image = self.image(profile);
+        let memory = profile.memory_mib();
+        let cpus = profile.cpus();
+        let capacity = |boot| Capacity {
+            boot,
+            capacity: boot,
+        };
+        let capture_config = if capture {
+            Some(CaptureConfig {
+                disks: DiskCapture::Fresh {
+                    image: geometry(image.metadata()?.len()),
+                    scratch: geometry(profile.disk_bytes()),
+                },
+                processors: capacity(cpus.into()),
+                memory: capacity(memory),
+                invariants: Invariants::new(),
+            })
+        } else {
+            None
+        };
+        let spec = VmConfig {
+            processors: cpus,
+            memory_mib: memory,
+            view: View {
+                hostname: b"cdsbx".to_vec(),
+                machine_id: MachineIdMode::Generated,
+            },
+            network: port.map(|p| NetworkConfig {
+                guest_network: None,
+                policy: if capture {
+                    NetworkPolicy::new(Access::Deny)
+                } else {
+                    NetworkPolicy::proxy_only(NetworkProxy::new(p).with_scheme(ProxyScheme::Http))
+                },
+            }),
+            root: if capture {
+                RootConfig::Blockless
+            } else {
+                RootConfig::Layered(LayeredRoot {
+                    image,
+                    format: RootImage::erofs(None),
+                    gpt_first_partition_bound: None,
+                    upper: match disk {
+                        Some((p, _)) => UpperConfig::Scratch {
+                            path: p.to_owned(),
+                            journal: Journal::Allowed,
+                        },
+                        None => UpperConfig::Ram {
+                            max_memory_percent: 50,
+                        },
+                    },
+                    overlay: OverlayMode::TrustedLowers,
+                })
+            },
+            filesystem: exports(&config.mounts),
+            console: ConsoleAttachment::Disconnected,
+            boot: snapshot.is_none().then_some(Boot {
+                command_line: "nvx_sandbox=1".into(),
+                memory_capacity_mib: None,
+                capture: capture_config,
+            }),
+        };
+        let cleanup = tempfile::tempdir_in(self.root.join("runs"))?;
+        let dir = cleanup.path().join("vm");
+        vm::create_private_dir(&dir)?;
+        let mut prepared = vm::create(&runtime, &spec, snapshot.as_ref(), &VmDir::open(&dir)?)?;
+        drop(read_lock);
+        let context = prepared.capture_context().cloned();
+        let restore = if snapshot.is_some() {
+            let record = prepared.guest_restore_record(TransactionId::from_bytes(random()?))?;
+            prepared.supply_activation_record(&record.encode())?;
+            Some(RestoreMachine::new(&record))
+        } else {
+            None
+        };
+        let launched = vm::spawn(prepared)?;
+        let _ = cleanup.keep();
+        let mut machine = Machine {
+            dir,
+            launched: Some(launched),
+            channel: None,
+            identity: runtime.identity,
+            mode: if restore.is_some() {
+                Launch::Restore
+            } else {
+                Launch::Cold
+            },
+            job: None,
+        };
+        let name = if let Purpose::Pool(name) = purpose {
+            Some(name)
+        } else {
+            None
+        };
+        machine.job = Some(bind_lifetime(
+            &machine
+                .launched
+                .as_ref()
+                .context("missing process")?
+                .process,
+            name,
+        )?);
+        if matches!(purpose, Purpose::Ephemeral) {
+            crate::store::track_ephemeral(&machine, profile)?;
+        }
+        let deadline = Instant::now() + TIMEOUT;
+        if let Err(e) = machine.handshake(restore, deadline) {
+            let log = fs::read_to_string(machine.dir.join("openvmm.log"))?;
+            return Err(e.context(format!(
+                "microVM startup failed: {}",
+                log.lines().rev().take(8).collect::<Vec<_>>().join("\n")
+            )));
+        }
+        if !capture {
+            machine.channel()?.request(
+                Message::Setup(Setup {
+                    mounts: spec
+                        .mapping_table()
+                        .into_iter()
+                        .map(|m| (m.source, m.target, m.read_only))
+                        .collect(),
+                    proxy: port,
+                    persistent: disk.is_some(),
+                    format: disk.is_some_and(|(_, new)| new),
+                    docker: profile == Profile::Docker,
+                    import: config.workspace.is_some(),
+                }),
+                deadline,
+            )?;
+        }
+        Ok((machine, context))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::remove_run;
+    use std::fs;
+
+    #[test]
+    fn remove_run_clears_ephemeral_tracking_file() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join(".tmp-run");
+        let vm = parent.join("vm");
+        fs::create_dir_all(&vm).unwrap();
+        fs::write(parent.join("ephemeral.json"), "{}").unwrap();
+
+        remove_run(&vm).unwrap();
+
+        assert!(!parent.exists());
+    }
+}
