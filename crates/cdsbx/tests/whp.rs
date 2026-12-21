@@ -396,6 +396,36 @@ fn reset_recovers_after_interruption() -> Result<()> {
 
 #[test]
 #[ignore = "requires Windows WHP and a built guest"]
+fn fixed_https_operation_does_not_grant_a_general_proxy() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let host = host(&dir)?;
+    let network = Policy::from_yaml(serde_yaml::from_str(
+        "mode: services\nservices: [{name: EXAMPLE, domain: example.org, method: GET, path: /}]",
+    )?)?;
+    let mut output = Output::default();
+    let script = r#"
+        test -n "$CDSBX_EXAMPLE_URL"
+        curl --noproxy '*' -fsS --max-time 15 "$CDSBX_EXAMPLE_URL" -o /dev/null
+        if curl --noproxy '*' -fs --max-time 5 "${CDSBX_EXAMPLE_URL}other"; then exit 1; fi
+        if curl -fs --max-time 5 https://example.org; then exit 1; fi
+        if curl --noproxy '*' -fs --max-time 3 https://example.org; then exit 1; fi
+    "#;
+    let (status, _) = host.run(
+        Config {
+            profile: Profile::Dev,
+            network,
+            ..Default::default()
+        },
+        Launch::Cold,
+        &shell(script),
+        &mut output,
+    )?;
+    ensure!(status == 0, "{}", String::from_utf8_lossy(&output.err));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Windows WHP and a built guest"]
 fn profile_cli_approves_one_plan_and_launches_its_exact_configuration() -> Result<()> {
     use std::{fs, process::Command};
     let dir = tempfile::tempdir()?;
