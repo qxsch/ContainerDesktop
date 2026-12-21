@@ -174,7 +174,7 @@ Anything left falls to `default`.
 - A firewall with `default: deny` needs at least one allow rule or `dns: true`. Use `mode: none` for no network.
 - NVX merges adjacent networks and accepts at most 256 native rules per action. cdsbx lowers the policy when it is parsed, so a policy that exceeds this limit is refused immediately.
 - `dns: true` lets the guest query OpenVMM's DNS service at the gateway, `10.0.0.1`, and writes `nameserver 10.0.0.1` to the guest's `/etc/resolv.conf`.
-  - Names resolve through Windows and are **not filtered**, so DNS queries can carry data out of the sandbox.
+  - **Security warning:** names resolve through Windows and are **not filtered**. A guest can encode data in DNS queries and send it out even when the firewall blocks other traffic. Keep `dns: false` unless this is an accepted risk.
   - Leave `dns: false` and use literal addresses when that matters.
 - The guest receives no proxy variables in this mode.
 

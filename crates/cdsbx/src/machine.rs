@@ -267,6 +267,25 @@ pub(crate) fn stop(
     Ok(())
 }
 
+fn capture_diagnostics(dir: &Path) -> String {
+    let outcome = fs::read_to_string(dir.join("outcome.json"))
+        .map(|text| text.chars().take(4096).collect::<String>())
+        .unwrap_or_else(|error| format!("<unavailable: {error}>"));
+    let log = fs::read_to_string(dir.join("openvmm.log"))
+        .map(|text| {
+            text.lines()
+                .rev()
+                .take(24)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_else(|error| format!("<unavailable: {error}>"));
+    format!("capture diagnostics:\noutcome.json:\n{outcome}\nopenvmm.log (last 24 lines):\n{log}")
+}
+
 pub(crate) struct Machine {
     pub dir: PathBuf,
     pub launched: Option<Launched>,
@@ -610,12 +629,16 @@ impl Host {
         let deadline = Instant::now() + Duration::from_secs(180);
         vm.channel()?.request(Message::Capture, deadline)?;
         let process = &vm.launched.as_ref().context("missing capture VM")?.process;
-        let exited = process.wait(deadline)?.context("capture did not exit")?;
+        let exited = process
+            .wait(deadline)
+            .context("waiting for template capture VM")?
+            .with_context(|| format!("capture did not exit; {}", capture_diagnostics(&vm.dir)))?;
         snapshot::finish_capture(
             &VmDir::open(&vm.dir)?,
             &ctx.context("no capture context")?,
             &exited,
-        )?;
+        )
+        .with_context(|| capture_diagnostics(&vm.dir))?;
         let stage = vm.dir.join("template");
         vm::create_private_dir(&stage)?;
         for name in [

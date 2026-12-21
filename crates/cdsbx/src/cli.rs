@@ -374,6 +374,7 @@ fn parse_mount(s: &str) -> Result<Mount> {
 impl Options {
     fn config(self, host: &Host) -> Result<Config> {
         let mut config = host.profile(&self.profile)?;
+        let mut policy_warned = false;
         config.network = match self.network {
             None | Some(Network::None) => {
                 ensure!(
@@ -384,6 +385,8 @@ impl Options {
                     Policy::None
                 } else if let Some(file) = self.firewall {
                     let policy = read_policy(&file)?;
+                    warn_policy_risks(&policy);
+                    policy_warned = true;
                     confirm(&policy, self.approve.as_deref())?;
                     policy
                 } else {
@@ -409,6 +412,10 @@ impl Options {
             config.workspace_mode(workspace, self.mode.as_deref().unwrap_or("copy"))?;
         }
         config.check_grants()?;
+        if !policy_warned {
+            warn_policy_risks(&config.network);
+        }
+        warn_published_ports(&config.publish);
         Ok(config)
     }
 }
@@ -445,6 +452,7 @@ fn describe(config: &Config) {
     if config.git_clone {
         eprintln!("Clone includes tracked files and the entire history reachable from HEAD.");
     }
+    describe_policy(&config.network);
     for mount in &config.mounts {
         eprintln!(
             "{} {:?} -> {:?}",
@@ -462,6 +470,36 @@ fn describe(config: &Config) {
     for endpoint in &config.required_https {
         eprintln!("Required HTTPS: {endpoint}:443");
     }
+    warn_published_ports(&config.publish);
+}
+
+fn describe_policy(policy: &Policy) {
+    for line in policy.describe() {
+        eprintln!("Network: {line}");
+    }
+}
+
+fn warn_policy_risks(policy: &Policy) {
+    for line in policy
+        .describe()
+        .into_iter()
+        .filter(|line| line.starts_with("WARNING:"))
+    {
+        eprintln!("{line}");
+    }
+}
+
+fn warn_published_ports(ports: &[PublishedPort]) {
+    if !ports.is_empty() {
+        eprintln!(
+            "WARNING: published TCP ports are reachable by other local processes, including other Windows users; authenticate sensitive services."
+        );
+    }
+}
+
+fn warn_runtime_risks(config: &Config) {
+    warn_policy_risks(&config.network);
+    warn_published_ports(&config.publish);
 }
 
 fn confirm(value: &impl serde::Serialize, approved: Option<&str>) -> Result<()> {
@@ -491,6 +529,7 @@ fn profiles(host: &Host, action: Profiles) -> Result<()> {
         Profiles::Plan(args) => {
             let plan = host.plan_profile(&args.file, args.extends, args.name)?;
             describe(&plan.config);
+            describe_policy(&plan.builder.network);
             show_plan(&plan)?;
             return Ok(());
         }
@@ -525,6 +564,7 @@ fn profiles(host: &Host, action: Profiles) -> Result<()> {
         Profiles::Prune(args) => return prune(host, args),
     };
     describe(&plan.config);
+    describe_policy(&plan.builder.network);
     confirm(&plan, approval.as_deref())?;
     let config = host.build_profile(plan, refresh)?;
     println!(
@@ -552,6 +592,8 @@ fn project_up(host: &Host, project: ProjectFile, rebuild: bool) -> Result<()> {
         describe(&plan.config);
         confirm(&plan, project.approve.as_deref())?;
         host.approve(&plan)?;
+    } else {
+        warn_runtime_risks(&plan.config);
     }
     let name = &plan.name;
     let mut create = true;
@@ -733,10 +775,13 @@ pub fn run() -> Result<i32> {
         }
         Action::Network { action } => match action {
             Networks::Validate { file } => {
-                show_plan(&read_policy(&file)?)?;
+                let policy = read_policy(&file)?;
+                describe_policy(&policy);
+                show_plan(&policy)?;
             }
             Networks::Inspect { name } => {
                 let config = host.inspect(&name)?.config;
+                warn_policy_risks(&config.network);
                 let mut credentials = std::collections::BTreeMap::new();
                 if let Policy::Services(services) = &config.network {
                     for service in &services.services {
@@ -759,6 +804,7 @@ pub fn run() -> Result<i32> {
                 approve,
             } => {
                 let policy = read_policy(&file)?;
+                warn_policy_risks(&policy);
                 confirm(&policy, approve.as_deref())?;
                 host.apply_policy(&name, policy)?;
             }
@@ -844,7 +890,10 @@ pub fn run() -> Result<i32> {
             config.idle_stop_secs = idle_stop_secs;
             host.create(&name, config)?;
         }
-        Action::Start { name, launch } => start_detached(&host, &name, launch)?,
+        Action::Start { name, launch } => {
+            warn_runtime_risks(&host.inspect(&name)?.config);
+            start_detached(&host, &name, launch)?;
+        }
         Action::Supervise { name, launch } => {
             let guard = host.start_supervised(&name, launch).inspect_err(|e| {
                 println!("ERROR: {e:#}");
@@ -863,7 +912,10 @@ pub fn run() -> Result<i32> {
                 }
             }
         }
-        Action::Publish { name, port } => host.publish(&name, port)?,
+        Action::Publish { name, port } => {
+            warn_published_ports(std::slice::from_ref(&port));
+            host.publish(&name, port)?;
+        }
         Action::Unpublish { name, host: port } => host.unpublish(&name, port)?,
         Action::Exec { name, argv } => return host.exec(&name, &argv, &mut console),
         Action::Shell { name } => {

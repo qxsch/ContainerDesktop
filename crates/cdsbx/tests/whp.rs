@@ -40,6 +40,19 @@ fn host(dir: &tempfile::TempDir) -> Result<Host> {
         &PathBuf::from(std::env::var_os("CDSBX_RUNTIME").context("set CDSBX_RUNTIME")?),
     )
 }
+
+#[test]
+#[ignore = "requires Windows WHP and a built guest"]
+fn repeated_template_capture_reports_usable_templates() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let host = host(&dir)?;
+    for iteration in 0..5 {
+        host.prepare(Profile::Base, false)
+            .with_context(|| format!("template capture iteration {}", iteration + 1))?;
+    }
+    Ok(())
+}
+
 fn shell(s: &str) -> Vec<String> {
     vec!["/bin/sh".into(), "-ec".into(), s.into()]
 }

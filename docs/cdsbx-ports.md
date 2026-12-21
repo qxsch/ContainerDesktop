@@ -2,6 +2,8 @@
 
 `--publish 8080:3000` works with `--network none` (the default). It accepts TCP on **Windows 127.0.0.1:8080** and connects to **guest 127.0.0.1:3000**. There is no NIC, virtual switch, NAT rule, Windows firewall exception, guest route to the host or NVX host-loopback grant. The guest still has its own loopback device. Publishing is independent of outbound network policy.
 
+**Security boundary:** loopback binding prevents LAN access, but does not restrict clients by Windows user. Other local processes—including processes running as other Windows users—can connect. Treat published services as exposed to the local machine and require application-level authentication for sensitive endpoints. `create`, `run` and live `publish` print this warning.
+
 ```powershell
 cdsbx create webapp --profile dev --network none --publish 8080:3000
 cdsbx start webapp
@@ -15,7 +17,7 @@ cdsbx stop webapp
 
 `create` saves configuration; it neither boots Linux nor reserves ports. `start` returns after setup and listener binding. A mapping does not start its service; if nothing listens in Linux, the connection closes. Use `exec` for a foreground server in another terminal or launch a daemon as in the example. For Docker, publish the container's port to a guest TCP port first, then map that guest port with cdsbx. The Docker socket is not forwarded.
 
-Use `--publish HOST:GUEST` repeatedly on `create` or disposable `run`. Both ports must be decimal numbers from 1 to 65535. Host ports must be unique per sandbox. There are no wildcard, LAN, IPv6, UDP, reverse-forward or arbitrary destination options. Other local processes, including other Windows users with loopback access, may connect. A published service can exchange arbitrary data on an accepted connection. Treat its replies as untrusted and authenticate sensitive services.
+Use `--publish HOST:GUEST` repeatedly on `create` or disposable `run`. Both ports must be decimal numbers from 1 to 65535. Host ports must be unique per sandbox. There are no wildcard, LAN, IPv6, UDP, reverse-forward or arbitrary destination options. A published service can exchange arbitrary data on an accepted connection. Treat its replies as untrusted.
 
 ## Lifecycle
 

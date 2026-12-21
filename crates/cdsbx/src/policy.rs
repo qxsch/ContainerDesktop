@@ -316,6 +316,13 @@ impl Policy {
             Self::Firewall(f) => f.describe(&mut lines),
             Self::Services(s) => s.describe(&mut lines),
         }
+        if matches!(self, Self::Firewall(Firewall { dns: true, .. })) {
+            lines.push(
+                "WARNING: DNS queries use Windows DNS without filtering and can carry data out; \
+                 leave dns: false unless this is an accepted risk"
+                    .into(),
+            );
+        }
         if self.online() {
             lines.push(
                 "Always denied: Windows loopback, inbound connections, link-local, metadata and \
@@ -362,6 +369,25 @@ mod tests {
     #[test]
     fn invalid_legacy_rules_are_refused() {
         assert!(Policy::Denylist(Vec::new()).validate().is_err());
+    }
+
+    #[test]
+    fn dns_warning_is_in_policy_description_only_when_enabled() {
+        let firewall = |dns| {
+            Policy::Firewall(Firewall {
+                default: Action::Deny,
+                dns,
+                rules: Vec::new(),
+            })
+        };
+        assert!(firewall(true)
+            .describe()
+            .iter()
+            .any(|line| line.starts_with("WARNING: DNS queries")));
+        assert!(!firewall(false)
+            .describe()
+            .iter()
+            .any(|line| line.starts_with("WARNING: DNS queries")));
         for rule in [
             "*",
             "*.org",
