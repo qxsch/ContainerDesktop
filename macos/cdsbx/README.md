@@ -49,6 +49,23 @@ The runtime (`cdsbx-vmm`, kernels, initramfs, EROFS images, `runtime.json`) is w
 the binary. `cdsbx-vmm` is ad-hoc signed with the `com.apple.security.virtualization` entitlement; set
 `CDSBX_SIGN_IDENTITY` to sign with a Developer ID.
 
+## Release
+
+```sh
+macos/cdsbx/scripts/build.sh -Licenses       # also writes the third-party notices to target/cdsbx-macos/licenses
+macos/cdsbx/scripts/package.sh 1.0.0         # target/cdsbx-macos/dist/cdsbx-1.0.0-macos-arm64.tar.gz and .sha256
+```
+
+`build.sh` signs `cdsbx` and `cdsbx-vmm` with the hardened runtime: ad hoc, or with `CDSBX_SIGN_IDENTITY="Developer ID
+Application: NAME (TEAM)"` and a secure timestamp. It signs before `runtime.json` records the VMM's digest, so a release
+sets the identity for the build, not for packaging. `package.sh` checks the signatures and, with `APPLE_API_KEY`,
+`APPLE_API_ISSUER` and `APPLE_API_KEY_PATH`, notarizes the package through `macos/release/notarize.sh`.
+
+`build.sh -LinuxParts` builds only the kernels, images and (with `-Licenses`) notices, on a Mac or on arm64 Linux with
+Docker; a later `build.sh` on a Mac reuses them, because the stamps hash the recipes' contents. The workflow
+`.github/workflows/cdsbx-macos.yml` works this way: GitHub's macOS runners cannot run VMs, so Apple's `container` tool
+does not run there. Homebrew installs the package with `brew install qxsch/tap/cdsbx` (`macos/homebrew`).
+
 ## Test
 
 ```sh

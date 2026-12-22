@@ -226,7 +226,19 @@ jobs:
   #                                                CLI, Compose and buildx
   #
   # and the same with -macos-x64-. The in-app updater picks the disk image of its processor and edition
-  # by these names. The apps are signed ad hoc, not notarized, like the MSIs are not code-signed.
+  # by these names.
+  #
+  # With the Apple secrets set, the app, the tools the full edition bundles and the disk image are signed with
+  # a Developer ID and notarized, so Gatekeeper opens a download without a warning (.github/actions/apple-signing):
+  #
+  #   APPLE_CERTIFICATE             base64 of the Developer ID Application certificate and key (.p12)
+  #   APPLE_CERTIFICATE_PASSWORD    the .p12's password
+  #   APPLE_API_KEY_P8              an App Store Connect API key (contents of AuthKey_XXXX.p8), Developer role
+  #   APPLE_API_KEY                 that key's ID
+  #   APPLE_API_ISSUER              the issuer ID of the App Store Connect API keys
+  #   variable APPLE_SIGNING_IDENTITY  optional, when the certificate holds more than one Developer ID identity
+  #
+  # Without them the apps are signed ad hoc and not notarized, like the MSIs are not code-signed.
   macos:
     name: macOS DMG (${{ matrix.arch }}, ${{ matrix.edition }})
     runs-on: macos-latest
@@ -248,14 +260,53 @@ jobs:
 
       - uses: ./.github/actions/setup-macos
 
+      - id: signing
+        uses: ./.github/actions/apple-signing
+        with:
+          certificate: ${{ secrets.APPLE_CERTIFICATE }}
+          certificate-password: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          identity: ${{ vars.APPLE_SIGNING_IDENTITY }}
+          api-key-p8: ${{ secrets.APPLE_API_KEY_P8 }}
+          api-key-id: ${{ secrets.APPLE_API_KEY }}
+          api-issuer: ${{ secrets.APPLE_API_ISSUER }}
+
       # Lima, the docker CLI with Compose and buildx, Docker's static Linux engine and the notices, with
       # the checksums from versions.json. The VM's system image is downloaded on the first start.
       - name: Download the full edition's tools
         if: matrix.edition == 'full'
         run: ./scripts/fetch-macos-tools.sh --arch ${{ matrix.arch }}
 
+      # Tauri signs the app, not its resources: the bundled executables need the Developer ID before notarization.
+      - name: Sign the full edition's tools
+        if: matrix.edition == 'full'
+        env:
+          IDENTITY: ${{ steps.signing.outputs.identity }}
+        run: macos/release/sign-tools.sh backend/dist-macos "$IDENTITY"
+
+      # With a Developer ID, Tauri signs the app and, given the APPLE_API_* variables, notarizes and staples it.
       - name: Build the disk image
-        run: cargo tauri build --ci --target "$TARGET" ${{ matrix.edition == 'full' && '--config src-tauri/tauri.macos.full.conf.json' || '' }}
+        env:
+          IDENTITY: ${{ steps.signing.outputs.identity }}
+        run: |
+          set -euo pipefail
+          configs=()
+          if [ "${{ matrix.edition }}" = full ]; then configs+=(--config src-tauri/tauri.macos.full.conf.json); fi
+          if [ "$IDENTITY" != - ]; then
+            python3 -c 'import json,sys; print(json.dumps({"bundle": {"macOS": {"signingIdentity": sys.argv[1]}}}))' "$IDENTITY" > "$RUNNER_TEMP/signing.json"
+            configs+=(--config "$RUNNER_TEMP/signing.json")
+          fi
+          cargo tauri build --ci --target "$TARGET" ${configs[@]+"${configs[@]}"}
+
+      # The disk image too, so that it opens without a network check; the app inside is already notarized.
+      - name: Sign and notarize the disk image
+        if: steps.signing.outputs.identity != '-'
+        env:
+          IDENTITY: ${{ steps.signing.outputs.identity }}
+        run: |
+          set -euo pipefail
+          built=(target/"$TARGET"/release/bundle/dmg/*.dmg)
+          codesign --force --timestamp --sign "$IDENTITY" "${built[0]}"
+          if [ -n "${APPLE_API_KEY_PATH:-}" ]; then macos/release/notarize.sh "${built[0]}"; fi
 
       - name: Name the disk image and its checksum
         id: dmg
@@ -287,3 +338,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: gh release upload "$RELEASE_TAG" dist-release/* --clobber
+
+      - if: always()
+        uses: ./.github/actions/apple-signing
+        with:
+          cleanup: "true"

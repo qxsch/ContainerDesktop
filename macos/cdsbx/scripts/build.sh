@@ -11,7 +11,11 @@
 # Pins come from macos/cdsbx/versions.json and, for the Linux release and the Docker tools, from
 # backend/versions.json (read only); a download that does not match its checksum is rejected.
 #
-# Usage: macos/cdsbx/scripts/build.sh [-RebuildKernel] [-RebuildImages]
+# Usage: macos/cdsbx/scripts/build.sh [-RebuildKernel] [-RebuildImages] [-Licenses] [-LinuxParts]
+#
+#   -Licenses    also write the third-party notices to target/cdsbx-macos/licenses (scripts/notices.sh)
+#   -LinuxParts  only the downloads, kernels and images (and with -Licenses the notices), then stop. This part also runs
+#                on arm64 Linux with Docker, as the release workflow does; a later run on a Mac reuses its output.
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 repo=$PWD
@@ -20,15 +24,22 @@ cache="$repo/target/cdsbx-macos"
 release="$cache/release"
 runtime="$release/cdsbx-runtime"
 mkdir -p "$cache" "$runtime"
-rebuild_kernel=0 rebuild_images=0
+rebuild_kernel=0 rebuild_images=0 licenses=0 linux_only=0
 for arg in "$@"; do
     case $arg in
         -RebuildKernel) rebuild_kernel=1 ;;
         -RebuildImages) rebuild_images=1 ;;
+        -Licenses) licenses=1 ;;
+        -LinuxParts) linux_only=1 ;;
         *) echo "unknown option $arg" >&2; exit 2 ;;
     esac
 done
-[ "$(uname -s)-$(uname -m)" = Darwin-arm64 ] || { echo "build cdsbx for macOS on an Apple silicon Mac" >&2; exit 1; }
+host="$(uname -s)-$(uname -m)"
+if [ $linux_only = 1 ]; then
+    case $host in Darwin-arm64 | Linux-aarch64) ;; *) echo "build the Linux parts on an Apple silicon Mac or arm64 Linux" >&2; exit 1 ;; esac
+else
+    [ "$host" = Darwin-arm64 ] || { echo "build cdsbx for macOS on an Apple silicon Mac" >&2; exit 1; }
+fi
 
 pin() { # file key
     python3 -c 'import json,sys; d=json.load(open(sys.argv[1]))
@@ -86,25 +97,44 @@ APPLE_KERNEL_CONFIG_SHA256=$(own appleKernelConfigSha256)
 ALPINE_VERSION=$alpine
 ALPINE_SHA256=$(own alpineMinirootfsSha256)
 DOCKER_VERSION=$docker
+COMPOSE_VERSION=$compose
+BUILDX_VERSION=$buildx
+APPLE_KERNEL_CONFIG_COMMIT=$(own appleKernelConfigCommit)
+REPO_COMMIT=$(git rev-parse HEAD 2>/dev/null || echo unknown)
 EOF
-fetch "https://cdn.kernel.org/pub/linux/kernel/v${linux%%.*}.x/linux-$linux.tar.xz" "$(shared cdsbx.linuxTarSha256)" "$cache/linux.tar.xz"
-fetch "https://raw.githubusercontent.com/apple/containerization/$(own appleKernelConfigCommit)/kernel/config-arm64" \
-    "$(own appleKernelConfigSha256)" "$cache/apple-config-arm64"
-fetch "https://dl-cdn.alpinelinux.org/alpine/v${alpine%.*}/releases/aarch64/alpine-minirootfs-$alpine-aarch64.tar.gz" \
-    "$(own alpineMinirootfsSha256)" "$cache/alpine.tar.gz"
-fetch "https://download.docker.com/linux/static/stable/aarch64/docker-$docker.tgz" "$(own dockerLinuxSha256)" "$cache/docker.tgz"
-fetch "https://github.com/docker/compose/releases/download/$compose/docker-compose-linux-aarch64" "$(own composeLinuxSha256)" "$cache/docker-compose"
-fetch "https://github.com/docker/buildx/releases/download/$buildx/buildx-$buildx.linux-arm64" "$(own buildxLinuxSha256)" "$cache/docker-buildx"
+# Only the Linux steps need these; a Mac that reuses kernels and images built elsewhere downloads nothing.
+downloaded=0
+download_inputs() {
+    [ $downloaded = 0 ] || return 0
+    downloaded=1
+    fetch "https://cdn.kernel.org/pub/linux/kernel/v${linux%%.*}.x/linux-$linux.tar.xz" "$(shared cdsbx.linuxTarSha256)" "$cache/linux.tar.xz"
+    fetch "https://raw.githubusercontent.com/apple/containerization/$(own appleKernelConfigCommit)/kernel/config-arm64" \
+        "$(own appleKernelConfigSha256)" "$cache/apple-config-arm64"
+    fetch "https://dl-cdn.alpinelinux.org/alpine/v${alpine%.*}/releases/aarch64/alpine-minirootfs-$alpine-aarch64.tar.gz" \
+        "$(own alpineMinirootfsSha256)" "$cache/alpine.tar.gz"
+    fetch "https://download.docker.com/linux/static/stable/aarch64/docker-$docker.tgz" "$(own dockerLinuxSha256)" "$cache/docker.tgz"
+    fetch "https://github.com/docker/compose/releases/download/$compose/docker-compose-linux-aarch64" "$(own composeLinuxSha256)" "$cache/docker-compose"
+    fetch "https://github.com/docker/buildx/releases/download/$buildx/buildx-$buildx.linux-arm64" "$(own buildxLinuxSha256)" "$cache/docker-buildx"
+}
 
 # ---- kernels and images, in an arm64 Linux container ----
-# A recipe change rebuilds what it makes; the stamps record which recipe made the cached files.
-stamp() { shasum -a 256 "$@" "$mac/versions.json" | shasum -a 256 | cut -d' ' -f1; }
+# A recipe change rebuilds what it makes; the stamps record which recipe made the cached files. They hash contents, not
+# paths, so a Mac can reuse what an arm64 Linux runner built.
+stamp() { cat "$@" "$mac/versions.json" | shasum -a 256 | cut -d' ' -f1; }
 linux_step() { # script, then the packages the build container needs
     local script=$1; shift
+    download_inputs
+    local setup="apt-get -qq update && DEBIAN_FRONTEND=noninteractive apt-get -qq install -y --no-install-recommends $* >/dev/null"
+    if [ "$host" = Linux-aarch64 ]; then
+        # The container runs as root; hand the outputs back to the user who runs this script.
+        docker run --rm --volume "$repo:/src" --workdir /src docker.io/library/debian:trixie \
+            bash -ec "$setup && $script && chown -R $(id -u):$(id -g) /src/target/cdsbx-macos"
+        return
+    fi
     command -v container >/dev/null || { echo "Apple's container tool is required: https://github.com/apple/container" >&2; exit 1; }
     container system status >/dev/null 2>&1 || container system start --enable-kernel-install
     container run --rm --cpus "$(sysctl -n hw.ncpu)" --memory 8g --volume "$repo:/src" --workdir /src docker.io/library/debian:trixie \
-        bash -ec "apt-get -qq update && DEBIAN_FRONTEND=noninteractive apt-get -qq install -y --no-install-recommends $* >/dev/null && $script"
+        bash -ec "$setup && $script"
 }
 kernel_stamp=$(stamp "$mac/scripts/kernel.sh")
 if [ $rebuild_kernel = 1 ] || [ "$(cat "$cache/kernel.stamp" 2>/dev/null)" != "$kernel_stamp" ] || [ ! -f "$cache/vmlinux-docker" ]; then
@@ -115,6 +145,13 @@ images_stamp=$(stamp "$mac/scripts/images.sh")
 if [ $rebuild_images = 1 ] || [ "$(cat "$cache/images.stamp" 2>/dev/null)" != "$images_stamp" ] || [ ! -f "$cache/docker.erofs" ]; then
     linux_step macos/cdsbx/scripts/images.sh erofs-utils ca-certificates
     echo "$images_stamp" > "$cache/images.stamp"
+fi
+if [ $licenses = 1 ]; then
+    linux_step macos/cdsbx/scripts/notices.sh ca-certificates xz-utils
+fi
+if [ $linux_only = 1 ]; then
+    echo "Built the kernels and images in $cache"
+    exit 0
 fi
 
 # ---- the guest agent (a static arm64 Linux binary linked by rust-lld) and the CLI ----
@@ -127,8 +164,14 @@ cargo build --release --manifest-path "$src/Cargo.toml" -p cdsbx --bin cdsbx
 cp "$CARGO_TARGET_DIR/release/cdsbx" "$release/cdsbx"
 
 # ---- the VMM, signed (ad hoc unless CDSBX_SIGN_IDENTITY names a certificate) with the virtualization entitlement ----
+# It is signed before runtime.json records its digest, so a release signs here, not when packaging.
 swiftc -O -swift-version 5 "$mac"/vmm/*.swift -o "$cache/cdsbx-vmm"
-codesign --force --options runtime --sign "${CDSBX_SIGN_IDENTITY:--}" --entitlements "$mac/vmm/entitlements.plist" "$cache/cdsbx-vmm"
+identity=${CDSBX_SIGN_IDENTITY:--}
+timestamp=()
+[ "$identity" = - ] || timestamp=(--timestamp)
+codesign --force --options runtime ${timestamp[@]+"${timestamp[@]}"} --sign "$identity" --entitlements "$mac/vmm/entitlements.plist" "$cache/cdsbx-vmm"
+# The CLI too, with the hardened runtime, which notarization requires. Neither needs another entitlement.
+codesign --force --options runtime ${timestamp[@]+"${timestamp[@]}"} --sign "$identity" "$release/cdsbx"
 
 for file in cdsbx-vmm vmlinux vmlinux-docker initramfs.gz base.erofs dev.erofs docker.erofs; do
     cp "$cache/$file" "$runtime/$file"

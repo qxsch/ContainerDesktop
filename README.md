@@ -135,9 +135,17 @@ The same app, built for macOS 13 or newer on Apple silicon and Intel Macs. Every
 | Engine | One you run yourself: Docker Desktop, Rancher Desktop with dockerd (moby), Colima, OrbStack | Built in: Docker Engine in a Lima VM (Apple Virtualization framework) |
 | `docker` CLI, Compose, buildx | From your engine | Included, linked into `~/.container-desktop/bin` |
 | Memory and CPU limits | Rancher Desktop's, through `rdctl`; other engines keep theirs in their own settings | The VM's, on the Resources page |
-| `cdsbx` | Not available: it needs Windows Hypervisor Platform | Not available |
+| `cdsbx` | A separate download for Apple silicon: [cdsbx for macOS](macos/cdsbx/README.md) | The same separate download |
 
-Drag the app to Applications. The apps are signed ad hoc but not notarized (as the MSIs are not code-signed), so the first time, open it with right-click > Open, or run `xattr -dr com.apple.quarantine "/Applications/Container Desktop.app"`.
+Install it with [Homebrew](https://brew.sh), or drag the app from the disk image to Applications:
+
+```sh
+brew install --cask qxsch/tap/container-desktop        # UI edition
+brew install --cask qxsch/tap/container-desktop-full   # full edition
+brew install qxsch/tap/cdsbx                           # cdsbx, Apple silicon, macOS 14 or newer
+```
+
+The app updates itself either way; Homebrew only installs it. A release built with the Apple secrets (see [CI and releases](#ci-and-releases)) is signed with a Developer ID and notarized, so it opens without a warning. Without them the app is signed ad hoc and Gatekeeper refuses it the first time: open System Settings > Privacy & Security and click Open Anyway, or run `xattr -dr com.apple.quarantine "/Applications/Container Desktop.app"`. macOS no longer offers right-click > Open for this.
 
 **The full edition's engine.** On the first start the app creates a Lima VM from a pinned Debian 13 cloud image, which it downloads once (about 340 MB) and checks against the SHA-512 in its manifest; a build made with `--bundle-image` carries the image and needs no download. The guest script `backend/macos/cd-provision` installs Docker's static Linux engine from the app at every boot of the VM and starts it. It takes about a minute the first time and a few seconds afterwards. Everything lives in `~/.container-desktop`:
 
@@ -232,6 +240,18 @@ Three workflows run on Windows runners, sharing the toolchain setup in `.github\
 
   Pushing a tag on its own does nothing. `scripts\set-version.ps1` accepts only stable `vMAJOR.MINOR` or `vMAJOR.MINOR.PATCH` tags and fills in a missing patch with zero. To test a release before production, publish the version you'll eventually promote, such as `v1.0.0`, with GitHub's pre-release flag (`gh release create v1.0.0 --prerelease`); GitHub's pre-release flag is separate from the tag. Promoting it later keeps the same version for the app and MSI. The release script limits major and minor to 255 and patch to 65535. Run the workflow manually with a version for a dry run that uploads the MSIs as workflow artifacts and touches no release. It does not touch winget.
 
+- On macOS runners, `release.yml` also builds the four disk images. `cdsbx-macos.yml` builds [cdsbx for macOS](macos/cdsbx/README.md) for the same release (its kernels and images on an arm64 Linux runner, since GitHub's macOS runners cannot run VMs) and attaches `cdsbx-1.0.0-macos-arm64.tar.gz`. With these repository secrets both sign with a Developer ID and notarize, through `.github/actions/apple-signing`; without them they sign ad hoc:
+
+  | Secret | What it is |
+  | --- | --- |
+  | `APPLE_CERTIFICATE` | The Developer ID Application certificate with its private key, exported from Keychain Access as `.p12`, in base64 (`base64 -i cert.p12 \| pbcopy`) |
+  | `APPLE_CERTIFICATE_PASSWORD` | The password chosen for that `.p12` |
+  | `APPLE_API_KEY_P8` | An App Store Connect API key with the Developer role (Users and Access > Integrations): the contents of `AuthKey_XXXX.p8` |
+  | `APPLE_API_KEY` | That key's ID |
+  | `APPLE_API_ISSUER` | The issuer ID shown above the keys table |
+
+  The repository variable `APPLE_SIGNING_IDENTITY` picks one identity when the certificate holds several. The full edition's bundled tools (Lima, the docker CLI, Compose, buildx) are signed by `macos/release/sign-tools.sh`, keeping their entitlements, and each disk image is notarized and stapled by `macos/release/notarize.sh`.
+- `homebrew.yml` updates the Homebrew tap (the repository variable `HOMEBREW_TAP`, by default `qxsch/homebrew-tap`) to the Latest release, and only when you run it by hand, after the macOS assets are attached. It writes the casks and the formula from `macos/homebrew/templates`, checks them with `brew style` and `brew audit`, and pushes them with the `HOMEBREW_TAP_TOKEN` secret, a fine-grained token with Contents read and write on the tap only. A dry run writes them as a workflow artifact. The casks pass Gatekeeper only when the disk images are notarized, and Homebrew's own cask list (`brew install --cask container-desktop`, without the tap) accepts only notarized apps.
 - `winget.yml` submits the Latest release to [winget](#install-with-winget), and only when you run it by hand (Actions, winget, Run workflow, or `gh workflow run winget.yml`). It takes the release GitHub marks as Latest, the same one the in-app updater offers, so never a draft, a pre-release or a stable release published with `--latest=false`. It checks that the release carries both MSIs with their `.sha256` files and that each MSI matches its checksum file, the digest GitHub recorded for the asset and the tag's version. `scripts\winget\manifests.ps1` then writes the manifests of `qxsch.ContainerDesktop` and `qxsch.ContainerDesktop.UI` and validates them against winget's manifest schema, and `scripts\winget\submit.ps1` opens a pull request in [microsoft/winget-pkgs](https://github.com/microsoft/winget-pkgs) for each with a pinned `wingetcreate`. It skips any version winget-pkgs already has, has an open pull request for or has a newer version than, so a second run submits nothing twice. The winget-pkgs moderators review each pull request, a package's first one more closely. Select `dry_run` to check everything and upload the manifests as an artifact without submitting.
 
   The pull requests come from the account of the classic personal access token in the `WINGET_TOKEN` repository secret, which needs only the `public_repo` scope (wingetcreate does not support fine-grained tokens). The Microsoft Open Source enterprise, which owns winget-pkgs, rejects classic tokens of its members that live longer than 8 days, so a member creates a 7-day token at https://github.com/settings/tokens/new?scopes=public_repo right before running the workflow and stores it with `gh secret set WINGET_TOKEN --repo qxsch/ContainerDesktop`; an expired or rejected token fails the run with that reason before anything is submitted. To submit by hand instead, download the run's `winget-manifests-<version>` artifact, set `WINGET_CREATE_GITHUB_TOKEN` and run `pwsh -File scripts\winget\submit.ps1 -Manifests <folder>`.
@@ -341,8 +361,12 @@ scripts          engine verification, release version from a tag, CLI download f
                  (fetch-cli-tools.ps1 on Windows, fetch-macos-tools.sh on macOS);
                  scripts/cdsbx builds and stages cdsbx with its runtime; scripts/winget writes and
                  submits the winget manifests
+macos            cdsbx for macOS (macos/cdsbx: its VMM, macOS backend and build, applied to a copy of
+                 crates/cdsbx), release signing and notarization (macos/release), Homebrew templates
+                 (macos/homebrew)
 docs             cdsbx guide (cdsbx.md); docs/img holds the README screenshots (demo mode, light theme)
-.github          CI, release and winget workflows, shared Windows and macOS toolchain setup
+.github          CI, release, cdsbx-macos, homebrew and winget workflows, shared Windows and macOS
+                 toolchain setup and Apple signing (actions/apple-signing)
 ```
 
 ## Not built yet
