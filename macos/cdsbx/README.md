@@ -1,0 +1,106 @@
+# cdsbx for macOS
+
+`cdsbx` runs each sandbox in its own Linux micro-VM. On Windows that VM runs on Microsoft NVX and OpenVMM (WHP).
+On macOS it runs on Apple's Virtualization framework. The CLI, profiles and network policies are the same; see
+[the cdsbx documentation](../../docs/cdsbx.md).
+
+Apple silicon only for now.
+
+## Separation from the Windows code
+
+Everything for macOS lives in this directory. The repository's own sources are not modified:
+
+- [`scripts/build.sh`](scripts/build.sh) copies `crates/cdsbx`, `cdsbx-init` and `cdsbx-protocol` into
+  `target/cdsbx-macos/src`, adds [`overlay/`](overlay) and applies [`patches/macos.patch`](patches/macos.patch) to
+  that copy only.
+- The patch is kept small: it selects the macOS backend (`crate::host`) and replaces the Windows-only stubs.
+- [`scripts/wording.py`](scripts/wording.py) rewords messages and help text in the copy (macOS, the Virtualization
+  framework and `cdsbx-vmm` instead of Windows, WHP and OpenVMM). The build reports any phrase that no longer
+  matches, so upstream wording changes are noticed.
+- After changing the copy, run [`scripts/refresh-patch.sh`](scripts/refresh-patch.sh) to regenerate the patch.
+
+| Windows | macOS | Where |
+|---|---|---|
+| `openvmm.exe` on WHP | `cdsbx-vmm` on Virtualization.framework | [`vmm/`](vmm) (Swift) |
+| NVX host API (`nvx::host`) | `crate::vz` with the same subset | [`overlay/crates/cdsbx/src/vz`](overlay/crates/cdsbx/src/vz) |
+| NVX guest link | vsock (link 1024, activation 1025, capture 1026, exit 1027) | [`overlay/.../platform/vz.rs`](overlay/crates/cdsbx-init/src/guest/platform/vz.rs) |
+| OpenVMM NIC with native firewall | TUN `eth0` in the guest; the VMM enforces policy (TCP via vsock 1030, UDP/DNS/ICMP via 1031) | [`vmm/network.swift`](vmm/network.swift), [`.../vz/net.rs`](overlay/crates/cdsbx-init/src/guest/platform/vz/net.rs) |
+| Host interface address check for hybrid brokers | `getifaddrs` | [`vz/interfaces.rs`](overlay/crates/cdsbx/src/vz/interfaces.rs) |
+| TCP owner table check for hybrid brokers | `proc_pidfdinfo` socket attribution of the VMM | [`vz/owner.rs`](overlay/crates/cdsbx/src/vz/owner.rs) |
+| DPAPI | AES-256-GCM with a per-user `protect.key` (0600) in the cdsbx home | [`vz/secret.rs`](overlay/crates/cdsbx/src/vz/secret.rs) |
+| Credential Manager | Login Keychain generic passwords | [`vz/credential.rs`](overlay/crates/cdsbx/src/vz/credential.rs) |
+| Job objects | Owner-pid watch in the VMM | [`vmm/main.swift`](vmm/main.swift) |
+| `%LOCALAPPDATA%\cdsbx` | `~/Library/Application Support/cdsbx` or `CDSBX_HOME` | |
+| x86_64 runtime | arm64 kernel (Apple Containerization config plus cdsbx features), Alpine aarch64 EROFS images | [`scripts/`](scripts), [`versions.json`](versions.json) |
+
+## Build
+
+Requirements: Xcode command line tools, Rust with the `aarch64-unknown-linux-musl` target, and Apple's
+[`container`](https://github.com/apple/container) CLI (`container system start`), which serves as the Linux box
+that builds the kernel and images.
+
+```sh
+macos/cdsbx/scripts/build.sh
+target/cdsbx-macos/release/cdsbx doctor
+target/cdsbx-macos/release/cdsbx run -- /bin/echo hello
+```
+
+The runtime (`cdsbx-vmm`, kernels, initramfs, EROFS images, `runtime.json`) is written to `cdsbx-runtime/` next to
+the binary. `cdsbx-vmm` is ad-hoc signed with the `com.apple.security.virtualization` entitlement; set
+`CDSBX_SIGN_IDENTITY` to sign with a Developer ID.
+
+## Test
+
+```sh
+CARGO_TARGET_DIR=target/cdsbx-macos/cargo cargo test --release --manifest-path target/cdsbx-macos/src/Cargo.toml --workspace
+macos/cdsbx/scripts/smoke.sh    # real VMs: run, mounts, warm pool and every network mode
+```
+
+`ports::tests::inbound_open_requires_a_local_accept_and_revoke_closes_the_stream` fails on macOS: it accepts
+immediately after `connect`, and macOS makes a loopback connection acceptable slightly later. It passes with a
+20 ms pause; published ports work.
+
+Measured on an Apple silicon Mac (512 MiB `base` profile):
+
+| Launch | First output (p50) |
+|---|---|
+| cold boot | ~315 ms |
+| restore from template | ~325 ms |
+| warm pool (`cdsbx pool serve`) | ~34 ms |
+
+## Network enforcement
+
+The VM has no virtual NIC. The guest's `eth0` is a TUN device whose traffic init hands to `cdsbx-vmm` over vsock,
+and `cdsbx-vmm` applies the sandbox's native rules (from `NetworkPolicy::native_egress_rules`) to every flow, as
+OpenVMM does on Windows. Deny rules come first, then allow rules, then the default. A rule the VMM cannot parse
+stops the VM from starting rather than being ignored.
+
+- The gateway `10.0.0.1` answers DNS on port 53 through the Mac's resolver and stands for the Mac's loopback on
+  other ports, but only where the rules allow it. A broker's port is always reachable.
+- No other destination in `0.0.0.0/8`, `127.0.0.0/8`, `224.0.0.0/3` or the guest's `/24` is reachable, whatever
+  the rules say.
+- A hybrid broker refuses DNS answers that point at one of the Mac's own addresses, even under a private grant.
+- Each sandbox may have up to 1024 TCP streams, 256 UDP sessions and 64 pings at a time. IPv4 fragments are dropped.
+- Only init may hold the packet channel or report the exit status: it connects from a reserved vsock port, which
+  needs `CAP_NET_BIND_SERVICE`. This keeps unprivileged workloads out. A root workload (`user: root`, or the
+  `docker` profile by default) controls the guest, as on Windows, but the VMM still checks every flow.
+
+## Credentials
+
+Inspected HTTPS rules with `inject` and authenticated port publishing read a Keychain generic password. Its
+service is the same route-bound target as on Windows (`cdsbx:ALIAS:` and the route digest; cdsbx prints the exact
+name when it is missing). Store only the token:
+
+```sh
+security add-generic-password -U -s 'cdsbx:copilot:<digest>' -a cdsbx -w
+```
+
+Items created this way trust Apple's `security` tool, which cdsbx uses to read them, so no Keychain prompt appears.
+
+## Differences from Windows
+
+- Windows only, all opt-in: corporate upstream proxies (`upstream:`; WinHTTP and SSPI), enterprise root export
+  (`enterpriseRoots`), managed (registry) policy and the Event Log copy of network audit records. A policy that asks
+  for one of them is refused on macOS with a clear error.
+- A denied TCP connection is reset after the guest connects, rather than dropped; the guest never reaches the
+  destination.

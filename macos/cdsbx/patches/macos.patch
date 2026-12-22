@@ -1,0 +1,575 @@
+diff --git a/crates/cdsbx/Cargo.toml b/crates/cdsbx/Cargo.toml
+--- a/crates/cdsbx/Cargo.toml
++++ b/crates/cdsbx/Cargo.toml
+@@ -30,6 +30,10 @@
+ tar = { version = "0.4", default-features = false }
+ time = { version = "0.3", features = ["parsing", "formatting"] }
+ 
++[target.'cfg(target_os = "macos")'.dependencies]
++libc = "0.2"
++ring = "0.17"
++
+ [target.'cfg(windows)'.dependencies]
+ windows-sys = { version = "0.61", features = ["Win32_NetworkManagement_IpHelper", "Win32_Networking_WinHttp", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authentication_Identity", "Win32_Security_Credentials", "Win32_Security_Cryptography", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_EventLog", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_JobObjects", "Win32_System_Memory", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_SystemServices", "Win32_System_Threading"] }
+ 
+diff --git a/crates/cdsbx/src/lib.rs b/crates/cdsbx/src/lib.rs
+--- a/crates/cdsbx/src/lib.rs
++++ b/crates/cdsbx/src/lib.rs
+@@ -1,5 +1,6 @@
+ //! Native microVM control. UI consumers can depend on this library with default-features = false.
+ mod builder;
++mod host;
+ mod machine;
+ pub mod policy;
+ mod ports;
+@@ -8,9 +9,11 @@
+ mod store;
+ mod supervisor;
+ mod workspace;
++#[cfg(target_os = "macos")]
++mod vz;
+ 
+ use anyhow::{ensure, Context, Result};
+-use nvx::host::vm;
++use host::vm;
+ use serde::{Deserialize, Serialize};
+ use sha2::{Digest, Sha256};
+ use std::{
+@@ -207,6 +210,9 @@
+     }
+ 
+     pub fn local() -> Result<Self> {
++        #[cfg(target_os = "macos")]
++        let root = crate::vz::secret::home().context("finding the cdsbx state directory")?;
++        #[cfg(not(target_os = "macos"))]
+         let root = match std::env::var_os("CDSBX_HOME") {
+             Some(path) => PathBuf::from(path),
+             None => PathBuf::from(std::env::var_os("LOCALAPPDATA").context("set CDSBX_HOME")?)
+diff --git a/crates/cdsbx/src/machine.rs b/crates/cdsbx/src/machine.rs
+--- a/crates/cdsbx/src/machine.rs
++++ b/crates/cdsbx/src/machine.rs
+@@ -1,6 +1,16 @@
+ use crate::{policy::Attachment, ports::Ports, Config, Host, Input, Launch, Profile, Streams};
+ use anyhow::{bail, ensure, Context, Result};
+ use cdsbx_protocol::{Decoder, Exec, Message, Setup, ABI};
++use crate::host::{
++    process::{Opened, Process},
++    restore::{RestoreAction, RestoreInput, RestoreMachine},
++    runtime::{
++        probe_hypervisor, ArtifactIdentity, CompatibilityIdentity, Hypervisor, Runtime,
++        RuntimeIdentity,
++    },
++    snapshot::{self, Snapshot},
++    vm::{self, Connection, ConnectionErrorKind, Launched, VmDir, VmOutputs},
++};
+ use nvx::{
+     guest_restore::{GuestRestoreReady, TransactionId},
+     host::{
+@@ -10,14 +20,6 @@
+         },
+         filesystem::{Bind, ExportChild, ExportPlan, Owner},
+         network::{Access, NetworkPolicy},
+-        process::{Opened, Process},
+-        restore::{RestoreAction, RestoreInput, RestoreMachine},
+-        runtime::{
+-            probe_hypervisor, ArtifactIdentity, CompatibilityIdentity, Hypervisor, Runtime,
+-            RuntimeIdentity,
+-        },
+-        snapshot::{self, Snapshot},
+-        vm::{self, Connection, ConnectionErrorKind, Launched, VmDir, VmOutputs},
+     },
+     protocol::{
+         root::{Journal, OverlayMode, RootImage},
+@@ -43,8 +45,19 @@
+ }
+ 
+ pub(crate) fn probe() -> Result<()> {
+-    probe_hypervisor(Hypervisor::Whp).context("Windows Hypervisor Platform is unavailable")
+-}
++    probe_hypervisor(Hypervisor::Whp).context(if cfg!(target_os = "macos") {
++        "Apple's Virtualization framework is unavailable"
++    } else {
++        "Windows Hypervisor Platform is unavailable"
++    })
++}
++
++/// The VMM of the runtime pack: OpenVMM on Windows, `cdsbx-vmm` on Apple's Virtualization framework.
++const VMM: &str = if cfg!(target_os = "macos") {
++    "cdsbx-vmm"
++} else {
++    "openvmm.exe"
++};
+ 
+ pub(crate) fn random() -> Result<[u8; 16]> {
+     let mut bytes = [0; 16];
+@@ -415,14 +428,20 @@
+     Ok(())
+ }
+ 
+-#[cfg(not(windows))]
++#[cfg(not(any(windows, target_os = "macos")))]
+ fn kill_on_close(_: &Job, _: bool) -> Result<()> {
+     bail!("Windows required")
+ }
+ 
+-#[cfg(not(windows))]
++#[cfg(not(any(windows, target_os = "macos")))]
+ fn bind_lifetime(_: &Process, _: Option<&str>) -> Result<Job> {
+     bail!("Windows required")
++}
++
++// cdsbx-vmm ends its VM when the process that launched it exits, until a detach or a new owner.
++#[cfg(target_os = "macos")]
++fn bind_lifetime(_: &Process, _: Option<&str>) -> Result<Job> {
++    Ok(())
+ }
+ 
+ #[cfg(windows)]
+@@ -444,9 +463,14 @@
+     Ok(unsafe { Job::from_raw_handle(handle) })
+ }
+ 
+-#[cfg(not(windows))]
++#[cfg(not(any(windows, target_os = "macos")))]
+ pub(crate) fn acquire_job(_: &str) -> Result<Job> {
+     bail!("Windows required")
++}
++
++#[cfg(target_os = "macos")]
++pub(crate) fn acquire_job(_: &str) -> Result<Job> {
++    Ok(())
+ }
+ 
+ impl Drop for Machine {
+@@ -483,6 +507,9 @@
+ 
+ impl Machine {
+     pub fn detach_offline(&self) -> Result<()> {
++        #[cfg(target_os = "macos")]
++        return vm::detach(&self.dir);
++        #[cfg(not(target_os = "macos"))]
+         kill_on_close(self.job.as_ref().context("missing worker job")?, false)
+     }
+     pub fn channel(&mut self) -> Result<&mut Channel> {
+@@ -587,8 +614,13 @@
+         let sums: BTreeMap<String, String> = serde_json::from_slice(
+             &fs::read(self.pack.join("runtime.json")).with_context(|| {
+                 format!(
+-                    "missing runtime at {}; run scripts\\cdsbx\\build.ps1",
+-                    self.pack.display()
++                    "missing runtime at {}; run {}",
++                    self.pack.display(),
++                    if cfg!(target_os = "macos") {
++                        "macos/cdsbx/scripts/build.sh"
++                    } else {
++                        "scripts\\cdsbx\\build.ps1"
++                    }
+                 )
+             })?,
+         )?;
+@@ -613,11 +645,11 @@
+         };
+         let image = artifact(&format!("{}.erofs", profile.name()))?;
+         Ok(Runtime {
+-            openvmm: self.pack.join("openvmm.exe"),
++            openvmm: self.pack.join(VMM),
+             kernel: self.pack.join(kernel),
+             initramfs: self.pack.join("initramfs.gz"),
+             identity: RuntimeIdentity::new(
+-                artifact("openvmm.exe")?,
++                artifact(VMM)?,
+                 artifact(kernel)?,
+                 artifact("initramfs.gz")?,
+                 CompatibilityIdentity::new(format!(
+diff --git a/crates/cdsbx/src/services.rs b/crates/cdsbx/src/services.rs
+--- a/crates/cdsbx/src/services.rs
++++ b/crates/cdsbx/src/services.rs
+@@ -278,7 +278,12 @@
+     Ok(secret)
+ }
+ 
+-#[cfg(not(windows))]
++#[cfg(target_os = "macos")]
++pub(crate) fn credential(target: &str) -> Result<Zeroizing<String>> {
++    crate::vz::credential::credential(target)
++}
++
++#[cfg(not(any(windows, target_os = "macos")))]
+ pub(crate) fn credential(_: &str) -> Result<Zeroizing<String>> {
+     anyhow::bail!("Windows Credential Manager required")
+ }
+diff --git a/crates/cdsbx/src/store.rs b/crates/cdsbx/src/store.rs
+--- a/crates/cdsbx/src/store.rs
++++ b/crates/cdsbx/src/store.rs
+@@ -7,7 +7,7 @@
+ };
+ use anyhow::{ensure, Context, Result};
+ use cdsbx_protocol::{Exec, Message};
+-use nvx::host::{
++use crate::host::{
+     process::{Opened, Process, ProcessRef},
+     runtime::RuntimeIdentity,
+     vm::{self, SavedVm, VmDir, VmOutputs},
+@@ -165,9 +165,15 @@
+     }
+ }
+ 
+-#[cfg(not(windows))]
++#[cfg(not(any(windows, target_os = "macos")))]
+ pub(crate) fn protect(_: &[u8], _: bool) -> Result<Vec<u8>> {
+     anyhow::bail!("Windows DPAPI required")
++}
++
++// The login Keychain binds secrets to the user, as DPAPI does on Windows.
++#[cfg(target_os = "macos")]
++pub(crate) fn protect(bytes: &[u8], encrypt: bool) -> Result<Vec<u8>> {
++    crate::vz::secret::protect(bytes, encrypt)
+ }
+ 
+ pub(crate) fn disk(path: &Path, bytes: u64) -> Result<()> {
+@@ -1078,6 +1084,9 @@
+             machine::remove_run(&active.dir)?;
+             return Ok(None);
+         }
++        // The claimant becomes the VM's owner: it ends with the claimant, not with the pool.
++        #[cfg(target_os = "macos")]
++        vm::adopt(&active.dir)?;
+         let job = machine::acquire_job(&job)?;
+         fs::remove_file(ready)?;
+         Ok(Some((active, job)))
+diff --git a/crates/cdsbx/src/supervisor.rs b/crates/cdsbx/src/supervisor.rs
+--- a/crates/cdsbx/src/supervisor.rs
++++ b/crates/cdsbx/src/supervisor.rs
+@@ -1,5 +1,9 @@
+ //! One owner of the NVX connection, gateway and publication sockets per named VM.
+ #[cfg(windows)]
++mod pipe;
++// A Unix socket in the user's private temporary directory, where Windows has a named pipe.
++#[cfg(target_os = "macos")]
++#[path = "vz/pipe.rs"]
+ mod pipe;
+ 
+ use crate::{
+@@ -11,7 +15,7 @@
+ };
+ use anyhow::{bail, ensure, Context, Result};
+ use cdsbx_protocol::{encode, Decoder, Exec, Message, CHUNK, MAX_EXECS, WINDOW};
+-use nvx::host::process::ProcessRef;
++use crate::host::process::ProcessRef;
+ use serde::{de::DeserializeOwned, Deserialize, Serialize};
+ use std::{
+     collections::{BTreeMap, VecDeque},
+@@ -26,7 +30,7 @@
+ };
+ 
+ // The host backend requires WHP and DPAPI; do not substitute a TCP control listener.
+-#[cfg(not(windows))]
++#[cfg(not(any(windows, target_os = "macos")))]
+ mod pipe {
+     use super::*;
+     pub type Stream = std::fs::File;
+diff --git a/crates/cdsbx/src/policy/gateway.rs b/crates/cdsbx/src/policy/gateway.rs
+--- a/crates/cdsbx/src/policy/gateway.rs
++++ b/crates/cdsbx/src/policy/gateway.rs
+@@ -451,6 +451,11 @@
+     bail!("cannot confirm Windows host addresses")
+ }
+ 
++#[cfg(target_os = "macos")]
++pub(super) fn reject_host_addresses(addresses: &[SocketAddr]) -> Result<()> {
++    crate::vz::interfaces::reject_host_addresses(addresses)
++}
++
+ /// Resolves once, without the Windows search suffix, and pins the vetted IPv4 addresses.
+ fn resolve(rules: &Rules, verdict: &Verdict, request: &Request) -> Result<Vec<SocketAddr>, String> {
+     let absolute = format!("{}.", request.host);
+@@ -467,7 +472,7 @@
+             .admits(verdict, a.ip())
+             .map_err(|reason| format!("{reason} {}", a.ip()))?;
+     }
+-    #[cfg(windows)]
++    #[cfg(any(windows, target_os = "macos"))]
+     if rules.hybrid {
+         reject_host_addresses(&addresses).map_err(|e| e.to_string())?;
+     }
+@@ -1169,7 +1174,12 @@
+     bail!("cannot confirm TCP owner")
+ }
+ 
+-#[cfg(not(windows))]
++#[cfg(target_os = "macos")]
++fn check_owner(client: &TcpStream, worker: &OnceLock<u32>) -> Result<()> {
++    crate::vz::owner::check(client, worker)
++}
++
++#[cfg(not(any(windows, target_os = "macos")))]
+ fn check_owner(_: &TcpStream, _: &OnceLock<u32>) -> Result<()> {
+     bail!("hybrid brokers require Windows TCP socket attribution")
+ }
+@@ -1647,7 +1657,7 @@
+     }
+ 
+     #[test]
+-    #[cfg(windows)]
++    #[cfg(any(windows, target_os = "macos"))]
+     fn windows_interface_check_refuses_a_mixed_local_answer() -> Result<()> {
+         let remote = SocketAddr::from(([192, 0, 2, 1], 443));
+         reject_host_addresses(&[remote])?;
+@@ -1675,7 +1685,7 @@
+         Ok(())
+     }
+ 
+-    #[cfg(windows)]
++    #[cfg(any(windows, target_os = "macos"))]
+     #[test]
+     fn hybrid_local_broker_rejects_unassigned_or_other_processes() -> Result<()> {
+         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+diff --git a/crates/cdsbx/src/policy/inspect/tls.rs b/crates/cdsbx/src/policy/inspect/tls.rs
+--- a/crates/cdsbx/src/policy/inspect/tls.rs
++++ b/crates/cdsbx/src/policy/inspect/tls.rs
+@@ -149,7 +149,14 @@
+     }
+ }
+ 
+-#[cfg(not(windows))]
++#[cfg(target_os = "macos")]
++fn dpapi(input: &[u8], protect: bool) -> Result<Zeroizing<Vec<u8>>> {
++    crate::vz::secret::protect(input, protect)
++        .map(Zeroizing::new)
++        .context("inspection key protection failed")
++}
++
++#[cfg(not(any(windows, target_os = "macos")))]
+ fn dpapi(_: &[u8], _: bool) -> Result<Zeroizing<Vec<u8>>> {
+     anyhow::bail!("HTTPS inspection requires Windows DPAPI")
+ }
+diff --git a/crates/cdsbx/src/policy/sets/cache.rs b/crates/cdsbx/src/policy/sets/cache.rs
+--- a/crates/cdsbx/src/policy/sets/cache.rs
++++ b/crates/cdsbx/src/policy/sets/cache.rs
+@@ -117,8 +117,8 @@
+ }
+ 
+ fn store(dir: &Path, pending: BTreeMap<String, Vec<u8>>) -> Result<()> {
+-    nvx::host::vm::create_private_dir(dir.parent().context("missing feeds parent")?)?;
+-    nvx::host::vm::create_private_dir(dir)?;
++    crate::host::vm::create_private_dir(dir.parent().context("missing feeds parent")?)?;
++    crate::host::vm::create_private_dir(dir)?;
+     let lock = File::options()
+         .create(true)
+         .truncate(false)
+diff --git a/crates/cdsbx-init/src/guest.rs b/crates/cdsbx-init/src/guest.rs
+--- a/crates/cdsbx-init/src/guest.rs
++++ b/crates/cdsbx-init/src/guest.rs
+@@ -3,16 +3,7 @@
+     Decoder, Exec, Forward, Message, Packet, Setup, ABI, CHUNK, MAX_CONNECTIONS, MAX_EXECS, WINDOW,
+ };
+ use nix::mount::{mount as attach, MsFlags as Flags};
+-use nvx::{
+-    guest::{
+-        control::{Connection, Event},
+-        restore::{GuestRestore, GuestRestoreAction, GuestRestoreInput},
+-        snapshot::{capture, Captured, Devices, Disks},
+-        terminal::Terminal,
+-        time::TimeAbi,
+-    },
+-    protocol::root::{DISTRO_MMIO_BASE, SCRATCH_MMIO_BASE},
+-};
++use platform::{Event, Link};
+ use sha2::{Digest, Sha256};
+ use std::{
+     collections::{BTreeMap, VecDeque},
+@@ -21,7 +12,7 @@
+     io::{self, Read, Write},
+     net::{Ipv4Addr, TcpStream},
+     os::{
+-        fd::{AsFd, AsRawFd, FromRawFd},
++        fd::{AsRawFd, FromRawFd},
+         unix::process::{CommandExt, ExitStatusExt},
+     },
+     path::Path,
+@@ -30,6 +21,7 @@
+ };
+ 
+ mod network;
++mod platform;
+ mod trust;
+ 
+ const GROUP: &str = "/sys/fs/cgroup/workloads";
+@@ -54,35 +46,6 @@
+         None::<&str>,
+     )
+     .with_context(|| format!("mounting {target}"))
+-}
+-
+-// Probe by MMIO address rather than assuming the two virtio disks enumerate in order.
+-fn disk(base: u64) -> Result<String> {
+-    let iomem = fs::read_to_string("/proc/iomem")?;
+-    let window = iomem
+-        .lines()
+-        .find_map(|line| {
+-            let (range, name) = line.trim().split_once(" : ")?;
+-            let addr = u64::from_str_radix(range.split_once('-')?.0, 16).ok()?;
+-            (addr == base && name.starts_with("virtio-mmio.")).then_some(name)
+-        })
+-        .context("missing virtio MMIO window")?;
+-    let end = Instant::now() + Duration::from_secs(3);
+-    loop {
+-        for entry in fs::read_dir("/sys/block")? {
+-            let entry = entry?;
+-            if !entry.file_name().as_encoded_bytes().starts_with(b"vd") {
+-                continue;
+-            }
+-            let path = entry.path().canonicalize()?;
+-            let node = format!("/dev/{}", entry.file_name().to_string_lossy());
+-            if path.iter().any(|part| part == window) && Path::new(&node).exists() {
+-                return Ok(node);
+-            }
+-        }
+-        ensure!(Instant::now() < end, "missing disk at {base:x}");
+-        std::thread::sleep(Duration::from_millis(2));
+-    }
+ }
+ 
+ fn bind(src: &str, dst: &str, recursive: bool) -> Result<()> {
+@@ -146,7 +109,7 @@
+     fs::write("/sys/fs/cgroup/cgroup.subtree_control", &controllers)?;
+     fs::write(format!("{GROUP}/cgroup.subtree_control"), &controllers)?;
+     attach(
+-        Some(disk(DISTRO_MMIO_BASE)?.as_str()),
++        Some(platform::disk(platform::DISTRO)?.as_str()),
+         "/lower",
+         Some("erofs"),
+         Flags::MS_RDONLY,
+@@ -154,12 +117,13 @@
+     )?;
+     checked(Command::new("ip").args(["link", "set", "lo", "up"]))?;
+     if config.proxy.is_some() || config.nic {
++        platform::start_network()?;
+         checked(Command::new("ip").args(["addr", "add", "10.0.0.2/24", "dev", "eth0"]))?;
+         checked(Command::new("ip").args(["link", "set", "eth0", "up"]))?;
+         checked(Command::new("ip").args(["route", "add", "default", "via", "10.0.0.1"]))?;
+     }
+     if config.persistent {
+-        let scratch = disk(SCRATCH_MMIO_BASE)?;
++        let scratch = platform::disk(platform::SCRATCH)?;
+         if config.format {
+             checked(Command::new("mkfs.ext4").args([
+                 "-q",
+@@ -552,7 +516,6 @@
+     }
+ }
+ 
+-type Link = Connection<Terminal>;
+ fn send(link: &mut Link, msg: Message) -> Result<()> {
+     link.send(&msg.encode()?)?;
+     Ok(())
+@@ -629,7 +592,7 @@
+     execs: BTreeMap<u64, Execution>,
+     ports: BTreeMap<u64, Forward>,
+     paused: bool,
+-    restore: Option<GuestRestore>,
++    restore: Option<platform::Restore>,
+ }
+ 
+ impl Session {
+@@ -749,33 +712,13 @@
+                 ensure!(version == ABI, "protocol mismatch");
+                 let mut tx = None;
+                 if let Some(restore) = &mut self.restore {
+-                    let GuestRestoreAction::Ready(ready) =
+-                        restore.input(Instant::now(), GuestRestoreInput::Ready)?
+-                    else {
+-                        bail!("restore not ready")
+-                    };
+-                    tx = ready.transaction.map(|x| *x.as_bytes());
++                    tx = restore.ready()?;
+                 }
+                 send(link, Message::Ready(tx))?;
+             }
+             Message::Capture if self.config.is_none() && self.restore.is_none() => {
+-                let devices = Devices {
+-                    distro: DISTRO_MMIO_BASE,
+-                    scratch: SCRATCH_MMIO_BASE,
+-                    filesystem_tag: "microvm".into(),
+-                };
+                 send(link, Message::Ok)?;
+-                let timeout = Duration::from_secs(30);
+-                let Captured::Restored(repaired) =
+-                    capture(&devices, Disks::Fresh, Instant::now() + timeout)?
+-                else {
+-                    bail!("capture did not commit")
+-                };
+-                let mut restore = GuestRestore::new(&repaired, timeout, Instant::now());
+-                let record = restore.accept(Instant::now(), repaired.activation_record())?;
+-                ensure!(record.restore().is_some(), "missing activation");
+-                restore.complete(Instant::now(), Ok(()))?;
+-                self.restore = Some(restore);
++                self.restore = Some(platform::capture()?);
+             }
+             Message::Setup(cfg) if self.config.is_none() => {
+                 setup(&cfg)?;
+@@ -834,11 +777,8 @@
+     mount("devtmpfs", "/dev")?;
+     mount("tmpfs", "/run")?;
+     fs::write("/proc/sys/kernel/modules_disabled", "1")?;
+-    let time = TimeAbi::new();
+-    let daemon = time.start_daemon(time.cold_boot()?)?;
+-    let tty = Terminal::open(Path::new("/dev/hvc2"))?;
+-    tty.configure_raw()?;
+-    let mut link = Connection::attach(tty)?;
++    let daemon = platform::start_time()?;
++    let mut link = platform::open_link()?;
+     let mut decoder = Decoder::default();
+     let mut session = Session::default();
+     loop {
+@@ -848,7 +788,7 @@
+             revents: 0,
+         };
+         let fd = |file: Option<&File>| file.map_or(-1, AsRawFd::as_raw_fd);
+-        let mut fds = vec![poll(link.get_ref().as_fd().as_raw_fd())];
++        let mut fds = vec![poll(platform::poll_fd(&link))];
+         let mut timeout = if session.ports.is_empty() { 1000 } else { 2 };
+         let ids = session.execs.keys().copied().collect::<Vec<_>>();
+         for exec in session.execs.values() {
+@@ -882,7 +822,7 @@
+                 Event::Reset => {
+                     session.reset_streams()?;
+                     if let Some(restore) = &mut session.restore {
+-                        restore.input(Instant::now(), GuestRestoreInput::Reset)?;
++                        restore.reset()?;
+                     }
+                     decoder = Decoder::default();
+                     link.acknowledge()?;
+@@ -926,7 +866,7 @@
+                 if pid <= 0 {
+                     break;
+                 }
+-                ensure!(pid as u32 != daemon, "time daemon exited");
++                ensure!(Some(pid as u32) != daemon, "time daemon exited");
+                 if session
+                     .engine
+                     .as_ref()
+@@ -938,3 +878,8 @@
+         }
+     }
+ }
++
++/// Ends the VM and reports `status` to the host.
++pub fn exit(status: &str) {
++    platform::exit(status);
++}
+diff --git a/crates/cdsbx-init/src/main.rs b/crates/cdsbx-init/src/main.rs
+--- a/crates/cdsbx-init/src/main.rs
++++ b/crates/cdsbx-init/src/main.rs
+@@ -11,10 +11,7 @@
+         }
+     };
+     unsafe { libc::sync() };
+-    std::process::Command::new("/sbin/nvx-exit")
+-        .arg(status)
+-        .status()
+-        .expect("nvx-exit");
++    guest::exit(status);
+ }
+ 
+ #[cfg(not(target_os = "linux"))]
