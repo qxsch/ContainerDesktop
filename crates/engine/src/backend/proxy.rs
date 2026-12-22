@@ -5,13 +5,16 @@
 //!
 //! - bind mounts of Windows paths (`C:\Users\me\app:/app`) become the paths the engine sees (`/mnt/c/...`);
 //! - containers get `host.docker.internal`, pointing at the Windows host.
+//! - containers on one managed bridge use its gateway for DNS unless explicitly overridden.
 //!
 //! Everything else, including streaming bodies and upgraded connections (attach, exec, BuildKit
 //! sessions), passes through byte for byte.
 
 use super::paths;
 use serde_json::{json, Map, Value};
+use std::collections::HashMap;
 use std::io;
+use std::sync::{LazyLock, RwLock};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 const MAX_HEAD: usize = 64 * 1024;
@@ -19,6 +22,32 @@ const MAX_LINE: u64 = 16 * 1024;
 /// Container configurations are small; anything bigger is forwarded without being looked at.
 const MAX_CREATE_BODY: u64 = 4 * 1024 * 1024;
 const HOST_GATEWAY_ENTRY: &str = "host.docker.internal:host-gateway";
+
+// A proxy request must never recursively call back into its own Docker pipe.
+pub(crate) static BRIDGE_DNS: LazyLock<RwLock<HashMap<String, String>>> = LazyLock::new(Default::default);
+
+fn gateway_dns<'a>(doc: &Value, bridges: &'a HashMap<String, String>) -> Option<&'a str> {
+    let host = &doc["HostConfig"];
+    if ["Dns", "DNS", "dns"].iter().any(|key| {
+        let v = &host[*key];
+        !v.is_null() && !v.as_array().is_some_and(Vec::is_empty)
+    }) {
+        return None;
+    }
+    let mode = host["NetworkMode"].as_str().unwrap_or_default();
+    if matches!(mode, "none" | "host" | "bridge") || mode.starts_with("container:") {
+        return None;
+    }
+    let endpoints = doc["NetworkingConfig"]["EndpointsConfig"].as_object();
+    if endpoints.is_some_and(|m| m.len() > 1) { return None; }
+    let endpoint = endpoints.and_then(|m| m.keys().next());
+    let key = match mode {
+        "" | "default" => endpoint?.as_str(),
+        _ if endpoint.is_some_and(|s| s != mode) => return None,
+        _ => mode,
+    };
+    bridges.get(key).map(String::as_str)
+}
 
 #[derive(Clone, Debug)]
 pub struct Rewrite {
@@ -46,12 +75,17 @@ fn wants_host_gateway(host: &Map<String, Value>) -> bool {
 /// needs no change (or is not the JSON it should be).
 pub fn rewrite_create(body: &[u8], opts: &Rewrite) -> Option<Vec<u8>> {
     let mut doc: Value = serde_json::from_slice(body).ok()?;
+    let dns = gateway_dns(&doc, &BRIDGE_DNS.read().unwrap()).map(str::to_owned);
     let host = doc.as_object_mut()?.entry("HostConfig").or_insert(Value::Null);
     if host.is_null() {
         *host = json!({});
     }
     let host = host.as_object_mut()?;
     let mut changed = false;
+    if let Some(ip) = dns {
+        host.insert("Dns".to_string(), json!([ip]));
+        changed = true;
+    }
 
     if let Some(Value::Array(binds)) = host.get_mut("Binds") {
         for bind in binds {
@@ -404,6 +438,22 @@ mod tests {
 
     fn opts() -> Rewrite {
         Rewrite { distro: "container-desktop".to_string(), host_gateway: true }
+    }
+
+    #[test]
+    fn only_one_unambiguous_bridge_can_supply_dns() {
+        let map = HashMap::from([("orders".into(), "172.29.10.1".into())]);
+        let by_mode = json!({"HostConfig":{"NetworkMode":"orders", "Dns":[]}});
+        assert_eq!(gateway_dns(&by_mode, &map), Some("172.29.10.1"));
+        let mut compose = json!({"NetworkingConfig":{"EndpointsConfig":{"orders":{}}}});
+        assert_eq!(gateway_dns(&compose, &map), Some("172.29.10.1"));
+        compose["HostConfig"] = json!({"Dns":["10.1.0.4"]});
+        assert_eq!(gateway_dns(&compose, &map), None);
+        compose["HostConfig"] = json!({"NetworkMode":"container:abc"});
+        assert_eq!(gateway_dns(&compose, &map), None);
+        compose["HostConfig"] = json!({"NetworkMode":"orders"});
+        compose["NetworkingConfig"]["EndpointsConfig"]["other"] = json!({});
+        assert_eq!(gateway_dns(&compose, &map), None);
     }
 
     /// Sends `input` through the proxy and returns what the engine received.

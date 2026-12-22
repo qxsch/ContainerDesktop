@@ -15,7 +15,7 @@ enum Filter {
 
 #[derive(Clone, PartialEq)]
 enum Row {
-    Group { project: String, total: usize, running: usize, collapsed: bool, ids: Vec<String> },
+    Group { project: String, networking: bool, total: usize, running: usize, collapsed: bool, ids: Vec<String> },
     Item { c: ContainerSummary, grouped: bool },
 }
 
@@ -51,6 +51,10 @@ fn build_rows(containers: &[ContainerSummary], filter: Filter, query: &str, coll
     let mut groups: BTreeMap<String, Vec<&ContainerSummary>> = BTreeMap::new();
     let mut singles: Vec<&ContainerSummary> = Vec::new();
     for c in visible {
+        if c.is_s2s {
+            groups.entry(String::new()).or_default().push(c);
+            continue;
+        }
         match &c.compose_project {
             Some(p) => groups.entry(p.clone()).or_default().push(c),
             None => singles.push(c),
@@ -59,9 +63,11 @@ fn build_rows(containers: &[ContainerSummary], filter: Filter, query: &str, coll
 
     let mut rows = Vec::new();
     for (project, mut members) in groups {
+        let networking = project.is_empty();
         members.sort_by(|a, b| a.compose_service.cmp(&b.compose_service).then(a.name.cmp(&b.name)));
         let is_collapsed = collapsed.contains(&project);
         rows.push(Row::Group {
+            networking,
             project: project.clone(),
             total: members.len(),
             running: members.iter().filter(|c| c.is_running()).count(),
@@ -155,11 +161,19 @@ fn delete_btn(store: Store, id: String, name: String) -> impl IntoView {
 
 fn render_row(store: Store, row: Row, collapsed: RwSignal<HashSet<String>>, selection: Selection) -> AnyView {
     match row {
-        Row::Group { project, total, running, collapsed: is_collapsed, ids } => {
+        Row::Group { project, networking, total, running, collapsed: is_collapsed, ids } => {
             let toggle_project = project.clone();
+            let project = if networking { "Networking".to_string() } else { project };
             let bulk = move |action: ContainerAction, ids: Vec<String>| {
                 move |ev: leptos::ev::MouseEvent| {
                     ev.stop_propagation();
+                    let ids = if networking {
+                        store.containers.with_untracked(|cs| cs.iter().filter(|c| c.is_s2s && match action {
+                            ContainerAction::Start => !c.is_running(),
+                            ContainerAction::Stop => c.is_running(),
+                            _ => true,
+                        }).map(|c| c.id.clone()).collect())
+                    } else { ids.clone() };
                     for id in &ids {
                         store.container_action(id.clone(), action);
                     }
@@ -179,16 +193,16 @@ fn render_row(store: Store, row: Row, collapsed: RwSignal<HashSet<String>>, sele
                             <span class="cell-main">
                                 {tick_box(move || selection.tick_of(&tick_ids), format!("Select every container of {project}"), move |_| selection.toggle(&toggle_ids))}
                                 <Icon name=if is_collapsed { "chevron-right" } else { "chevron-down" } size=16/>
-                                <Icon name="layers" size=16/>
+                                <Icon name=if networking { "network" } else { "layers" } size=16/>
                                 <strong>{project.clone()}</strong>
-                                <span class="badge accent">"compose"</span>
+                                <span class="badge accent">{if networking { "S2S" } else { "compose" }}</span>
                                 <span class="faint">{format!("{running} of {total} running")}</span>
                             </span>
                             <span class="row-actions pinned">
                                 <button class="btn ghost icon-only sm" title="Start all" on:click=bulk(ContainerAction::Start, ids.clone())><Icon name="play" size=15/></button>
                                 <button class="btn ghost icon-only sm" title="Stop all" on:click=bulk(ContainerAction::Stop, ids.clone())><Icon name="stop" size=15/></button>
                                 <button class="btn ghost icon-only sm" title="Restart all" on:click=bulk(ContainerAction::Restart, ids.clone())><Icon name="restart" size=15/></button>
-                                <button class="btn ghost icon-only sm" title="Delete all" on:click=move |ev| {
+                                <button class="btn ghost icon-only sm" style:display=if networking { "none" } else { "" } title="Delete all" on:click=move |ev| {
                                     ev.stop_propagation();
                                     let picked = store.containers.with_untracked(|cs| cs.iter().filter(|c| remove_ids.contains(&c.id)).cloned().collect());
                                     delete_containers(
@@ -281,10 +295,11 @@ fn render_row(store: Store, row: Row, collapsed: RwSignal<HashSet<String>>, sele
                             {grouped.then(|| view! { <span class="tree-indent"></span> })}
                             <span class=format!("dot {}", c.state)></span>
                             <span class="names" title=full_name>
-                                <strong>{title}</strong>
+                                <strong style:white-space=if c.is_s2s { "normal" } else { "" } style:overflow-wrap=if c.is_s2s { "anywhere" } else { "" }>{title}</strong>
                                 <span>{sub}</span>
                             </span>
                             {c.is_devcontainer.then(|| view! { <span class="badge accent" title="VS Code dev container"><Icon name="code" size=12/>"dev container"</span> })}
+                            {c.is_s2s.then(|| view! { <span class="badge accent" title="Site-to-site gateway and DNS forwarding"><Icon name="network" size=12/>"S2S"</span> })}
                         </div>
                     </td>
                     <td>

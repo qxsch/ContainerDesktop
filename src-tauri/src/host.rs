@@ -270,8 +270,10 @@ pub fn show_main_window(app: &AppHandle) {
 pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let open = MenuItem::with_id(app, "open", "Open Container Desktop", true, None::<&str>)?;
     let status = MenuItem::with_id(app, "status", "Connecting to the engine…", false, None::<&str>)?;
+    let start = MenuItem::with_id(app, "s2s-start", "Start all S2S gateways", true, None::<&str>)?;
+    let stop = MenuItem::with_id(app, "s2s-stop", "Stop all S2S gateways", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open, &status, &PredefinedMenuItem::separator(app)?, &quit])?;
+    let menu = Menu::with_items(app, &[&open, &status, &PredefinedMenuItem::separator(app)?, &start, &stop, &PredefinedMenuItem::separator(app)?, &quit])?;
     *app.state::<AppState>().tray_status.lock().unwrap() = Some(status);
     *app.state::<AppState>().tray_menu.lock().unwrap() = Some(menu.clone());
 
@@ -281,6 +283,24 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
             "open" => show_main_window(app),
+            "s2s-start" | "s2s-stop" => {
+                let start = event.id().as_ref() == "s2s-start";
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Ok(engine) = app.state::<AppState>().engine() {
+                        let mut status = engine.s2s_status().await;
+                        if let Err(e) = engine.s2s_power(start).await {
+                            status.error = Some(e.to_string());
+                            show_main_window(&app);
+                        } else {
+                            status = engine.s2s_status().await;
+                        }
+                        let _ = app.emit(events::S2S, status);
+                    } else {
+                        show_main_window(&app);
+                    }
+                });
+            }
             "update" => {
                 show_main_window(app);
                 let _ = app.emit(events::UPDATE_PROMPT, ());

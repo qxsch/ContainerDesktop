@@ -286,6 +286,9 @@ pub async fn az_subscriptions(context: &str) -> Result<Vec<AzSubscription>, Stri
 pub async fn az_hubs(context: &str, subscription_id: &str) -> Result<Vec<AzHub>, String> {
     call("az_hubs", &serde_json::json!({ "context": context, "subscription_id": subscription_id })).await
 }
+pub async fn az_relays(context: &str, subscription_id: &str) -> Result<Vec<AzHub>, String> {
+    call("az_relays", &serde_json::json!({ "context": context, "subscription_id": subscription_id })).await
+}
 pub async fn s2s_public_ip() -> Result<S2sPublicIp, String> {
     call("s2s_public_ip", &NoArgs {}).await
 }
@@ -298,8 +301,8 @@ pub async fn s2s_connect(request: &S2sRequest) -> Result<(), String> {
 pub async fn s2s_update(update: &S2sUpdate) -> Result<(), String> {
     call("s2s_update", &serde_json::json!({ "update": update })).await
 }
-pub async fn s2s_restart() -> Result<(), String> {
-    call("s2s_restart", &NoArgs {}).await
+pub async fn s2s_restart(network: &str) -> Result<(), String> {
+    call("s2s_restart", &serde_json::json!({ "network": network })).await
 }
 pub async fn s2s_disconnect(network: &str, update_azure: bool) -> Result<(), String> {
     call("s2s_disconnect", &serde_json::json!({ "network": network, "update_azure": update_azure })).await

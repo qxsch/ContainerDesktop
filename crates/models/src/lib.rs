@@ -64,6 +64,8 @@ pub struct ContainerSummary {
     pub compose_project: Option<String>,
     pub compose_service: Option<String>,
     pub is_devcontainer: bool,
+    #[serde(default)]
+    pub is_s2s: bool,
 }
 
 impl ContainerSummary {

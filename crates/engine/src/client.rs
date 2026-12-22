@@ -103,6 +103,7 @@ fn map_container(c: bm::ContainerSummary) -> m::ContainerSummary {
         compose_project: labels.get(COMPOSE_PROJECT).cloned(),
         compose_service: labels.get(COMPOSE_SERVICE).cloned(),
         is_devcontainer,
+        is_s2s: labels.get("dev.containerdesktop.s2s").is_some_and(|role| role == "gateway" || role == "tunnel"),
     }
 }
 

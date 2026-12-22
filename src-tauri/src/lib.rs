@@ -328,6 +328,7 @@ pub fn run() {
             azure::az_open_shell,
             azure::az_subscriptions,
             azure::az_hubs,
+            azure::az_relays,
             azure::s2s_public_ip,
             azure::s2s_status,
             azure::s2s_connect,

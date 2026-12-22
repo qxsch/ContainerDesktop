@@ -229,7 +229,12 @@ impl Engine {
     /// again, so the same request can be tried once the problem is fixed.
     pub async fn container_create(&self, req: &m::ContainerCreate, report: impl Fn(m::PullProgress) + Send + Sync) -> Result<m::ContainerCreated> {
         req.validate().map_err(|e| anyhow!(e))?;
-        let body = container_body(req)?;
+        let mut body = container_body(req)?;
+        if !matches!(req.network.as_str(), "" | "none" | "bridge" | "host" | "default") {
+            if let Some(dns) = self.s2s_dns(&req.network).await? {
+                body.host_config.get_or_insert_default().dns = Some(vec![dns]);
+            }
+        }
         let image = req.image.trim();
         let docker = self.docker();
 
