@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/models", "crates/engine", "crates/cdsbx", "crates/cdsbx-protocol", "crates/cdsbx-init", "src-tauri", "ui"]
+members = ["crates/models", "crates/engine", "crates/cdsbx", "crates/cdsbx-protocol", "crates/cdsbx-init", "src-tauri", "src-tauri/installer", "ui"]
 # Trunk builds the wasm UI; scripts/cdsbx builds the independent host and Linux guest.
 default-members = ["crates/models", "crates/engine", "src-tauri"]
 

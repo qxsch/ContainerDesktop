@@ -1,4 +1,4 @@
-//! Updates from the GitHub releases. The app checks shortly after it starts and then every
+//! Updates from the GitHub releases. By default the app checks shortly after it starts and then every
 //! 22 hours plus up to two more. When the user agrees, it downloads the MSI, checks it against
 //! the SHA-256 file published with the release and hands it to a small helper, which installs
 //! it once the app has closed, deletes it and starts the app again.
@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter as _, Manager as _, State};
+use tokio::sync::watch;
 
 const LATEST_URL: &str = "https://api.github.com/repos/qxsch/ContainerDesktop/releases/latest";
 const FIRST_CHECK_AFTER: Duration = Duration::from_secs(5);
@@ -354,6 +355,22 @@ fn launch_installer(_msi: &Path) -> Result<(), String> {
     Err("Updates install on Windows only.".to_string())
 }
 
+fn automatic_by_default() -> bool {
+    #[cfg(windows)]
+    {
+        use winreg::{enums::HKEY_LOCAL_MACHINE, RegKey};
+        let disabled = RegKey::predef(HKEY_LOCAL_MACHINE)
+            .open_subkey(r"Software\qxsch\Container Desktop")
+            .and_then(|key| key.get_value::<u32, _>("DisableAutoUpdateCheck"));
+        match disabled {
+            Ok(value) => return value != 1,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => eprintln!("Cannot read the automatic update check default: {e}"),
+        }
+    }
+    true
+}
+
 pub struct Updater {
     current: Version,
     status: Mutex<UpdateStatus>,
@@ -361,13 +378,17 @@ pub struct Updater {
     /// A check or an update is running.
     busy: AtomicBool,
     cancel: AtomicBool,
-    /// When the scheduler checks next.
-    next: Mutex<SystemTime>,
+    /// None suspends the scheduler, including its first check.
+    next: watch::Sender<Option<SystemTime>>,
 }
 
 impl Updater {
     /// `result` is the exit code of the installer that started this run, if one did.
     pub fn new(current: Version, result: Option<i32>) -> Self {
+        Self::with_default(current, result, automatic_by_default())
+    }
+
+    fn with_default(current: Version, result: Option<i32>, automatic: bool) -> Self {
         let text = current.to_string();
         Updater {
             status: Mutex::new(UpdateStatus { outcome: result.map(|code| outcome(code, &text)), current: text, ..Default::default() }),
@@ -375,17 +396,44 @@ impl Updater {
             release: Mutex::new(None),
             busy: AtomicBool::new(false),
             cancel: AtomicBool::new(false),
-            next: Mutex::new(SystemTime::now() + FIRST_CHECK_AFTER),
+            next: watch::Sender::new(automatic.then(|| SystemTime::now() + FIRST_CHECK_AFTER)),
         }
     }
 
+    fn snapshot(&self) -> UpdateStatus {
+        let mut status = self.status.lock().unwrap().clone();
+        status.automatic = self.next.borrow().is_some();
+        status
+    }
+
+    fn set_automatic(&self, enabled: bool) {
+        self.next.send_if_modified(|next| {
+            if enabled == next.is_some() {
+                return false;
+            }
+            *next = enabled.then(|| SystemTime::now() + FIRST_CHECK_AFTER);
+            true
+        });
+    }
+
+    /// Manual checks never turn scheduling on. Recheck the deadline atomically in case
+    /// the user changed the schedule while the timer was waking up.
+    fn start_check(&self, manual: bool) -> bool {
+        let now = SystemTime::now();
+        let scheduled = self.next.send_if_modified(|next| {
+            let Some(due) = next else { return false };
+            if !manual && *due > now {
+                return false;
+            }
+            *due = now + check_interval(random());
+            true
+        });
+        (manual || scheduled) && !self.busy.swap(true, Ordering::SeqCst)
+    }
+
     fn update(&self, app: &AppHandle, change: impl FnOnce(&mut UpdateStatus)) {
-        let status = {
-            let mut status = self.status.lock().unwrap();
-            change(&mut status);
-            status.clone()
-        };
-        let _ = app.emit(events::UPDATE, &status);
+        change(&mut self.status.lock().unwrap());
+        let _ = app.emit(events::UPDATE, self.snapshot());
     }
 }
 
@@ -413,16 +461,19 @@ pub fn sweep(app: &AppHandle) {
 
 /// Asks GitHub for the latest release and, once it has the answer, shows whether there is an
 /// update: in the window, the tray menu and a Windows notification. A check that cannot get the
-/// answer changes nothing the user sees. Every check, scheduled or asked for and whether it works
-/// or not, restarts the wait for the next scheduled one.
-async fn check(app: &AppHandle) {
+/// answer changes nothing the user sees. A manual check also restarts the wait if enabled.
+async fn check(app: &AppHandle, manual: bool) {
     let updater = app.state::<Updater>();
-    // Also when the check is skipped below, so the scheduler waits instead of trying again at once.
-    *updater.next.lock().unwrap() = SystemTime::now() + check_interval(random());
-    if updater.busy.swap(true, Ordering::SeqCst) {
+    if !updater.start_check(manual) {
         return;
     }
-    if let Ok(release) = latest().await {
+    let mut schedule = updater.next.subscribe();
+    let result = tokio::select! {
+        biased;
+        _ = schedule.wait_for(Option::is_none), if !manual => None,
+        result = latest() => result.ok(),
+    };
+    if let Some(release) = result {
         let found = newer(&updater.current, release);
         *updater.release.lock().unwrap() = found.clone();
         let available = found.map(|r| r.info);
@@ -440,19 +491,20 @@ async fn check(app: &AppHandle) {
     updater.busy.store(false, Ordering::SeqCst);
 }
 
-/// Checks shortly after the app starts, then every 22 to 24 hours after the last check. The wait
-/// is re-read at least every few minutes, so a check asked for by hand moves the next one.
+/// Wake on schedule changes, and periodically to account for time asleep.
 pub fn schedule(app: AppHandle) {
+    let mut schedule = app.state::<Updater>().next.subscribe();
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(FIRST_CHECK_AFTER).await;
         loop {
-            check(&app).await;
-            loop {
-                let due = *app.state::<Updater>().next.lock().unwrap();
-                match due.duration_since(SystemTime::now()) {
-                    Ok(left) if !left.is_zero() => tokio::time::sleep(left.min(WAIT_STEP)).await,
-                    _ => break,
-                }
+            let due = match schedule.wait_for(Option::is_some).await {
+                Ok(next) => next.unwrap(),
+                Err(_) => break,
+            };
+            let left = due.duration_since(SystemTime::now()).unwrap_or_default();
+            if left.is_zero() {
+                check(&app, false).await;
+            } else if let Ok(Err(_)) = tokio::time::timeout(left.min(WAIT_STEP), schedule.changed()).await {
+                break;
             }
         }
     });
@@ -460,13 +512,20 @@ pub fn schedule(app: AppHandle) {
 
 #[tauri::command(rename_all = "snake_case")]
 pub fn update_status(updater: State<'_, Updater>) -> UpdateStatus {
-    updater.status.lock().unwrap().clone()
+    updater.snapshot()
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn update_set_automatic(app: AppHandle, enabled: bool) -> Result<(), String> {
+    let updater = app.state::<Updater>();
+    updater.set_automatic(enabled);
+    app.emit(events::UPDATE, updater.snapshot()).map_err(|e| e.to_string())
 }
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn update_check(app: AppHandle) -> Result<UpdateStatus, String> {
-    check(&app).await;
-    Ok(app.state::<Updater>().status.lock().unwrap().clone())
+    check(&app, true).await;
+    Ok(app.state::<Updater>().snapshot())
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -685,6 +744,33 @@ mod tests {
         assert_eq!(parse_checksum(&format!("{hash}  ContainerDesktop-0.5.0-x64.msi"), file), None);
         assert_eq!(parse_checksum("not-a-hash  ContainerDesktop-0.6.0-x64.msi", file), None);
         assert_eq!(parse_checksum("", file), None);
+    }
+
+    #[test]
+    fn opt_out_skips_startup_and_manual_checks_do_not_enable_the_timer() {
+        let updater = Updater::with_default(Version::new(1, 0, 0), None, false);
+        assert!(!updater.snapshot().automatic);
+        assert!(!updater.start_check(false));
+        assert!(updater.start_check(true));
+        assert!(!updater.snapshot().automatic);
+        updater.busy.store(false, Ordering::SeqCst);
+        assert!(!updater.start_check(false));
+    }
+
+    #[test]
+    fn toggling_cancels_a_due_check_and_resumes_with_a_fresh_deadline() {
+        let updater = Updater::with_default(Version::new(1, 0, 0), None, true);
+        assert!(updater.snapshot().automatic);
+        updater.next.send_replace(Some(UNIX_EPOCH));
+        updater.set_automatic(false);
+        assert!(!updater.start_check(false));
+        let before = SystemTime::now();
+        updater.set_automatic(true);
+        assert!(updater.next.borrow().unwrap() >= before + FIRST_CHECK_AFTER);
+        assert!(!updater.start_check(false));
+        updater.next.send_replace(Some(UNIX_EPOCH));
+        assert!(updater.start_check(false));
+        assert!(updater.next.borrow().unwrap() >= before + CHECK_EVERY);
     }
 
     #[test]

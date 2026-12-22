@@ -1152,6 +1152,7 @@ fn demo_update() -> UpdateStatus {
          **Full changelog**: https://github.com/qxsch/ContainerDesktop/releases"
     );
     UpdateStatus {
+        automatic: true,
         available: Some(UpdateRelease {
             title: format!("Container Desktop {version}"),
             notes,
@@ -1211,9 +1212,14 @@ fn update_step() {
     );
 }
 
-fn update_command(cmd: &str) -> Result<String, String> {
+fn update_command(cmd: &str, args: &Value) -> Result<String, String> {
     match cmd {
         "update_status" => ok(update_with(|s| s.clone())),
+        "update_set_automatic" => {
+            let enabled = args["enabled"].as_bool().ok_or("Missing automatic update check setting")?;
+            update_publish(|s| s.automatic = enabled);
+            ok(())
+        }
         "update_check" => {
             update_publish(|s| s.checked = Some(now_s()));
             ok(update_with(|s| s.clone()))
@@ -1250,7 +1256,7 @@ pub fn handle(cmd: &str, args: &Value) -> Result<String, String> {
     match cmd {
         c if c.starts_with("fs_") => fs_command(c, args),
         c if c.starts_with("az_") || c.starts_with("s2s_") => crate::demo_azure::handle(c, args),
-        c if c.starts_with("update_") => update_command(c),
+        c if c.starts_with("update_") => update_command(c, args),
         "image_layers" => ok(image_layers(&arg_str(args, "id"))),
         "reveal_path" | "window_theme" => ok(()),
         "exec_start" => {

@@ -25,6 +25,9 @@ jobs:
       - name: Tests
         run: cargo test --locked
 
+      - name: Full installer prerequisites
+        run: cargo test --locked -p cd-wsl-setup
+
       - name: Sandbox host and protocol
         run: cargo test --locked -p cdsbx -p cdsbx-protocol
 

@@ -364,6 +364,7 @@ pub fn run() {
             host::window_theme,
             update::update_status,
             update::update_check,
+            update::update_set_automatic,
             update::update_install,
             update::update_cancel,
         ])

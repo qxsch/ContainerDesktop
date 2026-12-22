@@ -25,7 +25,7 @@ pub mod proxy;
 pub mod relay;
 
 use anyhow::{anyhow, Result};
-use cd_models::{BackendKind, DataDisk, DiskLevel, RdPhase, RdStatus};
+use cd_models::{BackendKind, DataDisk, RdPhase, RdStatus};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
@@ -311,18 +311,18 @@ fn data_disk() -> Option<DataDisk> {
 }
 
 /// Checks how full the data disk is every [`USAGE_INTERVAL`] while the engine runs, and tells the UI when the
-/// warning level changes.
+/// warning level or message changes.
 fn spawn_disk_monitor() {
     let run = RUN.fetch_add(1, Ordering::SeqCst) + 1;
     tokio::spawn(async move {
-        let mut level: Option<DiskLevel> = None;
+        let mut previous = None;
         while RUN.load(Ordering::SeqCst) == run && is_alive() {
             if let Ok(usage) = datadisk::usage().await {
                 *DISK.lock().unwrap() = DiskFacts { limit: Some(usage.device), used: Some(usage.used), available: Some(usage.available) };
             }
-            let now = data_disk().map(|d| d.level);
-            if now != level {
-                level = now;
+            let now = data_disk().map(|d| (d.level, d.cause, d.reason));
+            if now != previous {
+                previous = now;
                 notify();
             }
             tokio::time::sleep(USAGE_INTERVAL).await;
