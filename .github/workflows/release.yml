@@ -21,18 +21,19 @@ name: Release
 # marked as pre-releases. Tags must be stable MAJOR.MINOR or MAJOR.MINOR.PATCH versions.
 #
 # Run the workflow by hand with a version for a dry run: it builds the MSIs as workflow artifacts
-# and touches no release. To submit an already-published stable release to winget, pass its tag and
-# set submit_winget to true; all build jobs still have to succeed, and the published release assets
-# are checked and submitted.
+# and touches no release. To submit the Latest release to winget by hand, pass its tag and set
+# submit_winget to true; all build jobs still have to succeed, and the published release assets
+# are checked and submitted. Any other release is refused.
 #
 # winget installs the app; the app's own updater keeps it current from then on. Once every build
-# job has succeeded for a release that is not a pre-release, the winget job writes a manifest for
+# job has succeeded for the release GitHub marks as Latest (never a pre-release, a draft or a
+# stable release published with --latest=false), the winget job writes a manifest for
 # each edition (qxsch.ContainerDesktop and qxsch.ContainerDesktop.UI) from the MSIs attached to
 # the release and opens a pull request in microsoft/winget-pkgs for each, with the classic personal
 # access token in the WINGET_TOKEN secret (scope public_repo). Promoting a pre-release fires only
 # "released", so for that event the build jobs are skipped and the winget job submits the MSIs the
 # pre-release already carries. A manual run is a dry run unless submit_winget is explicitly true;
-# submission still requires every build job to succeed and uses the existing stable release assets.
+# submission still requires every build job to succeed and uses the Latest release's assets.
 on:
   release:
     types: [published, released]
@@ -42,7 +43,7 @@ on:
         description: Release tag to build, for example v1.0.0
         required: true
       submit_winget:
-        description: Submit an existing stable release to winget after all build jobs succeed
+        description: Submit this tag to winget after all build jobs succeed (only if it is the Latest release)
         type: boolean
         required: false
         default: false
@@ -229,12 +230,13 @@ jobs:
           gh release upload $env:RELEASE_TAG @files --clobber
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-  # Submits both editions to winget, only once all build jobs above have succeeded, and never for a
-  # pre-release. A new stable release fires "published" and "released" together; the concurrency
+  # Submits both editions to winget, only once all build jobs above have succeeded, and only for the
+  # release GitHub marks as Latest. A new stable release fires "published" and "released" together; the concurrency
   # group runs them one after the other. The "released" run builds nothing: it hands over the MSIs a
   # promoted pre-release already has, and when they are not attached yet, the "published" run that
   # builds them submits them instead. submit.ps1 skips any version winget-pkgs already has or has an
-  # open pull request for, so the second run never submits twice.
+  # open pull request for, and any version older than one winget-pkgs has, so the second run never
+  # submits twice.
   winget:
     name: winget
     needs: [rootfs, cdsbx, windows]
@@ -279,6 +281,16 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ($env:SUBMIT_WINGET -eq 'true' -and $release.isPrerelease) {
             throw "$env:RELEASE_TAG is a pre-release; winget only accepts stable releases"
+          }
+          # winget gets only the release GitHub marks as Latest, the same one the in-app updater offers:
+          # never a pre-release, a draft, or a stable release published with --latest=false.
+          $latest = gh api "repos/$env:GH_REPO/releases/latest" --jq '.tag_name'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($latest -cne $env:RELEASE_TAG) {
+            if ($env:SUBMIT_WINGET -eq 'true') { throw "$env:RELEASE_TAG is not the Latest release ($latest); winget only gets Latest" }
+            Write-Host "::notice::$env:RELEASE_TAG is not the Latest release ($latest), so it is not submitted to winget. Once it is Latest, run this workflow with its tag and submit_winget."
+            "skip=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            exit 0
           }
           $publishedAt = gh release view $env:RELEASE_TAG --json publishedAt --jq '.publishedAt'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
