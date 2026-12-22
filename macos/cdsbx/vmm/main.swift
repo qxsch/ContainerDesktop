@@ -51,6 +51,8 @@ struct Spec: Codable {
     var capture: String?
     /// The process whose exit stops the VM, until a `detach` request.
     var owner: Int32?
+    /// The egress policy, when the guest has a network.
+    var network: NetworkSpec?
 }
 
 struct Outcome: Codable {
@@ -157,6 +159,7 @@ final class Vmm: NSObject, VZVirtualMachineDelegate, VZVirtioSocketListenerDeleg
     var ownerSource: DispatchSourceProcess?
     var machineId: VZGenericMachineIdentifier!
     lazy var exitListener = ExitListener(self)
+    var network: Network?
     var wakeObserver: NSObjectProtocol?
 
     init(dir: URL, spec: Spec) {
@@ -254,6 +257,10 @@ final class Vmm: NSObject, VZVirtualMachineDelegate, VZVirtioSocketListenerDeleg
             let listener = VZVirtioSocketListener()
             listener.delegate = self
             sockets.setSocketListener(listener, forPort: capturePort)
+        }
+        if let spec = spec.network {
+            do { network = try Network(spec: spec) } catch { fail("invalid network policy: \(error)") }
+            network?.attach(sockets)
         }
         let exits = VZVirtioSocketListener()
         exits.delegate = exitListener
@@ -442,7 +449,8 @@ final class Vmm: NSObject, VZVirtualMachineDelegate, VZVirtioSocketListenerDeleg
     // MARK: capture
 
     func listener(_ listener: VZVirtioSocketListener, shouldAcceptNewConnection connection: VZVirtioSocketConnection, from socketDevice: VZVirtioSocketDevice) -> Bool {
-        guard let target = spec.capture else { return false }
+        // Only init may capture: it connects from a reserved port, which needs CAP_NET_BIND_SERVICE.
+        guard let target = spec.capture, connection.sourcePort < 1024 else { return false }
         DispatchQueue.global().async {
             var byte: UInt8 = 0
             guard read(connection.fileDescriptor, &byte, 1) == 1 else { return }
@@ -504,6 +512,8 @@ final class ExitListener: NSObject, VZVirtioSocketListenerDelegate {
     init(_ vmm: Vmm) { self.vmm = vmm }
 
     func listener(_ listener: VZVirtioSocketListener, shouldAcceptNewConnection connection: VZVirtioSocketConnection, from socketDevice: VZVirtioSocketDevice) -> Bool {
+        // Only init reports the exit status: it connects from a reserved port, which needs CAP_NET_BIND_SERVICE.
+        guard connection.sourcePort < 1024 else { return false }
         DispatchQueue.global().async {
             let line = readLine(connection.fileDescriptor) ?? ""
             if let status = Int(line.trimmingCharacters(in: .whitespacesAndNewlines)) {

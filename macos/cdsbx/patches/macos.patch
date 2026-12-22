@@ -181,6 +181,23 @@ diff --git a/crates/cdsbx/src/machine.rs b/crates/cdsbx/src/machine.rs
                  artifact(kernel)?,
                  artifact("initramfs.gz")?,
                  CompatibilityIdentity::new(format!(
+diff --git a/crates/cdsbx/src/services.rs b/crates/cdsbx/src/services.rs
+--- a/crates/cdsbx/src/services.rs
++++ b/crates/cdsbx/src/services.rs
+@@ -278,7 +278,12 @@
+     Ok(secret)
+ }
+ 
+-#[cfg(not(windows))]
++#[cfg(target_os = "macos")]
++pub(crate) fn credential(target: &str) -> Result<Zeroizing<String>> {
++    crate::vz::credential::credential(target)
++}
++
++#[cfg(not(any(windows, target_os = "macos")))]
+ pub(crate) fn credential(_: &str) -> Result<Zeroizing<String>> {
+     anyhow::bail!("Windows Credential Manager required")
+ }
 diff --git a/crates/cdsbx/src/store.rs b/crates/cdsbx/src/store.rs
 --- a/crates/cdsbx/src/store.rs
 +++ b/crates/cdsbx/src/store.rs
@@ -251,6 +268,51 @@ diff --git a/crates/cdsbx/src/supervisor.rs b/crates/cdsbx/src/supervisor.rs
  mod pipe {
      use super::*;
      pub type Stream = std::fs::File;
+diff --git a/crates/cdsbx/src/policy/gateway.rs b/crates/cdsbx/src/policy/gateway.rs
+--- a/crates/cdsbx/src/policy/gateway.rs
++++ b/crates/cdsbx/src/policy/gateway.rs
+@@ -1169,7 +1169,12 @@
+     bail!("cannot confirm TCP owner")
+ }
+ 
+-#[cfg(not(windows))]
++#[cfg(target_os = "macos")]
++fn check_owner(client: &TcpStream, worker: &OnceLock<u32>) -> Result<()> {
++    crate::vz::owner::check(client, worker)
++}
++
++#[cfg(not(any(windows, target_os = "macos")))]
+ fn check_owner(_: &TcpStream, _: &OnceLock<u32>) -> Result<()> {
+     bail!("hybrid brokers require Windows TCP socket attribution")
+ }
+@@ -1675,7 +1680,7 @@
+         Ok(())
+     }
+ 
+-    #[cfg(windows)]
++    #[cfg(any(windows, target_os = "macos"))]
+     #[test]
+     fn hybrid_local_broker_rejects_unassigned_or_other_processes() -> Result<()> {
+         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+diff --git a/crates/cdsbx/src/policy/inspect/tls.rs b/crates/cdsbx/src/policy/inspect/tls.rs
+--- a/crates/cdsbx/src/policy/inspect/tls.rs
++++ b/crates/cdsbx/src/policy/inspect/tls.rs
+@@ -149,7 +149,14 @@
+     }
+ }
+ 
+-#[cfg(not(windows))]
++#[cfg(target_os = "macos")]
++fn dpapi(input: &[u8], protect: bool) -> Result<Zeroizing<Vec<u8>>> {
++    crate::vz::secret::protect(input, protect)
++        .map(Zeroizing::new)
++        .context("inspection key protection failed")
++}
++
++#[cfg(not(any(windows, target_os = "macos")))]
+ fn dpapi(_: &[u8], _: bool) -> Result<Zeroizing<Vec<u8>>> {
+     anyhow::bail!("HTTPS inspection requires Windows DPAPI")
+ }
 diff --git a/crates/cdsbx/src/policy/sets/cache.rs b/crates/cdsbx/src/policy/sets/cache.rs
 --- a/crates/cdsbx/src/policy/sets/cache.rs
 +++ b/crates/cdsbx/src/policy/sets/cache.rs
@@ -348,7 +410,13 @@ diff --git a/crates/cdsbx-init/src/guest.rs b/crates/cdsbx-init/src/guest.rs
          "/lower",
          Some("erofs"),
          Flags::MS_RDONLY,
-@@ -159,7 +122,7 @@
+@@ -154,12 +117,13 @@
+     )?;
+     checked(Command::new("ip").args(["link", "set", "lo", "up"]))?;
+     if config.proxy.is_some() || config.nic {
++        platform::start_network()?;
+         checked(Command::new("ip").args(["addr", "add", "10.0.0.2/24", "dev", "eth0"]))?;
+         checked(Command::new("ip").args(["link", "set", "eth0", "up"]))?;
          checked(Command::new("ip").args(["route", "add", "default", "via", "10.0.0.1"]))?;
      }
      if config.persistent {
@@ -357,7 +425,7 @@ diff --git a/crates/cdsbx-init/src/guest.rs b/crates/cdsbx-init/src/guest.rs
          if config.format {
              checked(Command::new("mkfs.ext4").args([
                  "-q",
-@@ -552,7 +515,6 @@
+@@ -552,7 +516,6 @@
      }
  }
  
@@ -365,7 +433,7 @@ diff --git a/crates/cdsbx-init/src/guest.rs b/crates/cdsbx-init/src/guest.rs
  fn send(link: &mut Link, msg: Message) -> Result<()> {
      link.send(&msg.encode()?)?;
      Ok(())
-@@ -629,7 +591,7 @@
+@@ -629,7 +592,7 @@
      execs: BTreeMap<u64, Execution>,
      ports: BTreeMap<u64, Forward>,
      paused: bool,
@@ -374,7 +442,7 @@ diff --git a/crates/cdsbx-init/src/guest.rs b/crates/cdsbx-init/src/guest.rs
  }
  
  impl Session {
-@@ -749,33 +711,13 @@
+@@ -749,33 +712,13 @@
                  ensure!(version == ABI, "protocol mismatch");
                  let mut tx = None;
                  if let Some(restore) = &mut self.restore {
@@ -410,7 +478,7 @@ diff --git a/crates/cdsbx-init/src/guest.rs b/crates/cdsbx-init/src/guest.rs
              }
              Message::Setup(cfg) if self.config.is_none() => {
                  setup(&cfg)?;
-@@ -834,11 +776,8 @@
+@@ -834,11 +777,8 @@
      mount("devtmpfs", "/dev")?;
      mount("tmpfs", "/run")?;
      fs::write("/proc/sys/kernel/modules_disabled", "1")?;
@@ -424,7 +492,7 @@ diff --git a/crates/cdsbx-init/src/guest.rs b/crates/cdsbx-init/src/guest.rs
      let mut decoder = Decoder::default();
      let mut session = Session::default();
      loop {
-@@ -848,7 +787,7 @@
+@@ -848,7 +788,7 @@
              revents: 0,
          };
          let fd = |file: Option<&File>| file.map_or(-1, AsRawFd::as_raw_fd);
@@ -433,7 +501,7 @@ diff --git a/crates/cdsbx-init/src/guest.rs b/crates/cdsbx-init/src/guest.rs
          let mut timeout = if session.ports.is_empty() { 1000 } else { 2 };
          let ids = session.execs.keys().copied().collect::<Vec<_>>();
          for exec in session.execs.values() {
-@@ -882,7 +821,7 @@
+@@ -882,7 +822,7 @@
                  Event::Reset => {
                      session.reset_streams()?;
                      if let Some(restore) = &mut session.restore {
@@ -442,7 +510,7 @@ diff --git a/crates/cdsbx-init/src/guest.rs b/crates/cdsbx-init/src/guest.rs
                      }
                      decoder = Decoder::default();
                      link.acknowledge()?;
-@@ -926,7 +865,7 @@
+@@ -926,7 +866,7 @@
                  if pid <= 0 {
                      break;
                  }
@@ -451,7 +519,7 @@ diff --git a/crates/cdsbx-init/src/guest.rs b/crates/cdsbx-init/src/guest.rs
                  if session
                      .engine
                      .as_ref()
-@@ -938,3 +877,8 @@
+@@ -938,3 +878,8 @@
          }
      }
  }

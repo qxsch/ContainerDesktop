@@ -32,6 +32,8 @@ const HOST_CID: u32 = 2;
 const ACTIVATION_LEN: usize = 1 + 1 + 16 + 8 + 4 + 32;
 const RESTORED: u8 = 1;
 
+mod net;
+
 pub(crate) type Disk = &'static str;
 pub(crate) const DISTRO: Disk = "cdsbx-distro";
 pub(crate) const SCRATCH: Disk = "cdsbx-scratch";
@@ -317,7 +319,7 @@ impl Restore {
 /// here and is ready once its activation arrives.
 pub(crate) fn capture() -> Result<Restore> {
     unsafe { libc::sync() };
-    let mut conn = connect_host(CAPTURE_PORT).context("cannot reach the VMM for capture")?;
+    let mut conn = connect_host_privileged(CAPTURE_PORT).context("cannot reach the VMM for capture")?;
     // The VMM pauses the VM after this byte; the next instruction runs in a restored copy, if any.
     conn.write_all(b"\x01")?;
     let mut done = [0];
@@ -325,7 +327,7 @@ pub(crate) fn capture() -> Result<Restore> {
     Ok(Restore)
 }
 
-fn connect_host(port: u32) -> io::Result<File> {
+pub(crate) fn connect_host(port: u32) -> io::Result<File> {
     let fd = vsock()?;
     let addr = address(HOST_CID, port);
     let size = std::mem::size_of_val(&addr) as libc::socklen_t;
@@ -335,9 +337,48 @@ fn connect_host(port: u32) -> io::Result<File> {
     Ok(File::from(fd))
 }
 
+/// Connects to `port` of the host from a reserved local port. Linux lets only processes with
+/// CAP_NET_BIND_SERVICE bind one, so `cdsbx-vmm` knows the connection comes from init, not the workload.
+pub(crate) fn connect_host_privileged(port: u32) -> io::Result<File> {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let fd = vsock()?;
+    let size = std::mem::size_of::<libc::sockaddr_vm>() as libc::socklen_t;
+    let start = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut bound = false;
+    for i in 0..1023 {
+        let local = address(libc::VMADDR_CID_ANY, 1023 - (start + i) % 1023);
+        if unsafe { libc::bind(fd.as_raw_fd(), (&raw const local).cast(), size) } == 0 {
+            bound = true;
+            break;
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::EADDRINUSE) {
+            return Err(error);
+        }
+    }
+    if !bound {
+        return Err(io::Error::from_raw_os_error(libc::EADDRINUSE));
+    }
+    let addr = address(HOST_CID, port);
+    if unsafe { libc::connect(fd.as_raw_fd(), (&raw const addr).cast(), size) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(File::from(fd))
+}
+
+/// A vsock connection as a socket stream: timeouts, shutdown and cloning work on it.
+pub(crate) fn vsock_stream(file: File) -> std::os::unix::net::UnixStream {
+    std::os::unix::net::UnixStream::from(OwnedFd::from(file))
+}
+
+/// Creates the guest's `eth0` and its paths through `cdsbx-vmm`, before setup gives it its address and routes.
+pub(crate) fn start_network() -> Result<()> {
+    net::start()
+}
+
 /// Reports `status` to `cdsbx-vmm`, which acknowledges it, and powers the VM off.
 pub(crate) fn exit(status: &str) {
-    if let Ok(conn) = connect_host(EXIT_PORT) {
+    if let Ok(conn) = connect_host_privileged(EXIT_PORT) {
         let mut conn = std::os::unix::net::UnixStream::from(OwnedFd::from(conn));
         let _ = conn.set_read_timeout(Some(Duration::from_secs(1)));
         let _ = writeln!(conn, "{status}");

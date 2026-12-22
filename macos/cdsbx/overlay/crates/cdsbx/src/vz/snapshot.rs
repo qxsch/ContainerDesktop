@@ -8,8 +8,15 @@ use nvx::host::runtime::RuntimeIdentity;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
+    io::Write,
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
+
+fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    fs::File::options().write(true).create(true).truncate(true).mode(0o600).open(path)?.write_all(bytes)?;
+    Ok(())
+}
 
 pub const KEY_FILE: &str = "key.json";
 pub const DESCRIPTION_FILE: &str = "snapshot.json";
@@ -75,10 +82,10 @@ pub fn finish_capture(dir: &VmDir, context: &CaptureContext, _exited: &Exited) -
         "the capture VM did not save itself: {report:?}"
     );
     Snapshot::state_files(dir.path())?;
-    fs::write(dir.path().join(KEY_FILE), serde_json::to_vec_pretty(&context.key)?)?;
-    fs::write(
-        dir.path().join(DESCRIPTION_FILE),
-        serde_json::to_vec_pretty(&serde_json::json!({
+    write_private(&dir.path().join(KEY_FILE), &serde_json::to_vec_pretty(&context.key)?)?;
+    write_private(
+        &dir.path().join(DESCRIPTION_FILE),
+        &serde_json::to_vec_pretty(&serde_json::json!({
             "hypervisor": "Virtualization.framework",
             "processors": context.key.processors,
             "memoryMiB": context.key.memory_mib,

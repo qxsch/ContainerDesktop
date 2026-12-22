@@ -71,6 +71,11 @@ pub(crate) fn disk(base: Disk) -> Result<String> {
     }
 }
 
+/// OpenVMM provides the guest's NIC itself.
+pub(crate) fn start_network() -> Result<()> {
+    Ok(())
+}
+
 /// A restored guest's readiness state.
 pub(crate) struct Restore(GuestRestore);
 

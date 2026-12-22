@@ -35,7 +35,7 @@ scripts/config --set-val EROFS_FS_ZIP_LZMA_DEFAULT_MAX_STREAMS 1
 # /proc/sys/kernel/modules_disabled, which exists only with it. No modules are built or shipped.
 scripts/config --enable MODULES
 make -s olddefconfig
-need "${base[@]}" NF_NAT_REDIRECT MODULES
+need "${base[@]}" NF_NAT_REDIRECT MODULES NFT_FIB NFT_FIB_IPV4
 grep -qx 'CONFIG_EROFS_FS_ZIP_LZMA_DEFAULT_MAX_STREAMS=1' .config || { echo "EROFS LZMA stream count is not capped at one" >&2; exit 1; }
 make -s -j"$(nproc)" Image
 cp arch/arm64/boot/Image "$out/vmlinux"

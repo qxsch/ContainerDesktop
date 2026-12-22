@@ -80,7 +80,7 @@ pub(crate) fn protect(bytes: &[u8], encrypt: bool) -> Result<Vec<u8>> {
     } else {
         ensure!(bytes.len() > 1 + NONCE_LEN && bytes[0] == VERSION, "not a protected secret");
         let nonce: [u8; NONCE_LEN] = bytes[1..1 + NONCE_LEN].try_into()?;
-        let mut sealed = bytes[1 + NONCE_LEN..].to_vec();
+        let mut sealed = zeroize::Zeroizing::new(bytes[1 + NONCE_LEN..].to_vec());
         let plain = key
             .open_in_place(Nonce::assume_unique_for_key(nonce), Aad::from([VERSION]), &mut sealed)
             .map_err(|_| anyhow::anyhow!("the secret was not protected for this user"))?;

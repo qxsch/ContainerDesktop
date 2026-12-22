@@ -26,7 +26,8 @@ apk_add() {
     chroot . /sbin/apk add --no-cache "$@"
     : > etc/resolv.conf
 }
-sed -i 's|^http://|https://|' etc/apk/repositories
+# Use the mirror that cdsbx recipes and docs allow (dl-cdn), over HTTPS.
+sed -i -E 's#^https?://[^/]+/#https://dl-cdn.alpinelinux.org/#' etc/apk/repositories
 # cdsbx-init needs ip, mkfs.ext4, nft and openssl in every profile; mkfs.erofs seals builder images.
 apk_add e2fsprogs erofs-utils nftables openssl iproute2 ca-certificates
 image base

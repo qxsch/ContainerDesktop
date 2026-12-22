@@ -9,7 +9,8 @@ use anyhow::{bail, ensure, Context, Result};
 use nvx::{
     guest_restore::TransactionId,
     host::{
-        config::{DiskCapture, RootConfig, UpperConfig, VmConfig},
+        config::{DiskCapture, NetworkConfig, RootConfig, UpperConfig, VmConfig},
+        network::{Access, HostLoopback},
         runtime::{Runtime, RuntimeIdentity},
     },
 };
@@ -98,6 +99,42 @@ struct Spec {
     transaction: Option<String>,
     capture: Option<PathBuf>,
     owner: Option<u32>,
+    network: Option<NetworkSpec>,
+}
+
+/// The egress policy that `cdsbx-vmm` enforces, as OpenVMM's NIC enforces it on Windows: a flow matching a `deny`
+/// rule is blocked, otherwise one matching an `allow` rule passes, otherwise `egress` decides. Rules are NVX's native
+/// rules: `CIDR`, `CIDR:PROTOCOL`, `CIDR:PROTOCOL:PORT` or `CIDR:PROTOCOL:FIRST-LAST`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NetworkSpec {
+    egress: String,
+    allow: Vec<String>,
+    deny: Vec<String>,
+    /// `deny`, `outbound` or `allow`: whether the guest reaches the Mac's loopback through its gateway.
+    host_loopback: String,
+    /// The broker on the Mac's loopback, which the guest reaches at the gateway whatever the policy.
+    proxy_port: Option<u16>,
+    gateway: String,
+}
+
+fn network_spec(network: &NetworkConfig) -> Result<NetworkSpec> {
+    let policy = &network.policy;
+    let rules = policy.native_egress_rules().context("lowering the egress rules")?;
+    let access = |a: Access| if a == Access::Allow { "allow" } else { "deny" }.to_string();
+    Ok(NetworkSpec {
+        egress: access(policy.egress),
+        allow: rules.allow,
+        deny: rules.deny,
+        host_loopback: match policy.host_loopback {
+            HostLoopback::Deny => "deny",
+            HostLoopback::Outbound => "outbound",
+            HostLoopback::Allow => "allow",
+        }
+        .into(),
+        proxy_port: policy.proxy.map(|p| p.port),
+        gateway: "10.0.0.1".into(),
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -132,10 +169,12 @@ fn sparse(path: &Path, length: u64) -> Result<()> {
 }
 
 pub fn create(runtime: &Runtime, config: &VmConfig, snapshot: Option<&Snapshot>, dir: &VmDir) -> Result<Prepared> {
-    ensure!(
-        config.network.is_none(),
-        "networked microVMs need the macOS network relay, which this build does not have yet"
-    );
+    if let Some(network) = &config.network {
+        ensure!(
+            network.guest_network.is_none(),
+            "macOS microVMs use the default guest network 10.0.0.0/24"
+        );
+    }
     let dir = dir.path().to_path_buf();
     let (image, scratch, capture) = match &config.root {
         RootConfig::Layered(root) => {
@@ -215,6 +254,7 @@ pub fn create(runtime: &Runtime, config: &VmConfig, snapshot: Option<&Snapshot>,
         transaction: None,
         capture: capture.as_ref().map(|_| dir.join(super::snapshot::OPENVMM_DIR)),
         owner: Some(std::process::id()),
+        network: config.network.as_ref().map(network_spec).transpose()?,
     };
     Ok(Prepared { dir, vmm: runtime.openvmm.clone(), spec, capability: Capability(capability), capture })
 }
