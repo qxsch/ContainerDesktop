@@ -6,12 +6,15 @@
 .DESCRIPTION
   Reads <Manifests>\packages.json and opens a pull request with wingetcreate for each package version that
   winget-pkgs neither has nor has an open pull request for, so running it again for the same release submits nothing
-  twice. A package's first version goes in as "New package", every later one as "New version". <Manifests> can also be
-  the winget-manifests artifact of a release run, to submit by hand.
+  twice; versions older than one winget-pkgs has are skipped too. A package's first version goes in as "New package",
+  every later one as "New version". <Manifests> can also be the winget-manifests artifact of a winget.yml run, to
+  submit by hand.
 
   wingetcreate takes the GitHub token from WINGET_CREATE_GITHUB_TOKEN: a classic personal access token with the
-  public_repo scope (fine-grained tokens do not work). It forks winget-pkgs to the token's account when that has no fork
-  yet, and that account authors the pull requests. The lookups in winget-pkgs use gh, with GH_TOKEN or gh's login.
+  public_repo scope (fine-grained tokens do not work). The Microsoft Open Source enterprise, which owns winget-pkgs,
+  rejects classic tokens of its members that live longer than 8 days. wingetcreate forks winget-pkgs to the token's
+  account when that has no fork yet, and that account authors the pull requests. The lookups in winget-pkgs use gh, with
+  GH_TOKEN or gh's login.
 
   -DryRun does all of that except the submission, and needs no WINGET_CREATE_GITHUB_TOKEN.
 
@@ -52,6 +55,26 @@ function Write-Summary([string]$Line) {
     if ($env:GITHUB_STEP_SUMMARY) { Add-Content $env:GITHUB_STEP_SUMMARY $Line }
 }
 
+# Once, before the first submission: a rejected token fails here with GitHub's reason rather than in wingetcreate.
+$tokenChecked = $false
+function Assert-WingetToken {
+    if ($script:tokenChecked) { return }
+    $saved = $env:GH_TOKEN
+    try {
+        $env:GH_TOKEN = $env:WINGET_CREATE_GITHUB_TOKEN
+        $out = gh api repos/microsoft/winget-pkgs --jq .full_name 2>&1
+        $ok = $LASTEXITCODE -eq 0
+    } finally {
+        $env:GH_TOKEN = $saved
+    }
+    if (!$ok) {
+        $message = "The winget token cannot access microsoft/winget-pkgs: $out. Create a new classic personal access token with the public_repo scope, at most 7 days for members of the Microsoft Open Source enterprise, and store it as WINGET_TOKEN."
+        if ($env:GITHUB_ACTIONS) { Write-Host "::error::$message" }
+        throw $message
+    }
+    $script:tokenChecked = $true
+}
+
 $failed = @()
 foreach ($package in $packages) {
     $id = $package.id
@@ -84,6 +107,7 @@ foreach ($package in $packages) {
         Write-Summary "- ${id} ${version}: would submit ""$title"" (dry run)"
         continue
     }
+    Assert-WingetToken
     & $wingetcreate submit --prtitle $title --no-open $dir 2>&1 | Tee-Object -Variable log | Out-Host
     $pr = [regex]::Match(($log -join "`n"), 'https://github\.com/microsoft/winget-pkgs/pull/\d+').Value
     if ($LASTEXITCODE -ne 0 -or !$pr) {
