@@ -20,8 +20,12 @@ nvx=$cache/nvx-0.1.0-windows-whp
 . "$cache/pins.sh"
 work=$(mktemp -d)
 root=$work/alpine
+mounts=()
 cleanup() {
-    for node in null zero random urandom; do umount "$root/dev/$node" 2> /dev/null || true; done
+    # A chroot helper can still hold /dev/null open. Detach our temporary binds before removing the tree.
+    for target in "${mounts[@]}"; do
+        umount --lazy -- "$target"
+    done
     rm -rf --one-file-system -- "$work"
 }
 trap cleanup EXIT
@@ -96,6 +100,7 @@ for node in null zero random urandom; do
     rm -f "$root/dev/$node"
     touch "$root/dev/$node"
     mount --bind "/dev/$node" "$root/dev/$node"
+    mounts+=("$root/dev/$node")
 done
 cp -L /etc/resolv.conf "$root/etc/resolv.conf"
 chroot "$root" /sbin/apk add --no-cache --quiet abuild git
