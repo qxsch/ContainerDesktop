@@ -241,6 +241,8 @@ Azure site-to-site support is experimental: its behavior and requirements may ch
 
 A Docker network can be joined to an Azure virtual network over a site-to-site VPN, so containers reach private Azure resources (private endpoints, VMs, databases) at their private addresses. It is opt-in per network: tick **Azure** when you create a network, or use the Azure column on the Networks page. Nothing runs until you connect a network.
 
+Need a gateway first? Follow the [Azure VPN Gateway setup guide](docs/azure-vpn-gateway.md) for stable public IPs or the [WireGuard relay setup guide](docs/azure-wireguard-relay.md) for changing public IPs.
+
 - **Sign-in.** Use [Az PowerShell](https://learn.microsoft.com/powershell/azure/install-azure-powershell) and `Connect-AzAccount`. Discovery uses `Az.Accounts` and ARM. Azure-assisted WireGuard enrollment also uses `Az.Compute` in the selected context.
 - **VPN Gateway** joins an existing route-based gateway using IKEv2. It creates this machine's local network gateway and connection in Azure. The last disconnect offers to remove both. Use a stable public egress IP for this mode.
 - **WireGuard** is for changing public IPs and corporate NAT pools. Choose a tagged Azure VM with an assigned public IPv4 address. The app registers the local peer's public key and Docker subnet, not a Linux login. It does not create a VM. See [provisioning and operating the relay](scripts/wireguard/README.md).
