@@ -21,32 +21,17 @@ name: Release
 # marked as pre-releases. Tags must be stable MAJOR.MINOR or MAJOR.MINOR.PATCH versions.
 #
 # Run the workflow by hand with a version for a dry run: it builds the MSIs as workflow artifacts
-# and touches no release. To submit the Latest release to winget by hand, pass its tag and set
-# submit_winget to true; all build jobs still have to succeed, and the published release assets
-# are checked and submitted. Any other release is refused.
+# and touches no release.
 #
-# winget installs the app; the app's own updater keeps it current from then on. Once every build
-# job has succeeded for the release GitHub marks as Latest (never a pre-release, a draft or a
-# stable release published with --latest=false), the winget job writes a manifest for
-# each edition (qxsch.ContainerDesktop and qxsch.ContainerDesktop.UI) from the MSIs attached to
-# the release and opens a pull request in microsoft/winget-pkgs for each, with the classic personal
-# access token in the WINGET_TOKEN secret (scope public_repo). Promoting a pre-release fires only
-# "released", so for that event the build jobs are skipped and the winget job submits the MSIs the
-# pre-release already carries. A manual run is a dry run unless submit_winget is explicitly true;
-# submission still requires every build job to succeed and uses the Latest release's assets.
+# This workflow does not touch winget. Once a release is Latest, run winget.yml by hand to submit it.
 on:
   release:
-    types: [published, released]
+    types: [published]
   workflow_dispatch:
     inputs:
       version:
-        description: Release tag to build, for example v1.0.0
+        description: Version to build, for example 1.0.0 (dry run, no release is touched)
         required: true
-      submit_winget:
-        description: Submit this tag to winget after all build jobs succeed (only if it is the Latest release)
-        type: boolean
-        required: false
-        default: false
 
 permissions:
   contents: write
@@ -61,8 +46,6 @@ jobs:
   # ships in licenses, among them sources.txt, which the release also carries next to the MSIs.
   rootfs:
     name: Backend system disk
-    # "released" only hands a promoted pre-release to winget; "published" builds it.
-    if: github.event.action != 'released'
     runs-on: ubuntu-latest
     env:
       RELEASE_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.version }}
@@ -94,7 +77,6 @@ jobs:
   # full MSI puts it in bin\cdsbx-runtime next to cdsbx.exe; the UI-only MSI never carries either.
   cdsbx:
     name: cdsbx runtime (full edition, experimental)
-    if: github.event.action != 'released'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -229,119 +211,3 @@ jobs:
           $files = @(Get-ChildItem dist-release | ForEach-Object FullName)
           gh release upload $env:RELEASE_TAG @files --clobber
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-  # Submits both editions to winget, only once all build jobs above have succeeded, and only for the
-  # release GitHub marks as Latest. A new stable release fires "published" and "released" together; the concurrency
-  # group runs them one after the other. The "released" run builds nothing: it hands over the MSIs a
-  # promoted pre-release already has, and when they are not attached yet, the "published" run that
-  # builds them submits them instead. submit.ps1 skips any version winget-pkgs already has or has an
-  # open pull request for, and any version older than one winget-pkgs has, so the second run never
-  # submits twice.
-  winget:
-    name: winget
-    needs: [rootfs, cdsbx, windows]
-    if: >-
-      ${{ !cancelled() && !github.event.release.prerelease && (github.event.action == 'released' ||
-      (needs.rootfs.result == 'success' && needs.cdsbx.result == 'success' && needs.windows.result == 'success')) }}
-    runs-on: windows-latest
-    permissions:
-      contents: read
-    env:
-      RELEASE_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.version }}
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Version from the tag
-        id: version
-        shell: pwsh
-        run: ./scripts/set-version.ps1 -Tag $env:RELEASE_TAG
-
-      # A normal manual run is a dry run: use the MSIs this run built.
-      - uses: actions/download-artifact@v4
-        if: ${{ github.event_name != 'release' && !inputs.submit_winget }}
-        with:
-          pattern: ContainerDesktop-*-x64-*.msi
-          merge-multiple: true
-          path: dist-release
-
-      # The MSIs as winget users download them, from the release.
-      - name: Download the MSIs from the release
-        id: assets
-        if: ${{ github.event_name == 'release' || inputs.submit_winget }}
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          VERSION: ${{ steps.version.outputs.version }}
-          ACTION: ${{ github.event.action }}
-          SUBMIT_WINGET: ${{ inputs.submit_winget }}
-        run: |
-          $names = 'full', 'ui' | ForEach-Object { "ContainerDesktop-$env:VERSION-x64-$_.msi"; "ContainerDesktop-$env:VERSION-x64-$_.msi.sha256" }
-          $release = gh release view $env:RELEASE_TAG --json isPrerelease,assets | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ($env:SUBMIT_WINGET -eq 'true' -and $release.isPrerelease) {
-            throw "$env:RELEASE_TAG is a pre-release; winget only accepts stable releases"
-          }
-          # winget gets only the release GitHub marks as Latest, the same one the in-app updater offers:
-          # never a pre-release, a draft, or a stable release published with --latest=false.
-          $latest = gh api "repos/$env:GH_REPO/releases/latest" --jq '.tag_name'
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ($latest -cne $env:RELEASE_TAG) {
-            if ($env:SUBMIT_WINGET -eq 'true') { throw "$env:RELEASE_TAG is not the Latest release ($latest); winget only gets Latest" }
-            Write-Host "::notice::$env:RELEASE_TAG is not the Latest release ($latest), so it is not submitted to winget. Once it is Latest, run this workflow with its tag and submit_winget."
-            "skip=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-            exit 0
-          }
-          $publishedAt = gh release view $env:RELEASE_TAG --json publishedAt --jq '.publishedAt'
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $releaseDate = ([DateTimeOffset]::Parse($publishedAt)).UtcDateTime.ToString('yyyy-MM-dd')
-          "published_at=$releaseDate" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          $attached = @($release.assets | ForEach-Object name)
-          $missing = @($names | Where-Object { $_ -notin $attached })
-          if ($missing) {
-            if ($env:ACTION -eq 'released') {
-              Write-Host "::warning::$env:RELEASE_TAG does not carry $($missing -join ', ') yet. The run that builds the MSIs submits them to winget."
-              "skip=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-              exit 0
-            }
-            throw "$env:RELEASE_TAG does not carry $($missing -join ', ')"
-          }
-          gh release download $env:RELEASE_TAG --dir dist-release @($names | ForEach-Object { '--pattern', $_ })
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      # Checks each MSI against its checksum, its version and the schema of winget's manifests.
-      - name: Write the winget manifests
-        if: steps.assets.outputs.skip != 'true'
-        shell: pwsh
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-          PUBLISHED_AT: ${{ steps.assets.outputs.published_at || github.event.release.published_at }}
-        run: |
-          $date = if ($env:PUBLISHED_AT) { @{ ReleaseDate = $env:PUBLISHED_AT.Substring(0, 10) } } else { @{} }
-          ./scripts/winget/manifests.ps1 -Tag $env:RELEASE_TAG -Version $env:VERSION -Installers dist-release -Output target/winget @date
-
-      # The manifests, also for a submission by hand: scripts/winget/submit.ps1 -Manifests <this artifact>.
-      - uses: actions/upload-artifact@v4
-        if: steps.assets.outputs.skip != 'true'
-        with:
-          name: winget-manifests
-          path: target/winget/
-          if-no-files-found: error
-
-      - name: Submit to winget
-        if: steps.assets.outputs.skip != 'true'
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-          WINGET_CREATE_GITHUB_TOKEN: ${{ (github.event_name == 'release' || inputs.submit_winget) && secrets.WINGET_TOKEN || '' }}
-          DRY_RUN: ${{ github.event_name != 'release' && !inputs.submit_winget }}
-        run: |
-          if ($env:DRY_RUN -eq 'true') {
-            ./scripts/winget/submit.ps1 -Manifests target/winget -DryRun
-            exit
-          }
-          if (!$env:WINGET_CREATE_GITHUB_TOKEN) {
-            Write-Host "::error::The WINGET_TOKEN secret is not set: a classic personal access token with the public_repo scope, for the account that opens the pull requests in microsoft/winget-pkgs."
-            exit 1
-          }
-          ./scripts/winget/submit.ps1 -Manifests target/winget

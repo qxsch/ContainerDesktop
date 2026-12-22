@@ -31,7 +31,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 $Installers = (Resolve-Path $Installers).Path
-$Output = [IO.Path]::GetFullPath($Output)
+$Output = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Output)
 
 $repo = 'qxsch/ContainerDesktop'
 $manifestVersion = '1.28.0'

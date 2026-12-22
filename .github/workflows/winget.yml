@@ -1,0 +1,118 @@
+name: winget
+
+# Submits the release GitHub marks as Latest to winget, by hand. Latest is never a draft or a
+# pre-release, and it is the same release the in-app updater offers; winget only installs the app,
+# which keeps itself current from then on.
+#
+# The run checks that Latest carries both MSIs with their .sha256 files, that each MSI matches its
+# checksum file and the digest GitHub recorded for the asset, and that its version matches the tag.
+# It then writes a manifest for each edition (qxsch.ContainerDesktop and
+# qxsch.ContainerDesktop.UI), validates it against winget's schema and opens a pull request in
+# microsoft/winget-pkgs for each. Versions winget-pkgs already has, has an open pull request for,
+# or has a newer version than are skipped, so running it twice submits nothing twice.
+#
+# The pull requests come from the account of the classic personal access token in the WINGET_TOKEN
+# secret, scope public_repo only. The Microsoft Open Source enterprise, which owns winget-pkgs,
+# rejects classic tokens of its members that live longer than 8 days, so a member creates a 7-day
+# token right before running this. Select dry_run to check and write the manifests without
+# submitting them.
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Check the Latest release and write its manifests without submitting them
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: winget
+  cancel-in-progress: false
+
+jobs:
+  winget:
+    name: Submit Latest to winget
+    # wingetcreate and the MSI checks need Windows.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Find the Latest release
+        id: latest
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          # Raw fields: ConvertFrom-Json would turn published_at into a local DateTime.
+          $fields = gh api "repos/$env:GH_REPO/releases/latest" --jq '[.tag_name, .published_at, .draft, .prerelease, .html_url] | @tsv'
+          if ($LASTEXITCODE -ne 0) { throw 'This repository has no Latest release' }
+          $tag, $published, $draft, $prerelease, $url = $fields -split "`t"
+          if ($draft -ne 'false' -or $prerelease -ne 'false') { throw "$tag is a draft or a pre-release" }
+          # Accepts only stable vMAJOR.MINOR[.PATCH] tags and writes version= to GITHUB_OUTPUT.
+          ./scripts/set-version.ps1 -Tag $tag
+          $date = [DateTimeOffset]::Parse($published, [Globalization.CultureInfo]::InvariantCulture).UtcDateTime.ToString('yyyy-MM-dd')
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "date=$date" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Latest release: $tag, published $date, $url"
+
+      - name: Download and check the MSIs
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.latest.outputs.tag }}
+          VERSION: ${{ steps.latest.outputs.version }}
+        run: |
+          $release = gh api "repos/$env:GH_REPO/releases/tags/$env:TAG" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $msis = 'full', 'ui' | ForEach-Object { "ContainerDesktop-$env:VERSION-x64-$_.msi" }
+          $names = $msis | ForEach-Object { $_; "$_.sha256" }
+          $missing = @($names | Where-Object { $_ -notin $release.assets.name })
+          if ($missing) { throw "$env:TAG does not carry $($missing -join ', ')" }
+          $notReady = @($release.assets | Where-Object { $_.name -in $names -and $_.state -ne 'uploaded' } | ForEach-Object name)
+          if ($notReady) { throw "$env:TAG has not finished uploading $($notReady -join ', ')" }
+          gh release download $env:TAG --dir dist-release @($names | ForEach-Object { '--pattern', $_ })
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # The digest GitHub recorded on upload; manifests.ps1 also checks each MSI against its .sha256 file.
+          foreach ($msi in $msis) {
+            $asset = $release.assets | Where-Object name -EQ $msi
+            $hash = (Get-FileHash (Join-Path dist-release $msi) -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($asset.digest -and $asset.digest -ne "sha256:$hash") { throw "$msi does not match the digest GitHub recorded ($($asset.digest))" }
+            Write-Host "$msi ($([math]::Round($asset.size / 1MB, 2)) MiB) sha256 $hash"
+          }
+
+      # Checks each MSI's checksum file, version, name, publisher and install scope, and each manifest
+      # against winget's schema.
+      - name: Write the winget manifests
+        shell: pwsh
+        env:
+          TAG: ${{ steps.latest.outputs.tag }}
+          VERSION: ${{ steps.latest.outputs.version }}
+          DATE: ${{ steps.latest.outputs.date }}
+        run: ./scripts/winget/manifests.ps1 -Tag $env:TAG -Version $env:VERSION -Installers dist-release -Output target/winget -ReleaseDate $env:DATE
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: winget-manifests-${{ steps.latest.outputs.version }}
+          path: target/winget/
+          if-no-files-found: error
+
+      - name: Submit to winget
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WINGET_CREATE_GITHUB_TOKEN: ${{ !inputs.dry_run && secrets.WINGET_TOKEN || '' }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          if ($env:DRY_RUN -eq 'true') {
+            ./scripts/winget/submit.ps1 -Manifests target/winget -DryRun
+            exit
+          }
+          if (!$env:WINGET_CREATE_GITHUB_TOKEN) {
+            Write-Host "::error::The WINGET_TOKEN secret is not set: a classic personal access token with the public_repo scope, for the account that opens the pull requests in microsoft/winget-pkgs."
+            exit 1
+          }
+          ./scripts/winget/submit.ps1 -Manifests target/winget
