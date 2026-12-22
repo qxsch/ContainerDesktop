@@ -262,9 +262,6 @@ Need a gateway first? Follow the [Azure VPN Gateway setup guide](docs/azure-vpn-
 - Azure answering without accepting the tunnel (a wrong pre-shared key, or address ranges that differ from Azure's) is not retried. Use **Tunnel logs** to diagnose it.
 - A tunnel that was up and drops gets 188 seconds of patience on its last connection before the NAT is asked for another address, because an outage is not a rejection.
 
-### Limits
-
-- Existing legacy `cd-s2s` containers are recognized but not automatically converted. Record the configuration before moving to per-VNet gateways. A shared legacy tunnel must be retired as a unit; do not run it alongside replacement routes.
 
 ## Kubernetes
 
