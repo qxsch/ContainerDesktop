@@ -48,7 +48,7 @@ fetch() { # url sha256 path
     mv "$3.partial" "$3"
 }
 
-# ---- the sources: the Windows crates as they are, plus the macOS overlay and patch ----
+# ---- the sources: the Windows crates as they are, plus macOS wording, the macOS overlay and patch ----
 src="$cache/src"
 rm -rf "$src"
 mkdir -p "$src/crates"
@@ -64,6 +64,8 @@ text = re.sub(r'^members = \[.*?\]$', f'members = {members}', text, count=1, fla
 text = re.sub(r'^default-members = \[.*?\]$', 'default-members = ["crates/cdsbx"]', text, count=1, flags=re.M)
 open(sys.argv[2], "w").write(text)
 EOF
+# Messages name macOS instead of Windows; the patch is relative to this wording.
+python3 "$mac/scripts/wording.py" "$src"
 cp -R "$mac/overlay/." "$src/"
 # target/ is inside the repository: stop git at the copy, so that the patch applies there and nowhere else.
 if ! (cd "$src" && GIT_CEILING_DIRECTORIES="$cache" git apply --whitespace=nowarn "$mac/patches/macos.patch"); then

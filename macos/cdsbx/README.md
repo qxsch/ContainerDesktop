@@ -14,6 +14,9 @@ Everything for macOS lives in this directory. The repository's own sources are n
   `target/cdsbx-macos/src`, adds [`overlay/`](overlay) and applies [`patches/macos.patch`](patches/macos.patch) to
   that copy only.
 - The patch is kept small: it selects the macOS backend (`crate::host`) and replaces the Windows-only stubs.
+- [`scripts/wording.py`](scripts/wording.py) rewords messages and help text in the copy (macOS, the Virtualization
+  framework and `cdsbx-vmm` instead of Windows, WHP and OpenVMM). The build reports any phrase that no longer
+  matches, so upstream wording changes are noticed.
 - After changing the copy, run [`scripts/refresh-patch.sh`](scripts/refresh-patch.sh) to regenerate the patch.
 
 | Windows | macOS | Where |
@@ -22,6 +25,7 @@ Everything for macOS lives in this directory. The repository's own sources are n
 | NVX host API (`nvx::host`) | `crate::vz` with the same subset | [`overlay/crates/cdsbx/src/vz`](overlay/crates/cdsbx/src/vz) |
 | NVX guest link | vsock (link 1024, activation 1025, capture 1026, exit 1027) | [`overlay/.../platform/vz.rs`](overlay/crates/cdsbx-init/src/guest/platform/vz.rs) |
 | OpenVMM NIC with native firewall | TUN `eth0` in the guest; the VMM enforces policy (TCP via vsock 1030, UDP/DNS/ICMP via 1031) | [`vmm/network.swift`](vmm/network.swift), [`.../vz/net.rs`](overlay/crates/cdsbx-init/src/guest/platform/vz/net.rs) |
+| Host interface address check for hybrid brokers | `getifaddrs` | [`vz/interfaces.rs`](overlay/crates/cdsbx/src/vz/interfaces.rs) |
 | TCP owner table check for hybrid brokers | `proc_pidfdinfo` socket attribution of the VMM | [`vz/owner.rs`](overlay/crates/cdsbx/src/vz/owner.rs) |
 | DPAPI | AES-256-GCM with a per-user `protect.key` (0600) in the cdsbx home | [`vz/secret.rs`](overlay/crates/cdsbx/src/vz/secret.rs) |
 | Credential Manager | Login Keychain generic passwords | [`vz/credential.rs`](overlay/crates/cdsbx/src/vz/credential.rs) |
@@ -75,6 +79,7 @@ stops the VM from starting rather than being ignored.
   other ports, but only where the rules allow it. A broker's port is always reachable.
 - No other destination in `0.0.0.0/8`, `127.0.0.0/8`, `224.0.0.0/3` or the guest's `/24` is reachable, whatever
   the rules say.
+- A hybrid broker refuses DNS answers that point at one of the Mac's own addresses, even under a private grant.
 - Each sandbox may have up to 1024 TCP streams, 256 UDP sessions and 64 pings at a time. IPv4 fragments are dropped.
 - Only init may hold the packet channel or report the exit status: it connects from a reserved vsock port, which
   needs `CAP_NET_BIND_SERVICE`. This keeps unprivileged workloads out. A root workload (`user: root`, or the
@@ -94,8 +99,8 @@ Items created this way trust Apple's `security` tool, which cdsbx uses to read t
 
 ## Differences from Windows
 
-- Messages still say "Windows" and "OpenVMM" where they describe the host and its enforcement point.
-- Not available yet: corporate upstream proxies (`upstream:`; WinHTTP and SSPI), enterprise root export and managed
-  (registry) policy.
+- Windows only, all opt-in: corporate upstream proxies (`upstream:`; WinHTTP and SSPI), enterprise root export
+  (`enterpriseRoots`), managed (registry) policy and the Event Log copy of network audit records. A policy that asks
+  for one of them is refused on macOS with a clear error.
 - A denied TCP connection is reset after the guest connects, rather than dropped; the guest never reaches the
   destination.

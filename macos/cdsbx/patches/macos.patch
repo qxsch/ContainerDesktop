@@ -271,7 +271,28 @@ diff --git a/crates/cdsbx/src/supervisor.rs b/crates/cdsbx/src/supervisor.rs
 diff --git a/crates/cdsbx/src/policy/gateway.rs b/crates/cdsbx/src/policy/gateway.rs
 --- a/crates/cdsbx/src/policy/gateway.rs
 +++ b/crates/cdsbx/src/policy/gateway.rs
-@@ -1169,7 +1169,12 @@
+@@ -451,6 +451,11 @@
+     bail!("cannot confirm Windows host addresses")
+ }
+ 
++#[cfg(target_os = "macos")]
++pub(super) fn reject_host_addresses(addresses: &[SocketAddr]) -> Result<()> {
++    crate::vz::interfaces::reject_host_addresses(addresses)
++}
++
+ /// Resolves once, without the Windows search suffix, and pins the vetted IPv4 addresses.
+ fn resolve(rules: &Rules, verdict: &Verdict, request: &Request) -> Result<Vec<SocketAddr>, String> {
+     let absolute = format!("{}.", request.host);
+@@ -467,7 +472,7 @@
+             .admits(verdict, a.ip())
+             .map_err(|reason| format!("{reason} {}", a.ip()))?;
+     }
+-    #[cfg(windows)]
++    #[cfg(any(windows, target_os = "macos"))]
+     if rules.hybrid {
+         reject_host_addresses(&addresses).map_err(|e| e.to_string())?;
+     }
+@@ -1169,7 +1174,12 @@
      bail!("cannot confirm TCP owner")
  }
  
@@ -285,7 +306,16 @@ diff --git a/crates/cdsbx/src/policy/gateway.rs b/crates/cdsbx/src/policy/gatewa
  fn check_owner(_: &TcpStream, _: &OnceLock<u32>) -> Result<()> {
      bail!("hybrid brokers require Windows TCP socket attribution")
  }
-@@ -1675,7 +1680,7 @@
+@@ -1647,7 +1657,7 @@
+     }
+ 
+     #[test]
+-    #[cfg(windows)]
++    #[cfg(any(windows, target_os = "macos"))]
+     fn windows_interface_check_refuses_a_mixed_local_answer() -> Result<()> {
+         let remote = SocketAddr::from(([192, 0, 2, 1], 443));
+         reject_host_addresses(&[remote])?;
+@@ -1675,7 +1685,7 @@
          Ok(())
      }
  
