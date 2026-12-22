@@ -38,6 +38,8 @@ pub struct UpdateOutcome {
 pub struct UpdateStatus {
     /// The running version.
     pub current: String,
+    /// Automatic release checks for this app session only.
+    pub automatic: bool,
     pub available: Option<UpdateRelease>,
     /// When the last check that got an answer from GitHub finished (unix seconds). A check that
     /// does not get one changes nothing here.

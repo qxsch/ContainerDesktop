@@ -406,6 +406,9 @@ pub async fn update_status() -> Result<UpdateStatus, String> {
 pub async fn update_check() -> Result<UpdateStatus, String> {
     call("update_check", &NoArgs {}).await
 }
+pub async fn update_set_automatic(enabled: bool) -> Result<(), String> {
+    call("update_set_automatic", &serde_json::json!({ "enabled": enabled })).await
+}
 pub async fn update_install() -> Result<(), String> {
     call("update_install", &NoArgs {}).await
 }

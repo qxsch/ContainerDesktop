@@ -8,11 +8,7 @@ Use an ordinary container when a shared Linux kernel, shared engine and the norm
 
 ## Installed with the full edition
 
-The full MSI installs `cdsbx.exe` in `<install>\bin` (usually `C:\Program Files\Container Desktop\bin`), which it adds to the system `PATH`, and its runtime in `<install>\bin\cdsbx-runtime`. The runtime's third-party notices are in `<install>\licenses\cdsbx`, and its source links are in `<install>\licenses\sources.txt`. The installer does not enable WHP. Enable it once in an elevated PowerShell session and restart Windows when asked:
-
-```powershell
-Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform -All
-```
+The full MSI installs `cdsbx.exe` in `<install>\bin` (usually `C:\Program Files\Container Desktop\bin`), which it adds to the system `PATH`, and its runtime in `<install>\bin\cdsbx-runtime`. The runtime's third-party notices are in `<install>\licenses\cdsbx`, and its source links are in `<install>\licenses\sources.txt`. The full MSI enables Windows Hypervisor Platform (`HypervisorPlatform`) if needed, even when WSL 2 is already installed. Restart Windows before using `cdsbx` if setup requests it.
 
 Then, in a new console:
 

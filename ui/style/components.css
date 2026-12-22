@@ -2,7 +2,7 @@
 
 /* ---------- Shared control language ----------
    Buttons, inputs, selects and the segmented control share one recipe: a quiet surface with a soft top sheen,
-   a hairline border and one focus ring. Primary and danger are the same button tinted through --tone (an RGB triplet). */
+   a hairline border and one focus ring. Primary, success and danger are tinted through --tone (an RGB triplet). */
 :root[data-theme="dark"] {
   --sheen: rgba(255, 255, 255, 0.055);
   --ctl-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
@@ -44,8 +44,11 @@
   pointer-events: none;
 }
 .btn.primary { --tone: var(--accent-rgb); }
+.btn.success { --tone: 52, 211, 153; }
+:root[data-theme="light"] .btn.success { --tone: 5, 150, 105; }
 .btn.danger { --tone: 248, 113, 113; }
 .btn.primary,
+.btn.success,
 .btn.danger {
   color: rgb(var(--tone));
   border-color: rgba(var(--tone), 0.42);
@@ -53,11 +56,13 @@
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
 }
 .btn.primary:hover,
+.btn.success:hover,
 .btn.danger:hover {
   border-color: rgba(var(--tone), 0.65);
   background: linear-gradient(180deg, rgba(var(--tone), 0.3), rgba(var(--tone), 0.15));
 }
 :root[data-theme="light"] .btn.primary,
+:root[data-theme="light"] .btn.success,
 :root[data-theme="light"] .btn.danger {
   color: color-mix(in srgb, rgb(var(--tone)) 55%, var(--text));
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.7);

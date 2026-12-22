@@ -1,5 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
+  "build": {
+    "beforeBundleCommand": { "script": "cargo build --release -p cd-wsl-setup --target-dir target", "cwd": ".." }
+  },
   "bundle": {
     "shortDescription": "Fast, open-source desktop for containers with its own Docker engine",
     "longDescription": "Container Desktop is a fast, open-source desktop for containers, images, volumes, networks and an optional Kubernetes cluster. This edition brings its own Docker Engine in WSL 2, with Compose, Buildx and multi-platform builds.",

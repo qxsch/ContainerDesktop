@@ -10,6 +10,27 @@
     </Property>
     <Condition Message="!(loc.CdNeedsWindowsForWsl2)">Installed OR (CDWINDOWSBUILD AND CDWINDOWSBUILD &gt;= 19041)</Condition>
 
+    <!-- wsl.exe also exists on machines with only the inbox stub. The packaged runtime
+         registers WslService machine-wide, independently of the installing user's distros. -->
+    <Property Id="CDWSLSERVICE" Secure="yes">
+      <RegistrySearch Id="CdFindWslService" Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\WslService" Name="ImagePath" Type="raw" Win64="yes" />
+    </Property>
+    <Binary Id="CdWslSetup" SourceFile="$(sys.SOURCEFILEDIR)..\..\target\release\cd-wsl-setup.exe" />
+    <EmbeddedChainer Id="CdInstallWsl" BinarySource="CdWslSetup">NOT Installed AND NOT REMOVE AND NOT CDWSLSERVICE</EmbeddedChainer>
+
+    <!-- WSL 2 and cdsbx need separate Windows features even if WSL is installed. Do not initiate a
+         restart in unattended deployments; let Windows Installer report 3010 instead. -->
+    <SetProperty Id="REBOOT" Value="ReallySuppress" Before="InstallInitialize" Sequence="execute">NOT REBOOT AND UILevel &lt;= 3</SetProperty>
+    <CustomAction Id="CdEnableFeatures" BinaryKey="CdWslSetup" ExeCommand="enable" Execute="deferred" Impersonate="no" Return="check" />
+    <CustomAction Id="CdCheckFeatureRestart" BinaryKey="WixCA" DllEntry="WixCheckRebootRequired" Return="check" />
+    <InstallExecuteSequence>
+      <Custom Action="CdEnableFeatures" Before="InstallFinalize">NOT Installed AND NOT REMOVE</Custom>
+      <Custom Action="CdCheckFeatureRestart" After="InstallFinalize">NOT Installed AND NOT REMOVE</Custom>
+    </InstallExecuteSequence>
+    <UI>
+      <ProgressText Action="CdEnableFeatures">!(loc.CdEnableFeaturesProgress)</ProgressText>
+    </UI>
+
     <!-- docker, docker compose, docker buildx, the credential helper and the experimental cdsbx microVM CLI in every new
          console. Appended, so a docker that is already on PATH keeps working; uninstalling removes the entry again. -->
     <DirectoryRef Id="INSTALLDIR">
