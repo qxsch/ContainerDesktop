@@ -21,7 +21,9 @@ name: Release
 # marked as pre-releases. Tags must be stable MAJOR.MINOR or MAJOR.MINOR.PATCH versions.
 #
 # Run the workflow by hand with a version for a dry run: it builds the MSIs as workflow artifacts
-# and touches no release.
+# and touches no release. To submit an already-published stable release to winget, pass its tag and
+# set submit_winget to true; all build jobs still have to succeed, and the published release assets
+# are checked and submitted.
 #
 # winget installs the app; the app's own updater keeps it current from then on. Once every build
 # job has succeeded for a release that is not a pre-release, the winget job writes a manifest for
@@ -29,15 +31,21 @@ name: Release
 # the release and opens a pull request in microsoft/winget-pkgs for each, with the classic personal
 # access token in the WINGET_TOKEN secret (scope public_repo). Promoting a pre-release fires only
 # "released", so for that event the build jobs are skipped and the winget job submits the MSIs the
-# pre-release already carries. A dry run writes and checks the manifests without submitting them.
+# pre-release already carries. A manual run is a dry run unless submit_winget is explicitly true;
+# submission still requires every build job to succeed and uses the existing stable release assets.
 on:
   release:
     types: [published, released]
   workflow_dispatch:
     inputs:
       version:
-        description: Version to build, for example 1.0.0 (dry run, no release is touched)
+        description: Release tag to build, for example v1.0.0
         required: true
+      submit_winget:
+        description: Submit an existing stable release to winget after all build jobs succeed
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: write
@@ -246,9 +254,9 @@ jobs:
         shell: pwsh
         run: ./scripts/set-version.ps1 -Tag $env:RELEASE_TAG
 
-      # A dry run has no release: the manifests are written from the MSIs this run built.
+      # A normal manual run is a dry run: use the MSIs this run built.
       - uses: actions/download-artifact@v4
-        if: github.event_name != 'release'
+        if: ${{ github.event_name != 'release' && !inputs.submit_winget }}
         with:
           pattern: ContainerDesktop-*-x64-*.msi
           merge-multiple: true
@@ -257,17 +265,26 @@ jobs:
       # The MSIs as winget users download them, from the release.
       - name: Download the MSIs from the release
         id: assets
-        if: github.event_name == 'release'
+        if: ${{ github.event_name == 'release' || inputs.submit_winget }}
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ steps.version.outputs.version }}
           ACTION: ${{ github.event.action }}
+          SUBMIT_WINGET: ${{ inputs.submit_winget }}
         run: |
           $names = 'full', 'ui' | ForEach-Object { "ContainerDesktop-$env:VERSION-x64-$_.msi"; "ContainerDesktop-$env:VERSION-x64-$_.msi.sha256" }
-          $attached = @(gh release view $env:RELEASE_TAG --json assets --jq '.assets[].name')
+          $release = gh release view $env:RELEASE_TAG --json isPrerelease,assets | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($env:SUBMIT_WINGET -eq 'true' -and $release.isPrerelease) {
+            throw "$env:RELEASE_TAG is a pre-release; winget only accepts stable releases"
+          }
+          $publishedAt = gh release view $env:RELEASE_TAG --json publishedAt --jq '.publishedAt'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $releaseDate = ([DateTimeOffset]::Parse($publishedAt)).UtcDateTime.ToString('yyyy-MM-dd')
+          "published_at=$releaseDate" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          $attached = @($release.assets | ForEach-Object name)
           $missing = @($names | Where-Object { $_ -notin $attached })
           if ($missing) {
             if ($env:ACTION -eq 'released') {
@@ -286,7 +303,7 @@ jobs:
         shell: pwsh
         env:
           VERSION: ${{ steps.version.outputs.version }}
-          PUBLISHED_AT: ${{ github.event.release.published_at }}
+          PUBLISHED_AT: ${{ steps.assets.outputs.published_at || github.event.release.published_at }}
         run: |
           $date = if ($env:PUBLISHED_AT) { @{ ReleaseDate = $env:PUBLISHED_AT.Substring(0, 10) } } else { @{} }
           ./scripts/winget/manifests.ps1 -Tag $env:RELEASE_TAG -Version $env:VERSION -Installers dist-release -Output target/winget @date
@@ -304,8 +321,8 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          WINGET_CREATE_GITHUB_TOKEN: ${{ github.event_name == 'release' && secrets.WINGET_TOKEN || '' }}
-          DRY_RUN: ${{ github.event_name != 'release' }}
+          WINGET_CREATE_GITHUB_TOKEN: ${{ (github.event_name == 'release' || inputs.submit_winget) && secrets.WINGET_TOKEN || '' }}
+          DRY_RUN: ${{ github.event_name != 'release' && !inputs.submit_winget }}
         run: |
           if ($env:DRY_RUN -eq 'true') {
             ./scripts/winget/submit.ps1 -Manifests target/winget -DryRun
