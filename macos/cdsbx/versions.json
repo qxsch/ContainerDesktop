@@ -1,0 +1,10 @@
+{
+  "_comment": "Pins of the macOS build of cdsbx. The Linux release and its checksum, and the Docker, Compose and buildx versions, come from backend/versions.json.",
+  "appleKernelConfigCommit": "2f947e76143c79e94fa5403ac74ff8d9bd9f0319",
+  "appleKernelConfigSha256": "dedb03de6d686534efbca3a90bac304721e818bd96bc421b4d2213724a4e260b",
+  "alpine": "3.25.1",
+  "alpineMinirootfsSha256": "ec3045bc27d4fdb0a6f4405f7f8a71058477832225c03f853f062e949d442964",
+  "dockerLinuxSha256": "99b00c61e432feedd1c723fb95c9d8b639e7d46948d527346764f467611d205f",
+  "composeLinuxSha256": "e169103deb35aa6633a78eca0a2a0658275d573dd689a33c839c71badfa00cce",
+  "buildxLinuxSha256": "05c88e0f9152825e609a1cdb391faf14d5f94d23d071eaecb87bae69d98da8b8"
+}
