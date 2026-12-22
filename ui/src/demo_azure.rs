@@ -9,6 +9,7 @@ use std::time::Duration;
 
 const SUB_PROD: &str = "6f1c2d3e-4b5a-4c7d-9e8f-0a1b2c3d4e5f";
 const SUB_DEV: &str = "0b9a8c7d-6e5f-4a3b-8c2d-1e0f9a8b7c6d";
+const SUB_EMPTY: &str = "dc7a0f07-2f59-4b6a-a255-3b5d9ef0ae8a";
 const POLICY_BASED: &str = "Policy-based gateways (IKEv1, one tunnel) are not supported. Any route-based gateway works, Basic included.";
 const UPDATING: &str = "The gateway is not ready yet (Updating).";
 
@@ -209,8 +210,10 @@ pub fn handle(cmd: &str, args: &Value) -> Result<String, String> {
         "az_subscriptions" => ok(vec![
             AzSubscription { id: SUB_PROD.into(), name: "Contoso Production".into(), state: "Enabled".into() },
             AzSubscription { id: SUB_DEV.into(), name: "Contoso Dev/Test".into(), state: "Enabled".into() },
+            AzSubscription { id: SUB_EMPTY.into(), name: "Contoso Sandbox".into(), state: "Enabled".into() },
             AzSubscription { id: "9d8c7b6a-0000-4000-8000-000000000000".into(), name: "Old sandbox".into(), state: "Disabled".into() },
         ]),
+        "az_hubs" | "az_relays" if arg_str(args, "subscription_id") == SUB_EMPTY => ok(Vec::<AzHub>::new()),
         "az_hubs" => ok(hubs_of(&arg_str(args, "subscription_id"))),
         "az_relays" => ok(vec![demo_relay(&arg_str(args, "subscription_id"))]),
         "s2s_public_ip" => ok(S2sPublicIp { address: "203.0.113.70".into(), seen: vec!["203.0.113.70".into(), "203.0.113.68".into()] }),

@@ -100,7 +100,7 @@ fn problem_view(store: Store, problem: AzProblem, retry: impl Fn() + Copy + Send
                 <Icon name="alert" size=18/>
                 <div class="names">
                     <strong>"The Az PowerShell module is missing"</strong>
-                    <span>"Container Desktop signs in to Azure through Az PowerShell and only needs Az.Accounts. Install it for your user:"</span>
+                    <span>"Container Desktop uses Az.Accounts to sign in. WireGuard enrollment through Azure also needs Az.Compute."</span>
                     {command_line(store, "Install-Module Az -Scope CurrentUser")}
                     <div class="az-actions">
                         <button class="btn primary" on:click=move |_| open_shell(store, true)><Icon name="terminal" size=14/>"Install in PowerShell"</button>
@@ -144,6 +144,46 @@ fn problem_view(store: Store, problem: AzProblem, retry: impl Fn() + Copy + Send
 
 fn loading(text: &'static str) -> impl IntoView {
     view! { <div class="az-loading"><span class="az-spin"><Icon name="refresh" size=14/></span>{text}</div> }
+}
+
+fn gateway_setup(store: Store, wireguard: bool, refresh: RwSignal<u32>) -> impl IntoView {
+    let (title, hint, link, url) = if wireguard {
+        (
+            "No WireGuard relay available",
+            "Choose a subscription with a relay VM tagged containerdesktop=wireguardrelay and a public IPv4 address, or set up a new relay.",
+            "WireGuard setup guide",
+            "https://github.com/qxsch/ContainerDesktop/blob/main/docs/azure-wireguard-relay.md",
+        )
+    } else {
+        (
+            "No VPN gateway available",
+            "Choose a subscription with a route-based Azure VPN gateway, or set up a new gateway.",
+            "VPN Gateway setup guide",
+            "https://github.com/qxsch/ContainerDesktop/blob/main/docs/azure-vpn-gateway.md",
+        )
+    };
+    view! {
+        <div class="az-hint">
+            <Icon name="info" size=18/>
+            <div class="names">
+                <strong>{title}</strong>
+                <span>{hint}</span>
+                <div class="az-actions">
+                    <a class="btn sm" href=url target="_blank" rel="noopener noreferrer" on:click=move |ev| {
+                        if api::is_tauri() {
+                            ev.prevent_default();
+                            spawn_local(async move {
+                                if let Err(e) = api::open_url(url).await {
+                                    store.toast(ToastKind::Bad, e);
+                                }
+                            });
+                        }
+                    }>{link}<Icon name="external" size=14/></a>
+                    <button class="btn ghost sm" on:click=move |_| refresh.update(|n| *n += 1)><Icon name="refresh" size=14/>"Refresh list"</button>
+                </div>
+            </div>
+        </div>
+    }
 }
 
 fn progress_card(store: Store, hint: &'static str) -> impl IntoView {
@@ -229,6 +269,7 @@ fn ConnectView(network: String) -> impl IntoView {
     let subs: RwSignal<Option<Result<Vec<AzSubscription>, String>>> = RwSignal::new(None);
     let sub = RwSignal::new(String::new());
     let hubs: RwSignal<Option<Result<Vec<AzHub>, String>>> = RwSignal::new(None);
+    let refresh_hubs = RwSignal::new(0u32);
     let gateway = RwSignal::new(String::new());
     let wireguard = RwSignal::new(false);
     let manual = RwSignal::new(false);
@@ -318,6 +359,7 @@ fn ConnectView(network: String) -> impl IntoView {
     });
 
     Effect::new(move |_| {
+        refresh_hubs.track();
         let s = sub.get();
         let wg = wireguard.get();
         hubs.set(None);
@@ -467,15 +509,9 @@ fn ConnectView(network: String) -> impl IntoView {
         None if sub.get().is_empty() => view! { <span class="faint">"Choose a subscription first."</span> }.into_any(),
         None => loading(if wireguard.get() { "Looking for WireGuard relays…" } else { "Looking for VPN gateways…" }).into_any(),
         Some(Err(e)) => view! { <div class="form-error">{e}</div> }.into_any(),
-        Some(Ok(list)) if list.is_empty() && wireguard.get() => view! {
-            <p class="az-help">"No VMs tagged containerdesktop=wireguardrelay with a public IPv4 address. Run scripts\\wireguard\\New-WireGuardRelay.ps1, then refresh."</p>
-        }.into_any(),
-        Some(Ok(list)) if list.is_empty() => view! {
-            <span class="faint">"No virtual network gateway in this subscription. Container Desktop joins existing VPN gateways; it never creates Azure infrastructure."</span>
-        }
-        .into_any(),
         Some(Ok(list)) => view! {
             <div class="az-hubs">
+                {list.iter().all(|h| h.unusable.is_some()).then(|| gateway_setup(store, wireguard.get(), refresh_hubs))}
                 {list.into_iter().map(|h| {
                     let id = h.gateway_id.clone();
                     let usable = h.unusable.is_none();
