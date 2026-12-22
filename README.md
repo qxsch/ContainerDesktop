@@ -23,6 +23,15 @@ Both are built from the same code and look the same. Pick the one that fits wher
 
 Both install to the same place and share the upgrade code, so installing the other edition's MSI switches editions in place: start with the UI edition and move to the full one whenever you like.
 
+### Install with winget
+
+```powershell
+winget install qxsch.ContainerDesktop        # full edition
+winget install qxsch.ContainerDesktop.UI     # UI edition
+```
+
+winget only installs: the app updates itself from then on, so `winget upgrade --all` leaves it alone. The two packages are the two MSIs, so installing one replaces the other edition, as above; they are never installed side by side.
+
 ## What it does
 
 <table>
@@ -186,6 +195,8 @@ Two workflows run on Windows runners, sharing the toolchain setup in `.github\ac
 
   Pushing a tag on its own does nothing. `scripts\set-version.ps1` accepts only stable `vMAJOR.MINOR` or `vMAJOR.MINOR.PATCH` tags and fills in a missing patch with zero. To test a release before production, publish the version you'll eventually promote, such as `v1.0.0`, with GitHub's pre-release flag (`gh release create v1.0.0 --prerelease`); GitHub's pre-release flag is separate from the tag. Promoting it later keeps the same version for the app and MSI. The release script limits major and minor to 255 and patch to 65535. Run the workflow manually with a version for a dry run that uploads the MSIs as workflow artifacts and touches no release.
 
+  Then the `winget` job hands the release to [winget](#install-with-winget), but only when every build job succeeded and the release is not a pre-release. `scripts\winget\manifests.ps1` writes the manifests of `qxsch.ContainerDesktop` and `qxsch.ContainerDesktop.UI` from the MSIs attached to the release, after checking their checksums and versions, and validates them against winget's manifest schema; `scripts\winget\submit.ps1` opens a pull request in [microsoft/winget-pkgs](https://github.com/microsoft/winget-pkgs) for each with a pinned `wingetcreate`. It skips any version winget-pkgs already has or has an open pull request for. Promoting a pre-release fires `released` rather than `published`; that run builds nothing and submits the MSIs the release already carries. The winget-pkgs moderators review each pull request, a package's first one more closely. The pull requests come from the account of the classic personal access token in the `WINGET_TOKEN` repository secret, which needs only the `public_repo` scope (wingetcreate does not support fine-grained tokens); without the secret the job fails after the MSIs are attached. A dry run checks the manifests and uploads them as the `winget-manifests` artifact without submitting anything; to submit such an artifact by hand, set `WINGET_CREATE_GITHUB_TOKEN` and run `pwsh -File scripts\winget\submit.ps1 -Manifests <folder>`.
+
 ## Verify the engine
 
 `scripts\verify-engine.ps1` checks that the engine behind the UI is a drop-in for Docker Desktop: CLI, buildx, Compose, port publishing, `host.docker.internal`, Windows bind mounts in both directions, an image build, a Compose project, multi-platform support, the VS Code Dev Containers extension and `docker` on `PATH`. It works with both editions and removes everything it creates.
@@ -283,7 +294,8 @@ backend          the full edition's engine: Dockerfile, guest scripts (rootfs/),
 ui               Leptos frontend (components, pages, charts, demo backend, CSS design system)
 ui/assets/xterm  xterm.js 5.5.0 (MIT), vendored
 scripts          engine verification, release version from a tag, CLI download for the full edition;
-                 scripts/cdsbx builds and stages cdsbx with its runtime
+                 scripts/cdsbx builds and stages cdsbx with its runtime; scripts/winget writes and
+                 submits the winget manifests
 docs             cdsbx guide (cdsbx.md); docs/img holds the README screenshots (demo mode, light theme)
 .github          CI and release workflows, shared Windows toolchain setup
 ```
