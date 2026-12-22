@@ -63,6 +63,12 @@ foreach ($package in $packages) {
         Write-Summary "- ${id} ${version}: already in winget-pkgs"
         continue
     }
+    # Never hand winget an older version than it already has, for example when an old run is re-run.
+    $newer = @($versions | Where-Object { $v = $null; [version]::TryParse($_, [ref]$v) -and $v -gt [version]$version })
+    if ($newer) {
+        Write-Summary "- ${id} ${version}: skipped, winget-pkgs already has $($newer -join ', ')"
+        continue
+    }
     $same = "(?<![\w.])$([regex]::Escape($id))(?![\w.]).*(?<![\w.])$([regex]::Escape($version))(?![\w.])"
     $open = @(gh pr list --repo microsoft/winget-pkgs --state open --search "$id in:title" --json title,url --limit 100 | ConvertFrom-Json |
             Where-Object { $_.title -match $same })
