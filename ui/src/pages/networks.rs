@@ -8,25 +8,36 @@ use leptos::prelude::*;
 
 /// One card per Azure connection: its state, its networks and the traffic.
 fn hub_card(store: Store, hub: S2sHub) -> impl IntoView {
-    let traffic = format!("↓ {}  ↑ {}", fmt::bytes_iec(hub.bytes_in as f64), fmt::bytes_iec(hub.bytes_out as f64));
     let ranges = hub.remote_prefixes.join(", ");
     view! {
         <div class="az-strip-card">
-            <span class="az-hub-icon"><Icon name="cloud" size=18/></span>
-            <div class="names">
-                <strong>{hub.hub_name.clone()}</strong>
-                <span class="mono" title="Azure address ranges">{ranges}</span>
+            <div class="az-strip-row">
+                <div class="az-strip-identity">
+                    <span class="az-hub-icon"><Icon name="cloud" size=18/></span>
+                    <div class="names">
+                        <strong>{hub.hub_name.clone()}" · "{hub.transport()}</strong>
+                        <span class="mono" title="Azure address ranges">{ranges}</span>
+                    </div>
+                </div>
+                <div class="az-strip-status">
+                    {tunnel_state(&hub)}
+                    {hub.dns_ready.then(|| view! { <span class="badge ok" title="Gateway DNS listener is running">"DNS"</span> })}
+                </div>
             </div>
-            {tunnel_state(&hub)}
-            <div class="az-strip-nets">
-                {hub.networks.iter().map(|n| {
-                    let name = n.name.clone();
-                    let class = if n.missing { "chip tone-amber link" } else { "chip tone-violet link" };
-                    let title = if n.missing { format!("{} · the Docker network is gone", n.subnet) } else { n.subnet.clone() };
-                    view! { <button class=class title=title on:click=move |_| store.azure_network.set(Some(name.clone()))><Icon name="network" size=12/>{n.name.clone()}</button> }
-                }).collect_view()}
+            <div class="az-strip-row">
+                <div class="az-strip-nets">
+                    {hub.networks.iter().map(|n| {
+                        let name = n.name.clone();
+                        let class = if n.missing { "chip tone-amber link" } else { "chip tone-violet link" };
+                        let title = if n.missing { format!("{} · the Docker network is gone", n.subnet) } else { n.subnet.clone() };
+                        view! { <button class=class title=title on:click=move |_| store.azure_network.set(Some(name.clone()))><Icon name="network" size=12/><span>{n.name.clone()}</span></button> }
+                    }).collect_view()}
+                </div>
+                <div class="az-strip-traffic mono">
+                    <span>{format!("↓ {}", fmt::bytes_iec(hub.bytes_in as f64))}</span>
+                    <span>{format!("↑ {}", fmt::bytes_iec(hub.bytes_out as f64))}</span>
+                </div>
             </div>
-            <span class="az-strip-traffic mono">{traffic}</span>
         </div>
     }
 }

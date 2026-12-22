@@ -147,6 +147,7 @@ pub async fn create_container(args: &Value) -> Result<String, String> {
         compose_project: None,
         compose_service: None,
         is_devcontainer: false,
+        is_s2s: false,
     };
     with(|d| {
         for mount in request.mounts.iter().filter(|m| m.kind == MountKind::Volume) {

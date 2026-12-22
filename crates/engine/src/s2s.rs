@@ -1,13 +1,9 @@
-//! Azure site-to-site VPN for Docker networks. A privileged strongSwan container in the engine's
-//! host network namespace (`cd-s2s`) runs one IKEv2 connection per virtual network gateway.
-//! The WSL kernel has no ESP support, so strongSwan's userspace IPsec (kernel-libipsec) carries
-//! the traffic: it routes the Azure prefixes through a TUN device for the connected Docker
-//! subnets only. The container holds the whole state (labels) and the pre-shared keys
-//! (environment); removing the last connection removes the container and its image.
+//! One S2S gateway per Azure VNet. All attached Docker bridges share its transport
+//! but have independent DNS listeners. Runtime keys never enter container metadata.
 
 use crate::azure::{self, Arm};
 use crate::client::Engine;
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, ensure, Result};
 use base64::Engine as _;
 use bollard::models as bm;
 use bollard::query_parameters as qp;
@@ -15,6 +11,7 @@ use cd_models::*;
 use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
+use std::io::Read;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -24,11 +21,8 @@ const STATE_LABEL: &str = "dev.containerdesktop.s2s.state";
 const IMAGE_REPO: &str = "container-desktop/s2s";
 const DOCKERFILE: &str = include_str!("s2s/Dockerfile");
 const ENTRYPOINT: &str = include_str!("s2s/entrypoint.sh");
+const GATEWAY: &str = include_str!("s2s/gateway.py");
 const STRONGSWAN_CONF: &str = include_str!("s2s/strongswan.conf");
-/// How often the tunnel starts over with a new connection when Azure does not answer. Behind a
-/// corporate NAT that picks the public address of every new connection from a pool, Azure only
-/// answers the connections that leave from the address in the local network gateway.
-const NAT_RETRIES: u32 = 3;
 /// The longest a connect or restart waits for the tunnel. Every attempt takes about ten seconds.
 const WAIT_UP: Duration = Duration::from_secs(120);
 /// Where the tunnel container's supervisor writes how far it is (see `entrypoint.sh`).
@@ -61,7 +55,7 @@ fn unix(text: &str) -> String {
 /// The image is named after its contents, so a changed tunnel rebuilds itself.
 fn image_ref() -> String {
     let mut h = Sha256::new();
-    for part in [DOCKERFILE, ENTRYPOINT, STRONGSWAN_CONF] {
+    for part in [DOCKERFILE, ENTRYPOINT, STRONGSWAN_CONF, GATEWAY] {
         h.update(unix(part).as_bytes());
     }
     let hex: String = h.finalize().iter().take(6).map(|b| format!("{b:02x}")).collect();
@@ -218,38 +212,186 @@ fn parse_supervisor(raw: &str) -> Option<Supervisor> {
 /// What the tunnel container knows.
 struct Saved {
     hubs: Vec<S2sHub>,
-    psks: BTreeMap<String, String>,
-    running: bool,
+    running: Vec<String>,
+}
+
+fn device(id: &str) -> String {
+    format!("cd{}", &conn_key(id)[4..])
+}
+
+fn gateway_name(vnet: &str) -> String {
+    let clean: String = vnet.chars().map(|c| if c.is_ascii_alphanumeric() || ".-_".contains(c) { c } else { '-' }).collect();
+    format!("cd-s2s-{clean}")
+}
+
+fn validate(hub: &S2sHub, others: &[S2sHub]) -> Result<()> {
+    let subnets: Vec<_> = hub.networks.iter().map(|n| n.subnet.clone()).collect();
+    let dns: Vec<_> = hub.networks.iter().flat_map(|n| n.dns_servers.clone()).collect();
+    let other: Vec<_> = others.iter().filter(|h| !h.gateway_id.eq_ignore_ascii_case(&hub.gateway_id)).collect();
+    let ip = if hub.relay.is_some() { &hub.gateway_ip } else { &hub.public_ip };
+    ensure!(!hub.remote_prefixes.is_empty(), "Enter Azure address ranges");
+    ensure!(dns.iter().all(|d| d.parse::<std::net::Ipv4Addr>().is_ok()), "Enter DNS server IPv4 addresses");
+    ensure!(hub.networks.iter().all(|n| n.gateway.parse::<std::net::Ipv4Addr>().is_ok()), "A Docker bridge with a gateway address is required");
+    let routes = hub.traffic_selectors();
+    for other in &other {
+        ensure!(overlapping(&routes, &other.traffic_selectors()).is_empty(), "A route or DNS server overlaps the gateway for {}", other.vnet_name);
+    }
+    if let Some(relay) = &hub.relay {
+        let pool = Ipv4Net::parse(&relay.pool).map_err(|e| anyhow!(e))?;
+        for subnet in &subnets {
+            let local = Ipv4Net::parse(subnet).map_err(|e| anyhow!(e))?;
+            ensure!(pool.len <= local.len && pool.overlaps(&local), "Choose a Docker subnet within {}", relay.pool);
+        }
+    }
+    ensure!(overlapping(&routes, std::slice::from_ref(&hub.gateway_ip)).is_empty(), "Do not route the VPN endpoint through itself");
+    s2s_validate(&subnets, &routes, &dns, ip, &other).map_err(|e| anyhow!(e))
 }
 
 impl Engine {
-    async fn s2s_saved(&self) -> Saved {
-        let mut saved = Saved { hubs: Vec::new(), psks: BTreeMap::new(), running: false };
-        let Ok(info) = self.docker().inspect_container(CONTAINER, None::<qp::InspectContainerOptions>).await else {
-            return saved;
-        };
-        let config = info.config.unwrap_or_default();
-        if let Some(state) = config.labels.as_ref().and_then(|l| l.get(STATE_LABEL)) {
-            saved.hubs = serde_json::from_str(state).unwrap_or_default();
+    fn publish_dns(&self, hubs: &[S2sHub], networks: &[NetworkSummary]) {
+        if self.endpoint != crate::backend::relay::PIPE_ENDPOINT || !crate::backend::is_bundled() {
+            return;
         }
-        for var in config.env.unwrap_or_default() {
-            if let Some(json) = var.strip_prefix("CD_PSKS=") {
-                saved.psks = serde_json::from_str(json).unwrap_or_default();
+        let mut dns = HashMap::new();
+        for n in hubs.iter().flat_map(|h| &h.networks) {
+            if !n.dns_servers.is_empty() && networks.iter().any(|d| d.id == n.network_id && d.gateway == n.gateway && d.subnet == n.subnet) {
+                dns.insert(n.name.clone(), n.gateway.clone());
+                dns.insert(n.network_id.clone(), n.gateway.clone());
             }
         }
-        saved.running = info.state.unwrap_or_default().running.unwrap_or(false);
-        saved
+        *crate::backend::proxy::BRIDGE_DNS.write().unwrap() = dns;
+    }
+
+    pub(crate) async fn refresh_s2s_dns(&self) {
+        if self.endpoint != crate::backend::relay::PIPE_ENDPOINT || !crate::backend::is_bundled() {
+            return;
+        }
+        match self.s2s_saved().await {
+            Ok(saved) if saved.hubs.is_empty() => self.publish_dns(&[], &[]),
+            Ok(saved) => match self.networks().await {
+                Ok(networks) => self.publish_dns(&saved.hubs, &networks),
+                Err(e) => eprintln!("Cannot refresh S2S bridges: {e}"),
+            },
+            Err(e) => eprintln!("Cannot refresh S2S DNS: {e}"),
+        }
+    }
+
+    pub async fn s2s_power(&self, start: bool) -> Result<()> {
+        let _guard = busy().try_lock().map_err(|_| anyhow!("Another Azure change is still running"))?;
+        let saved = self.s2s_saved().await?;
+        let mut errors = Vec::new();
+        let mut done = Vec::new();
+        for hub in saved.hubs {
+            if saved.running.contains(&hub.container) == start || done.contains(&hub.container) {
+                continue;
+            }
+            let result = if start {
+                self.docker().start_container(&hub.container, None::<qp::StartContainerOptions>).await
+            } else {
+                self.docker().stop_container(&hub.container, Some(qp::StopContainerOptionsBuilder::default().t(20).build())).await
+            };
+            if let Err(e) = result {
+                errors.push(format!("{}: {e}", hub.container));
+            }
+            done.push(hub.container);
+        }
+        ensure!(errors.is_empty(), "{}", errors.join("; "));
+        Ok(())
+    }
+
+    pub(crate) async fn s2s_dns(&self, network: &str) -> Result<Option<String>> {
+        let saved = self.s2s_saved().await?;
+        let Some(n) = saved.hubs.iter().flat_map(|h| &h.networks).find(|n| n.name == network || n.network_id == network) else { return Ok(None) };
+        if n.gateway.is_empty() || n.dns_servers.is_empty() {
+            return Ok(None);
+        }
+        let actual = self.docker().inspect_network(network, None::<qp::InspectNetworkOptions>).await?;
+        ensure!(actual.id.as_deref() == Some(&n.network_id), "Docker network changed; reconnect it to the VNet first");
+        Ok(Some(n.gateway.clone()))
+    }
+
+    async fn s2s_saved(&self) -> Result<Saved> {
+        let mut saved = Saved { hubs: Vec::new(), running: Vec::new() };
+        let filters = HashMap::from([("label".to_owned(), vec![LABEL.to_owned()])]);
+        let opts = qp::ListContainersOptionsBuilder::default().all(true).filters(&filters).build();
+        for c in self.docker().list_containers(Some(opts)).await? {
+            let labels = c.labels.unwrap_or_default();
+            let name = c.names.as_ref().and_then(|a| a.first()).map(|n| n.trim_start_matches('/')).ok_or_else(|| anyhow!("Missing S2S container name"))?;
+            let running = c.state.map(|s| s.to_string()).as_deref() == Some("running");
+            match labels.get(LABEL).map(String::as_str) {
+                Some("tunnel") if name == CONTAINER => {
+                    let mut old: Vec<S2sHub> = serde_json::from_str(labels.get(STATE_LABEL).ok_or_else(|| anyhow!("Missing legacy gateway state"))?)?;
+                    for h in &mut old {
+                        h.container = name.into();
+                    }
+                    saved.hubs.extend(old);
+                }
+                Some("gateway") => {
+                    let opts = qp::DownloadFromContainerOptionsBuilder::default().path("/data/summary.json").build();
+                    let mut archive = Box::pin(self.docker().download_from_container(name, Some(opts)));
+                    let mut bytes = Vec::new();
+                    while let Some(chunk) = archive.next().await {
+                        match chunk {
+                            Err(bollard::errors::Error::DockerResponseServerError { status_code: 404, .. }) => break,
+                            other => bytes.extend_from_slice(&other?),
+                        }
+                        ensure!(bytes.len() < 1024 * 1024, "Gateway summary too large");
+                    }
+                    if bytes.is_empty() {
+                        continue;
+                    } // Enrollment still in progress.
+                    let mut tar = tar::Archive::new(bytes.as_slice());
+                    let mut json = String::new();
+                    tar.entries()?.next().ok_or_else(|| anyhow!("Missing gateway summary"))??.read_to_string(&mut json)?;
+                    let mut hub: S2sHub = serde_json::from_str(&json)?;
+                    ensure!(labels.get(STATE_LABEL) == Some(&hub.vnet_id), "Mismatched VNet identity for {name}");
+                    hub.container = name.to_owned();
+                    saved.hubs.push(hub);
+                }
+                _ => continue,
+            }
+            if running {
+                saved.running.push(name.into());
+            }
+        }
+        Ok(saved)
     }
 
     /// The security associations and the supervisor state, in one call into the container.
-    async fn s2s_tunnel(&self) -> (HashMap<String, SaInfo>, Option<Supervisor>) {
-        let script = format!("cat {STATE_FILE} 2>/dev/null; swanctl --list-sas --raw 2>/dev/null");
-        match self.exec_capture(CONTAINER, &["sh", "-c", &script], None).await {
+    async fn s2s_tunnel(&self, hub: &S2sHub) -> (SaInfo, Option<Supervisor>, bool) {
+        let script = if hub.relay.is_some() {
+            "test ! -e /run/dns-ready || echo dns; wg show \"$CD_DEVICE\" latest-handshakes; wg show \"$CD_DEVICE\" transfer".to_string()
+        } else {
+            format!("test ! -e /run/dns-ready || echo dns; cat {STATE_FILE} 2>/dev/null; swanctl --list-sas --raw 2>/dev/null")
+        };
+        match self.exec_capture(&hub.container, &["sh", "-c", &script], None).await {
             Ok(out) => {
                 let text = out.stdout_text();
-                (parse_sas(&text), parse_supervisor(&text))
+                let dns = text.starts_with("dns\n");
+                if let Some(relay) = &hub.relay {
+                    let mut sa = SaInfo::default();
+                    for line in text.lines() {
+                        let fields: Vec<_> = line.split_whitespace().collect();
+                        match fields.as_slice() {
+                            [key, ts] if *key == relay.public_key => {
+                                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+                                if let Ok(t) = ts.parse::<u64>() {
+                                    sa.up = t > 0 && now.abs_diff(t) < 180;
+                                    sa.established = sa.up.then(|| now.saturating_sub(t));
+                                }
+                            }
+                            [key, rx, tx] if *key == relay.public_key => {
+                                sa.bytes_in = rx.parse().unwrap_or_default();
+                                sa.bytes_out = tx.parse().unwrap_or_default();
+                            }
+                            _ => (),
+                        }
+                    }
+                    return (sa, None, dns);
+                }
+                (parse_sas(&text).remove(&conn_key(&hub.gateway_id)).unwrap_or_default(), parse_supervisor(&text), dns)
             }
-            Err(_) => (HashMap::new(), None),
+            Err(_) => (SaInfo::default(), None, false),
         }
     }
 
@@ -258,16 +400,24 @@ impl Engine {
             let rt = runtime().lock().unwrap();
             (rt.progress.clone(), rt.error.clone())
         };
-        let saved = self.s2s_saved().await;
-        let (sas, supervisor) = if saved.running { self.s2s_tunnel().await } else { (HashMap::new(), None) };
-        let networks = self.networks().await.unwrap_or_default();
+        let saved = match self.s2s_saved().await {
+            Ok(s) => s,
+            Err(e) => return S2sStatus { progress, error: Some(e.to_string()), ..Default::default() },
+        };
+        let networks = match self.networks().await {
+            Ok(n) => n,
+            Err(e) => return S2sStatus { progress, error: Some(e.to_string()), ..Default::default() },
+        };
+        self.publish_dns(&saved.hubs, &networks);
         let mut hubs = saved.hubs;
         for hub in &mut hubs {
             for n in &mut hub.networks {
-                n.missing = !networks.iter().any(|d| d.name == n.name && d.subnet == n.subnet);
+                n.missing = !networks.iter().any(|d| d.name == n.name && d.subnet == n.subnet && (n.network_id.is_empty() || n.network_id == d.id));
             }
-            let sa = sas.get(&conn_key(&hub.gateway_id)).cloned().unwrap_or_default();
-            hub.state = match (saved.running, sa.up) {
+            let running = saved.running.contains(&hub.container);
+            let (sa, supervisor, dns) = if running { self.s2s_tunnel(hub).await } else { (SaInfo::default(), None, false) };
+            hub.dns_ready = dns;
+            hub.state = match (running, sa.up) {
                 (false, _) => TunnelState::Down,
                 (true, true) => TunnelState::Up,
                 (true, false) => TunnelState::Connecting,
@@ -282,7 +432,7 @@ impl Engine {
                 _ => Trouble::None,
             };
         }
-        S2sStatus { hubs, running: saved.running, progress, error }
+        S2sStatus { hubs, running: !saved.running.is_empty(), progress, error }
     }
 
     /// Runs one change at a time and records its progress and outcome for the status.
@@ -315,194 +465,217 @@ impl Engine {
     }
 
     async fn s2s_connect_inner(&self, req: &S2sRequest, on_progress: &impl Fn()) -> Result<()> {
-        let saved = self.s2s_saved().await;
-        let (mut hubs, mut psks) = (saved.hubs, saved.psks);
-        let network = self
-            .networks()
-            .await?
-            .into_iter()
-            .find(|n| n.name == req.network)
-            .ok_or_else(|| anyhow!("the network {} does not exist", req.network))?;
-        s2s_applicable(&network).map_err(|e| anyhow!("{}: {e}", network.name))?;
-        if let Some(other) = hubs.iter().find(|h| h.gateway_id != req.gateway_id && h.networks.iter().any(|n| n.name == req.network)) {
+        let hubs = self.s2s_saved().await?.hubs;
+        let networks = self.networks().await?;
+        let network = networks.iter().find(|n| n.name == req.network).ok_or_else(|| anyhow!("the network {} does not exist", req.network))?;
+        s2s_applicable(network).map_err(|e| anyhow!("{}: {e}", network.name))?;
+        if let Some(other) = hubs.iter().find(|h| !h.gateway_id.eq_ignore_ascii_case(&req.gateway_id) && h.networks.iter().any(|n| n.name == req.network)) {
             return Err(anyhow!("{} is already connected to {}; disconnect it there first", req.network, other.hub_name));
         }
 
         self.s2s_step("Signing in to Azure", on_progress);
         let arm = Arm::new(&req.context).await?;
-        let index = hubs.iter().position(|h| h.gateway_id.eq_ignore_ascii_case(&req.gateway_id));
-        let mut hub = match index {
-            Some(i) => hubs[i].clone(),
-            None => {
-                self.s2s_step("Reading the gateway", on_progress);
-                let gw = arm.hub(&req.gateway_id).await?.ok_or_else(|| anyhow!("that is not a VPN gateway"))?;
-                if let Some(why) = gw.unusable {
-                    return Err(anyhow!("{}: {why}", gw.name));
-                }
-                let (local_gateway_name, connection_name) = azure::join_names(&gw.name);
-                S2sHub {
-                    gateway_id: gw.gateway_id,
-                    hub_name: gw.name,
-                    vnet_name: gw.vnet_name,
-                    resource_group: gw.resource_group,
-                    location: gw.location,
-                    gateway_ip: gw.public_ip,
-                    local_gateway_name,
-                    connection_name,
-                    ..Default::default()
-                }
+        self.s2s_step("Reading the gateway", on_progress);
+        let gw = if let Some(enroll) = &req.wireguard {
+            let gw = arm.relay(&req.gateway_id, &req.subscription_id).await?.ok_or_else(|| anyhow!("Relay has no public IPv4 address"))?;
+            ensure!(
+                gw.relay.as_ref().is_some_and(|r| r.vm_id == enroll.vm_id && r.public_key == enroll.public_key) && gw.public_ip == enroll.public_ip,
+                "Relay changed. Refresh before enrolling."
+            );
+            gw
+        } else {
+            arm.hub(&req.gateway_id).await?.ok_or_else(|| anyhow!("That is not a VPN gateway"))?
+        };
+        if let Some(why) = gw.unusable {
+            return Err(anyhow!("{}: {why}", gw.name));
+        }
+        ensure!(!gw.vnet_id.is_empty() && !gw.vnet_name.is_empty(), "Cannot determine the gateway VNet. Check Azure network read permissions.");
+        ensure!(
+            !hubs.iter().any(|h| h.vnet_id.eq_ignore_ascii_case(&gw.vnet_id) && !h.gateway_id.eq_ignore_ascii_case(&gw.gateway_id)),
+            "This VNet already has a gateway. Disconnect it before switching transports."
+        );
+        let existing = hubs.iter().find(|h| h.gateway_id.eq_ignore_ascii_case(&req.gateway_id));
+        let mut hub = if let Some(h) = existing {
+            ensure!(h.container != CONTAINER, "Disconnect the legacy cd-s2s tunnel first");
+            ensure!(h.relay == gw.relay && h.vnet_id.eq_ignore_ascii_case(&gw.vnet_id), "Gateway identity changed; verify it before reconnecting.");
+            ensure!(h.networks.iter().all(|n| n.name != req.network || n.network_id == network.id), "Network was recreated. Disconnect it before rebinding.");
+            h.clone()
+        } else {
+            let (local_gateway_name, connection_name) = if gw.relay.is_some() { Default::default() } else { azure::join_names(&gw.name) };
+            S2sHub {
+                gateway_id: gw.gateway_id,
+                hub_name: gw.name,
+                container: gateway_name(&gw.vnet_name),
+                vnet_id: gw.vnet_id,
+                vnet_name: gw.vnet_name,
+                relay: gw.relay,
+                resource_group: gw.resource_group,
+                location: gw.location,
+                local_gateway_name,
+                connection_name,
+                ..Default::default()
             }
         };
+        hub.gateway_ip = gw.public_ip;
         hub.context = req.context.clone();
         hub.subscription_id = req.subscription_id.clone();
         hub.subscription_name = req.subscription_name.clone();
-        hub.public_ip = req.public_ip.trim().to_string();
+        hub.public_ip = if hub.relay.is_some() { String::new() } else { req.public_ip.trim().to_string() };
         hub.remote_prefixes = clean_list(&req.remote_prefixes);
         hub.networks.retain(|n| n.name != req.network);
         hub.networks.push(S2sNetwork {
+            network_id: network.id.clone(),
+            gateway: network.gateway.clone(),
             name: network.name.clone(),
             subnet: network.subnet.clone(),
             dns_servers: clean_list(&req.dns_servers),
             missing: false,
         });
-        let subnets: Vec<String> = hub.networks.iter().map(|n| n.subnet.clone()).collect();
-        let others: Vec<&S2sHub> = hubs.iter().filter(|h| !h.gateway_id.eq_ignore_ascii_case(&hub.gateway_id)).collect();
-        let dns: Vec<String> = hub.networks.iter().flat_map(|n| n.dns_servers.clone()).collect();
-        s2s_validate(&subnets, &hub.remote_prefixes, &dns, &hub.public_ip, &others).map_err(|e| anyhow!(e))?;
-
-        self.s2s_step(&format!("Updating the local network gateway {}", hub.local_gateway_name), on_progress);
-        arm.put_local_gateway(&hub, &subnets).await?;
-        self.s2s_step(&format!("Setting up the connection {} (Azure takes a minute or two)", hub.connection_name), on_progress);
-        let psk = arm.ensure_connection(&hub).await?;
-        psks.insert(hub.gateway_id.clone(), psk);
-
-        let key = conn_key(&hub.gateway_id);
-        match index {
-            Some(i) => hubs[i] = hub,
-            None => hubs.push(hub),
+        validate(&hub, &hubs)?;
+        for n in &hub.networks {
+            ensure!(
+                networks.iter().any(|d| d.id == n.network_id && d.subnet == n.subnet && d.gateway == n.gateway),
+                "Bridge {} has changed. Reattach it before adding another bridge.",
+                n.name
+            );
         }
-        self.s2s_deploy(&hubs, &psks, on_progress).await?;
-        self.s2s_wait_up(&[key], on_progress).await;
-        Ok(())
+        let local: Vec<_> = networks.iter().map(|d| d.subnet.clone()).collect();
+        if let Some((remote, local)) = overlapping(&hub.traffic_selectors(), &local).first() {
+            return Err(anyhow!("Route {remote} overlaps Docker subnet {local}"));
+        }
+        let created = self.prepare_gateway(&mut hub, on_progress).await?;
+        let result = self.enroll_gateway(&hub, &arm, req, &network.subnet, on_progress).await;
+        if result.is_err() && created {
+            // Preserve the key for idempotent retries, even if the Azure response was lost.
+            self.docker().remove_container(&hub.container, Some(qp::RemoveContainerOptionsBuilder::default().force(true).build())).await?;
+        }
+        self.s2s_deploy(&hub, result?, on_progress).await
     }
 
-    /// Changes the DNS servers of a network, and the remote prefixes and public address of its
-    /// connection. Only a new public address (or a changed Docker subnet) touches Azure, where the
-    /// local network gateway is updated and the connection is checked.
+    async fn enroll_gateway(&self, hub: &S2sHub, arm: &Arm, req: &S2sRequest, subnet: &str, on_progress: &impl Fn()) -> Result<Option<String>> {
+        let psk = if hub.relay.is_some() {
+            self.s2s_step("Enrolling this Docker subnet on the relay", on_progress);
+            let key = self.peer_key(hub).await?;
+            azure::change_peer(hub, subnet, &key, req.wireguard.as_ref(), false).await?;
+            None
+        } else {
+            self.s2s_step(&format!("Updating the local network gateway {}", hub.local_gateway_name), on_progress);
+            let subnets: Vec<_> = hub.networks.iter().map(|n| n.subnet.clone()).collect();
+            arm.put_local_gateway(hub, &subnets).await?;
+            self.s2s_step("Setting up the VPN connection", on_progress);
+            Some(arm.ensure_connection(hub).await?)
+        };
+        Ok(psk)
+    }
+
+    /// DNS-only updates within the existing traffic selectors require no cloud access.
     pub async fn s2s_update(&self, update: &S2sUpdate, on_progress: impl Fn()) -> Result<()> {
         self.s2s_run(&on_progress, self.s2s_update_inner(update, &on_progress)).await
     }
 
     async fn s2s_update_inner(&self, update: &S2sUpdate, on_progress: &impl Fn()) -> Result<()> {
-        let saved = self.s2s_saved().await;
-        let (mut hubs, mut psks) = (saved.hubs, saved.psks);
+        let hubs = self.s2s_saved().await?.hubs;
         let i = hubs
             .iter()
             .position(|h| h.networks.iter().any(|n| n.name == update.network))
             .ok_or_else(|| anyhow!("{} is not connected to Azure", update.network))?;
         let mut hub = hubs[i].clone();
         let networks = self.networks().await?;
-        let old_subnets: Vec<String> = hub.networks.iter().map(|n| n.subnet.clone()).collect();
+        ensure!(hub.container != CONTAINER, "Disconnect the legacy cd-s2s tunnel before editing this VNet.");
         for n in &mut hub.networks {
-            if let Some(d) = networks.iter().find(|d| d.name == n.name && Ipv4Net::parse(&d.subnet).is_ok()) {
-                n.subnet = d.subnet.clone();
-            }
+            ensure!(networks.iter().any(|d| d.id == n.network_id && d.subnet == n.subnet), "Network {} changed. Disconnect and reattach it.", n.name);
             if n.name == update.network {
                 n.dns_servers = clean_list(&update.dns_servers);
             }
         }
         let subnets: Vec<String> = hub.networks.iter().map(|n| n.subnet.clone()).collect();
-        let address_changed = hub.public_ip != update.public_ip.trim();
-        hub.public_ip = update.public_ip.trim().to_string();
+        let address_changed = hub.relay.is_none() && hub.public_ip != update.public_ip.trim();
+        if address_changed {
+            hub.public_ip = update.public_ip.trim().to_string();
+        }
         hub.remote_prefixes = clean_list(&update.remote_prefixes);
-        let others: Vec<&S2sHub> = hubs.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, h)| h).collect();
-        let dns: Vec<String> = hub.networks.iter().flat_map(|n| n.dns_servers.clone()).collect();
-        s2s_validate(&subnets, &hub.remote_prefixes, &dns, &hub.public_ip, &others).map_err(|e| anyhow!(e))?;
+        validate(&hub, &hubs)?;
 
-        if address_changed || subnets != old_subnets {
+        let mut psk = None;
+        if hub.relay.is_none() && (address_changed || hubs[i].traffic_selectors() != hub.traffic_selectors()) {
             self.s2s_step("Signing in to Azure", on_progress);
             let arm = Arm::new(&hub.context).await?;
             self.s2s_step(&format!("Updating the local network gateway {}", hub.local_gateway_name), on_progress);
-            arm.put_local_gateway(&hub, &subnets).await?;
+            if address_changed {
+                arm.put_local_gateway(&hub, &subnets).await?;
+            }
             // Also brings back a connection that was deleted in Azure meanwhile (with a new key).
             self.s2s_step(&format!("Checking the connection {}", hub.connection_name), on_progress);
-            let psk = arm.ensure_connection(&hub).await?;
-            psks.insert(hub.gateway_id.clone(), psk);
+            psk = Some(arm.ensure_connection(&hub).await?);
         }
-        let key = conn_key(&hub.gateway_id);
-        hubs[i] = hub;
-        self.s2s_deploy(&hubs, &psks, on_progress).await?;
-        self.s2s_wait_up(&[key], on_progress).await;
-        Ok(())
+        self.s2s_deploy(&hub, psk, on_progress).await
     }
 
     /// Takes a network off its connection. With `update_azure`, the local network gateway drops
     /// its subnet, or, for the last network of a gateway, this machine's connection and local
-    /// network gateway are deleted. The tunnel container and image go with the last connection.
+    /// network gateway are deleted. WireGuard revokes only the selected subnet.
     pub async fn s2s_disconnect(&self, network: &str, update_azure: bool, on_progress: impl Fn()) -> Result<()> {
         self.s2s_run(&on_progress, self.s2s_disconnect_inner(network, update_azure, &on_progress)).await
     }
 
     async fn s2s_disconnect_inner(&self, network: &str, update_azure: bool, on_progress: &impl Fn()) -> Result<()> {
-        let saved = self.s2s_saved().await;
-        let (mut hubs, mut psks) = (saved.hubs, saved.psks);
-        let i = hubs
-            .iter()
-            .position(|h| h.networks.iter().any(|n| n.name == network))
-            .ok_or_else(|| anyhow!("{network} is not connected to Azure"))?;
+        let hubs = self.s2s_saved().await?.hubs;
+        let i = hubs.iter().position(|h| h.networks.iter().any(|n| n.name == network)).ok_or_else(|| anyhow!("{network} is not connected to Azure"))?;
         let mut hub = hubs[i].clone();
+        let subnet = hub.networks.iter().find(|n| n.name == network).unwrap().subnet.clone();
         hub.networks.retain(|n| n.name != network);
+        ensure!(
+            hub.container != CONTAINER || (hub.networks.is_empty() && hubs.iter().filter(|h| h.container == CONTAINER).count() == 1),
+            "Shared legacy cd-s2s connection: migrate before removing individual networks."
+        );
+        let mut psk = None;
         if update_azure {
             self.s2s_step("Signing in to Azure", on_progress);
             let arm = Arm::new(&hub.context).await?;
-            if hub.networks.is_empty() {
+            if let Some(relay) = &hub.relay {
+                let gw = arm.relay(&hub.gateway_id, &hub.subscription_id).await?.ok_or_else(|| anyhow!("Relay is missing"))?;
+                ensure!(gw.relay.as_ref() == Some(relay), "Relay identity changed");
+                azure::change_peer(&hub, &subnet, &self.peer_key(&hub).await?, None, true).await?;
+            } else if hub.networks.is_empty() {
                 self.s2s_step(&format!("Removing {} and {} from Azure", hub.connection_name, hub.local_gateway_name), on_progress);
                 arm.remove_connection(&hub).await?;
             } else {
                 self.s2s_step(&format!("Updating the local network gateway {}", hub.local_gateway_name), on_progress);
                 let subnets: Vec<String> = hub.networks.iter().map(|n| n.subnet.clone()).collect();
                 arm.put_local_gateway(&hub, &subnets).await?;
+                psk = Some(arm.ensure_connection(&hub).await?);
             }
         }
         if hub.networks.is_empty() {
-            psks.remove(&hub.gateway_id);
-            hubs.remove(i);
-        } else {
-            hubs[i] = hub;
-        }
-        if hubs.is_empty() {
             self.s2s_step("Removing the tunnel", on_progress);
-            self.s2s_remove_container().await;
-            self.s2s_remove_images(None).await;
+            let docker = self.docker();
+            if !update_azure && hub.container != CONTAINER {
+                self.exec_capture(&hub.container, &["rm", "-f", "/data/summary.json", "/data/hub.json", "/data/swanctl.conf"], None).await?.ok()?;
+            }
+            docker.stop_container(&hub.container, Some(qp::StopContainerOptionsBuilder::default().t(20).build())).await?;
+            docker.remove_container(&hub.container, None::<qp::RemoveContainerOptions>).await?;
+            if hub.container != CONTAINER && update_azure {
+                docker.remove_volume(&format!("cd-s2s-{}", device(&hub.vnet_id)), None::<qp::RemoveVolumeOptions>).await?;
+            }
             Ok(())
         } else {
-            self.s2s_deploy(&hubs, &psks, on_progress).await
+            self.s2s_deploy(&hub, psk, on_progress).await
         }
     }
 
-    async fn s2s_remove_container(&self) {
-        let docker = self.docker();
-        let _ = docker.stop_container(CONTAINER, Some(qp::StopContainerOptionsBuilder::default().t(10).build())).await;
-        let _ = docker.remove_container(CONTAINER, Some(qp::RemoveContainerOptionsBuilder::default().force(true).build())).await;
-    }
-
-    /// Removes tunnel images, except `keep`.
-    async fn s2s_remove_images(&self, keep: Option<&str>) {
-        let docker = self.docker();
-        let mut filters: HashMap<String, Vec<String>> = HashMap::new();
-        filters.insert("reference".to_string(), vec![IMAGE_REPO.to_string()]);
-        let opts = qp::ListImagesOptionsBuilder::default().filters(&filters).build();
-        for image in docker.list_images(Some(opts)).await.unwrap_or_default() {
-            if keep.is_some_and(|k| image.repo_tags.iter().any(|t| t == k)) {
-                continue;
-            }
-            let _ = docker.remove_image(&image.id, Some(qp::RemoveImageOptionsBuilder::default().force(true).build()), None).await;
-        }
+    async fn peer_key(&self, hub: &S2sHub) -> Result<String> {
+        let out = self.exec_capture(&hub.container, &["sh", "-c", "for i in $(seq 50); do if [ -s /data/client.pub ]; then cat /data/client.pub; exit; fi; sleep .1; done; echo 'Gateway key not ready' >&2; exit 1"], None).await?.ok()?;
+        Ok(out.stdout_text().trim().into())
     }
 
     async fn s2s_build_image(&self, tag: &str) -> Result<()> {
         let mut tar = tar::Builder::new(Vec::new());
-        for (name, text, mode) in [("Dockerfile", DOCKERFILE, 0o644), ("entrypoint.sh", ENTRYPOINT, 0o755), ("strongswan.conf", STRONGSWAN_CONF, 0o644)] {
+        for (name, text, mode) in [
+            ("Dockerfile", DOCKERFILE, 0o644),
+            ("entrypoint.sh", ENTRYPOINT, 0o755),
+            ("strongswan.conf", STRONGSWAN_CONF, 0o644),
+            ("gateway.py", GATEWAY, 0o755),
+        ] {
             let data = unix(text).into_bytes();
             let mut header = tar::Header::new_gnu();
             header.set_size(data.len() as u64);
@@ -523,105 +696,114 @@ impl Engine {
                 last = line.trim().to_string();
             }
         }
-        self.docker()
-            .inspect_image(tag)
-            .await
-            .map(|_| ())
-            .map_err(|_| anyhow!("the tunnel image was not built ({last})"))
+        self.docker().inspect_image(tag).await.map(|_| ()).map_err(|_| anyhow!("the tunnel image was not built ({last})"))
     }
 
-    /// (Re)creates the tunnel container for these connections.
-    async fn s2s_deploy(&self, hubs: &[S2sHub], psks: &BTreeMap<String, String>, on_progress: &impl Fn()) -> Result<()> {
+    async fn prepare_gateway(&self, hub: &mut S2sHub, on_progress: &impl Fn()) -> Result<bool> {
         let docker = self.docker();
         let image = image_ref();
+        let dev = device(&hub.vnet_id);
+        for suffix in ["", &format!("-{dev}")] {
+            let name = format!("{}{suffix}", hub.container);
+            match docker.inspect_container(&name, None::<qp::InspectContainerOptions>).await {
+                Ok(info) => {
+                    let labels = info.config.unwrap_or_default().labels.unwrap_or_default();
+                    if labels.get(LABEL).is_some_and(|s| s == "gateway") && labels.get(STATE_LABEL) == Some(&hub.vnet_id) {
+                        hub.container = name;
+                        if info.state.unwrap_or_default().running != Some(true) {
+                            docker.start_container(&hub.container, None::<qp::StartContainerOptions>).await?;
+                        }
+                        return Ok(false);
+                    }
+                    ensure!(suffix.is_empty(), "Container name {name} is already in use");
+                }
+                Err(bollard::errors::Error::DockerResponseServerError { status_code: 404, .. }) => {
+                    hub.container = name;
+                    break;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
         if docker.inspect_image(&image).await.is_err() {
             self.s2s_step("Building the tunnel image (first time only, about a minute)", on_progress);
             self.s2s_build_image(&image).await?;
         }
         self.s2s_step("Starting the tunnel", on_progress);
-        let config = render_swanctl(hubs, psks)?;
-        let stored: Vec<S2sHub> = hubs
-            .iter()
-            .map(|h| S2sHub {
-                networks: h.networks.iter().map(|n| S2sNetwork { missing: false, ..n.clone() }).collect(),
-                state: TunnelState::Down,
-                established: None,
-                bytes_in: 0,
-                bytes_out: 0,
-                trouble: Trouble::None,
-                retry: 0,
-                retries: 0,
-                ..h.clone()
-            })
-            .collect();
-        let mut labels = HashMap::new();
-        labels.insert(LABEL.to_string(), "tunnel".to_string());
-        labels.insert(STATE_LABEL.to_string(), serde_json::to_string(&stored)?);
-        let env = vec![
-            format!("CD_SWANCTL={}", base64::engine::general_purpose::STANDARD.encode(config.as_bytes())),
-            format!("CD_PSKS={}", serde_json::to_string(psks)?),
-            format!("CD_RETRIES={NAT_RETRIES}"),
-        ];
+        let labels = HashMap::from([(LABEL.to_owned(), "gateway".into()), (STATE_LABEL.to_owned(), hub.vnet_id.clone())]);
         let body = bm::ContainerCreateBody {
             image: Some(image.clone()),
             labels: Some(labels),
-            env: Some(env),
+            env: Some(vec![format!("CD_DEVICE={dev}")]),
             host_config: Some(bm::HostConfig {
-                privileged: Some(true),
+                cap_add: Some(vec!["NET_ADMIN".into()]),
+                devices: Some(vec![bm::DeviceMapping {
+                    path_on_host: Some("/dev/net/tun".into()),
+                    path_in_container: Some("/dev/net/tun".into()),
+                    cgroup_permissions: Some("rwm".into()),
+                }]),
                 network_mode: Some("host".to_string()),
-                binds: Some(vec!["/lib/modules:/lib/modules:ro".to_string()]),
+                binds: Some(vec![format!("cd-s2s-{dev}:/data")]),
                 restart_policy: Some(bm::RestartPolicy { name: Some(bm::RestartPolicyNameEnum::UNLESS_STOPPED), maximum_retry_count: None }),
                 ..Default::default()
             }),
             ..Default::default()
         };
-        self.s2s_remove_container().await;
-        let opts = qp::CreateContainerOptionsBuilder::default().name(CONTAINER).build();
+        let opts = qp::CreateContainerOptionsBuilder::default().name(&hub.container).build();
         docker.create_container(Some(opts), body).await?;
-        docker.start_container(CONTAINER, None::<qp::StartContainerOptions>).await?;
-        self.s2s_remove_images(Some(&image)).await;
-        Ok(())
+        docker.start_container(&hub.container, None::<qp::StartContainerOptions>).await?;
+        Ok(true)
+    }
+
+    async fn s2s_deploy(&self, hub: &S2sHub, psk: Option<String>, on_progress: &impl Fn()) -> Result<()> {
+        self.s2s_step("Applying routing and DNS", on_progress);
+        let swan = if let Some(psk) = psk {
+            Some(render_swanctl(std::slice::from_ref(hub), &BTreeMap::from([(hub.gateway_id.clone(), psk)]))?)
+        } else {
+            hub.relay.as_ref().map(|_| String::new())
+        };
+        let data = serde_json::to_vec(&serde_json::json!({"hub":hub, "routes":hub.traffic_selectors(), "swan":swan}))?;
+        self.exec_capture(&hub.container, &["python3", "/usr/local/bin/gateway.py", "apply"], Some(data)).await?.ok()?;
+        self.s2s_wait_up(hub, on_progress).await
     }
 
     /// Restarts the tunnel. It starts over with a fresh set of retries, which is what to do after
     /// it gave up on Azure not answering.
-    pub async fn s2s_restart(&self, on_progress: impl Fn()) -> Result<()> {
-        self.s2s_run(&on_progress, self.s2s_restart_inner(&on_progress)).await
+    pub async fn s2s_restart(&self, network: &str, on_progress: impl Fn()) -> Result<()> {
+        self.s2s_run(&on_progress, self.s2s_restart_inner(network, &on_progress)).await
     }
 
-    async fn s2s_restart_inner(&self, on_progress: &impl Fn()) -> Result<()> {
-        let saved = self.s2s_saved().await;
-        if saved.hubs.is_empty() {
-            return Err(anyhow!("no network is connected to Azure"));
-        }
+    async fn s2s_restart_inner(&self, network: &str, on_progress: &impl Fn()) -> Result<()> {
+        let saved = self.s2s_saved().await?;
+        let hub = saved.hubs.iter().find(|h| h.networks.iter().any(|n| n.name == network)).ok_or_else(|| anyhow!("Not connected to Azure"))?;
         self.s2s_step("Restarting the tunnel", on_progress);
         let opts = qp::RestartContainerOptionsBuilder::default().t(10).build();
-        self.docker().restart_container(CONTAINER, Some(opts)).await?;
-        let keys: Vec<String> = saved.hubs.iter().map(|h| conn_key(&h.gateway_id)).collect();
-        self.s2s_wait_up(&keys, on_progress).await;
-        Ok(())
+        self.docker().restart_container(&hub.container, Some(opts)).await?;
+        self.s2s_wait_up(hub, on_progress).await
     }
 
-    /// Waits for the tunnel to come up, through the retries it makes itself. Not coming up is not
-    /// an error: the status shows it, and why it may be.
-    async fn s2s_wait_up(&self, keys: &[String], on_progress: &impl Fn()) {
+    async fn s2s_wait_up(&self, hub: &S2sHub, on_progress: &impl Fn()) -> Result<()> {
         let started = Instant::now();
         let mut shown = String::new();
         while started.elapsed() < WAIT_UP {
-            let (sas, supervisor) = self.s2s_tunnel().await;
-            if keys.iter().all(|k| sas.get(k).is_some_and(|s| s.up)) {
-                return;
+            let (sa, supervisor, _) = self.s2s_tunnel(hub).await;
+            if sa.up {
+                return Ok(());
             }
             if supervisor.is_some_and(|s| matches!(s.phase, Phase::Failed | Phase::Stuck)) {
-                return;
+                return Err(anyhow!("{} could not establish IPsec. Check the gateway logs and public egress IP.", hub.container));
             }
-            let text = supervisor.map_or_else(|| "Waiting for Azure to answer".to_string(), |s| s.waiting_text());
+            let text = if hub.relay.is_some() {
+                "Waiting for the WireGuard handshake".into()
+            } else {
+                supervisor.map_or_else(|| "Waiting for Azure to answer".to_string(), |s| s.waiting_text())
+            };
             if text != shown {
                 self.s2s_step(&text, on_progress);
                 shown = text;
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
+        Err(anyhow!("{} is configured but did not establish a tunnel within {} seconds", hub.container, WAIT_UP.as_secs()))
     }
 }
 
@@ -642,6 +824,23 @@ list-sas reply {}\n";
     }
 
     #[test]
+    fn reject_unroutable_bridges_and_dns_loops_before_enrollment() {
+        let mut hub = S2sHub {
+            gateway_ip: "203.0.113.1".into(),
+            relay: Some(WireGuardRelay { pool: "172.29.0.0/16".into(), ..Default::default() }),
+            remote_prefixes: vec!["10.10.0.0/16".into()],
+            networks: vec![S2sNetwork { gateway: "172.29.1.1".into(), subnet: "172.29.1.0/24".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        assert!(validate(&hub, &[]).is_ok());
+        hub.networks[0].dns_servers = vec!["172.29.1.1".into()];
+        assert!(validate(&hub, &[]).is_err());
+        hub.networks[0].dns_servers = vec!["10.10.0.4".into()];
+        hub.networks[0].subnet = "172.28.0.0/15".into();
+        assert!(validate(&hub, &[]).is_err());
+    }
+
+    #[test]
     fn renders_one_connection_per_gateway() {
         let hub = S2sHub {
             gateway_id: "/subscriptions/x/resourceGroups/rg/providers/Microsoft.Network/virtualNetworkGateways/vgw".into(),
@@ -650,8 +849,8 @@ list-sas reply {}\n";
             public_ip: "203.0.113.70".into(),
             remote_prefixes: vec!["10.100.0.0/22".into()],
             networks: vec![
-                S2sNetwork { name: "a".into(), subnet: "172.29.10.0/24".into(), dns_servers: vec!["10.200.0.4".into()], missing: false },
-                S2sNetwork { name: "b".into(), subnet: "172.29.11.0/24".into(), dns_servers: vec![], missing: false },
+                S2sNetwork { name: "a".into(), subnet: "172.29.10.0/24".into(), dns_servers: vec!["10.200.0.4".into()], ..Default::default() },
+                S2sNetwork { name: "b".into(), subnet: "172.29.11.0/24".into(), ..Default::default() },
             ],
             ..Default::default()
         };

@@ -1,7 +1,5 @@
 #!/bin/sh
-# Container Desktop site-to-site tunnel. Runs in the engine's host network namespace:
-# charon routes the Azure prefixes through the TUN device ipsec0 for the Docker subnets in the
-# connections, and the rules below let that traffic past Docker's own firewall rules.
+# One IKE supervisor per VNet. gateway.py owns the per-interface routes and rules.
 #
 # Behind a corporate NAT that picks the public address of every new connection from a pool, Azure
 # only answers the connections that leave from the address in the local network gateway. When
@@ -23,32 +21,6 @@ ATTEMPTS=$((RETRIES + 1))
 # A stopped tunnel leaves nothing behind, but a killed one might.
 rm -f "$STATE" "$STATE.new"
 log() { echo "cd-s2s: $*"; }
-
-add() {
-  table=$1; chain=$2; shift 2
-  iptables -w -t "$table" -C "$chain" "$@" 2>/dev/null || iptables -w -t "$table" -I "$chain" 1 "$@"
-}
-
-del() {
-  table=$1; chain=$2; shift 2
-  while iptables -w -t "$table" -D "$chain" "$@" 2>/dev/null; do :; done
-}
-
-rules() {
-  # Traffic into the tunnel keeps its container address (no masquerading) ...
-  $1 nat POSTROUTING -o ipsec0 -j ACCEPT
-  # ... and Docker must neither drop the answers nor isolate the bridge from the tunnel.
-  $1 raw PREROUTING -i ipsec0 -j ACCEPT
-  if iptables -w -n -L DOCKER-USER >/dev/null 2>&1; then
-    $1 filter DOCKER-USER -o ipsec0 -j ACCEPT
-    $1 filter DOCKER-USER -i ipsec0 -j ACCEPT
-  else
-    $1 filter FORWARD -o ipsec0 -j ACCEPT
-    $1 filter FORWARD -i ipsec0 -j ACCEPT
-  fi
-  # The tunnel has a smaller MTU than the bridges.
-  $1 mangle FORWARD -o ipsec0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
-}
 
 CHARON=""
 attempt=1
@@ -74,13 +46,11 @@ stop_charon() {
     CHARON=""
   fi
   rm -f /var/run/charon.pid /var/run/charon.vici /var/run/charon.ctl /var/run/charon.enfy /var/run/charon.lkp
-  while ip rule del table 220 2>/dev/null; do :; done
 }
 
 stop() {
   log "stopping"
   stop_charon
-  rules del
   rm -f "$STATE"
   exit 0
 }
@@ -102,7 +72,7 @@ free_port() {
 
 # charon talks to Azure from its NAT-T port (the connections use remote_port 4500).
 start_charon() {
-  printf 'charon {\n  port_nat_t = %s\n}\n' "$1" > /etc/strongswan.d/zzz-local-port.conf
+  printf 'charon {\n  port = 0\n  port_nat_t = %s\n  install_routes = no\n}\n' "$1" > /etc/strongswan.d/zzz-local-port.conf
   # Line-buffered, so that `docker logs` shows what charon does as it happens.
   stdbuf -oL /usr/lib/ipsec/charon &
   CHARON=$!
@@ -150,7 +120,6 @@ give_up() {
   while :; do
     sleep 15 &
     wait $!
-    rules add
   done
 }
 
@@ -160,9 +129,8 @@ if [ ! -c /dev/net/tun ]; then
 fi
 
 umask 077
-echo "${CD_SWANCTL:-}" | base64 -d > /etc/swanctl/conf.d/container-desktop.conf
+cp /data/swanctl.conf /etc/swanctl/conf.d/container-desktop.conf || exit 1
 
-rules add
 # Docker may start the container before the network is there (at boot).
 i=0
 while [ $i -lt 60 ] && [ -z "$(ip route show default 2>/dev/null)" ]; do
@@ -180,12 +148,9 @@ while :; do
   wait $!
   if ! alive; then
     log "charon exited"
-    rules del
     exit 1
   fi
   tick=$((tick + 1))
-  # Docker rebuilds its chains when it restarts, so keep the rules in place.
-  [ $((tick % 15)) -eq 0 ] && rules add
   now=$(date +%s)
   observe
 

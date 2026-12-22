@@ -38,10 +38,15 @@ pub fn spawn(engine: Engine, emitter: Arc<dyn Emitter>) -> JoinHandle<()> {
         let docker = engine.docker().clone();
         let opts = qp::EventsOptionsBuilder::default().build();
         let mut stream = Box::pin(docker.events(Some(opts)));
+        engine.refresh_s2s_dns().await;
         while let Some(Ok(msg)) = stream.next().await {
+            let gateway = msg.actor.as_ref().and_then(|a| a.attributes.as_ref()).is_some_and(|a| a.contains_key("dev.containerdesktop.s2s"));
             if let Some(event) = map(msg) {
                 emitter.event(&event);
                 emitter.changed();
+                if (gateway || event.kind == "network") && matches!(event.action.as_str(), "start" | "destroy" | "create" | "rename") {
+                    engine.refresh_s2s_dns().await;
+                }
             }
         }
     })

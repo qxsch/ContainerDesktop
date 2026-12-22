@@ -1,8 +1,7 @@
 //! Azure for the site-to-site VPN. Sign-in stays with the Az PowerShell module: the app asks it
 //! for short-lived Azure Resource Manager tokens of the chosen context (process scope, so the
-//! user's default context is untouched) and never sees credentials. Everything else is plain ARM
-//! REST. Of Azure objects, only the local network gateway and the connection that represent this
-//! machine are ever created or deleted.
+//! user's default context is untouched). Discovery uses ARM. VPN Gateway manages a local network
+//! gateway and connection; WireGuard enrollment uses Az.Compute or a relay invitation.
 
 use anyhow::{anyhow, Result};
 use base64::Engine as _;
@@ -17,6 +16,8 @@ use tokio::process::Command;
 
 const ARM: &str = "https://management.azure.com";
 const NETWORK_API: &str = "2024-05-01";
+mod wireguard;
+pub(crate) use wireguard::change_peer;
 /// Tag on everything the app creates in Azure.
 pub const CREATED_BY: &str = "ContainerDesktop";
 
@@ -383,6 +384,7 @@ impl Arm {
             }
         }
         if let Some((vnet_id, _)) = ip_config["subnet"]["id"].as_str().and_then(|id| id.split_once("/subnets/")) {
+            hub.vnet_id = vnet_id.to_string();
             if let Ok(vnet) = self.get(&format!("{vnet_id}?api-version={NETWORK_API}")).await {
                 hub.vnet_name = s(&vnet["name"]);
                 hub.vnet_prefixes = strings(&vnet["properties"]["addressSpace"]["addressPrefixes"]);

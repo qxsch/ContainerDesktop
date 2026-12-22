@@ -1,7 +1,4 @@
-//! Azure site-to-site connections of Docker networks: connect a network to an existing virtual
-//! network gateway, change its DNS servers and routing, and disconnect it again. Sign-in comes
-//! from Az PowerShell; the app never creates Azure infrastructure, only this machine's local
-//! network gateway and connection.
+//! Connect Docker bridges to a VNet using VPN Gateway or a WireGuard relay.
 
 use crate::api;
 use crate::components::*;
@@ -233,6 +230,14 @@ fn ConnectView(network: String) -> impl IntoView {
     let sub = RwSignal::new(String::new());
     let hubs: RwSignal<Option<Result<Vec<AzHub>, String>>> = RwSignal::new(None);
     let gateway = RwSignal::new(String::new());
+    let wireguard = RwSignal::new(false);
+    let manual = RwSignal::new(false);
+    let username = RwSignal::new(String::new());
+    let password = RwSignal::new(String::new());
+    let relay = Memo::new(move |_| {
+        let id = gateway.get();
+        hubs.with(|s| s.as_ref()?.as_ref().ok()?.iter().find(|h| h.gateway_id == id && h.relay.is_some()).cloned())
+    });
     let prefixes = RwSignal::new(String::new());
     let dns = RwSignal::new(String::new());
     let public_ip = RwSignal::new(String::new());
@@ -249,9 +254,7 @@ fn ConnectView(network: String) -> impl IntoView {
             let keep = found.contexts.iter().any(|c| c.name == current);
             let first = found.contexts.first().map(|c| c.name.clone());
             contexts.set(Some(found));
-            if !keep {
-                context.set(first.unwrap_or_default());
-            }
+            context.set(if keep { current } else { first.unwrap_or_default() });
         });
     };
     load_contexts();
@@ -268,9 +271,11 @@ fn ConnectView(network: String) -> impl IntoView {
             detecting.set(false);
         });
     };
-    detect();
-
     let choose = move |hub: &AzHub| {
+        password.set(String::new());
+        username.set(String::new());
+        manual.set(hub.relay.as_ref().is_some_and(|r| !r.self_enroll));
+        dns.set(hub.relay.as_ref().map(|r| r.dns.clone()).unwrap_or_default());
         gateway.set(hub.gateway_id.clone());
         let existing = store.s2s.with_untracked(|s| s.hubs.iter().find(|h| h.gateway_id.eq_ignore_ascii_case(&hub.gateway_id)).cloned());
         match existing {
@@ -282,12 +287,14 @@ fn ConnectView(network: String) -> impl IntoView {
                 let mut all = hub.vnet_prefixes.clone();
                 all.extend(hub.peered_prefixes.iter().cloned());
                 prefixes.set(all.join("\n"));
+                if hub.relay.is_none() && public_ip.get_untracked().is_empty() && !detecting.get_untracked() { detect(); }
             }
         }
     };
 
     Effect::new(move |_| {
         let ctx = context.get();
+        sub.set(String::new());
         subs.set(None);
         hubs.set(None);
         gateway.set(String::new());
@@ -312,15 +319,21 @@ fn ConnectView(network: String) -> impl IntoView {
 
     Effect::new(move |_| {
         let s = sub.get();
+        let wg = wireguard.get();
         hubs.set(None);
         gateway.set(String::new());
-        let ctx = context.get_untracked();
+        password.set(String::new());
+        username.set(String::new());
+        prefixes.set(String::new());
+        dns.set(String::new());
+        error.set(None);
+        let ctx = context.get();
         if s.is_empty() || ctx.is_empty() {
             return;
         }
         spawn_local(async move {
-            let result = api::az_hubs(&ctx, &s).await;
-            if sub.get_untracked() != s {
+            let result = if wg { api::az_relays(&ctx, &s).await } else { api::az_hubs(&ctx, &s).await };
+            if sub.get_untracked() != s || context.get_untracked() != ctx || wireguard.get_untracked() != wg {
                 return;
             }
             if let Ok(list) = &result {
@@ -352,7 +365,19 @@ fn ConnectView(network: String) -> impl IntoView {
         });
         subnets.push(subnet_for_problem.clone());
         let refs: Vec<&S2sHub> = others.iter().collect();
-        s2s_validate(&subnets, &split_list(&prefixes.get()), &split_list(&dns.get()), public_ip.get().trim(), &refs).err()
+        let mut ip = public_ip.get();
+        if wireguard.get() {
+            let Some(chosen) = relay.get() else { return Some(String::new()) };
+            let r = chosen.relay?;
+            ip = chosen.public_ip;
+            if let (Ok(pool), Ok(net)) = (Ipv4Net::parse(&r.pool), Ipv4Net::parse(&subnet_for_problem)) {
+                if !pool.overlaps(&net) || net.len < pool.len {
+                    return Some(format!("Choose a Docker network within the relay's routed pool ({}).", r.pool));
+                }
+            }
+            if manual.get() && (username.get().trim().is_empty() || password.get().is_empty()) { return Some(String::new()); }
+        }
+        s2s_validate(&subnets, &split_list(&prefixes.get()), &split_list(&dns.get()), ip.trim(), &refs).err()
     });
     let running = Memo::new(move |_| submitted.get() && store.s2s.with(|s| s.progress.is_some()));
 
@@ -373,6 +398,13 @@ fn ConnectView(network: String) -> impl IntoView {
             s.as_ref().and_then(|r| r.as_ref().ok()).and_then(|l| l.iter().find(|x| x.id == subscription_id).map(|x| x.name.clone()))
         });
         let request = S2sRequest {
+            wireguard: relay.get_untracked().and_then(|h| h.relay.map(|r| WireGuardEnrollment {
+                vm_id: r.vm_id,
+                public_ip: h.public_ip,
+                public_key: r.public_key,
+                username: username.get_untracked().trim().to_string(),
+                password: manual.get_untracked().then(|| password.get_untracked()),
+            })),
             network: net_for_submit.clone(),
             context: context.get_untracked(),
             subscription_id: subscription_id.clone(),
@@ -382,6 +414,7 @@ fn ConnectView(network: String) -> impl IntoView {
             dns_servers: split_list(&dns.get_untracked()),
             public_ip: public_ip.get_untracked().trim().to_string(),
         };
+        password.set(String::new());
         error.set(None);
         submitted.set(true);
         spawn_local(async move {
@@ -432,8 +465,11 @@ fn ConnectView(network: String) -> impl IntoView {
 
     let gateways = move || match hubs.get() {
         None if sub.get().is_empty() => view! { <span class="faint">"Choose a subscription first."</span> }.into_any(),
-        None => loading("Looking for VPN gateways…").into_any(),
+        None => loading(if wireguard.get() { "Looking for WireGuard relays…" } else { "Looking for VPN gateways…" }).into_any(),
         Some(Err(e)) => view! { <div class="form-error">{e}</div> }.into_any(),
+        Some(Ok(list)) if list.is_empty() && wireguard.get() => view! {
+            <p class="az-help">"No VMs tagged containerdesktop=wireguardrelay with a public IPv4 address. Run scripts\\wireguard\\New-WireGuardRelay.ps1, then refresh."</p>
+        }.into_any(),
         Some(Ok(list)) if list.is_empty() => view! {
             <span class="faint">"No virtual network gateway in this subscription. Container Desktop joins existing VPN gateways; it never creates Azure infrastructure."</span>
         }
@@ -480,24 +516,51 @@ fn ConnectView(network: String) -> impl IntoView {
     };
     let settings = move || {
         (!gateway.get().is_empty()).then(|| view! {
+            {move || relay.get().and_then(|h| h.relay).map(|r| {
+                let can_choose = r.self_enroll && !r.enrollment_host.is_empty();
+                view! {
+                    <div class="field">
+                        <label class="field-label">"Enrollment"</label>
+                        <div class="seg" style:display=if can_choose { "" } else { "none" }>
+                            {r.self_enroll.then(|| view! {
+                                <button class:on=move || !manual.get() on:click=move |_| { password.set(String::new()); manual.set(false); }>"Use Azure access"</button>
+                            })}
+                            {(can_choose || !r.self_enroll).then(|| view! {
+                                <button class:on=move || manual.get() on:click=move |_| manual.set(true)>"Use credentials"</button>
+                            })}
+                        </div>
+                        {move || if manual.get() {
+                            view! {
+                                <div class="az-row az-gap">
+                                    <input class="input" placeholder="Relay username" autocomplete="off" prop:value=move || username.get() on:input=move |ev| username.set(event_target_value(&ev))/>
+                                    <input class="input" type="password" placeholder="Invitation password" autocomplete="off" prop:value=move || password.get() on:input=move |ev| password.set(event_target_value(&ev))/>
+                                </div>
+                                <p class="az-help">{format!("One-time enrollment via https://{}. Not your Azure or VM password.", r.enrollment_host)}</p>
+                            }.into_any()
+                        } else {
+                            view! { <p class="az-help">"Use Azure access to register this bridge via Run Command. Requires VM operator access."</p> }.into_any()
+                        }}
+                    </div>
+                }
+            })}
             <div class="field">
-                <label class="field-label">"Azure address ranges"</label>
-                <textarea class="input area" rows="3" spellcheck="false" prop:value=move || prefixes.get() on:input=move |ev| prefixes.set(event_target_value(&ev))></textarea>
-                <p class="az-help">"Traffic from this network to these ranges goes through the tunnel; everything else leaves as before. One prefix per line."</p>
-            </div>
-            <div class="field">
-                <label class="field-label">"DNS servers for containers (optional)"</label>
+                <label class="field-label">"Forward DNS to (optional)"</label>
                 <textarea class="input area" rows="2" spellcheck="false" placeholder="10.100.2.4" prop:value=move || dns.get() on:input=move |ev| dns.set(event_target_value(&ev))></textarea>
-                <p class="az-help">"For example the inbound endpoint of an Azure DNS Private Resolver, so private endpoints resolve to private addresses. Containers use them with --dns; the dialog shows how once connected."</p>
+                <p class="az-help">{move || if wireguard.get() { "Defaults to the relay. Replace it with Azure DNS Private Resolver or other reachable servers, one per line." } else { "Use a reachable DNS server such as an Azure DNS Private Resolver inbound endpoint." }}</p>
             </div>
-            {address_field(public_ip, seen, detecting, detect)}
+            <details class="az-more">
+                <summary>"Azure routes · "{move || split_list(&prefixes.get()).join(", ")}</summary>
+                <textarea class="input area" rows="3" aria-label="Azure address ranges" spellcheck="false" prop:value=move || prefixes.get() on:input=move |ev| prefixes.set(event_target_value(&ev))></textarea>
+                <p class="az-help">"Only traffic to these ranges and the DNS servers above goes through the tunnel. One prefix per line."</p>
+            </details>
+            {move || (!wireguard.get()).then(|| address_field(public_ip, seen, detecting, detect))}
             {move || joining().map(|h| view! {
                 <div class="az-hint">
                     <Icon name="link" size=18/>
                     <div class="names">
-                        <strong>{format!("Joins this machine's connection {}", h.connection_name)}</strong>
+                        <strong>{format!("Shares gateway {}", h.container)}</strong>
                         <span>{format!(
-                            "Already used by {}. The address ranges and the public address belong to the connection and change for every network on it.",
+                            "Already used by {}. The routed ranges are shared by every network on this VNet.",
                             h.networks.iter().map(|n| n.name.clone()).collect::<Vec<_>>().join(", ")
                         )}</span>
                     </div>
@@ -531,11 +594,15 @@ fn ConnectView(network: String) -> impl IntoView {
                         progress_card(store, "A new connection takes Azure a minute or two. You can close this dialog; the Networks page keeps showing the progress.").into_any()
                     } else {
                         view! {
+                            <div class="seg az-transport">
+                                <button class:on=move || !wireguard.get() on:click=move |_| wireguard.set(false)><Icon name="cloud" size=16/>"VPN Gateway"</button>
+                                <button class:on=move || wireguard.get() on:click=move |_| wireguard.set(true)><Icon name="network" size=16/>"WireGuard"</button>
+                            </div>
                             <div class="az-steps">
                                 {step(1, "Azure account", has_context, Signal::derive(|| true), account)}
                                 {step(2, "Subscription", has_sub, has_context, subscription)}
-                                {step(3, "VPN gateway", has_gateway, has_sub, gateways)}
-                                {step(4, "Routing and DNS", ready, has_gateway, settings)}
+                                {move || step(3, if wireguard.get() { "WireGuard relay" } else { "VPN gateway" }, has_gateway, has_sub, gateways)}
+                                {step(4, "Connection settings", ready, has_gateway, settings)}
                             </div>
                         }.into_any()
                     }}
@@ -545,7 +612,7 @@ fn ConnectView(network: String) -> impl IntoView {
             }}
         </div>
         <div class="modal-actions pad">
-            <span class="az-foot faint">"Creates only this machine's local network gateway and connection in Azure."</span>
+            <span class="az-foot faint">{move || if wireguard.get() { "One gateway per VNet. No fixed public IP required here." } else { "Creates this machine's local network gateway and connection in Azure." }}</span>
             <button class="btn" on:click=move |_| store.azure_network.set(None)>{move || if running.get() { "Close" } else { "Cancel" }}</button>
             <button class="btn primary" disabled=move || running.get() || problem.get().is_some() on:click=submit>
                 <Icon name="cloud" size=15/>{move || if running.get() { "Connecting…" } else { "Connect" }}
@@ -573,7 +640,9 @@ fn ManageView(network: String) -> impl IntoView {
             el.scroll_into_view_with_bool(false);
         }
     });
-    let update_azure = RwSignal::new(true);
+    let wg = initial.relay.is_some();
+    let can_revoke = initial.relay.as_ref().is_none_or(|r| r.self_enroll);
+    let update_azure = RwSignal::new(can_revoke);
     let saving = RwSignal::new(false);
     let error: RwSignal<Option<String>> = RwSignal::new(None);
 
@@ -604,7 +673,8 @@ fn ManageView(network: String) -> impl IntoView {
         let subnets: Vec<String> = h.networks.iter().map(|n| n.subnet.clone()).collect();
         let mut servers = split_list(&dns.get());
         servers.extend(h.networks.iter().filter(|n| n.name != net).flat_map(|n| n.dns_servers.clone()));
-        s2s_validate(&subnets, &split_list(&prefixes.get()), &servers, public_ip.get().trim(), &refs).err()
+        let ip = if wg { h.gateway_ip.clone() } else { public_ip.get() };
+        s2s_validate(&subnets, &split_list(&prefixes.get()), &servers, ip.trim(), &refs).err()
     });
     let running = Memo::new(move |_| store.s2s.with(|s| s.progress.is_some()));
 
@@ -661,7 +731,8 @@ fn ManageView(network: String) -> impl IntoView {
     };
 
     let open_logs = move |_| {
-        let id = store.containers.with_untracked(|c| c.iter().find(|x| x.name == "cd-s2s").map(|x| x.id.clone()));
+        let name = hub.get_untracked().map(|h| h.container).unwrap_or_default();
+        let id = store.containers.with_untracked(|c| c.iter().find(|x| x.name == name && x.is_s2s).map(|x| x.id.clone()));
         match id {
             Some(id) => {
                 store.azure_network.set(None);
@@ -672,31 +743,38 @@ fn ManageView(network: String) -> impl IntoView {
     };
 
     let net = network.clone();
+    let gateway_dns = mine.gateway.clone();
     let usage = move || {
-        let servers = split_list(&dns.get());
+        let mut servers = saved_dns.get();
         if servers.is_empty() {
             return view! {
                 <p class="az-help">"Add DNS servers (for example an Azure DNS Private Resolver inbound endpoint) to resolve private endpoints. Without them containers use the engine's DNS and get public addresses."</p>
             }
             .into_any();
         }
+        if !gateway_dns.is_empty() { servers = vec![gateway_dns.clone()]; }
         let run_flags = servers.iter().map(|s| format!(" --dns {s}")).collect::<String>();
         let compose_dns = servers.join(", ");
         let dev_dns = servers.iter().map(|s| format!(", \"--dns={s}\"")).collect::<String>();
         view! {
+            <details class="az-more">
+            <summary>{format!("Docker DNS · {} · Show CLI and Compose settings", servers.join(", "))}</summary>
             <div class="az-snippets">
                 {snippet(store, "docker run", format!("docker run --network {net}{run_flags} IMAGE"))}
                 {snippet(store, "compose.yaml", format!("services:\n  app:\n    image: IMAGE\n    networks: [{net}]\n    dns: [{compose_dns}]\nnetworks:\n  {net}:\n    external: true"))}
                 {snippet(store, "devcontainer.json", format!("\"runArgs\": [\"--network={net}\"{dev_dns}]"))}
             </div>
-            <p class="az-help">"Docker has no DNS setting per network, so each container gets the servers when it is created. Containers that already run keep their DNS until they are recreated."</p>
+            <p class="az-help">"New containers created here use the bridge DNS address. For external tools, use the address above once. Upstream changes then apply without recreating those containers."</p>
+            </details>
         }
         .into_any()
     };
 
+    let restart_net = network.clone();
     let try_again = move |_| {
+        let net = restart_net.clone();
         spawn_local(async move {
-            match api::s2s_restart().await {
+            match api::s2s_restart(&net).await {
                 Ok(()) => store.s2s.update(|s| {
                     s.progress = Some("Restarting the tunnel".to_string());
                     s.error = None;
@@ -717,6 +795,7 @@ fn ManageView(network: String) -> impl IntoView {
                 n => format!(" · after {n} retries"),
             };
             let since = match (h.state, h.trouble) {
+                (TunnelState::Up, _) if wg => format!("Handshake {} ago", duration(h.established.unwrap_or_default())),
                 (TunnelState::Up, _) => format!("{}{after}", h.established.map_or_else(|| "just now".to_string(), |s| format!("for {}", duration(s)))),
                 (TunnelState::Connecting, Trouble::NoAnswer) => "Azure did not answer".to_string(),
                 (TunnelState::Connecting, Trouble::GaveUp) => format!("gave up after {} retries", h.retries),
@@ -750,7 +829,7 @@ fn ManageView(network: String) -> impl IntoView {
                     <div class="az-stat"><small>"Tunnel"</small><strong>{tunnel_state(&h)}</strong><span>{since}</span></div>
                     <div class="az-stat"><small>"Traffic"</small><strong class="mono">{received}</strong><span class="mono">{sent}</span></div>
                     <div class="az-stat"><small>"Gateway"</small><strong>{h.hub_name.clone()}</strong><span class="mono">{h.gateway_ip.clone()}</span></div>
-                    <div class="az-stat"><small>"This machine"</small><strong class="mono">{h.public_ip.clone()}</strong><span>{h.location.clone()}</span></div>
+                    <div class="az-stat"><small>{h.transport()}</small><strong>{if h.dns_ready { "DNS listening" } else { "DNS inactive" }}</strong><span>{h.location.clone()}</span></div>
                 </div>
                 {notice.map(|(title, text, again)| view! {
                     <div class="az-hint warn az-gap">
@@ -758,9 +837,9 @@ fn ManageView(network: String) -> impl IntoView {
                         <div class="names">
                             <strong>{title}</strong>
                             <span>{text}</span>
-                            {again.then(|| view! {
+                            {again.then(|| { let try_again = try_again.clone(); view! {
                                 <div class="az-actions"><button class="btn" disabled=move || running.get() on:click=try_again><Icon name="refresh" size=14/>"Try again"</button></div>
-                            })}
+                            }})}
                         </div>
                     </div>
                 })}
@@ -787,14 +866,17 @@ fn ManageView(network: String) -> impl IntoView {
             <button class="btn ghost icon-only" title="Close (Esc)" on:click=move |_| store.azure_network.set(None)><Icon name="x" size=18/></button>
         </div>
         <div class="modal-body pad">
-            {move || running.get().then(|| progress_card(store, "The tunnel restarts to apply this. When Azure does not answer, it starts over with a new connection a few times."))}
+            {move || running.get().then(|| progress_card(store, "Changes apply only to this VNet gateway."))}
             {move || (!running.get()).then(|| store.s2s.with(|s| s.error.clone())).flatten().map(|e| view! { <div class="form-error az-gap">{format!("The last Azure change failed: {e}")}</div> })}
             {stats}
 
             <div class="section-title">"DNS for containers"</div>
             <div class="field">
-                <label class="field-label">"DNS servers"</label>
+                <label class="field-label">"Forward DNS to"</label>
                 <textarea class="input area" rows="2" spellcheck="false" placeholder="10.100.2.4" prop:value=move || dns.get() on:input=move |ev| dns.set(event_target_value(&ev))></textarea>
+                {initial.relay.clone().map(|r| view! {
+                    <button class="btn ghost sm" on:click=move |_| dns.set(r.dns.clone())>"Use relay DNS"</button>
+                })}
             </div>
             {usage}
 
@@ -807,15 +889,18 @@ fn ManageView(network: String) -> impl IntoView {
                     (!others.is_empty()).then(|| view! { <p class="az-help">{format!("Shared with {} on the same connection.", others.join(", "))}</p> })
                 }}
             </div>
-            {address_field(public_ip, seen, detecting, detect)}
+            {(!wg).then(|| address_field(public_ip, seen, detecting, detect))}
 
             <div class="section-title">"In Azure"</div>
             <dl class="kv narrow">
                 <dt>"Subscription"</dt><dd>{initial.subscription_name.clone()}</dd>
                 <dt>"Resource group"</dt><dd class="mono">{initial.resource_group.clone()}</dd>
                 <dt>"Virtual network"</dt><dd class="mono">{initial.vnet_name.clone()}</dd>
-                <dt>"Local network gateway"</dt><dd class="mono">{initial.local_gateway_name.clone()}</dd>
-                <dt>"Connection"</dt><dd class="mono">{initial.connection_name.clone()}</dd>
+                <dt>"Gateway container"</dt><dd class="mono">{initial.container.clone()}</dd>
+                {(!wg).then(|| view! {
+                    <dt>"Local network gateway"</dt><dd class="mono">{initial.local_gateway_name.clone()}</dd>
+                    <dt>"Connection"</dt><dd class="mono">{initial.connection_name.clone()}</dd>
+                })}
                 <dt>"Signed in as"</dt><dd class="mono">{initial.context.clone()}</dd>
             </dl>
 
@@ -831,8 +916,8 @@ fn ManageView(network: String) -> impl IntoView {
                             } else {
                                 "Containers on this network lose access to Azure. The other networks on the connection keep it."
                             }}</span>
-                            <label class="check"><input type="checkbox" prop:checked=move || update_azure.get() on:change=move |ev| update_azure.set(event_target_checked(&ev))/>
-                                <span>{if last { "Also delete this machine's connection and local network gateway in Azure" } else { "Also remove the subnet from the local network gateway in Azure" }}</span>
+                            <label class="check"><input type="checkbox" disabled=!can_revoke prop:checked=move || update_azure.get() on:change=move |ev| update_azure.set(event_target_checked(&ev))/>
+                                <span>{if !can_revoke { "Local only. Ask the relay administrator to revoke this subnet." } else if wg { "Also revoke this subnet on the relay via Azure Run Command" } else if last { "Also delete this machine's connection and local network gateway in Azure" } else { "Also remove the subnet from the local network gateway in Azure" }}</span>
                             </label>
                             <div class="az-actions">
                                 <button class="btn" on:click=move |_| confirming.set(false)>"Keep"</button>

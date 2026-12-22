@@ -30,6 +30,8 @@ fn hub(sub: &str, rg: &str, name: &str, sku: &str, vnet: &str, prefixes: &[&str]
         vnet_prefixes: prefixes.iter().map(|s| s.to_string()).collect(),
         peered_prefixes: peered.iter().map(|s| s.to_string()).collect(),
         unusable: unusable.map(str::to_string),
+        vnet_id: format!("{sub}/{rg}/{vnet}"),
+        relay: None,
     }
 }
 
@@ -47,8 +49,25 @@ fn hubs_of(sub: &str) -> Vec<AzHub> {
     }
 }
 
+fn demo_relay(sub: &str) -> AzHub {
+    let mut h = hub(sub, "hubtest", "cd-wg-relay", "Standard_B2ts_v2", "vnet-dev", &["10.74.0.0/16"], &[], "203.0.113.18", None);
+    h.gateway_id = format!("/subscriptions/{sub}/resourceGroups/hubtest/providers/Microsoft.Compute/virtualMachines/cd-wg-relay");
+    h.relay = Some(WireGuardRelay {
+        dns: "10.74.0.4".into(),
+        pool: "172.18.0.0/16".into(),
+        self_enroll: true,
+        enrollment_host: "demo.example.com".into(),
+        ..Default::default()
+    });
+    h
+}
+
 fn joined(e: &AzHub, sub_name: &str, context: &str, network: S2sNetwork, prefixes: Vec<String>, public_ip: &str) -> S2sHub {
     S2sHub {
+        container: format!("cd-s2s-{}", e.vnet_name),
+        vnet_id: e.vnet_id.clone(),
+        relay: e.relay.clone(),
+        dns_ready: !network.dns_servers.is_empty(),
         gateway_id: e.gateway_id.clone(),
         hub_name: e.name.clone(),
         vnet_name: e.vnet_name.clone(),
@@ -115,7 +134,7 @@ thread_local! {
 
 fn initial() -> S2sStatus {
     let gw = &hubs_of(SUB_PROD)[0];
-    let net = S2sNetwork { name: "monitoring_default".into(), subnet: "172.19.0.0/16".into(), dns_servers: vec!["10.100.2.4".into()], missing: false };
+    let net = S2sNetwork { name: "monitoring_default".into(), subnet: "172.19.0.0/16".into(), gateway: "172.19.0.1".into(), dns_servers: vec!["10.100.2.4".into()], ..Default::default() };
     S2sStatus {
         hubs: vec![joined(gw, "Contoso Production", "marco@contoso.com", net, vec!["10.100.0.0/22".into(), "10.110.0.0/16".into()], "203.0.113.70")],
         running: true,
@@ -193,6 +212,7 @@ pub fn handle(cmd: &str, args: &Value) -> Result<String, String> {
             AzSubscription { id: "9d8c7b6a-0000-4000-8000-000000000000".into(), name: "Old sandbox".into(), state: "Disabled".into() },
         ]),
         "az_hubs" => ok(hubs_of(&arg_str(args, "subscription_id"))),
+        "az_relays" => ok(vec![demo_relay(&arg_str(args, "subscription_id"))]),
         "s2s_public_ip" => ok(S2sPublicIp { address: "203.0.113.70".into(), seen: vec!["203.0.113.70".into(), "203.0.113.68".into()] }),
         "s2s_status" => ok(s(|st| st.clone())),
         "s2s_connect" => {
@@ -201,12 +221,16 @@ pub fn handle(cmd: &str, args: &Value) -> Result<String, String> {
             let gw = [SUB_PROD, SUB_DEV]
                 .iter()
                 .flat_map(|sub| hubs_of(sub))
+                .chain([demo_relay(&request.subscription_id)])
                 .find(|h| h.gateway_id.eq_ignore_ascii_case(&request.gateway_id))
                 .ok_or("The gateway no longer exists.")?;
             let subnet = crate::demo::with(|d| d.networks.iter().find(|n| n.name == request.network).map(|n| n.subnet.clone())).unwrap_or_default();
-            let network = S2sNetwork { name: request.network.clone(), subnet, dns_servers: request.dns_servers.clone(), missing: false };
+            let gateway = crate::demo::with(|d| d.networks.iter().find(|n| n.name == request.network).map(|n| n.gateway.clone())).unwrap_or_default();
+            let network = S2sNetwork { name: request.network.clone(), subnet, gateway, dns_servers: request.dns_servers.clone(), ..Default::default() };
             let first = s(|st| !st.hubs.iter().any(|h| h.gateway_id.eq_ignore_ascii_case(&gw.gateway_id)));
-            let steps: &'static [&'static str] = if first {
+            let steps: &'static [&'static str] = if gw.relay.is_some() {
+                &["Enrolling this Docker subnet on the relay", "Applying routing and DNS"]
+            } else if first {
                 &["Signing in to Azure", "Reading the gateway", "Creating the local network gateway", "Creating the connection", "Starting the tunnel", "Waiting for Azure to answer"]
             } else {
                 &["Signing in to Azure", "Updating the local network gateway", "Starting the tunnel"]
@@ -222,6 +246,7 @@ pub fn handle(cmd: &str, args: &Value) -> Result<String, String> {
                     }
                     None => {
                         let mut h = joined(&gw, &request.subscription_name, &request.context, network, request.remote_prefixes, &request.public_ip);
+                        if gw.relay.is_some() { st.hubs.push(h); return; }
                         h.state = TunnelState::Connecting;
                         h.established = None;
                         h.bytes_in = 0;

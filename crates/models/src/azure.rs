@@ -1,7 +1,5 @@
 //! Azure site-to-site VPN for Docker networks: Azure sign-in through the Az PowerShell module,
-//! gateway discovery and the state of the local tunnel. The app only joins existing virtual
-//! network gateways; the sole Azure objects it creates are the local network gateway and the
-//! connection that represent this machine.
+//! VPN gateway and WireGuard relay discovery, enrollment and local gateway state.
 
 use serde::{Deserialize, Serialize};
 
@@ -48,6 +46,10 @@ pub struct AzSubscription {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct AzHub {
     pub gateway_id: String,
+    #[serde(default)]
+    pub vnet_id: String,
+    #[serde(default)]
+    pub relay: Option<WireGuardRelay>,
     pub name: String,
     pub resource_group: String,
     pub location: String,
@@ -64,11 +66,33 @@ pub struct AzHub {
     pub unusable: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct WireGuardRelay {
+    pub vm_id: String,
+    pub public_key: String,
+    pub dns: String,
+    pub pool: String,
+    pub self_enroll: bool,
+    pub enrollment_host: String,
+}
+
+/// Sent only to the enrollment command, never included in the saved hub or status.
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+pub struct WireGuardEnrollment {
+    pub vm_id: String,
+    pub public_ip: String,
+    pub public_key: String,
+    pub username: String,
+    pub password: Option<String>,
+}
+
 /// Connects one Docker network to a virtual network gateway. When this machine is already
 /// connected to that gateway the network joins the existing connection, whose remote prefixes
 /// and public address are then replaced by the ones given here.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct S2sRequest {
+    #[serde(default)]
+    pub wireguard: Option<WireGuardEnrollment>,
     pub network: String,
     pub context: String,
     pub subscription_id: String,
@@ -76,8 +100,7 @@ pub struct S2sRequest {
     pub gateway_id: String,
     /// Azure address prefixes routed through the tunnel.
     pub remote_prefixes: Vec<String>,
-    /// DNS servers containers on this network should use (`--dns`), e.g. the inbound endpoint
-    /// of an Azure DNS Private Resolver.
+    /// Upstreams for this bridge's DNS listener, e.g. an Azure DNS Private Resolver inbound IP.
     pub dns_servers: Vec<String>,
     /// This machine's public IP address, as Azure sees it.
     pub public_ip: String,
@@ -129,6 +152,10 @@ pub enum Trouble {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct S2sNetwork {
+    #[serde(default)]
+    pub network_id: String,
+    #[serde(default)]
+    pub gateway: String,
     pub name: String,
     pub subnet: String,
     pub dns_servers: Vec<String>,
@@ -141,6 +168,14 @@ pub struct S2sNetwork {
 /// and an IKEv2 connection in the local tunnel.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct S2sHub {
+    #[serde(default)]
+    pub vnet_id: String,
+    #[serde(default)]
+    pub relay: Option<WireGuardRelay>,
+    #[serde(default)]
+    pub container: String,
+    #[serde(default)]
+    pub dns_ready: bool,
     pub gateway_id: String,
     pub hub_name: String,
     pub vnet_name: String,
@@ -176,6 +211,10 @@ pub struct S2sHub {
 }
 
 impl S2sHub {
+    pub fn transport(&self) -> &'static str {
+        if self.relay.is_some() { "WireGuard" } else { "VPN Gateway" }
+    }
+
     /// The address ranges sent through the tunnel: the remote prefixes plus DNS servers outside them.
     pub fn traffic_selectors(&self) -> Vec<String> {
         let mut out = self.remote_prefixes.clone();
@@ -361,7 +400,7 @@ mod tests {
         S2sHub {
             hub_name: "vgw-hub".into(),
             remote_prefixes: prefixes.iter().map(|s| s.to_string()).collect(),
-            networks: vec![S2sNetwork { name: "app".into(), subnet: "172.29.10.0/24".into(), dns_servers: dns.iter().map(|s| s.to_string()).collect(), missing: false }],
+            networks: vec![S2sNetwork { name: "app".into(), subnet: "172.29.10.0/24".into(), dns_servers: dns.iter().map(|s| s.to_string()).collect(), ..Default::default() }],
             ..Default::default()
         }
     }

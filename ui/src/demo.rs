@@ -55,6 +55,7 @@ fn ctr(id: &str, name: &str, image: &str, state: &str, status: &str, ports: &[(u
         compose_project: project.map(|p| p.0.to_string()),
         compose_service: project.map(|p| p.1.to_string()),
         is_devcontainer: dev,
+        is_s2s: name.starts_with("cd-s2s-"),
     }
 }
 
@@ -100,6 +101,7 @@ fn vol(name: &str, mb: u64, refs: i64, project: Option<&str>) -> VolumeSummary {
 impl Demo {
     fn new() -> Self {
         let containers = vec![
+            ctr("a4bf91", "cd-s2s-vnet-hub", "container-desktop/s2s", "running", "Up 3 hours", &[], None, false, 197),
             ctr("a1f3c9", "shop-web-1", "ghcr.io/acme/shop-web:2.4.1", "running", "Up 42 minutes", &[(8080, 3000)], Some(("shop", "web")), false, 42),
             ctr("b27d41", "shop-api-1", "ghcr.io/acme/shop-api:2.4.1", "running", "Up 42 minutes", &[(8081, 8080)], Some(("shop", "api")), false, 42),
             ctr("c3e058", "shop-db-1", "postgres:17-alpine", "running", "Up 42 minutes (healthy)", &[(5432, 5432)], Some(("shop", "db")), false, 42),
