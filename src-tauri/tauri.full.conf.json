@@ -1,7 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "build": {
-    "beforeBundleCommand": { "script": "cargo build --release -p cd-wsl-setup --target-dir target", "cwd": ".." }
+    "features": ["sandbox"],
+    "beforeBundleCommand": { "script": "cargo build --release -p cd-wsl-setup -p cd-mcp --target-dir target", "cwd": ".." }
   },
   "bundle": {
     "shortDescription": "Fast, open-source desktop for containers with its own Docker engine",

@@ -78,6 +78,12 @@ fn route_log(batch: LogBatch) {
 }
 
 pub fn init(store: Store) {
+    api::listen::<usize>(events::MCP_PENDING, move |count| {
+        if count > store.mcp_pending.get_untracked() && !matches!(store.page.get_untracked(), Page::Mcp | Page::Sandboxes) {
+            store.toast(ToastKind::Info, "A client is waiting for approval in MCP > Verification.");
+        }
+        store.mcp_pending.set(count);
+    });
     api::listen::<EngineStatus>(events::STATUS, move |status| {
         store.status.set(status);
         store.soft_reload();

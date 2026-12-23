@@ -34,6 +34,9 @@ jobs:
       - name: Sandbox library without CLI dependencies
         run: cargo check --locked -p cdsbx --lib --no-default-features
 
+      - name: Full edition MCP verification
+        run: cargo test --locked -p cd-automation --features sandbox
+
       - name: Sandbox Linux guest
         run: |
           rustup target add x86_64-unknown-linux-musl
