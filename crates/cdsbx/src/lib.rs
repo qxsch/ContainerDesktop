@@ -7,6 +7,7 @@ mod profiles;
 mod services;
 mod store;
 mod supervisor;
+mod transfer;
 mod workspace;
 
 use anyhow::{ensure, Context, Result};

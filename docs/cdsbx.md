@@ -101,6 +101,13 @@ For the lowest first-command latency, run `& $sbx pool serve` in a separate term
 
 `exec` allocates a guest terminal when both its stdin and stdout are consoles, so full-screen programs such as `top`, `htop` or `vi` work and follow window resizes. Redirect or pipe either stream to get plain pipes with separate stdout and stderr instead.
 
+`upload NAME LOCAL GUEST` copies one local file into a running sandbox and `download NAME GUEST LOCAL` copies one guest file out; both print the path written. A directory target keeps the source file name, an existing file is replaced, and the result only appears once the copy is complete. Transfers are binary-safe and work without `--workspace` or `--mount`. Uploads are sent in 24 KiB pieces, so they suit configuration files and build artifacts rather than large datasets.
+
+```powershell
+& $sbx upload demo .\tool.tar.gz /tmp/
+& $sbx download demo /workspace/report.pdf .\
+```
+
 `--workspace PATH` defaults to `copy`: import existing Git-tracked regular files from the selected directory, not `.git`, untracked files or the user's home. Tracked secrets are still included. The baseline is captured at `create`; changes persist privately across restarts. `diff` reports added, modified and deleted paths by content, not Git patches. `export` writes the complete workspace to a **new** directory. File transfer is limited to 1 GiB and 50,000 entries; links, devices, ambiguous Windows names and collisions are refused. It is not a metadata-preserving backup.
 
 ```powershell
