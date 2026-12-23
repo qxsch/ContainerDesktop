@@ -274,6 +274,29 @@ pub fn init(store: Store) {
     });
 }
 
+/// The security summary of every scanned image and, for the Security page, the roll-up of all reports.
+pub async fn load_security(store: Store, overview: bool) {
+    if let Ok(list) = api::image_security().await {
+        let map: HashMap<String, ImageSecurity> = list.into_iter().map(|s| (s.image_id.clone(), s)).collect();
+        if store.image_security.with_untracked(|m| m != &map) {
+            store.image_security.set(map);
+        }
+    }
+    if overview {
+        match api::image_security_overview().await {
+            Ok(o) => {
+                if store.security.with_untracked(|s| s.as_ref() != Some(&o)) {
+                    store.security.set(Some(o));
+                }
+            }
+            Err(e) => {
+                store.security.set(Some(SecurityOverview::default()));
+                store.toast(ToastKind::Bad, e);
+            }
+        }
+    }
+}
+
 /// Fetches the data the visible page needs. Overlapping requests are coalesced into one re-run.
 pub fn request(store: Store, page: Page, force: bool) {
     if IN_FLIGHT.with(|f| f.replace(true)) {
@@ -341,11 +364,12 @@ async fn refresh(store: Store, page: Page, force: bool) {
         }
     }
     match page {
-        Page::Images => {
+        Page::Images | Page::Security => {
             if let Ok(l) = api::list_images().await {
                 store.images.set(l);
             }
             store.images_loaded.set(true);
+            load_security(store, page == Page::Security).await;
         }
         Page::Networks => {
             if let Ok(l) = api::list_networks().await {

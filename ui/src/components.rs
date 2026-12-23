@@ -491,6 +491,18 @@ pub fn Sidebar() -> impl IntoView {
         let names: std::collections::HashSet<String> = store.containers.with(|c| c.iter().filter(|c| !c.is_s2s).filter_map(|c| c.compose_project.clone()).collect());
         if names.is_empty() { String::new() } else { names.len().to_string() }
     });
+    // Images whose last scans found critical or high vulnerabilities.
+    let risky = Signal::derive(move || {
+        let listed = store.images_loaded.get();
+        let n = store.image_security.with(|m| {
+            m.values()
+                .filter(|s| s.combined.critical + s.combined.high > 0)
+                .filter(|s| !listed || store.images.with(|l| l.iter().any(|i| i.id == s.image_id)))
+                .count()
+        });
+        if n == 0 { String::new() } else { n.to_string() }
+    });
+    leptos::task::spawn_local(async move { crate::data::load_security(store, false).await });
     let kube_badge = Signal::derive(move || {
         store.kube.with(|k| match k.state {
             KubeState::Running => "on".to_string(),
@@ -522,11 +534,12 @@ pub fn Sidebar() -> impl IntoView {
                 <div class="brand-text"><strong>"Container Desktop"</strong><span>"Local container workspace"</span></div>
             </div>
             <nav class="nav">
-                {nav_section(store, "Workspace", &[Page::Overview, Page::Containers, Page::Compose, Page::Images, Page::Volumes, Page::Networks], view! {
+                {nav_section(store, "Workspace", &[Page::Overview, Page::Containers, Page::Compose, Page::Images, Page::Security, Page::Volumes, Page::Networks], view! {
                     {nav_item(store, Page::Overview, "dashboard", "Overview", None)}
                     {nav_item(store, Page::Containers, "box", "Containers", Some(running))}
                     {nav_item(store, Page::Compose, "stack", "Compose", Some(projects))}
                     {nav_item(store, Page::Images, "layers", "Images", Some(images))}
+                    {nav_item(store, Page::Security, "shield", "Security", Some(risky))}
                     {nav_item(store, Page::Volumes, "database", "Volumes", None)}
                     {nav_item(store, Page::Networks, "network", "Networks", None)}
                 })}

@@ -1355,29 +1355,7 @@ pub fn handle(cmd: &str, args: &Value) -> Result<String, String> {
             ..Default::default()
         }),
         "telemetry_test" => ok(()),
-        "image_sbom_generate" => {
-            let image_id = arg_str(args, "image_id");
-            let image_name = with(|demo| demo.images.iter().find(|image| image.id == image_id)
-                .and_then(|image| image.repo_tags.first().cloned()).unwrap_or_else(|| image_id.clone()));
-            let document = serde_json::json!({"spdxVersion":"SPDX-2.3","packages":[
-                {"name":"express","versionInfo":"5.1.0","type":"npm","purl":"pkg:npm/express@5.1.0"}
-            ]}).to_string();
-            ok(ImageSbom {
-                image_id, image_name, format: "SPDX JSON".into(), generated: now_s().to_string(),
-                packages: vec![SbomPackage { name: "express".into(), version: "5.1.0".into(), package_type: "npm".into(), purl: "pkg:npm/express@5.1.0".into() }],
-                document,
-            })
-        }
         "image_sbom_export" => ok("Demo mode · export is available in the desktop app"),
-        "image_scan" => ok(VulnerabilityReport {
-            source: arg_str(args, "scanner"), image_name: "ghcr.io/acme/shop-api:2.4.1".into(),
-            image_id: arg_str(args, "image_id"), generated: now_s().to_string(),
-            findings: vec![VulnerabilityFinding {
-                id: "CVE-2025-0001".into(), severity: "HIGH".into(), package: "libexample".into(),
-                installed_version: "1.2.0".into(), fixed_version: "1.2.1".into(), title: "Example package update available".into(),
-            }],
-            critical: 0, high: 1, medium: 0, low: 0, identity_verified: true,
-        }),
         c if c.starts_with("fs_") => fs_command(c, args),
         c if c.starts_with("az_") || c.starts_with("s2s_") => crate::demo_azure::handle(c, args),
         c if c.starts_with("update_") => update_command(c, args),

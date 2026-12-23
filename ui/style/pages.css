@@ -55,7 +55,7 @@
 .topology-panel .resource-graph { flex: 1 1 0; min-height: 240px; }
 .modal-body.topology-panel { padding: 16px 22px 22px; }
 .topology-scope { margin: 0 0 12px; }
-.network-trace, .image-insights { margin-top: 14px; }
+.network-trace { margin-top: 14px; }
 .diagnostics-page > section { margin-top: 14px; }
 .diagnostics-summary { margin: 0 0 14px; }
 .diagnostic-stat { display: grid; gap: 7px; min-width: 0; }
@@ -70,17 +70,7 @@
 .tool-actions { display: flex; gap: 6px; flex: none; }
 .tool-progress { display: grid; gap: 6px; margin-top: 8px; }
 .tool-progress .pull-title { white-space: normal; }
-.scanner-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 10px; margin-top: 12px; }
-.scanner-tile { display: flex; align-items: center; gap: 12px; padding: 12px 14px; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); background: var(--panel-2); color: var(--text); font: inherit; text-align: left; cursor: pointer; transition: border-color 0.15s, background 0.15s, transform 0.15s; }
-.scanner-tile:hover:not(:disabled) { border-color: rgba(var(--accent-rgb), 0.55); background: rgba(var(--accent-rgb), 0.06); transform: translateY(-1px); }
-.scanner-tile:disabled { cursor: default; opacity: 0.6; }
-.scanner-tile.running { opacity: 1; border-color: var(--accent); background: rgba(var(--accent-rgb), 0.08); }
-.scanner-tile .names { display: grid; gap: 2px; min-width: 0; }
-.scanner-tile .names span { color: var(--text-3); font-size: 12px; }
 .scanner-icon { display: grid; place-items: center; flex: none; width: 34px; height: 34px; border-radius: 9px; background: rgba(var(--accent-rgb), 0.12); color: var(--accent); }
-.scanner-phase { margin-top: 12px; padding: 12px 14px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--panel-2); }
-.scanner-phase .tool-progress { margin-top: 0; }
-.scanner-phase .tool-progress + .tool-progress { margin-top: 0; }
 .diagnostic-controls { display: flex; align-items: end; flex-wrap: wrap; gap: 12px; margin-top: 12px; }
 .diagnostic-controls .field { flex: 1 1 220px; margin: 0; }
 .diagnostic-controls .check { margin: 0 0 8px; }
@@ -101,8 +91,6 @@
 .helm-view { min-width: 0; }
 .helm-history { margin: 16px; padding-top: 14px; border-top: 1px solid var(--border); }
 .kube-graph-panel { padding: 12px; }
-.image-insight-result { display: grid; gap: 10px; margin-top: 14px; }
-.image-insight-result .table-wrap { max-height: 360px; }
 
 .feed {
   display: grid;
@@ -496,6 +484,7 @@ button.card:hover {
 }
 .chip-toggle:hover { color: var(--text); border-color: rgba(var(--accent-rgb), 0.5); }
 .chip-toggle.on { color: var(--accent); border-color: rgba(var(--accent-rgb), 0.65); background: rgba(var(--accent-rgb), 0.12); }
+:root[data-theme="light"] .chip-toggle.on { color: color-mix(in srgb, var(--accent) 48%, var(--text)); border-color: rgba(var(--accent-rgb), 0.8); background: rgba(var(--accent-rgb), 0.14); }
 
 /* ---------- Build history ---------- */
 .builds-table td { white-space: nowrap; }

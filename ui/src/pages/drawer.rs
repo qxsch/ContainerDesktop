@@ -107,44 +107,11 @@ fn DrawerBody(id: String) -> impl IntoView {
     let running = Signal::derive(move || summary.get().map(|c| c.state == "running").unwrap_or(false));
 
     let dragging = RwSignal::new(false);
-    let on_down = move |ev: web_sys::PointerEvent| {
-        use wasm_bindgen::JsCast;
-        if let Some(el) = ev.target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()) {
-            let _ = el.set_pointer_capture(ev.pointer_id());
-        }
-        dragging.set(true);
-        ev.prevent_default();
-    };
-    let on_move = move |ev: web_sys::PointerEvent| {
-        if !dragging.get_untracked() {
-            return;
-        }
-        let viewport = web_sys::window().and_then(|w| w.inner_width().ok()).and_then(|v| v.as_f64()).unwrap_or(1200.0);
-        let width = (viewport - ev.client_x() as f64).clamp(MIN_DRAWER_WIDTH, viewport * 0.96);
-        store.drawer_width.set(width.round());
-    };
-    let on_up = move |_: web_sys::PointerEvent| {
-        if dragging.get_untracked() {
-            dragging.set(false);
-            save_pref("cd.drawer_w", &store.drawer_width.get_untracked().to_string());
-        }
-    };
 
     view! {
         <div class="scrim" on:click=close></div>
         <aside class=move || if dragging.get() { "drawer dragging" } else { "drawer" } style=move || format!("width:min({}px,96vw)", store.drawer_width.get())>
-            <div
-                class="drawer-resize"
-                title="Drag to resize · double-click to reset"
-                on:pointerdown=on_down
-                on:pointermove=on_move
-                on:pointerup=on_up
-                on:pointercancel=on_up
-                on:dblclick=move |_| {
-                    store.drawer_width.set(DEFAULT_DRAWER_WIDTH);
-                    save_pref("cd.drawer_w", &DEFAULT_DRAWER_WIDTH.to_string());
-                }
-            ></div>
+            {drawer_resizer(store, dragging)}
             <div class="drawer-head">
                 {move || summary.get().map(|c| view! { <span class=format!("dot {}", c.state)></span> })}
                 <div class="titles">
@@ -178,7 +145,47 @@ fn DrawerBody(id: String) -> impl IntoView {
     }
 }
 
-fn mini_stat(label: &'static str, value: impl Fn() -> String + Send + Sync + 'static, sub: impl Fn() -> String + Send + Sync + 'static) -> impl IntoView {
+/// The handle on the left edge of a drawer. The container and image drawers share one width.
+pub fn drawer_resizer(store: Store, dragging: RwSignal<bool>) -> impl IntoView {
+    let on_down = move |ev: web_sys::PointerEvent| {
+        use wasm_bindgen::JsCast;
+        if let Some(el) = ev.target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()) {
+            let _ = el.set_pointer_capture(ev.pointer_id());
+        }
+        dragging.set(true);
+        ev.prevent_default();
+    };
+    let on_move = move |ev: web_sys::PointerEvent| {
+        if !dragging.get_untracked() {
+            return;
+        }
+        let viewport = web_sys::window().and_then(|w| w.inner_width().ok()).and_then(|v| v.as_f64()).unwrap_or(1200.0);
+        let width = (viewport - ev.client_x() as f64).clamp(MIN_DRAWER_WIDTH, viewport * 0.96);
+        store.drawer_width.set(width.round());
+    };
+    let on_up = move |_: web_sys::PointerEvent| {
+        if dragging.get_untracked() {
+            dragging.set(false);
+            save_pref("cd.drawer_w", &store.drawer_width.get_untracked().to_string());
+        }
+    };
+    view! {
+        <div
+            class="drawer-resize"
+            title="Drag to resize · double-click to reset"
+            on:pointerdown=on_down
+            on:pointermove=on_move
+            on:pointerup=on_up
+            on:pointercancel=on_up
+            on:dblclick=move |_| {
+                store.drawer_width.set(DEFAULT_DRAWER_WIDTH);
+                save_pref("cd.drawer_w", &DEFAULT_DRAWER_WIDTH.to_string());
+            }
+        ></div>
+    }
+}
+
+pub(crate) fn mini_stat(label: &'static str, value: impl Fn() -> String + Send + Sync + 'static, sub: impl Fn() -> String + Send + Sync + 'static) -> impl IntoView {
     view! {
         <div class="card" style="padding:12px 14px">
             <div class="faint" style="font-size:11.5px;font-weight:600">{label}</div>
@@ -284,7 +291,7 @@ fn ConfigTab(id: String, detail: RwSignal<Option<Result<ContainerDetail, String>
             <div class="section-title">"Labels"</div>
             {if d.labels.is_empty() { view! { <span class="faint">"No labels"</span> }.into_any() } else {
                 view! {
-                    <dl class="kv" style="grid-template-columns:minmax(120px,40%) 1fr;font-size:12px">
+                    <dl class="kv" style="grid-template-columns:fit-content(45%) 1fr;font-size:12px">
                         {d.labels.iter().map(|(k, v)| view! { <dt class="mono">{k.clone()}</dt><dd class="mono">{v.clone()}</dd> }).collect_view()}
                     </dl>
                 }.into_any()

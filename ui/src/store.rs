@@ -27,6 +27,7 @@ pub enum Page {
     Containers,
     Compose,
     Images,
+    Security,
     Volumes,
     Networks,
     Builds,
@@ -69,11 +70,35 @@ impl Operation {
     }
 }
 
-/// What the file browser dialog is showing (containers use the container drawer instead).
+/// What the file browser dialog is showing (containers and images use their drawers instead).
 #[derive(Clone, PartialEq, Debug)]
 pub enum FilesSubject {
     Volume(String),
-    Image { id: String, name: String },
+}
+
+/// An SBOM or a vulnerability scan that runs for an image. It goes on when the image drawer closes.
+#[derive(Clone, PartialEq, Debug)]
+pub struct ScanJob {
+    pub image_id: String,
+    /// "syft", "trivy" or "grype".
+    pub tool: &'static str,
+    /// What it is doing now, for the progress line.
+    pub phase: String,
+    /// Waits for another scanner of the same image to finish first.
+    pub queued: bool,
+}
+
+/// Images scanned one after another from the Security page.
+#[derive(Clone, PartialEq, Debug)]
+pub struct ScanQueue {
+    pub tool: &'static str,
+    pub total: usize,
+    pub done: usize,
+    pub failed: usize,
+    /// The image being scanned now.
+    pub current: String,
+    /// Asked to stop after the current image.
+    pub stop: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -265,6 +290,18 @@ pub struct Store {
     pub drawer_tab: RwSignal<Option<&'static str>>,
     pub drawer_width: RwSignal<f64>,
     pub files: RwSignal<Option<FilesSubject>>,
+    /// The image whose drawer is open.
+    pub image_drawer: RwSignal<Option<String>>,
+    /// Tab the image drawer should open on ("files", "packages", "vulnerabilities"), consumed when it opens.
+    pub image_drawer_tab: RwSignal<Option<&'static str>>,
+    /// What is known about the security of each scanned image, by image ID.
+    pub image_security: RwSignal<HashMap<String, ImageSecurity>>,
+    /// The full SBOM and scans of images whose drawer was opened, by image ID.
+    pub image_reports: RwSignal<HashMap<String, ImageReports>>,
+    pub scan_jobs: RwSignal<Vec<ScanJob>>,
+    pub scan_queue: RwSignal<Option<ScanQueue>>,
+    /// The Security page's roll-up of every kept report.
+    pub security: RwSignal<Option<SecurityOverview>>,
     pub network_detail: RwSignal<Option<String>>,
     /// The network whose topology dialog is open.
     pub network_topology: RwSignal<Option<String>>,
@@ -336,6 +373,7 @@ impl Store {
             Some("containers") => Page::Containers,
             Some("compose") => Page::Compose,
             Some("images") => Page::Images,
+            Some("security") => Page::Security,
             Some("volumes") => Page::Volumes,
             Some("networks") => Page::Networks,
             Some("builds") => Page::Builds,
@@ -373,6 +411,13 @@ impl Store {
             drawer_tab: RwSignal::new(None),
             drawer_width: RwSignal::new(load_pref("cd.drawer_w").and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_DRAWER_WIDTH)),
             files: RwSignal::new(None),
+            image_drawer: RwSignal::new(None),
+            image_drawer_tab: RwSignal::new(None),
+            image_security: RwSignal::new(HashMap::new()),
+            image_reports: RwSignal::new(HashMap::new()),
+            scan_jobs: RwSignal::new(Vec::new()),
+            scan_queue: RwSignal::new(None),
+            security: RwSignal::new(None),
             network_detail: RwSignal::new(None),
             network_topology: RwSignal::new(None),
             network_create: RwSignal::new(false),
@@ -416,6 +461,7 @@ impl Store {
             Page::Containers => "containers",
             Page::Compose => "compose",
             Page::Images => "images",
+            Page::Security => "security",
             Page::Volumes => "volumes",
             Page::Networks => "networks",
             Page::Builds => "builds",
@@ -432,8 +478,21 @@ impl Store {
 
     /// Opens the container drawer, optionally on a specific tab.
     pub fn open_container(&self, id: String, tab: Option<&'static str>) {
+        self.image_drawer.set(None);
         self.drawer_tab.set(tab);
         self.drawer.set(Some(id));
+    }
+
+    /// Opens the image drawer, optionally on a specific tab.
+    pub fn open_image(&self, id: String, tab: Option<&'static str>) {
+        self.drawer.set(None);
+        self.image_drawer_tab.set(tab);
+        self.image_drawer.set(Some(id));
+    }
+
+    /// Whether `tool` is running for the image (any tool when `tool` is empty).
+    pub fn scanning(&self, image_id: &str, tool: &str) -> bool {
+        self.scan_jobs.with(|jobs| jobs.iter().any(|j| j.image_id == image_id && (tool.is_empty() || j.tool == tool)))
     }
 
     pub fn toast(&self, kind: ToastKind, text: impl Into<String>) {

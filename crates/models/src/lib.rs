@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 
 mod insights;
 pub use insights::*;
+mod security;
+pub use security::*;
 
 pub mod mcp;
 pub mod sandbox;
@@ -159,6 +161,33 @@ pub struct ImageSummary {
     pub created: i64,
     pub in_use: u32,
     pub dangling: bool,
+}
+
+/// What `docker image inspect` tells about an image: where it comes from and how its containers start.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct ImageDetail {
+    pub id: String,
+    pub repo_tags: Vec<String>,
+    pub repo_digests: Vec<String>,
+    pub created: String,
+    pub size: u64,
+    pub os: String,
+    pub architecture: String,
+    pub variant: String,
+    pub author: String,
+    pub entrypoint: Vec<String>,
+    pub cmd: Vec<String>,
+    pub working_dir: String,
+    pub user: String,
+    pub env: Vec<String>,
+    pub exposed_ports: Vec<String>,
+    pub volumes: Vec<String>,
+    pub labels: BTreeMap<String, String>,
+    /// The health check command, empty when the image has none.
+    pub healthcheck: Vec<String>,
+    pub stop_signal: String,
+    /// Filesystem layers.
+    pub layers: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]

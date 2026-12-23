@@ -17,7 +17,7 @@ use cd_engine::exec::Terminal;
 use cd_engine::{backend, builders, contexts, logs, Engine, EngineManager};
 use cd_models::{
     events, AppPrefs, BuildersReport, ContainerAction, ContainerDetail, ContainerSummary, ContextInfo,
-    DiskUsage, EngineEvent, EngineInfo, EngineStatus, ImageSummary, LogBatch, LogTarget, NetworkSummary,
+    DiskUsage, EngineEvent, EngineInfo, EngineStatus, ImageDetail, ImageSummary, LogBatch, LogTarget, NetworkSummary,
     PruneResult, StatsSnapshot,
 };
 use std::collections::HashMap;
@@ -122,6 +122,11 @@ async fn container_action(
 #[tauri::command(rename_all = "snake_case")]
 async fn list_images(state: State<'_, AppState>) -> Result<Vec<ImageSummary>, String> {
     state.engine()?.images().await.map_err(err)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn inspect_image(state: State<'_, AppState>, id: String) -> Result<ImageDetail, String> {
+    state.engine()?.inspect_image(&id).await.map_err(err)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -324,6 +329,7 @@ pub fn run() {
             engine_info,
             list_containers,
             inspect_container,
+            inspect_image,
             container_action,
             list_images,
             remove_image,
@@ -412,6 +418,9 @@ pub fn run() {
             insights::image_sbom_generate,
             insights::image_sbom_export,
             insights::image_scan,
+            insights::image_reports,
+            insights::image_security,
+            insights::image_security_overview,
             insights::diagnostics_overview,
             insights::diagnostics_export,
             insights::telemetry_status,

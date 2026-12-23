@@ -7,6 +7,7 @@ mod demo;
 mod demo_azure;
 mod demo_create;
 mod demo_extra;
+mod demo_images;
 mod demo_logs;
 mod demo_mcp;
 mod demo_sandboxes;

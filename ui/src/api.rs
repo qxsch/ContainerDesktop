@@ -195,6 +195,9 @@ pub async fn open_url(url: &str) -> Result<(), String> {
 
 // ----- file browser -----
 
+pub async fn inspect_image(id: &str) -> Result<ImageDetail, String> {
+    call("inspect_image", &Id { id }).await
+}
 pub async fn image_layers(id: &str) -> Result<ImageLayers, String> {
     call("image_layers", &Id { id }).await
 }
@@ -440,6 +443,15 @@ pub async fn image_sbom_export(document: &str, name: &str) -> Result<String, Str
 }
 pub async fn image_scan(scanner: &str, image_id: &str) -> Result<VulnerabilityReport, String> {
     call("image_scan", &serde_json::json!({ "scanner": scanner, "image_id": image_id })).await
+}
+pub async fn image_reports(image_id: &str) -> Result<ImageReports, String> {
+    call("image_reports", &serde_json::json!({ "image_id": image_id })).await
+}
+pub async fn image_security() -> Result<Vec<ImageSecurity>, String> {
+    call("image_security", &NoArgs {}).await
+}
+pub async fn image_security_overview() -> Result<SecurityOverview, String> {
+    call("image_security_overview", &NoArgs {}).await
 }
 pub async fn diagnostics_overview() -> Result<DiagnosticsOverview, String> {
     call("diagnostics_overview", &NoArgs {}).await

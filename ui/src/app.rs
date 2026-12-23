@@ -119,6 +119,8 @@ pub fn App() -> impl IntoView {
             store.files.set(None);
         } else if store.drawer.get_untracked().is_some() {
             store.drawer.set(None);
+        } else if store.image_drawer.get_untracked().is_some() {
+            store.image_drawer.set(None);
         }
     });
 
@@ -134,6 +136,7 @@ pub fn App() -> impl IntoView {
                     Page::Containers => view! { <Containers/> }.into_any(),
                     Page::Compose => view! { <Compose/> }.into_any(),
                     Page::Images => view! { <Images/> }.into_any(),
+                    Page::Security => view! { <crate::pages::security::Security/> }.into_any(),
                     Page::Volumes => view! { <Volumes/> }.into_any(),
                     Page::Networks => view! { <Networks/> }.into_any(),
                     Page::Builds => view! { <Builds/> }.into_any(),
@@ -148,6 +151,7 @@ pub fn App() -> impl IntoView {
             </main>
             <StatusBar/>
             <ContainerDrawer/>
+            <crate::pages::image_drawer::ImageDrawer/>
             <FilesDialog/>
             <NetworkDialogs/>
             <CreateDialogs/>
