@@ -282,6 +282,13 @@
 .sec-kpi-sub { font-size: 12px; color: var(--text-2); }
 .sec-kpi.urgent { border-color: color-mix(in srgb, var(--sev) 40%, var(--border)); background: linear-gradient(135deg, color-mix(in srgb, var(--sev) 14%, var(--panel)), var(--panel) 75%); }
 .sec-kpi.urgent .sec-kpi-value { color: var(--sev); }
+/* A slow ring in the severity colour, like a running container's dot, while there is something critical or high. */
+.sec-kpi.urgent:not(.clean) { animation: sev-pulse 2.6s ease-out infinite; }
+@keyframes sev-pulse {
+  0% { box-shadow: var(--shadow-sm), 0 0 0 0 color-mix(in srgb, var(--sev) 34%, transparent); }
+  70% { box-shadow: var(--shadow-sm), 0 0 0 9px color-mix(in srgb, var(--sev) 0%, transparent); }
+  100% { box-shadow: var(--shadow-sm), 0 0 0 0 color-mix(in srgb, var(--sev) 0%, transparent); }
+}
 .sec-kpi-icon { display: grid; place-items: center; width: 42px; height: 42px; flex: none; border-radius: 12px; color: var(--sev); background: color-mix(in srgb, var(--sev) 16%, transparent); }
 .sec-kpi-mini { width: 44%; display: grid; gap: 8px; }
 .ring-box { width: 62px; height: 62px; flex: none; }
