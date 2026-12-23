@@ -288,7 +288,7 @@ fn agent_access(p: Page, current: Memo<Option<Item>>, name: String) -> impl Into
                 {move ||{
                     let Some(vm)=current.get() else {return view!{<span class="muted">"Instance no longer exists."</span>}.into_any();};
                     let Some(id)=vm.execution_id else {
-                        return view!{<span class="muted">"Use a persistent sandbox without live host mounts. Temporary job VMs cannot be handed over."</span>}.into_any();
+                        return view!{<span class="muted">"Agent access is unavailable with live host mounts."</span>}.into_any();
                     };
                     if !enabled() {
                         return view! {<button class="btn" disabled=move ||p.busy.get() on:click=move |_|{
@@ -331,7 +331,7 @@ fn details(p: Page, r: Item) -> impl IntoView {
     let instance = !matches!(r.state.as_str(), "built-in" | "custom");
     let name = r.name.clone();
     let current = Memo::new(move |_| p.inventory.with(|i| i.as_ref()?.sandboxes.iter().find(|s| s.name == name).cloned()));
-    let handover = instance.then(|| agent_access(p, current, r.name.clone()));
+    let handover = (instance && !r.managed).then(|| agent_access(p, current, r.name.clone()));
     view! {
         <div class="modal-wrap" on:click=move |_|close()>
             <div class="modal mid" role="dialog" aria-label="Sandbox details" on:click=|ev|ev.stop_propagation()>
@@ -344,6 +344,9 @@ fn details(p: Page, r: Item) -> impl IntoView {
                         <dt>"Idle stop"</dt><dd>{r.idle_stop.map(|n|format!("{n}s")).unwrap_or_else(||"Off".into())}</dd>
                     </dl>
                     <pre class="pre selectable">{r.details}</pre>
+                    {r.managed.then(|| view! {
+                        <p class="field-hint">"Temporary job sandbox. Its private disk is discarded when the job ends."</p>
+                    })}
                     {handover}
                 </div>
             </div>
