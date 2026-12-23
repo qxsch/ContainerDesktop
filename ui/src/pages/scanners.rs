@@ -389,6 +389,14 @@ pub fn start_scan(store: Store, image_id: String, tool: &'static str) {
 
 /// A button that runs `tool` for the image, and spins while it runs.
 pub fn scan_button(store: Store, image_id: String, tool: &'static str, label: &'static str, primary: bool) -> impl IntoView {
+    render_scan_button(store, image_id, tool, label, primary, Some(status_hint(tool)))
+}
+
+pub fn coverage_scan_button(store: Store, image_id: String, tool: &'static str) -> impl IntoView {
+    render_scan_button(store, image_id, tool, "Scan", false, None)
+}
+
+fn render_scan_button(store: Store, image_id: String, tool: &'static str, label: &'static str, primary: bool, hint: Option<String>) -> impl IntoView {
     let key = image_id.clone();
     let running = Signal::derive(move || store.scanning(&key, tool));
     let icon = if tool == "syft" { "list" } else { "shield" };
@@ -396,7 +404,7 @@ pub fn scan_button(store: Store, image_id: String, tool: &'static str, label: &'
         <button
             class=move || if running.get() { "btn sm spinning" } else if primary { "btn sm primary" } else { "btn sm" }
             disabled=move || running.get()
-            title=move || if running.get() { format!("{} is running", title(tool)) } else { status_hint(tool) }
+            title=move || hint.as_ref().map(|text| if running.get() { format!("{} is running", title(tool)) } else { text.clone() })
             on:click=move |_| start_scan(store, image_id.clone(), tool)
         >
             {move || view! { <Icon name=if running.get() { "refresh" } else { icon } size=14/> }}

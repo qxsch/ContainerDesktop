@@ -7,7 +7,7 @@ use crate::components::*;
 use crate::fmt;
 use crate::pages::image_drawer::open_external;
 use crate::pages::images::image_label;
-use crate::pages::scanners::{self, advisory_url, scan_button, sev_class, severity_bar, severity_legend};
+use crate::pages::scanners::{self, advisory_url, coverage_scan_button, sev_class, severity_bar, severity_legend};
 use crate::store::*;
 use cd_models::*;
 use leptos::prelude::*;
@@ -161,6 +161,15 @@ fn agreement(c: &ScannerComparison) -> String {
 pub fn Security() -> impl IntoView {
     let store = expect_context::<Store>();
     let scanner: RwSignal<&'static str> = RwSignal::new("trivy");
+    let scanner_picker = move || view! {
+        <div class="seg" role="group" aria-label="Scanner for this page" title="Choose the scanner for scan actions on this page">
+            {["trivy", "grype"].into_iter().map(|tool| view! {
+                <button class:on=move || scanner.get() == tool aria-pressed=move || (scanner.get() == tool).to_string() on:click=move |_| scanner.set(tool)>
+                    <Icon name="shield" size=14/>{scanners::title(tool)}
+                </button>
+            }).collect_view()}
+        </div>
+    };
     let tools: RwSignal<Vec<LocalToolStatus>> = RwSignal::new(Vec::new());
     Effect::new(move |_| {
         // Again when a scanner download finishes.
@@ -243,13 +252,6 @@ pub fn Security() -> impl IntoView {
                 "Security",
                 subtitle,
                 view! {
-                    <div class="seg" title="Scanner for the bulk scans on this page">
-                        <button class=move || if scanner.get() == "trivy" { "on" } else { "" } on:click=move |_| scanner.set("trivy")><Icon name="shield" size=14/>"Trivy"</button>
-                        <button class=move || if scanner.get() == "grype" { "on" } else { "" } on:click=move |_| scanner.set("grype")><Icon name="shield" size=14/>"Grype"</button>
-                    </div>
-                    <button class="btn primary" disabled=move || queue_busy.get() || coverage.with(|c| c.never.is_empty()) on:click=scan_missing title="Scan every image that has no scan yet, one after another">
-                        <Icon name="zap" size=15/>{move || format!("Scan unscanned ({})", coverage.with(|c| c.never.len()))}
-                    </button>
                     <button class="btn" disabled=move || !has_scans.get() on:click=copy_report title="Copy the report as Markdown"><Icon name="copy" size=15/>"Copy report"</button>
                     <button class="btn ghost icon-only" title="Refresh" on:click=move |_| leptos::task::spawn_local(async move { crate::data::load_security(store, true).await })><Icon name="refresh" size=16/></button>
                 },
@@ -287,6 +289,7 @@ pub fn Security() -> impl IntoView {
                             <h2>"No scan reports yet"</h2>
                             <p class="muted">"Scan your images to see which known vulnerabilities they carry, how severe they are and which ones a newer package version fixes. Everything runs on this machine; the first scan downloads the scanner and its database."</p>
                             <div class="sec-onboard-actions">
+                                {scanner_picker()}
                                 <button class="btn primary" disabled=move || queue_busy.get() || n == 0 on:click=scan_missing>
                                     <Icon name="zap" size=15/>{move || format!("Scan {} with {}", fmt::count(n as u64, "image"), scanners::title(scanner.get()))}
                                 </button>
@@ -482,9 +485,15 @@ pub fn Security() -> impl IntoView {
                 <section class="card sec-card">
                     <div class="card-head">
                         <h3>"Scan coverage"</h3>
-                        {move || (!coverage.with(|c| c.stale.is_empty())).then(|| view! {
-                            <button class="btn sm" disabled=move || queue_busy.get() on:click=rescan_stale><Icon name="refresh" size=14/>{move || format!("Rescan stale ({})", coverage.with(|c| c.stale.len()))}</button>
-                        })}
+                        <div class="pane-actions" style="align-items:center">
+                            {scanner_picker()}
+                            <button class="btn sm" disabled=move || queue_busy.get() || coverage.with(|c| c.never.is_empty()) on:click=scan_missing>
+                                <Icon name="zap" size=14/>{move || format!("Scan unscanned ({})", coverage.with(|c| c.never.len()))}
+                            </button>
+                            {move || (!coverage.with(|c| c.stale.is_empty())).then(|| view! {
+                                <button class="btn sm" disabled=move || queue_busy.get() on:click=rescan_stale><Icon name="refresh" size=14/>{move || format!("Rescan stale ({})", coverage.with(|c| c.stale.len()))}</button>
+                            })}
+                        </div>
                     </div>
                     {move || {
                         let c = coverage.get();
@@ -520,7 +529,7 @@ pub fn Security() -> impl IntoView {
                                                 <div class="cover-row">
                                                     <button class="link-button" on:click=move |_| store.open_image(open.clone(), None)>{name}</button>
                                                     <span class="faint">{why}</span>
-                                                    {scan_button(store, id, tool, scanners::title(tool), false)}
+                                                    {coverage_scan_button(store, id, tool)}
                                                 </div>
                                             }
                                         }).collect_view()}
