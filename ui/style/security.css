@@ -290,6 +290,17 @@
   100% { box-shadow: var(--shadow-sm), 0 0 0 0 color-mix(in srgb, var(--sev) 0%, transparent); }
 }
 .sec-kpi-icon { display: grid; place-items: center; width: 42px; height: 42px; flex: none; border-radius: 12px; color: var(--sev); background: color-mix(in srgb, var(--sev) 16%, transparent); }
+.sec-kpi.urgent:not(.clean) .sec-kpi-icon { animation: sev-icon-ring 2.6s ease-out infinite; }
+.sec-kpi.urgent:not(.clean) .sec-kpi-icon svg { transform-origin: center; animation: sev-icon-beat 2.6s ease-in-out infinite; }
+@keyframes sev-icon-ring {
+  0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--sev) 45%, transparent); }
+  70% { box-shadow: 0 0 0 7px color-mix(in srgb, var(--sev) 0%, transparent); }
+  100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--sev) 0%, transparent); }
+}
+@keyframes sev-icon-beat {
+  0%, 30%, 100% { transform: scale(1); }
+  14% { transform: scale(1.14); }
+}
 .sec-kpi-mini { width: 44%; display: grid; gap: 8px; }
 .ring-box { width: 62px; height: 62px; flex: none; }
 .sec-ring, .donut { width: 100%; height: 100%; transform: none; }
