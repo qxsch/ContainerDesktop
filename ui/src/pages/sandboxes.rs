@@ -212,6 +212,7 @@ fn row(p: Page, r: Item, profiles: bool) -> impl IntoView {
                 {if profiles {view! {<Icon name="layers" size=17/>}.into_any()} else {view! {<span class=format!("dot {}",r.state)></span>}.into_any()}}
                 <span class="names" title=sub.clone()><strong>{name}</strong><span>{sub.clone()}</span></span>
                 {r.managed.then(||view! {<span class="badge accent">"Job"</span>})}
+                {r.handed_over.then(||view! {<span class="badge info">"Agent"</span>})}
             </div></td>
             <td>{if profiles {
                 view! {<span class=if builtin {"badge"} else {"badge accent"}>{if builtin {"Built-in"} else {"Custom"}}</span>}.into_any()
@@ -227,20 +228,123 @@ fn row(p: Page, r: Item, profiles: bool) -> impl IntoView {
     }
 }
 
+fn agent_access(p: Page, current: Memo<Option<Item>>, name: String) -> impl IntoView {
+    let client = RwSignal::new(AgentClient::Copilot);
+    let saved = RwSignal::new(String::new());
+    let error = RwSignal::new(String::new());
+    let enabled = move || p.inventory.with(|v| v.as_ref().is_some_and(|i| i.mcp_enabled));
+    let handed = move || current.with(|r| r.as_ref().is_some_and(|i| i.handed_over));
+    let preview = move || {
+        p.inventory.with(|inv| {
+            inv.as_ref()
+                .map(|i| serde_json::to_string_pretty(&client.get().config(&i.adapter, &name, "<private key in saved file>")).unwrap())
+                .unwrap_or_default()
+        })
+    };
+    let submit = move |command: AgentAction| {
+        if p.busy.get_untracked() {
+            return;
+        }
+        p.busy.set(true);
+        saved.set(String::new());
+        error.set(String::new());
+        leptos::task::spawn_local(async move {
+            let result = api::call::<_, Option<String>>("sandbox_agent", &serde_json::json!({"command":command})).await;
+            if p.busy.is_disposed() {
+                return;
+            }
+            p.busy.set(false);
+            p.refresh();
+            match result {
+                Ok(path) => {
+                    saved.try_set(path.unwrap_or_else(|| "Access revoked. The old file no longer works.".into()));
+                }
+                Err(e) => {
+                    error.try_set(e);
+                }
+            }
+        });
+    };
+    view! {
+        <section class="vm-agent">
+            <div class="row-between">
+                <span class="cell-main"><Icon name="link" size=17/><h3>"Hand over to agent"</h3></span>
+                <span class="badge" class:ok=handed>{move ||if handed() {"Access granted"} else {"Single sandbox"}}</span>
+            </div>
+            <p class="muted">"Give a trusted agent a private MCP file. It can start and stop this sandbox and run any command inside it, as often as needed. It cannot access other sandboxes or the desktop engine through this server."</p>
+            <div class="seg">
+                {[(AgentClient::Copilot,"GitHub Copilot CLI"),(AgentClient::Claude,"Claude Code"),(AgentClient::VsCode,"VS Code")].into_iter().map(|(kind,label)|view!{
+                    <button class:on=move ||client.get()==kind disabled=move ||p.busy.get() on:click=move |_|{client.set(kind);saved.set(String::new());}>{label}</button>
+                }).collect_view()}
+            </div>
+            <details><summary>"Preview MCP configuration"</summary><pre class="pre selectable">{preview}</pre></details>
+            <p class="field-hint">{move ||match client.get(){
+                AgentClient::Copilot=>"Use the saved file with copilot --additional-mcp-config @<file> or merge into your private mcp-config.json.",
+                AgentClient::Claude=>"Use claude --mcp-config <file> --strict-mcp-config to load this server only.",
+                AgentClient::VsCode=>"Merge the saved servers entry into MCP: Open User Configuration in VS Code.",
+            }}</p>
+            <p class="field-hint">"Container Desktop generates CD_MCP_TOKEN when you save. Nothing to enter. The key works across sandbox restarts until revoked, replaced, the sandbox is edited or deleted, or the desktop quits. Keep the file private."</p>
+            <div class="mcp-line">
+                {move ||{
+                    let Some(vm)=current.get() else {return view!{<span class="muted">"Instance no longer exists."</span>}.into_any();};
+                    let Some(id)=vm.execution_id else {
+                        return view!{<span class="muted">"Use a persistent sandbox without live host mounts. Temporary job VMs cannot be handed over."</span>}.into_any();
+                    };
+                    if !enabled() {
+                        return view! {<button class="btn" disabled=move ||p.busy.get() on:click=move |_|{
+                            p.busy.set(true);
+                            leptos::task::spawn_local(async move {
+                                let result=api::call::<_,Option<String>>("mcp_admin",&serde_json::json!({"command":Admin::Enable{enabled:true}})).await;
+                                if p.busy.is_disposed(){return;}
+                                p.busy.set(false);
+                                if let Err(e)=result {p.store.toast(ToastKind::Bad,e);}
+                                p.refresh();
+                            });
+                        }>"Enable MCP"</button><span class="muted">"Required to issue a private key."</span>}.into_any();
+                    }
+                    view! {
+                        <button class="btn primary" disabled=move ||p.busy.get() on:click=move |_|{
+                            submit(AgentAction::Export{name:vm.name.clone(),execution_id:id.clone(),client:client.get_untracked()});
+                        }><Icon name="save" size=15/>{if vm.handed_over {"Replace agent file"} else {"Save agent file to Downloads"}}</button>
+                    }.into_any()
+                }}
+                {move ||current.get().filter(|v|v.handed_over).map(|v|view!{
+                    <button class="btn danger" disabled=move ||p.busy.get() on:click=move |_|submit(AgentAction::Revoke{name:v.name.clone()})>"Revoke access"</button>
+                })}
+            </div>
+            {move ||(!saved.get().is_empty()).then(||view!{
+                <p class="selectable">{saved.get()}</p>
+                {(api::is_tauri() && handed()).then(||view!{
+                    <button class="btn sm" on:click=move |_|{
+                        let path=saved.get_untracked();
+                        leptos::task::spawn_local(async move {if let Err(e)=api::reveal_path(&path).await {p.store.toast(ToastKind::Bad,e);}});
+                    }>"Show in folder"</button>
+                })}
+            })}
+            {move ||(!error.get().is_empty()).then(||view!{<p class="form-error">{error.get()}</p>})}
+        </section>
+    }
+}
+
 fn details(p: Page, r: Item) -> impl IntoView {
     let close = move || p.detail.set(None);
+    let instance = !matches!(r.state.as_str(), "built-in" | "custom");
+    let name = r.name.clone();
+    let current = Memo::new(move |_| p.inventory.with(|i| i.as_ref()?.sandboxes.iter().find(|s| s.name == name).cloned()));
+    let handover = instance.then(|| agent_access(p, current, r.name.clone()));
     view! {
         <div class="modal-wrap" on:click=move |_|close()>
             <div class="modal mid" role="dialog" aria-label="Sandbox details" on:click=|ev|ev.stop_propagation()>
                 <div class="modal-head"><h3>{r.name}</h3><button class="btn ghost icon-only" title="Close" on:click=move |_|close()><Icon name="x"/></button></div>
                 <div class="modal-body pad">
                     <dl class="kv">
-                        <dt>"State"</dt><dd>{r.state}</dd><dt>"Profile"</dt><dd>{r.profile}</dd>
-                        <dt>"Resources"</dt><dd>{format!("{} CPUs · {} RAM · {} disk",r.cpus,mib(r.memory_mib),mib(r.disk_mib))}</dd>
+                        <dt>"State"</dt><dd>{move ||if instance {current.get().map(|v|v.state).unwrap_or_else(||"removed".into())} else {r.state.clone()}}</dd><dt>"Profile"</dt><dd>{r.profile}</dd>
+                        <dt>"Resources"</dt><dd>{format!("{} · {} RAM · {} disk",fmt::count(r.cpus as u64,"CPU"),mib(r.memory_mib),mib(r.disk_mib))}</dd>
                         <dt>"Workspace copy"</dt><dd class="selectable">{if r.workspace.is_empty() {"None".into()} else {r.workspace}}</dd>
                         <dt>"Idle stop"</dt><dd>{r.idle_stop.map(|n|format!("{n}s")).unwrap_or_else(||"Off".into())}</dd>
                     </dl>
                     <pre class="pre selectable">{r.details}</pre>
+                    {handover}
                 </div>
             </div>
         </div>

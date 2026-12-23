@@ -4,6 +4,8 @@ Use your own MCP client. Both Windows installers put `cd-mcp.exe` next to `conta
 
 ## Connect a client
 
+Choose one of two access modes. **Full MCP** uses client pairing, project permissions and execution approvals. **[Single sandbox](#hand-over-one-sandbox-to-an-agent-full-edition)** uses a separate token for start, stop and unlimited command calls inside exactly one persistent sandbox, with no per-command approvals. A handover token cannot authenticate as a full client or vice versa.
+
 1. Open **MCP > Connections**. Select **GitHub Copilot CLI**, **Claude Code** or **VS Code**. **Copy JSON** gives you a documentation-only example with the actual installed path.
 2. For desktop tools, turn on **Enabled**, give the client a unique name and choose **Pair client**. Select **Copy with key** before leaving the page. The preview masks the key. Paste the configuration into your private user settings, merging with existing servers rather than overwriting them. Never commit it or put it in an agent prompt. Each client should have a different key.
 3. Keep Container Desktop running, restart the client and check its MCP tools. To rotate a lost key, unpair that client and pair it again. Unpairing also revokes its project permissions and stops its jobs. Restart the MCP server after a desktop restart or edition change.
@@ -63,6 +65,32 @@ Merge into `%USERPROFILE%\.claude.json` at user scope. Run `/mcp` in Claude Code
 | `image_analyze` | Layers by size for an image reference or ID used by the project. No command strings or build arguments. |
 | `sandbox_create`, `sandbox_exec`, `sandbox_inspect`, `sandbox_diff`, `sandbox_destroy` | Full only. Request a disposable private VM by `project` and `profile`; optionally request HTTPS `domains`. Poll `verify_status` until `ready`. Use its job ID as `sandbox`. Commands take an `argv` array and optional `timeout` in seconds. |
 | `verify_run`, `verify_status`, `verify_compare`, `verify_cancel` | Full only. Request a named recipe, inspect a job, compare two completed runs or cancel a job. Status and cancellation also work for sandbox creation and command jobs. IDs are scoped to the paired client. |
+
+## Hand over one sandbox to an agent (full edition)
+
+Open **Sandboxes > Instances**, then click the persistent instance or its **Inspect** button. Under **Hand over to agent**, enable MCP if prompted. Choose GitHub Copilot CLI, Claude Code or VS Code, then select **Save agent file to Downloads**. The VM can be stopped. Container Desktop generates `CD_MCP_TOKEN` for you. The saved file is a bearer credential for a trusted local client. Never commit it or put the key into a prompt. Use **Revoke access** to invalidate the grant; deleting a file alone does not revoke a key already loaded by a client.
+
+For example, the Copilot CLI configuration for `demo-2` has this shape. The executable path must be separate from `args`. Only the exported file contains a valid key.
+
+```json
+{
+  "mcpServers": {
+    "agent-sandbox": {
+      "type": "local",
+      "command": "C:\\Program Files\\Container Desktop\\cd-mcp.exe",
+      "args": ["--sandbox", "demo-2"],
+      "tools": ["*"],
+      "env": { "CD_MCP_TOKEN": "<private handover key>" }
+    }
+  }
+}
+```
+
+Pass the saved path with `copilot --additional-mcp-config "@C:\path\to\file.json"` or, using the Claude Code format, `claude --mcp-config "C:\path\to\file.json" --strict-mcp-config`. For VS Code merge the exported `servers` entry into the private user MCP configuration. This restricts this server, not other tools the agent has independently.
+
+The scoped server exposes **only `sandbox_start`, `sandbox_stop` and `sandbox_exec`**. Start and stop take no arguments. Call `sandbox_exec` as many times as needed with `{"argv":["/bin/sh","-ec","pwd; ls"]}` and optionally `timeout` (1–3600 seconds, default 300). It returns `exitCode` and bounded, combined `output` directly. These tools do not accept a sandbox name or provide a host shell. Each command is a separate process in the same VM. Files persist on the VM's private disk across stops. The agent can use all of the guest's permissions, including network access or the private Docker engine. Do not share a VM with sensitive data. Live host mounts and temporary job VMs are excluded.
+
+One current key per sandbox. Replacing the file, revoking access, changing or replacing the sandbox, disabling MCP or quitting the desktop invalidates the grant. Stopping the VM does not revoke access. A paused VM must be resumed before execution. A file cannot be retargeted by editing `--sandbox`. Remove obsolete files from Downloads and client settings.
 
 ## Verification recipes (full edition)
 

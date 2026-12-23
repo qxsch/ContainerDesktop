@@ -157,7 +157,10 @@ fn connections(p: Panel) -> impl IntoView {
                     <p class="mcp-warn">"Copy now. The key is shown only in the clipboard copy. Use a private user configuration, never a repository."</p>
                     <button class="btn sm" on:click=move |_| p.config.set(None)>"Done"</button>
                 }.into_any() } else {view! {
-                    <p class="muted">"Without a key, only offline guides are available. Enable MCP and pair a client to share projects."</p>
+                    <p class="muted">"Pair here for full MCP access with project permissions and execution approvals. Without a key, only offline guides are available."</p>
+                    {move ||p.data.with(|d|d.full).then(||view!{
+                        <p class="muted"><strong>"Only one sandbox? "</strong>"Open Sandboxes → Instances → Hand over to agent for a key limited to start, stop and exec."</p>
+                    })}
                 }.into_any() }}
             </section>
             <div class="mcp-stack">

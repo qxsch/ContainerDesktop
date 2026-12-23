@@ -26,7 +26,7 @@ fn sample() -> Demo {
         memory_mib,
         disk_mib,
         network: network.into(),
-        details: format!("{network} network · {parent} base"),
+        details: format!("{network} network · Based on {parent}"),
         ..Item::default()
     })
     .to_vec();
@@ -34,6 +34,7 @@ fn sample() -> Demo {
         ("shop-integration", 3, "running", r"C:\src\shop"),
         ("docs-staging", 4, "paused", r"C:\src\docs"),
         ("demo-2", 1, "running", r"C:\src\shop"),
+        ("mcp-shop", 1, "running", r"C:\src\shop"),
         ("clean-room", 0, "stopped", ""),
         ("db-migration", 2, "stopped", r"C:\src\ledger"),
     ]
@@ -42,13 +43,15 @@ fn sample() -> Demo {
         profile: profiles[index].name.clone(),
         state: state.into(),
         workspace: workspace.into(),
-        managed: name == "demo-2",
+        managed: name == "mcp-shop",
         ..profiles[index].clone()
     })
     .to_vec();
     Demo {
         inventory: Inventory {
             available: true,
+            adapter: r"C:\Program Files\Container Desktop\cd-mcp.exe".into(),
+            mcp_enabled: true,
             profiles,
             sandboxes,
         },
@@ -69,10 +72,27 @@ pub fn handle(cmd: &str, args: Value) -> Result<String, String> {
     DATA.with_borrow_mut(|d| {
         let inv = &mut d.inventory;
         if cmd == "sandbox_inventory" {
+            inv.mcp_enabled = crate::demo_mcp::enabled();
+            for vm in &mut inv.sandboxes {
+                vm.execution_id = (!vm.managed).then(|| "demo".into());
+                if !inv.mcp_enabled {
+                    vm.handed_over = false;
+                }
+            }
             if !crate::demo_mcp::sandbox_active() {
                 inv.sandboxes.retain(|s| !s.managed);
             }
             return ok(&*inv);
+        }
+        if cmd == "sandbox_agent" {
+            let action: AgentAction = serde_json::from_value(args["command"].clone()).map_err(|e| e.to_string())?;
+            let (name, export) = match action {
+                AgentAction::Export { name, .. } => (name, true),
+                AgentAction::Revoke { name } => (name, false),
+            };
+            let vm = inv.sandboxes.iter_mut().find(|r| r.name == name).ok_or("Sandbox not found")?;
+            vm.handed_over = export;
+            return ok(export.then_some("Demo only: no file or access key was created."));
         }
         let command: Manage = serde_json::from_value(args["command"].clone()).map_err(|e| e.to_string())?;
         match command {
@@ -135,6 +155,7 @@ pub fn handle(cmd: &str, args: Value) -> Result<String, String> {
                     details: format!("{network} networking"),
                     network,
                     managed: false,
+                    ..Item::default()
                 };
                 if let Some(index) = old {
                     rows[index] = item;

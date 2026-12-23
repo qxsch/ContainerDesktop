@@ -60,12 +60,19 @@ fn connect() -> Result<Pipe> {
 struct Adapter {
     tools: Vec<Tool>,
     pipe: Mutex<Option<Pipe>>,
+    sandbox: Option<String>,
 }
 
 impl Adapter {
     async fn new() -> Result<Self> {
         let mut pipe = None;
         let mut full = false;
+        let args: Vec<_> = std::env::args().skip(1).collect();
+        let sandbox = match args.as_slice() {
+            [] => None,
+            [flag, name] if flag == "--sandbox" && !name.is_empty() => Some(name.clone()),
+            _ => anyhow::bail!("Usage: cd-mcp.exe [--sandbox NAME]"),
+        };
         if let Some(token) = std::env::var_os("CD_MCP_TOKEN") {
             let token = token
                 .into_string()
@@ -76,16 +83,32 @@ impl Adapter {
             );
             let mut p = connect()?;
             p.write_all(token.as_bytes()).await?;
-            full = match timeout(Duration::from_secs(5), p.read_u8()).await?? {
-                1 => false,
-                2 => true,
+            full = match (
+                timeout(Duration::from_secs(5), p.read_u8()).await??,
+                sandbox.is_some(),
+            ) {
+                (1, false) => false,
+                (2, false) => true,
+                (3, true) => true,
+                (1..=3, _) => {
+                    anyhow::bail!("Use the matching configuration from Container Desktop")
+                }
                 _ => anyhow::bail!("Pair this client again in Container Desktop"),
             };
             pipe = Some(p);
         }
+        ensure!(
+            sandbox.is_none() || pipe.is_some(),
+            "Use the private file from Sandboxes > Instances > Hand over to agent"
+        );
         Ok(Self {
-            tools: tools::catalog(pipe.is_some(), full),
+            tools: if sandbox.is_some() {
+                tools::agent_tools()
+            } else {
+                tools::catalog(pipe.is_some(), full)
+            },
             pipe: Mutex::new(pipe),
+            sandbox,
         })
     }
 
@@ -131,7 +154,15 @@ impl ServerHandler for Adapter {
         request: CallToolRequestParams,
         _: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let args = request.arguments.unwrap_or_default();
+        let mut args = request.arguments.unwrap_or_default();
+        if let Some(name) = &self.sandbox {
+            if args.insert("sandbox".into(), json!(name)).is_some() {
+                return Err(ErrorData::invalid_params(
+                    "The sandbox is fixed by the handover file",
+                    None,
+                ));
+            }
+        }
         if self.get_tool(&request.name).is_none() {
             return Err(ErrorData::invalid_params(
                 "Unknown or unavailable tool",

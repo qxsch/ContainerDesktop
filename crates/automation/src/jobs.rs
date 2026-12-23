@@ -136,7 +136,7 @@ fn compare(a: &Job, b: &Job) -> Result<Value> {
     )
 }
 
-struct Capture {
+pub(super) struct Capture {
     cancel: Arc<AtomicBool>,
     deadline: Instant,
     bytes: Vec<u8>,
@@ -144,6 +144,14 @@ struct Capture {
 }
 
 impl Capture {
+    pub(super) fn new(cancel: Arc<AtomicBool>, seconds: u64) -> Self {
+        Self {
+            cancel,
+            deadline: Instant::now() + Duration::from_secs(seconds),
+            bytes: Vec::new(),
+            truncated: false,
+        }
+    }
     fn check(&self) -> Result<()> {
         ensure!(!self.cancel.load(Ordering::Acquire), "Cancelled");
         ensure!(Instant::now() < self.deadline, "Execution timed out");
@@ -156,10 +164,20 @@ impl Capture {
         argv: &[String],
         limit: usize,
     ) -> Result<(i32, String)> {
+        self.run_checked(host, vm, argv, limit, None)
+    }
+    pub(super) fn run_checked(
+        &mut self,
+        host: &Host,
+        vm: &str,
+        argv: &[String],
+        limit: usize,
+        execution_id: Option<&str>,
+    ) -> Result<(i32, String)> {
         self.check()?;
         self.bytes.clear();
         self.truncated = false;
-        let code = host.exec(vm, argv, self)?;
+        let code = host.exec_checked(vm, argv, self, execution_id)?;
         self.check()?;
         let mut text = redact(&String::from_utf8_lossy(&self.bytes));
         if self.truncated || text.len() > limit {

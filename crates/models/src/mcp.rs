@@ -45,6 +45,12 @@ pub enum Call {
         profile: String,
         domains: Option<Vec<String>>,
     },
+    SandboxStart {
+        sandbox: String,
+    },
+    SandboxStop {
+        sandbox: String,
+    },
     SandboxExec {
         sandbox: String,
         argv: Vec<String>,

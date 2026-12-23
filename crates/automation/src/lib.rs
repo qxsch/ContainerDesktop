@@ -1,5 +1,7 @@
 mod diagnostics;
 #[cfg(feature = "sandbox")]
+mod handover;
+#[cfg(feature = "sandbox")]
 mod inventory;
 #[cfg(feature = "sandbox")]
 mod jobs;
@@ -45,6 +47,8 @@ struct State {
     pending: watch::Sender<usize>,
     #[cfg(feature = "sandbox")]
     jobs: VecDeque<jobs::Entry>,
+    #[cfg(feature = "sandbox")]
+    handovers: BTreeMap<String, handover::Access>,
 }
 
 pub struct Broker {
@@ -109,11 +113,26 @@ impl State {
 
     fn connected(&self, client: &str, session: &str) -> bool {
         self.settings.enabled
-            && self.settings.clients.contains_key(client)
+            && self.client_mode(client).is_some()
             && self.sessions.get(session).is_some_and(|id| id == client)
     }
 
+    fn client_mode(&self, client: &str) -> Option<u8> {
+        #[cfg(feature = "sandbox")]
+        if self.handovers.contains_key(client) {
+            return Some(3);
+        }
+        self.settings
+            .clients
+            .contains_key(client)
+            .then_some(if cfg!(feature = "sandbox") { 2 } else { 1 })
+    }
+
     fn revoke(&mut self, client: Option<&str>, project: Option<&str>) {
+        #[cfg(feature = "sandbox")]
+        if client.is_none() {
+            self.revoke_agent(None);
+        }
         self.grants.retain(|session, _| {
             client.is_some_and(|c| {
                 if session == LOCAL {
@@ -393,6 +412,17 @@ impl Broker {
     }
 
     async fn dispatch(self: &Arc<Self>, client: &str, session: &str, call: Call) -> Result<Value> {
+        #[cfg(feature = "sandbox")]
+        {
+            let access = {
+                let s = self.state.lock().unwrap();
+                ensure!(s.connected(client, session), "Client permission revoked");
+                s.handovers.get(client).cloned()
+            };
+            if let Some(access) = access {
+                return self.agent_call(access, call).await;
+            }
+        }
         let (key, project) = {
             let data = serde_json::to_value(&call)?;
             (

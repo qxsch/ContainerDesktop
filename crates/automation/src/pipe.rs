@@ -95,23 +95,27 @@ async fn session(broker: &Arc<Broker>, mut pipe: NamedPipeServer) -> Result<()> 
     timeout(Duration::from_secs(5), pipe.read_exact(&mut token)).await??;
     let client = hash(token);
     let id = random::<16>()?;
-    let allowed = {
+    let mode = {
         let mut s = broker.state.lock().unwrap();
-        if s.settings.enabled && s.settings.clients.contains_key(&client) {
+        if let Some(mode) = s.client_mode(&client).filter(|_| s.settings.enabled) {
             s.sessions.insert(id.clone(), client.clone());
-            s.log(&client, "Connected", "ok");
-            true
+            s.log(
+                if mode == 3 { "Sandbox agent" } else { &client },
+                "Connected",
+                "ok",
+            );
+            mode
         } else {
             s.log("IPC", "Unknown pairing", "denied");
-            false
+            0
         }
     };
-    if !allowed {
+    if mode == 0 {
         pipe.write_u8(0).await?;
         return Ok(());
     }
     let result: Result<()> = async {
-        pipe.write_u8(if cfg!(feature = "sandbox") { 2 } else { 1 }).await?;
+        pipe.write_u8(mode).await?;
         loop {
             // A settings update must not discard a partially read length prefix.
             let len = {
@@ -144,6 +148,10 @@ async fn session(broker: &Arc<Broker>, mut pipe: NamedPipeServer) -> Result<()> 
     let mut s = broker.state.lock().unwrap();
     s.sessions.remove(&id);
     s.grants.remove(&id);
-    s.log(&client, "Disconnected", "ok");
+    s.log(
+        if mode == 3 { "Sandbox agent" } else { &client },
+        "Disconnected",
+        "ok",
+    );
     result
 }

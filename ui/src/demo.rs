@@ -444,7 +444,7 @@ pub fn handle(cmd: &str, args_json: &str) -> Result<String, String> {
     let args: Value = serde_json::from_str(args_json).unwrap_or(Value::Null);
     match cmd {
         "mcp_dashboard" | "mcp_admin" | "mcp_recipes" => crate::demo_mcp::handle(cmd, args),
-        "sandbox_inventory" | "sandbox_manage" => crate::demo_sandboxes::handle(cmd, args),
+        "sandbox_inventory" | "sandbox_manage" | "sandbox_agent" => crate::demo_sandboxes::handle(cmd, args),
         "engine_status" => ok(status()),
         "engine_info" => ok(info()),
         "list_contexts" => ok(vec![

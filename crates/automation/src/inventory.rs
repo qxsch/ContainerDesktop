@@ -89,6 +89,11 @@ impl Broker {
         let host = self.host()?;
         let mut inventory = Inventory {
             available: true,
+            mcp_enabled: self.state.lock().unwrap().settings.enabled,
+            adapter: std::env::current_exe()?
+                .with_file_name("cd-mcp.exe")
+                .to_string_lossy()
+                .into_owned(),
             ..Inventory::default()
         };
         for name in host.profile_names()? {
@@ -126,6 +131,15 @@ impl Broker {
             }
             .into();
             row.managed = managed.contains(&row.name);
+            if !row.managed && vm.config.mounts.is_empty() {
+                let id = host.execution_id(&row.name)?;
+                let s = self.state.lock().unwrap();
+                row.handed_over = s
+                    .handovers
+                    .values()
+                    .any(|a| a.name == row.name && a.execution_id == id);
+                row.execution_id = Some(id);
+            }
             inventory.sandboxes.push(row);
         }
         Ok(inventory)
@@ -172,7 +186,13 @@ impl Broker {
                 if draft.options.is_some() {
                     return self.save_profile(&host, draft, approval);
                 }
-                return save_instance(&host, draft, approval);
+                let editing = draft.editing && approval.is_some();
+                let name = draft.name.clone();
+                let result = save_instance(&host, draft, approval)?;
+                if editing {
+                    self.revoke_instance(&name);
+                }
+                return Ok(result);
             }
             Manage::Start { name } => {
                 let mut guards = self.guards.lock().unwrap();
@@ -182,8 +202,9 @@ impl Broker {
             Manage::Pause { name } => host.pause(&name)?,
             Manage::Resume { name } => host.resume(&name)?,
             Manage::Stop { name } => {
+                let mut guards = self.guards.lock().unwrap();
                 host.stop(&name)?;
-                if let Some(guard) = self.guards.lock().unwrap().remove(&name) {
+                if let Some(guard) = guards.remove(&name) {
                     guard.wait()?;
                 }
             }
@@ -201,12 +222,18 @@ impl Broker {
                 profile: false,
             } => {
                 host.remove(&name)?;
+                self.revoke_instance(&name);
                 self.guards.lock().unwrap().remove(&name);
             }
         }
         Ok(Review::default())
     }
 
+    fn revoke_instance(&self, name: &str) {
+        let mut s = self.state.lock().unwrap();
+        s.revoke_agent(Some(name));
+        self.changed.send_replace(s.settings.enabled);
+    }
     fn remove_source(&self, name: &str, path: &Path) -> Result<()> {
         let dir = self.dir.join("profiles");
         if dir.exists()

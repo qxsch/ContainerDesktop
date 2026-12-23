@@ -12,6 +12,8 @@ The desktop UI and CLI use the same per-user inventory. In **Sandboxes > Profile
 
 Use **Sandboxes > Instances** to search and filter VMs, create a private disk from a profile, copy an optional Git workspace, inspect permissions, start, pause, resume, stop or delete. Stop an instance before changing its CPUs, RAM or idle-stop timer. These edits preserve the disk and workspace; create a new instance to change the disk size or base profile. VMs started here run under the desktop supervisor until stopped or the app quits. Deleting a stopped VM permanently discards its private changes. An active [MCP job](mcp.md) owns its temporary VM; stopping the job discards that VM instead of saving it for later.
 
+Select a persistent instance and choose **Hand over to agent** in its details to [export a private MCP file](mcp.md#hand-over-one-sandbox-to-an-agent-full-edition). That file allows start, stop and repeated execution in that VM only. Revoke it from the same view.
+
 The full MSI installs `cdsbx.exe` in `<install>\bin` (usually `C:\Program Files\Container Desktop\bin`), which it adds to the system `PATH`, and its runtime in `<install>\bin\cdsbx-runtime`. The runtime's third-party notices are in `<install>\licenses\cdsbx`, and its source links are in `<install>\licenses\sources.txt`. The full MSI enables Windows Hypervisor Platform (`HypervisorPlatform`) if needed, even when WSL 2 is already installed. Restart Windows before using `cdsbx` if setup requests it.
 
 Then, in a new console:

@@ -5,6 +5,10 @@
 
 .vm-fields { border: 0; margin: 0; padding: 0; min-width: 0; }
 .vm-toolbar { gap: 10px; flex-wrap: wrap; margin-bottom: 16px; }
+.vm-agent { border-top: 1px solid var(--border); margin-top: 18px; padding-top: 18px; }
+.vm-agent p { margin: 10px 0; overflow-wrap: anywhere; }
+.vm-agent summary { margin-top: 12px; cursor: pointer; color: var(--accent); }
+.vm-agent .pre { max-height: 210px; }
 
 /* ---------- MCP ---------- */
 .mcp { container-type: inline-size; }

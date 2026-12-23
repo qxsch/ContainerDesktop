@@ -11,7 +11,11 @@ fn now() -> u64 {
 }
 
 pub fn sandbox_active() -> bool {
-    STATE.with_borrow(|d| d.jobs.iter().any(|j| j.id == "demo-2" && j.active()))
+    STATE.with_borrow(|d| d.jobs.iter().any(|j| j.id == "mcp-shop" && j.active()))
+}
+
+pub fn enabled() -> bool {
+    STATE.with_borrow(|d| d.enabled)
 }
 
 fn sample() -> Dashboard {
@@ -35,7 +39,7 @@ fn sample() -> Dashboard {
         Job {id:"demo-3".into(),project:"shop".into(),client:"copilot".into(),kind:"verify".into(),status:"pending".into(),
             started:now()-22, plan:"Docker · 4 CPUs · 8192 MiB RAM · 32 GiB disk\nCopy working tree from C:\\src\\shop\nHTTPS: registry-1.docker.io, auth.docker.io\nRun: docker compose run --rm tests".into(),
             report:json!({"recipe":"integration","source":"working-tree"})},
-        Job {id:"demo-2".into(),project:"shop".into(),client:"copilot".into(),kind:"sandbox".into(),status:"ready".into(),
+        Job {id:"mcp-shop".into(),project:"shop".into(),client:"copilot".into(),kind:"sandbox".into(),status:"ready".into(),
             started:now()-110,plan:"dev · 2 CPUs · 2048 MiB RAM · 8 GiB disk\nCopy working tree from C:\\src\\shop\nNo network adapter".into(),report:json!({"profile":"dev","network":["No network adapter"]})},
         Job {id:"demo-1".into(),project:"shop".into(),client:LOCAL.into(),kind:"verify".into(),status:"passed".into(),
             started:now()-600, plan:"Private Docker · HEAD · offline".into(), report:json!({"recipe":"smoke","source":"head","durationMs":12044,"steps":[{"name":"Build","exitCode":0},{"name":"Test","exitCode":0}]})},

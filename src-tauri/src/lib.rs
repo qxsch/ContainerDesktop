@@ -293,6 +293,7 @@ pub fn run() {
             automation::mcp_recipes,
             automation::sandbox_inventory,
             automation::sandbox_manage,
+            automation::sandbox_agent,
             engine_status,
             list_contexts,
             selected_context,

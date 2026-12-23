@@ -1,7 +1,7 @@
 use cd_automation::Broker;
 use cd_engine::EngineManager;
 use cd_models::mcp::{Admin, Dashboard};
-use cd_models::sandbox::{Inventory, Manage, Review};
+use cd_models::sandbox::{AgentAction, Inventory, Manage, Review};
 use std::sync::Arc;
 use tauri::{AppHandle, Manager, State};
 
@@ -65,6 +65,35 @@ pub async fn sandbox_inventory(state: State<'_, Automation>) -> Result<Inventory
     {
         let _ = state;
         Ok(Inventory::default())
+    }
+}
+
+#[tauri::command]
+pub async fn sandbox_agent(
+    app: AppHandle,
+    state: State<'_, Automation>,
+    command: AgentAction,
+) -> Result<Option<String>, String> {
+    #[cfg(feature = "sandbox")]
+    {
+        let broker = state.0.clone()?;
+        let dir = app.path().download_dir().map_err(super::err)?;
+        let adapter = std::env::current_exe()
+            .map_err(super::err)?
+            .with_file_name("cd-mcp.exe");
+        tauri::async_runtime::spawn_blocking(move || {
+            broker
+                .sandbox_agent(command, &dir, &adapter)
+                .map(|p| p.map(|p| p.to_string_lossy().into_owned()))
+                .map_err(super::err)
+        })
+        .await
+        .map_err(super::err)?
+    }
+    #[cfg(not(feature = "sandbox"))]
+    {
+        let _ = (app, state, command);
+        Err("Sandboxes require the full edition".into())
     }
 }
 

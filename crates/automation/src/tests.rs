@@ -65,7 +65,7 @@ fn adapter_calls_cannot_supply_desktop_authority_or_additional_grants() {
 #[cfg(feature = "sandbox")]
 mod execution {
     use super::*;
-    use cd_models::sandbox::{Draft, Manage};
+    use cd_models::sandbox::{AgentAction, AgentClient, Draft, Manage};
     use std::{process::Command, thread, time::Instant};
 
     const RECIPE: &str = r#"version: 1
@@ -252,6 +252,140 @@ verification:
             profile: false,
         })?;
         assert!(b.inventory()?.sandboxes.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires WHP and CDSBX_RUNTIME"]
+    async fn agent_file_controls_one_persistent_instance_across_stops() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let b = setup(
+            tmp.path(),
+            std::env::var_os("CDSBX_RUNTIME")
+                .context("set CDSBX_RUNTIME")?
+                .into(),
+        )?;
+        let name = "demo-2".to_string();
+        save(
+            &b,
+            &Draft {
+                name: name.clone(),
+                profile: "base".into(),
+                cpus: 1,
+                memory_mib: 512,
+                disk_mib: 2048,
+                ..Draft::default()
+            },
+        )?;
+        let execution_id = b.inventory()?.sandboxes[0]
+            .execution_id
+            .clone()
+            .context("missing execution id")?;
+        let issue = || -> Result<String> {
+            let path = b
+                .sandbox_agent(
+                    AgentAction::Export {
+                        name: name.clone(),
+                        execution_id: execution_id.clone(),
+                        client: AgentClient::Copilot,
+                    },
+                    tmp.path(),
+                    &std::env::current_exe()?,
+                )?
+                .unwrap();
+            let file: Value = serde_json::from_slice(&fs::read(path)?)?;
+            let entry = &file["mcpServers"]["agent-sandbox"];
+            assert_eq!(entry["args"], json!(["--sandbox", "demo-2"]));
+            let key = hash(
+                entry["env"]["CD_MCP_TOKEN"]
+                    .as_str()
+                    .context("missing key")?,
+            );
+            b.state
+                .lock()
+                .unwrap()
+                .sessions
+                .insert("connection".into(), key.clone());
+            Ok(key)
+        };
+        let command = |sandbox: &str, arg: &str| Call::SandboxExec {
+            sandbox: sandbox.into(),
+            argv: vec!["/bin/sh".into(), "-ec".into(), arg.into()],
+            timeout: Some(10),
+        };
+        let key = issue()?;
+        let run = |call| b.dispatch(&key, "connection", call);
+        assert!(run(Call::ProjectList {}).await.is_err());
+        assert!(run(Call::SandboxDestroy {
+            sandbox: name.clone()
+        })
+        .await
+        .is_err());
+        assert!(run(command("other", "true")).await.is_err());
+        assert!(run(Call::SandboxStart {
+            sandbox: "other".into()
+        })
+        .await
+        .is_err());
+        assert_eq!(
+            run(Call::SandboxStart {
+                sandbox: name.clone()
+            })
+            .await?["state"],
+            "running"
+        );
+        assert_eq!(
+            run(command(&name, "echo hello > marker")).await?["exitCode"],
+            0
+        );
+        assert_eq!(
+            run(Call::SandboxStop {
+                sandbox: name.clone()
+            })
+            .await?["state"],
+            "stopped"
+        );
+        assert!(run(command(&name, "true")).await.is_err());
+        assert_eq!(
+            run(Call::SandboxStart {
+                sandbox: name.clone()
+            })
+            .await?["state"],
+            "running"
+        );
+        assert_eq!(run(command(&name, "cat marker")).await?["output"], "hello");
+        assert_eq!(run(command(&name, "exit 7")).await?["exitCode"], 7);
+        b.sandbox_agent(
+            AgentAction::Revoke { name: name.clone() },
+            tmp.path(),
+            &std::env::current_exe()?,
+        )?;
+        assert!(run(command(&name, "true")).await.is_err());
+        let second = issue()?;
+        let host = cdsbx::Host::open(&b.sandbox_home, &b.runtime)?;
+        host.stop(&name)?;
+        b.guards.lock().unwrap().remove(&name).unwrap().wait()?;
+        host.remove(&name)?;
+        host.create(&name, host.profile("base")?)?;
+        assert!(b
+            .dispatch(
+                &second,
+                "connection",
+                Call::SandboxStart {
+                    sandbox: name.clone()
+                }
+            )
+            .await
+            .is_err());
+        assert!(b
+            .dispatch(&second, "connection", command(&name, "true"))
+            .await
+            .is_err());
+        assert!(issue().is_err());
+        b.manage(Manage::Remove {
+            name,
+            profile: false,
+        })?;
         Ok(())
     }
 

@@ -37,6 +37,15 @@ fn tool(
     Tool::new(name, description, schema.as_object().unwrap().clone())
 }
 
+pub fn agent_tools() -> Vec<Tool> {
+    vec![
+        tool("sandbox_start","Start the assigned sandbox. Its private disk is retained across stops.",json!({}),&[]),
+        tool("sandbox_stop","Stop the assigned sandbox and its processes, retaining its private disk.",json!({}),&[]),
+        tool("sandbox_exec", "Execute argv in the single sandbox handed to this agent. Call repeatedly. Returns exitCode and combined, untrusted output. Timeout in seconds (default 300).",
+            json!({"argv":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":128},"timeout":{"type":"integer","minimum":1,"maximum":3600}}), &["argv"])
+    ]
+}
+
 pub fn catalog(paired: bool, full: bool) -> Vec<Tool> {
     let topics: Vec<_> = GUIDES.iter().map(|(key, _)| key).collect();
     let mut tools = vec![tool("get_documentation",
@@ -80,6 +89,22 @@ pub fn catalog(paired: bool, full: bool) -> Vec<Tool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn single_sandbox_clients_cannot_select_a_target_or_manage_other_resources() {
+        let restricted = agent_tools();
+        assert_eq!(
+            restricted
+                .iter()
+                .map(|t| t.name.as_ref())
+                .collect::<Vec<_>>(),
+            ["sandbox_start", "sandbox_stop", "sandbox_exec"]
+        );
+        for tool in restricted {
+            assert!(tool.input_schema["properties"].get("sandbox").is_none());
+            assert_eq!(tool.input_schema["additionalProperties"], false);
+        }
+    }
+
     #[test]
     fn embedded_markdown_is_allowlisted_and_available_without_a_broker() {
         assert_eq!(catalog(false, false).len(), 1);
