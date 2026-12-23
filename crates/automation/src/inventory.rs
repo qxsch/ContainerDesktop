@@ -91,7 +91,7 @@ impl Broker {
             available: true,
             mcp_enabled: self.state.lock().unwrap().settings.enabled,
             adapter: std::env::current_exe()?
-                .with_file_name("cd-mcp.exe")
+                .with_file_name(ADAPTER)
                 .to_string_lossy()
                 .into_owned(),
             ..Inventory::default()

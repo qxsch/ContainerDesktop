@@ -5,7 +5,7 @@ mod handover;
 mod inventory;
 #[cfg(feature = "sandbox")]
 mod jobs;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod pipe;
 #[cfg(feature = "sandbox")]
 mod recipe;
@@ -157,6 +157,21 @@ impl State {
     }
 }
 
+/// The state directory of the cdsbx CLI, which the desktop shares.
+#[cfg(all(feature = "sandbox", not(test)))]
+fn sandbox_home() -> Result<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("CDSBX_HOME") {
+            return Ok(home.into());
+        }
+        let home = std::env::var_os("HOME").context("HOME missing")?;
+        Ok(PathBuf::from(home).join("Library/Application Support/cdsbx"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    Ok(PathBuf::from(std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA missing")?).join("cdsbx"))
+}
+
 impl Broker {
     pub fn open(dir: PathBuf, manager: Arc<EngineManager>, _runtime: PathBuf) -> Result<Arc<Self>> {
         fs::create_dir_all(&dir)?;
@@ -168,9 +183,7 @@ impl Broker {
         };
         let (changed, _) = watch::channel(settings.enabled);
         #[cfg(all(feature = "sandbox", not(test)))]
-        let sandbox_home =
-            PathBuf::from(std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA missing")?)
-                .join("cdsbx");
+        let sandbox_home = sandbox_home()?;
         #[cfg(all(feature = "sandbox", test))]
         let sandbox_home = dir.join("test-vms");
         Ok(Arc::new(Self {
@@ -191,7 +204,7 @@ impl Broker {
     }
 
     pub async fn serve(self: Arc<Self>) {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         pipe::listen(self).await;
     }
 
@@ -222,7 +235,7 @@ impl Broker {
         Dashboard {
             adapter: std::env::current_exe()
                 .map(|p| {
-                    p.with_file_name("cd-mcp.exe")
+                    p.with_file_name(ADAPTER)
                         .to_string_lossy()
                         .into_owned()
                 })
@@ -309,10 +322,10 @@ impl Broker {
                 );
                 let token = random::<32>()?;
                 settings.clients.insert(hash(&token), name.clone());
-                let command = std::env::current_exe()?.with_file_name("cd-mcp.exe");
+                let command = std::env::current_exe()?.with_file_name(ADAPTER);
                 ensure!(
                     command.is_file(),
-                    "cd-mcp.exe is missing next to Container Desktop"
+                    "{ADAPTER} is missing next to Container Desktop"
                 );
                 output = Some(serde_json::to_string_pretty(&json!({
                     "command":command, "args":[], "env":{"CD_MCP_TOKEN":token}

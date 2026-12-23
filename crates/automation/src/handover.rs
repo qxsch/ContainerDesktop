@@ -48,7 +48,7 @@ impl Broker {
             host.execution_id(&name)? == execution_id,
             "Sandbox changed; refresh the list"
         );
-        ensure!(adapter.is_file(), "cd-mcp.exe is missing");
+        ensure!(adapter.is_file(), "{ADAPTER} is missing");
         let token = random::<32>()?;
         let config = client.config(
             adapter.to_str().context("Invalid adapter path")?,

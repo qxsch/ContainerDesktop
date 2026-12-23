@@ -51,6 +51,61 @@ async fn access_is_scoped_and_revocable() -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn the_socket_is_private_serves_paired_clients_and_stops_with_mcp() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::UnixStream,
+    };
+    let tmp = tempfile::tempdir()?;
+    let b = setup(tmp.path(), tmp.path().into())?;
+    let token = random::<32>()?;
+    b.state.lock().unwrap().settings.clients.insert(hash(&token), "real".into());
+    let path = b.dir.join(SOCKET);
+    // Left behind by an app that was killed.
+    drop(std::os::unix::net::UnixListener::bind(&path)?);
+    b.changed.send_replace(true);
+    let server = tokio::spawn(b.clone().serve());
+    let open = |path: PathBuf| async move {
+        for _ in 0..100 {
+            if let Ok(stream) = UnixStream::connect(&path).await {
+                return Ok(stream);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        bail!("no listener")
+    };
+    let mut client = open(path.clone()).await?;
+    assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+    assert_eq!(fs::metadata(&b.dir)?.permissions().mode() & 0o777, 0o700);
+    client.write_all(token.as_bytes()).await?;
+    assert_ne!(client.read_u8().await?, 0);
+    let call = serde_json::to_vec(&Call::ProjectList {})?;
+    client.write_u32(call.len() as u32).await?;
+    client.write_all(&call).await?;
+    let mut reply = vec![0; client.read_u32().await? as usize];
+    client.read_exact(&mut reply).await?;
+    let reply: Result<Value, String> = serde_json::from_slice(&reply)?;
+    assert_eq!(reply.unwrap()["projects"], json!([]));
+
+    let mut stranger = open(path.clone()).await?;
+    stranger.write_all(random::<32>()?.as_bytes()).await?;
+    assert_eq!(stranger.read_u8().await?, 0);
+
+    b.admin(Admin::Enable { enabled: false })?;
+    for _ in 0..100 {
+        if !path.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!path.exists());
+    server.abort();
+    Ok(())
+}
+
 #[test]
 fn adapter_calls_cannot_supply_desktop_authority_or_additional_grants() {
     for value in [

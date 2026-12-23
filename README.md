@@ -134,7 +134,7 @@ For unattended deployment, run the full MSI elevated (for example, as SYSTEM wit
 
 ## macOS
 
-The same app, built for macOS 13 or newer on Apple silicon and Intel Macs. Except for the MCP integration and the Sandboxes pages, which need Windows so far and are hidden, and for the scanner downloads (install Syft, Trivy or Grype yourself, for example with Homebrew), everything in [What it does](#what-it-does) works the same; the other differences are where the engine runs and how the app is installed and updated.
+The same app, built for macOS 13 or newer on Apple silicon and Intel Macs. Everything in [What it does](#what-it-does) works the same, except that the Sandboxes pages need Apple silicon and macOS 14; the other differences are where the engine runs and how the app is installed and updated.
 
 | | UI edition | Full edition |
 | --- | --- | --- |
@@ -142,7 +142,7 @@ The same app, built for macOS 13 or newer on Apple silicon and Intel Macs. Excep
 | Engine | One you run yourself: Docker Desktop, Rancher Desktop with dockerd (moby), Colima, OrbStack | Built in: Docker Engine in a Lima VM (Apple Virtualization framework) |
 | `docker` CLI, Compose, buildx | From your engine | Included, linked into `~/.container-desktop/bin` |
 | Memory and CPU limits | Rancher Desktop's, through `rdctl`; other engines keep theirs in their own settings | The VM's, on the Resources page |
-| `cdsbx` | A separate download for Apple silicon: [cdsbx for macOS](macos/cdsbx/README.md) | The same separate download |
+| `cdsbx` and the Sandboxes pages | A separate download of the CLI for Apple silicon: [cdsbx for macOS](macos/cdsbx/README.md) | Included on Apple silicon ([how it works](macos/cdsbx/README.md#how-the-microvms-work)), linked into `~/.container-desktop/bin` |
 
 Download the disk image from the [releases](https://github.com/qxsch/ContainerDesktop/releases) and drag the app to Applications.
 
@@ -174,6 +174,8 @@ scripts/fetch-macos-tools.sh                 # Lima, docker CLI, Compose, buildx
 scripts/fetch-macos-tools.sh --bundle-image  # the same, with the VM's system image in the app (about 340 MB more)
 cargo tauri build --config src-tauri/tauri.macos.full.conf.json
 ```
+
+That build has no Sandboxes pages. On Apple silicon, build the full edition with them through `macos/cdsbx/scripts/build.sh -Licenses` and then `macos/release/build-full.sh`, which puts the macOS version of `cdsbx` in a copy of the workspace.
 
 For a development build of the full edition without bundling, set `CD_BACKEND_DIR=backend/dist-macos/backend`, `CD_LIMA_DIR=backend/dist-macos/lima` and `CD_CLI_DIR=backend/dist-macos/bin` before `cargo tauri dev`; `CD_HOME` moves `~/.container-desktop` elsewhere. `cargo run -p cd-engine --example backendprobe -- start` drives the same backend without the UI.
 

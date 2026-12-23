@@ -13,10 +13,13 @@ pub fn setup(app: &AppHandle, manager: Arc<EngineManager>) {
         .app_local_data_dir()
         .map_err(super::err)
         .and_then(|dir| {
-            let runtime = std::env::current_exe()
-                .map_err(super::err)?
-                .with_file_name("bin")
-                .join("cdsbx-runtime");
+            let app = std::env::current_exe().map_err(super::err)?;
+            // The app bundle keeps the runtime with its other resources: Contents/Resources/bin.
+            #[cfg(target_os = "macos")]
+            let bin = app.with_file_name("../Resources/bin");
+            #[cfg(not(target_os = "macos"))]
+            let bin = app.with_file_name("bin");
+            let runtime = bin.join("cdsbx-runtime");
             #[cfg(debug_assertions)]
             let runtime = std::env::var_os("CDSBX_RUNTIME")
                 .map(std::path::PathBuf::from)
@@ -86,7 +89,7 @@ pub async fn sandbox_agent(
         let dir = app.path().download_dir().map_err(super::err)?;
         let adapter = std::env::current_exe()
             .map_err(super::err)?
-            .with_file_name("cd-mcp.exe");
+            .with_file_name(cd_models::mcp::ADAPTER);
         tauri::async_runtime::spawn_blocking(move || {
             broker
                 .sandbox_agent(command, &dir, &adapter)

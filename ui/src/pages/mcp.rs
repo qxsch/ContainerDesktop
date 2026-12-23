@@ -134,7 +134,10 @@ fn connections(p: Panel) -> impl IntoView {
                             on:click=move |_| {selected.set(i);name.set(label.into());}>{short}</button>
                     }).collect_view()}
                 </div>
-                <p class="muted">{move || CLIENTS[selected.get()].2}</p>
+                <p class="muted">{move || {
+                    let text = CLIENTS[selected.get()].2;
+                    if crate::platform::is_mac() { text.replace(r"%USERPROFILE%\", "~/").replace('\\', "/") } else { text.to_string() }
+                }}</p>
                 <div class="mcp-line" style:display=move || if paired() {"none"} else {""}>
                     <input class="input plain" aria-label="Client name" prop:value=move || name.get()
                         on:input=move |ev| name.set(event_target_value(&ev))/>
@@ -231,7 +234,7 @@ fn permissions(p: Panel) -> impl IntoView {
                         .collect::<std::collections::BTreeSet<_>>().into_iter().map(|name| view! { <option value=name/> }).collect_view())}</datalist>
                 </label>
                 {move || full().then(|| view! {
-                    <label>"Git root (optional)"<input class="input plain" placeholder=r"C:\src\shop" prop:value=move || root.get() on:input=move |ev| root.set(event_target_value(&ev))/></label>
+                    <label>"Git root (optional)"<input class="input plain" placeholder=crate::platform::example_folder() prop:value=move || root.get() on:input=move |ev| root.set(event_target_value(&ev))/></label>
                 })}
             </div>
             <div class="mcp-line">

@@ -11,11 +11,12 @@
 # Pins come from macos/cdsbx/versions.json and, for the Linux release and the Docker tools, from
 # backend/versions.json (read only); a download that does not match its checksum is rejected.
 #
-# Usage: macos/cdsbx/scripts/build.sh [-RebuildKernel] [-RebuildImages] [-Licenses] [-LinuxParts]
+# Usage: macos/cdsbx/scripts/build.sh [-RebuildKernel] [-RebuildImages] [-Licenses] [-LinuxParts] [-Sources]
 #
 #   -Licenses    also write the third-party notices to target/cdsbx-macos/licenses (scripts/notices.sh)
 #   -LinuxParts  only the downloads, kernels and images (and with -Licenses the notices), then stop. This part also runs
 #                on arm64 Linux with Docker, as the release workflow does; a later run on a Mac reuses its output.
+#   -Sources     only assemble the patched sources in target/cdsbx-macos/src, to check that the patch fits and test them.
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 repo=$PWD
@@ -24,13 +25,14 @@ cache="$repo/target/cdsbx-macos"
 release="$cache/release"
 runtime="$release/cdsbx-runtime"
 mkdir -p "$cache" "$runtime"
-rebuild_kernel=0 rebuild_images=0 licenses=0 linux_only=0
+rebuild_kernel=0 rebuild_images=0 licenses=0 linux_only=0 sources_only=0
 for arg in "$@"; do
     case $arg in
         -RebuildKernel) rebuild_kernel=1 ;;
         -RebuildImages) rebuild_images=1 ;;
         -Licenses) licenses=1 ;;
         -LinuxParts) linux_only=1 ;;
+        -Sources) sources_only=1 ;;
         *) echo "unknown option $arg" >&2; exit 2 ;;
     esac
 done
@@ -82,6 +84,10 @@ cp -R "$mac/overlay/." "$src/"
 if ! (cd "$src" && GIT_CEILING_DIRECTORIES="$cache" git apply --whitespace=nowarn "$mac/patches/macos.patch"); then
     echo "macos/cdsbx/patches/macos.patch no longer fits crates/cdsbx or crates/cdsbx-init; update the patch" >&2
     exit 1
+fi
+if [ $sources_only = 1 ]; then
+    echo "Assembled the patched sources in $src"
+    exit 0
 fi
 
 # ---- pinned downloads ----
@@ -165,7 +171,8 @@ cp "$CARGO_TARGET_DIR/release/cdsbx" "$release/cdsbx"
 
 # ---- the VMM, signed (ad hoc unless CDSBX_SIGN_IDENTITY names a certificate) with the virtualization entitlement ----
 # It is signed before runtime.json records its digest, so a release signs here, not when packaging.
-swiftc -O -swift-version 5 "$mac"/vmm/*.swift -o "$cache/cdsbx-vmm"
+# Without a target, swiftc would require the macOS version of the building Mac. Saved VM state needs macOS 14.
+swiftc -O -swift-version 5 -target arm64-apple-macos14.0 "$mac"/vmm/*.swift -o "$cache/cdsbx-vmm"
 identity=${CDSBX_SIGN_IDENTITY:--}
 timestamp=()
 [ "$identity" = - ] || timestamp=(--timestamp)

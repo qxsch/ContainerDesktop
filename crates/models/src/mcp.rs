@@ -6,6 +6,20 @@ pub const MAX_REQUEST: usize = 64 * 1024;
 pub const MAX_RESPONSE: usize = 512 * 1024;
 pub const LOCAL: &str = "desktop";
 
+/// The stdio adapter, next to the app's executable.
+pub const ADAPTER: &str = if cfg!(target_os = "macos") { "cd-mcp" } else { "cd-mcp.exe" };
+
+/// The broker's Unix socket, in the app's data folder.
+#[cfg(target_os = "macos")]
+pub fn pipe_name() -> String {
+    let home = std::env::var("HOME").unwrap_or_default();
+    format!("{home}/Library/Application Support/dev.qxsch.containerdesktop/mcp/{SOCKET}")
+}
+
+/// The socket's name in the broker's folder on macOS.
+pub const SOCKET: &str = "mcp.sock";
+
+#[cfg(not(target_os = "macos"))]
 pub fn pipe_name() -> String {
     let user = std::env::var("USERNAME").unwrap_or_default();
     format!(

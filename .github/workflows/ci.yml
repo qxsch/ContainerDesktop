@@ -62,9 +62,17 @@ jobs:
         run: |
           sh -n backend/macos/cd-provision
           bash -n scripts/fetch-macos-tools.sh
+          for script in macos/cdsbx/scripts/*.sh macos/release/*.sh; do bash -n "$script"; done
 
       - name: Tests
         run: cargo test --locked
+
+      # cdsbx for macOS is a patched copy of crates/cdsbx. A change there that the patch no longer fits shows up here,
+      # not in the next release. The skipped test accepts a connection sooner than macOS delivers it.
+      - name: cdsbx for macOS
+        run: |
+          macos/cdsbx/scripts/build.sh -Sources
+          cargo test --manifest-path target/cdsbx-macos/src/Cargo.toml -p cdsbx -p cdsbx-protocol -- --skip ports::tests::inbound_open_requires_a_local_accept_and_revoke_closes_the_stream
 
       - name: Check the UI (wasm)
         run: cargo check -p cd-ui --target wasm32-unknown-unknown --locked
