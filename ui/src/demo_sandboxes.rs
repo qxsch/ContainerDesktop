@@ -49,7 +49,7 @@ fn sample() -> Demo {
     .to_vec();
     Demo {
         inventory: Inventory {
-            available: true,
+            available: crate::demo_extra::demo_full(),
             adapter: r"C:\Program Files\Container Desktop\cd-mcp.exe".into(),
             mcp_enabled: true,
             profiles,

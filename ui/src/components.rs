@@ -547,7 +547,7 @@ pub fn Sidebar() -> impl IntoView {
                     {nav_item(store, Page::Builds, "hammer", "Builds & cache", None)}
                     {nav_item(store, Page::Kubernetes, "kube", "Kubernetes", Some(kube_badge))}
                 })}
-                {crate::platform::has_automation().then(|| nav_section(store, "Sandboxes", &[Page::Sandboxes, Page::Profiles], view! {
+                {move || (crate::platform::has_automation() && store.sandbox_supported.get()).then(|| nav_section(store, "Sandboxes", &[Page::Sandboxes, Page::Profiles], view! {
                     {nav_item(store, Page::Sandboxes, "box", "Instances", None)}
                     {nav_item(store, Page::Profiles, "sliders", "Profiles", None)}
                 }))}

@@ -268,6 +268,8 @@ pub struct Store {
     pub page: RwSignal<Page>,
     pub mcp_project: RwSignal<String>,
     pub mcp_pending: RwSignal<usize>,
+    /// The full edition runs sandboxes; the UI-only one hides them. Off until the backend says otherwise.
+    pub sandbox_supported: RwSignal<bool>,
     pub prompt: RwSignal<Option<Prompt>>,
     pub status: RwSignal<EngineStatus>,
     pub containers: RwSignal<Vec<ContainerSummary>>,
@@ -390,6 +392,7 @@ impl Store {
             page: RwSignal::new(page),
             mcp_project: RwSignal::new(String::new()),
             mcp_pending: RwSignal::new(0),
+            sandbox_supported: RwSignal::new(false),
             prompt: RwSignal::new(None),
             status: RwSignal::new(EngineStatus::default()),
             containers: RwSignal::new(Vec::new()),

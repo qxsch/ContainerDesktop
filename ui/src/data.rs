@@ -148,6 +148,14 @@ fn route_log(batch: LogBatch) {
 }
 
 pub fn init(store: Store) {
+    leptos::task::spawn_local(async move {
+        let supported = api::call::<_, bool>("sandbox_supported", &api::NoArgs {}).await.unwrap_or(false);
+        store.sandbox_supported.set(supported);
+        // The UI-only edition has no sandbox pages, even if the app last closed on one.
+        if !supported && matches!(store.page.get_untracked(), Page::Sandboxes | Page::Profiles) {
+            store.go(Page::Overview);
+        }
+    });
     api::listen::<usize>(events::MCP_PENDING, move |count| {
         if count > store.mcp_pending.get_untracked() && !matches!(store.page.get_untracked(), Page::Mcp | Page::Sandboxes) {
             store.toast(ToastKind::Info, "A client is waiting for approval in MCP > Verification.");
