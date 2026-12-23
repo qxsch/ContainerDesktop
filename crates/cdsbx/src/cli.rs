@@ -180,6 +180,18 @@ enum Action {
         #[arg(long)]
         to: std::path::PathBuf,
     },
+    /// Copy a local file into a running sandbox (a guest directory keeps the file name).
+    Upload {
+        name: String,
+        local: PathBuf,
+        guest: String,
+    },
+    /// Copy a file out of a running sandbox (a local directory keeps the file name).
+    Download {
+        name: String,
+        guest: String,
+        local: PathBuf,
+    },
     /// Freeze the workload cgroup while retaining RAM and private disks.
     Pause {
         name: String,
@@ -1044,7 +1056,13 @@ pub fn run() -> Result<i32> {
             host.publish(&name, port)?;
         }
         Action::Unpublish { name, host: port } => host.unpublish(&name, port)?,
-        Action::Exec { name, argv } => return host.exec(&name, &argv, &mut console),
+        Action::Exec { name, argv } => {
+            if io::stdin().is_terminal() && io::stdout().is_terminal() {
+                terminal::enable_raw_mode()?;
+                console.0 = true;
+            }
+            return host.exec(&name, &argv, &mut console);
+        }
         Action::Shell { name } => {
             terminal::enable_raw_mode()?;
             console.0 = true;
@@ -1057,6 +1075,12 @@ pub fn run() -> Result<i32> {
             }
         }
         Action::Export { name, to } => host.export(&name, &to)?,
+        Action::Upload { name, local, guest } => {
+            println!("{}", host.upload(&name, &local, &guest)?);
+        }
+        Action::Download { name, guest, local } => {
+            println!("{}", host.download(&name, &guest, &local)?.display());
+        }
         Action::Bundle { name, to } => host.export_commits(&name, &to)?,
         Action::Resume { name } => host.resume(&name)?,
         Action::Stop { name } => host.stop(&name)?,

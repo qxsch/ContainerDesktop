@@ -15,27 +15,19 @@ diff --git a/crates/cdsbx/Cargo.toml b/crates/cdsbx/Cargo.toml
 diff --git a/crates/cdsbx/src/lib.rs b/crates/cdsbx/src/lib.rs
 --- a/crates/cdsbx/src/lib.rs
 +++ b/crates/cdsbx/src/lib.rs
-@@ -1,5 +1,6 @@
- //! Native microVM control. UI consumers can depend on this library with default-features = false.
- mod builder;
-+mod host;
- mod machine;
- pub mod policy;
- mod ports;
-@@ -8,9 +9,11 @@
- mod store;
- mod supervisor;
+@@ -11,7 +11,10 @@
  mod workspace;
-+#[cfg(target_os = "macos")]
-+mod vz;
  
  use anyhow::{ensure, Context, Result};
 -use nvx::host::vm;
++mod host;
++#[cfg(target_os = "macos")]
++mod vz;
 +use host::vm;
  use serde::{Deserialize, Serialize};
  use sha2::{Digest, Sha256};
  use std::{
-@@ -207,6 +210,9 @@
+@@ -208,6 +211,9 @@
      }
  
      pub fn local() -> Result<Self> {
@@ -45,7 +37,7 @@ diff --git a/crates/cdsbx/src/lib.rs b/crates/cdsbx/src/lib.rs
          let root = match std::env::var_os("CDSBX_HOME") {
              Some(path) => PathBuf::from(path),
              None => PathBuf::from(std::env::var_os("LOCALAPPDATA").context("set CDSBX_HOME")?)
-@@ -214,6 +220,10 @@
+@@ -215,6 +221,10 @@
          };
          let pack = match std::env::var_os("CDSBX_RUNTIME") {
              Some(path) => PathBuf::from(path),
