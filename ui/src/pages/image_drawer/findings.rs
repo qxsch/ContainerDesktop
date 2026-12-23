@@ -2,7 +2,6 @@
 
 use super::*;
 use crate::pages::scanners::{advisory_url, fix_label};
-use std::collections::HashSet;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Row {
@@ -61,110 +60,8 @@ pub(super) fn selected(severities: &[bool; 5], rank: u8) -> bool {
     !severities.contains(&true) || severities[rank as usize]
 }
 
-#[derive(Default, PartialEq)]
-pub(super) struct Breakdown {
-    raw: usize,
-    trivy: usize,
-    raw_advisories: usize,
-    repeats: usize,
-    overlap: usize,
-    higher: usize,
-    findings: usize,
-    advisories: usize,
-    by_rating: BTreeMap<(Option<u8>, Option<u8>, bool), usize>,
-}
-
-/// Count selected *raw* severities first. A lower-rated match can move out of the selection
-/// when another record for that key has a higher severity.
-pub(super) fn breakdown(groups: &[FindingGroup], source: &str, sev: &[bool; 5]) -> Breakdown {
-    let mut out = Breakdown::default();
-    let mut ids = HashSet::new();
-    let mut raw_ids = HashSet::new();
-    for group in groups {
-        let Some(top) = group.highest(source) else { continue };
-        let mut seen = [false; 2];
-        for (scanner, f) in &group.matches {
-            if (source == "combined" || source == scanner) && selected(sev, severity_rank(&f.severity)) {
-                out.raw += 1;
-                raw_ids.insert(&f.id);
-                out.trivy += usize::from(scanner == "trivy");
-                let index = usize::from(scanner == "grype");
-                out.repeats += usize::from(seen[index]);
-                seen[index] = true;
-            }
-        }
-        out.overlap += usize::from(seen == [true, true]);
-        if selected(sev, severity_rank(&top.severity)) {
-            out.findings += 1;
-            ids.insert(&top.id);
-            let (t, g) = group.ratings();
-            *out.by_rating.entry((t, g, g.is_none() && group.grype_ignored)).or_default() += 1;
-        } else if seen.contains(&true) {
-            out.higher += 1;
-        }
-    }
-    out.advisories = ids.len();
-    out.raw_advisories = raw_ids.len();
-    out
-}
-
-fn count(n: usize, singular: &str, plural: &str) -> String {
-    format!("{n} {}", if n == 1 { singular } else { plural })
-}
-
-pub(super) fn why(b: &Breakdown, sev: [bool; 5], source: &str, both_scanned: bool, raw: bool) -> impl IntoView {
-    let label = match sev.iter().filter(|&&s| s).count() {
-        0 | 5 => "",
-        1 => ["critical ", "high ", "medium ", "low ", "other "][sev.iter().position(|&s| s).unwrap()],
-        _ => "selected ",
-    };
-    let total = fmt::count(b.findings as u64, &format!("{label}finding"));
-    let matches = count(b.raw, "raw match", "raw matches");
-    let (heading, summary) = if raw {
-        let n = count(b.raw, "match", "matches");
-        (format!("Grouping {n}"), format!("{total} · {}", count(b.raw_advisories, "advisory", "advisories")))
-    } else {
-        (format!("Why {total}?"), format!("{matches} · {}", count(b.advisories, "advisory", "advisories")))
-    };
-    let mut math = vec![count(b.raw, "raw match", "raw matches")];
-    if b.repeats > 0 {
-        math.push(format!("− {} repeated by the same scanner", b.repeats));
-    }
-    if b.overlap > 0 {
-        math.push(format!("− {} shared by both scanners", b.overlap));
-    }
-    if b.higher > 0 {
-        math.push(format!("− {} counted at a higher severity", b.higher));
-    }
-    let rule = if !both_scanned {
-        "Each advisory counts once per package name, using the highest reported severity."
-    } else if source == "combined" {
-        "Combined counts each advisory once per package name, using the highest severity reported by either scanner."
-    } else {
-        "This tab counts each advisory once per package name, using this scanner’s highest rating."
-    };
-    let matrix = (both_scanned && !b.by_rating.is_empty()).then(|| {
-        let rows = b.by_rating.iter().map(|(&(t, g, ignored), &n)| {
-            let label = |rank: Option<u8>| rank.map(severity_label).unwrap_or("Not reported");
-            view! {
-                <div class="rating-line">
-                    <span>{format!("Trivy · {}", label(t))}</span>
-                    <span>{format!("Grype · {}", if ignored { "Ignored" } else { label(g) })}</span>
-                    <strong class="num">{n}</strong>
-                </div>
-            }
-        }).collect_view();
-        view! { <div class="rating-matrix">{rows}</div> }
-    });
-    view! {
-        <summary><Icon name="chevron-right" size=15/><strong>{heading}</strong><span>{summary}</span></summary>
-        <div class="why-body">
-            <div>{rule}" Counts follow the severity tiles, before table filters."</div>
-            {(both_scanned && source == "combined").then(|| view! { <span>{format!("Raw matches: {} from Trivy · {} from Grype", b.trivy, b.raw - b.trivy)}</span> })}
-            <strong class="num">{format!("{} = {total}", math.join(" "))}</strong>
-            {matrix}
-        </div>
-    }
+fn match_count(n: usize) -> String {
+    format!("{n} {}", if n == 1 { "match" } else { "matches" })
 }
 
 fn provided(value: &str) -> String {
@@ -181,7 +78,7 @@ pub(super) fn metadata(reports: &ImageReports) -> impl IntoView {
                 <strong>{scanners::title(&s.source)}</strong>
                 <span>{format!("Version: {} · Scan: {}", provided(&s.scanner_version), provided(&scanned))}</span>
                 <span>{format!("Database timestamp: {}", provided(&s.database_built))}</span>
-                {(!s.ignored.is_empty()).then(|| view! { <span>{format!("{} ignored by the scanner, excluded from counts", count(s.ignored.len(), "match", "matches"))}</span> })}
+                {(!s.ignored.is_empty()).then(|| view! { <span>{format!("{} ignored by the scanner, excluded from counts", match_count(s.ignored.len()))}</span> })}
             </div>
         }
     }).collect_view();
@@ -328,7 +225,7 @@ pub(super) fn finding_row(store: Store, row: Row, groups: &[FindingGroup], sourc
                     <div class="vuln-detail">
                         <strong>{explanation}</strong>
                         {multiple.then(|| view! {
-                            <span>{format!("{} from the same advisory and package name count as one finding. Each column preserves a separate match.", count(detail.len(), "match", "matches"))}</span>
+                            <span>{format!("{} from the same advisory and package name count as one finding. Each column preserves a separate match.", match_count(detail.len()))}</span>
                         })}
                         {evidence(&detail)}
                         {detail.iter().any(|(_, f)| f.fix_status() == FixStatus::Upstream).then(|| view! {
@@ -361,16 +258,14 @@ mod tests {
     }
 
     #[test]
-    fn critical_counts_reconcile_repeats_overlap_and_distinct_advisories() {
+    fn critical_counts_distinguish_raw_matches_from_grouped_findings() {
         let grype: Vec<_> = (0..28).chain(0..8).map(|i| (i, "Critical")).collect();
         let groups = group_findings(&[report("trivy", &[(0, "CRITICAL"), (1, "MEDIUM"), (28, "CRITICAL")]), report("grype", &grype)]);
         let critical = [true, false, false, false, false];
-        let b = breakdown(&groups, "combined", &critical);
-        assert_eq!((b.raw, b.repeats, b.overlap, b.findings, b.advisories), (38, 8, 1, 29, 15));
-        let g = breakdown(&groups, "grype", &critical);
-        assert_eq!((g.raw, g.findings), (36, 28));
-        let medium = breakdown(&groups, "combined", &[false, false, true, false, false]);
-        assert_eq!((medium.raw, medium.higher, medium.findings), (1, 1, 0));
+        let critical_count = |source, raw| rows(&groups, source, raw).iter().filter(|r| selected(&critical, r.rank)).count();
+        assert_eq!((critical_count("combined", true), critical_count("combined", false)), (38, 29));
+        assert_eq!((critical_count("grype", true), critical_count("grype", false)), (36, 28));
+        assert_eq!(critical_count("trivy", false), 2);
         let all = rows(&groups, "combined", false);
         assert_eq!(all.iter().filter(|r| r.matches(&groups, "", "different", "")).count(), 1);
         assert_eq!(all.iter().filter(|r| r.matches(&groups, "", "duplicates", "")).count(), 8);

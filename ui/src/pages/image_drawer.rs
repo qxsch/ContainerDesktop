@@ -796,7 +796,6 @@ fn VulnerabilitiesTab(id: String, reports: Memo<Option<ImageReports>>, loaded: R
         rows.with(|rs| rs.iter().for_each(|r| counts.add(r.rank)));
         counts
     });
-    let breakdown = Memo::new(move |_| groups.with(|gs| findings::breakdown(gs, &source.get(), &severities.get())));
     let shown = Memo::new(move |_| {
         let q = query.get().trim().to_lowercase();
         let sev = severities.get();
@@ -889,9 +888,6 @@ fn VulnerabilitiesTab(id: String, reports: Memo<Option<ImageReports>>, loaded: R
                     </button>
                 }).collect_view()}
             </div>
-            <details class="finding-why">
-                {move || breakdown.with(|b| findings::why(b, severities.get(), &source.get(), both.get(), raw.get()))}
-            </details>
             <div class="pane-filters finding-filters">
                 <div class="input-wrap">
                     <Icon name="search" size=15/>
