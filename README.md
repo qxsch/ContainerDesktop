@@ -137,7 +137,9 @@ The same app, built for macOS 13 or newer on Apple silicon and Intel Macs. Every
 | Memory and CPU limits | Rancher Desktop's, through `rdctl`; other engines keep theirs in their own settings | The VM's, on the Resources page |
 | `cdsbx` | A separate download for Apple silicon: [cdsbx for macOS](macos/cdsbx/README.md) | The same separate download |
 
-Install it with [Homebrew](https://brew.sh), or drag the app from the disk image to Applications:
+Download the disk image from the [releases](https://github.com/qxsch/ContainerDesktop/releases) and drag the app to Applications.
+
+**Coming soon:** installing with [Homebrew](https://brew.sh). These commands work once the tap `qxsch/homebrew-tap` is published:
 
 ```sh
 brew install --cask qxsch/tap/container-desktop        # UI edition
@@ -145,7 +147,7 @@ brew install --cask qxsch/tap/container-desktop-full   # full edition
 brew install qxsch/tap/cdsbx                           # cdsbx, Apple silicon, macOS 14 or newer
 ```
 
-The app updates itself either way; Homebrew only installs it. A release built with the Apple secrets (see [CI and releases](#ci-and-releases)) is signed with a Developer ID and notarized, so it opens without a warning. Without them the app is signed ad hoc and Gatekeeper refuses it the first time: open System Settings > Privacy & Security and click Open Anyway, or run `xattr -dr com.apple.quarantine "/Applications/Container Desktop.app"`. macOS no longer offers right-click > Open for this.
+The app updates itself either way; Homebrew will only install it. A release built with the Apple secrets (see [CI and releases](#ci-and-releases)) is signed with a Developer ID and notarized, so it opens without a warning. Without them the app is signed ad hoc and Gatekeeper refuses it the first time: open System Settings > Privacy & Security and click Open Anyway, or run `xattr -dr com.apple.quarantine "/Applications/Container Desktop.app"`. macOS no longer offers right-click > Open for this.
 
 **The full edition's engine.** On the first start the app creates a Lima VM from a pinned Debian 13 cloud image, which it downloads once (about 340 MB) and checks against the SHA-512 in its manifest; a build made with `--bundle-image` carries the image and needs no download. The guest script `backend/macos/cd-provision` installs Docker's static Linux engine from the app at every boot of the VM and starts it. It takes about a minute the first time and a few seconds afterwards. Everything lives in `~/.container-desktop`:
 
