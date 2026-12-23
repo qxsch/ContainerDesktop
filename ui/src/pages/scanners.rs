@@ -10,11 +10,23 @@ use leptos::prelude::*;
 
 pub fn title(name: &str) -> &'static str {
     match name {
+        "combined" => "Combined",
         "syft" => "Syft",
         "trivy" => "Trivy",
         "grype" => "Grype",
         "helm" => "Helm",
         _ => "Tool",
+    }
+}
+
+pub fn fix_label(status: FixStatus) -> &'static str {
+    match status {
+        FixStatus::Distribution => "Distribution",
+        FixStatus::Upstream => "Upstream",
+        FixStatus::Unspecified => "Unspecified",
+        FixStatus::Deferred => "Deferred",
+        FixStatus::WontFix => "Won't fix",
+        FixStatus::Unknown => "No known fix",
     }
 }
 
@@ -247,7 +259,7 @@ async fn scan_steps(store: Store, image_id: &str, tool: &'static str) -> Result<
     } else {
         set_phase(store, image_id, tool, format!("Scanning with {}. The first scan also downloads its vulnerability database, which can take a minute.", title(tool)), false);
         let report = api::image_scan(tool, image_id).await?;
-        let counts = SeverityCounts::of(&report.findings);
+        let counts = report.finding_counts();
         let message = format!("{} scanned {}: {}", title(tool), report.image_name, counts_text(counts));
         store.image_reports.update(|m| {
             if let Some(r) = m.get_mut(image_id) {

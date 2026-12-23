@@ -25,6 +25,98 @@ pub fn has_fix(finding: &VulnerabilityFinding) -> bool {
     !finding.fixed_version.trim().is_empty()
 }
 
+/// In display priority order. A version reported for a binary is not proof of a distribution update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
+pub enum FixStatus {
+    Distribution,
+    Upstream,
+    Unspecified,
+    Deferred,
+    WontFix,
+    #[default]
+    Unknown,
+}
+
+impl FixStatus {
+    pub fn reported(self) -> bool {
+        matches!(self, Self::Distribution | Self::Upstream | Self::Unspecified)
+    }
+}
+
+impl VulnerabilityFinding {
+    pub fn fix_status(&self) -> FixStatus {
+        if has_fix(self) {
+            return match self.evidence.package_type.as_str() {
+                "deb" | "rpm" | "apk" | "os-pkgs" => FixStatus::Distribution,
+                "binary" | "generic" | "npm" | "pypi" | "python" | "gomod" | "golang" | "go-module"
+                | "cargo" | "gem" | "maven" | "nuget" | "composer" | "lang-pkgs" => FixStatus::Upstream,
+                _ => FixStatus::Unspecified,
+            };
+        }
+        match self.evidence.fix_state.as_str() {
+            "fix_deferred" | "fix-deferred" => FixStatus::Deferred,
+            "will_not_fix" | "wont-fix" => FixStatus::WontFix,
+            _ => FixStatus::Unknown,
+        }
+    }
+}
+
+/// All original matches for one advisory and package name. Never splice a version from one match
+/// into another: the same package can be identified by both its binary and its distribution record.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FindingGroup {
+    pub matches: Vec<(String, VulnerabilityFinding)>,
+    pub grype_ignored: bool,
+}
+
+impl FindingGroup {
+    pub fn for_source<'a>(&'a self, source: &'a str) -> impl Iterator<Item = &'a VulnerabilityFinding> {
+        self.matches.iter().filter(move |(s, _)| source == "combined" || s == source).map(|(_, f)| f)
+    }
+
+    pub fn highest<'a>(&'a self, source: &'a str) -> Option<&'a VulnerabilityFinding> {
+        self.for_source(source).min_by_key(|f| severity_rank(&f.severity))
+    }
+
+    pub fn ratings(&self) -> (Option<u8>, Option<u8>) {
+        let rank = |s| self.highest(s).map(|f| severity_rank(&f.severity));
+        (rank("trivy"), rank("grype"))
+    }
+
+    pub fn fix_status(&self, source: &str) -> FixStatus {
+        self.for_source(source).map(VulnerabilityFinding::fix_status).min().unwrap_or_default()
+    }
+}
+
+pub fn group_findings(scans: &[VulnerabilityReport]) -> Vec<FindingGroup> {
+    let ignored: HashSet<_> = scans.iter().filter(|s| s.source == "grype")
+        .flat_map(|s| s.ignored.iter().map(|(id, package)| (id, package))).collect();
+    let mut groups = BTreeMap::new();
+    for scan in scans {
+        for f in &scan.findings {
+            let key = (&f.id, &f.package);
+            let group = groups.entry(key).or_insert_with(|| FindingGroup {
+                matches: Vec::new(),
+                grype_ignored: ignored.contains(&key),
+            });
+            group.matches.push((scan.source.clone(), f.clone()));
+        }
+    }
+    groups.into_values().collect()
+}
+
+fn grouped_totals(groups: &[FindingGroup], source: &str) -> (SeverityCounts, u32) {
+    let mut counts = SeverityCounts::default();
+    let mut versions = 0;
+    for group in groups {
+        if let Some(f) = group.highest(source) {
+            counts.add(severity_rank(&f.severity));
+            versions += u32::from(group.fix_status(source).reported());
+        }
+    }
+    (counts, versions)
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct SeverityCounts {
     pub critical: u32,
@@ -108,40 +200,16 @@ impl ImageReports {
         self.scans.sort_by(|a, b| a.source.cmp(&b.source));
     }
 
-    /// The findings of every scanner together: each advisory once per package, at the highest severity any scanner
-    /// gave it, with a fixed version when any scanner knows one.
-    pub fn combined(&self) -> Vec<VulnerabilityFinding> {
-        let mut by_key: BTreeMap<(String, String), VulnerabilityFinding> = BTreeMap::new();
-        for finding in self.scans.iter().flat_map(|s| &s.findings) {
-            let key = (finding.id.clone(), finding.package.clone());
-            match by_key.get_mut(&key) {
-                None => {
-                    by_key.insert(key, finding.clone());
-                }
-                Some(kept) => {
-                    if severity_rank(&finding.severity) < severity_rank(&kept.severity) {
-                        kept.severity = finding.severity.clone();
-                    }
-                    if kept.fixed_version.trim().is_empty() {
-                        kept.fixed_version = finding.fixed_version.clone();
-                    }
-                    if kept.title.len() < finding.title.len() {
-                        kept.title = finding.title.clone();
-                    }
-                }
-            }
-        }
-        let mut list: Vec<VulnerabilityFinding> = by_key.into_values().collect();
-        list.sort_by(|a, b| severity_rank(&a.severity).cmp(&severity_rank(&b.severity)).then(a.id.cmp(&b.id)));
-        list
-    }
-
     pub fn image_name(&self) -> String {
         self.scans.iter().map(|s| s.image_name.clone()).chain(self.sbom.iter().map(|s| s.image_name.clone())).find(|n| !n.is_empty()).unwrap_or_default()
     }
 
     pub fn summary(&self) -> ImageSecurity {
-        let combined = self.combined();
+        self.summarize(&group_findings(&self.scans))
+    }
+
+    fn summarize(&self, groups: &[FindingGroup]) -> ImageSecurity {
+        let (combined, fixable) = grouped_totals(groups, "combined");
         ImageSecurity {
             image_id: self.image_id.clone(),
             image_name: self.image_name(),
@@ -150,16 +218,20 @@ impl ImageReports {
             scans: self
                 .scans
                 .iter()
-                .map(|s| ScanSummary {
-                    scanner: s.source.clone(),
-                    generated: s.generated.clone(),
-                    counts: SeverityCounts::of(&s.findings),
-                    fixable: s.findings.iter().filter(|f| has_fix(f)).count() as u32,
+                .map(|s| {
+                    let (counts, fixable) = grouped_totals(groups, &s.source);
+                    ScanSummary { scanner: s.source.clone(), generated: s.generated.clone(), counts, fixable }
                 })
                 .collect(),
-            combined: SeverityCounts::of(&combined),
-            fixable: combined.iter().filter(|f| has_fix(f)).count() as u32,
+            combined,
+            fixable,
         }
+    }
+}
+
+impl VulnerabilityReport {
+    pub fn finding_counts(&self) -> SeverityCounts {
+        grouped_totals(&group_findings(std::slice::from_ref(self)), &self.source).0
     }
 }
 
@@ -203,7 +275,8 @@ pub struct FindingRollup {
     pub id: String,
     pub severity: String,
     pub package: String,
-    pub fixed_version: String,
+    pub fix_status: FixStatus,
+    pub mixed_fixes: bool,
     pub title: String,
     /// Image IDs.
     pub images: Vec<String>,
@@ -224,13 +297,14 @@ pub struct KeyCount {
     pub count: u32,
 }
 
-/// Where Trivy and Grype agree on an image: advisories (per package) only one of them reports, and both.
+/// Severity agreement is measured only on advisory/package pairs reported by both scanners.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct ScannerComparison {
     pub image_id: String,
     pub trivy_only: u32,
     pub grype_only: u32,
     pub both: u32,
+    pub same_severity: u32,
 }
 
 /// Every kept report rolled up, for the Security page.
@@ -241,6 +315,8 @@ pub struct SecurityOverview {
     /// Each image's combined findings, added up.
     pub totals: SeverityCounts,
     pub fixable: u32,
+    pub distribution_fixes: u32,
+    pub upstream_fixes: u32,
     /// Distinct advisories across all images.
     pub advisories: u32,
     /// The most severe and widespread advisories.
@@ -259,19 +335,40 @@ pub fn security_overview(reports: &[ImageReports]) -> SecurityOverview {
     let mut packages: HashMap<String, PackageRollup> = HashMap::new();
     let mut ecosystems: HashMap<String, u32> = HashMap::new();
     for report in reports {
-        let summary = report.summary();
+        let groups = group_findings(&report.scans);
+        let summary = report.summarize(&groups);
         out.totals.merge(&summary.combined);
         out.fixable += summary.fixable;
-        for finding in report.combined() {
+        let mut comparison = ScannerComparison { image_id: report.image_id.clone(), ..Default::default() };
+        for group in &groups {
+            let finding = group.highest("combined").expect("each group starts with a match");
+            let fix = group.fix_status("combined");
+            match fix {
+                FixStatus::Distribution => out.distribution_fixes += 1,
+                FixStatus::Upstream => out.upstream_fixes += 1,
+                _ => {}
+            }
+            match group.ratings() {
+                (Some(t), Some(g)) => {
+                    comparison.both += 1;
+                    comparison.same_severity += u32::from(t == g);
+                }
+                (Some(_), None) => comparison.trivy_only += 1,
+                (None, Some(_)) => comparison.grype_only += 1,
+                _ => {}
+            }
             let rank = severity_rank(&finding.severity);
             let entry = advisories.entry(finding.id.clone()).or_insert_with(|| FindingRollup {
                 id: finding.id.clone(),
                 severity: severity_label(rank).to_string(),
                 package: finding.package.clone(),
-                fixed_version: finding.fixed_version.clone(),
+                fix_status: fix,
+                mixed_fixes: false,
                 title: finding.title.clone(),
                 images: Vec::new(),
             });
+            entry.mixed_fixes |= entry.fix_status != fix;
+            entry.fix_status = entry.fix_status.min(fix);
             if rank < severity_rank(&entry.severity) {
                 entry.severity = severity_label(rank).to_string();
             }
@@ -280,7 +377,7 @@ pub fn security_overview(reports: &[ImageReports]) -> SecurityOverview {
             }
             let package = packages.entry(finding.package.clone()).or_insert_with(|| PackageRollup { name: finding.package.clone(), ..Default::default() });
             package.counts.add(rank);
-            if has_fix(&finding) {
+            if fix.reported() {
                 package.fixable += 1;
             }
             if !package.images.contains(&report.image_id) {
@@ -294,11 +391,8 @@ pub fn security_overview(reports: &[ImageReports]) -> SecurityOverview {
                 *ecosystems.entry(key).or_default() += 1;
             }
         }
-        if let (Some(trivy), Some(grype)) = (report.scan("trivy"), report.scan("grype")) {
-            let keys = |r: &VulnerabilityReport| r.findings.iter().map(|f| (f.id.clone(), f.package.clone())).collect::<HashSet<_>>();
-            let (t, g) = (keys(trivy), keys(grype));
-            let both = t.intersection(&g).count() as u32;
-            out.comparisons.push(ScannerComparison { image_id: report.image_id.clone(), trivy_only: t.len() as u32 - both, grype_only: g.len() as u32 - both, both });
+        if report.scan("trivy").is_some() && report.scan("grype").is_some() {
+            out.comparisons.push(comparison);
         }
         out.images.push(summary);
     }
@@ -338,8 +432,9 @@ mod tests {
         reports.put_scan(scan("grype", vec![finding("CVE-1", "High", "openssl", "3.0.9")]));
         assert_eq!(reports.scans.len(), 2, "a newer scan replaces the scanner's last one");
 
-        let combined = reports.combined();
-        assert_eq!(combined.iter().map(|f| (f.id.as_str(), f.severity.as_str(), f.fixed_version.as_str())).collect::<Vec<_>>(), [("CVE-1", "High", "3.0.9"), ("CVE-2", "LOW", "1.3")]);
+        let groups = group_findings(&reports.scans);
+        let combined = groups.iter().filter_map(|g| g.highest("combined"));
+        assert_eq!(combined.map(|f| (f.id.as_str(), f.severity.as_str(), f.fixed_version.as_str())).collect::<Vec<_>>(), [("CVE-1", "High", "3.0.9"), ("CVE-2", "LOW", "1.3")]);
         let summary = reports.summary();
         assert_eq!((summary.combined.high, summary.combined.low, summary.combined.total(), summary.fixable), (1, 1, 2, 2));
         assert_eq!(summary.combined.worst(), Some(1));
@@ -370,6 +465,39 @@ mod tests {
         assert_eq!(o.packages[0].name, "openssl");
         assert_eq!(o.packages.iter().find(|p| p.name == "zlib").map(|p| (p.counts.total(), p.images.len())), Some((3, 2)));
         assert_eq!(o.ecosystems, [KeyCount { key: "apk".into(), count: 2 }, KeyCount { key: "npm".into(), count: 1 }]);
-        assert_eq!(o.comparisons, [ScannerComparison { image_id: "a".into(), trivy_only: 1, grype_only: 1, both: 1 }]);
+        assert_eq!(o.comparisons, [ScannerComparison { image_id: "a".into(), trivy_only: 1, grype_only: 1, both: 1, same_severity: 1 }]);
+    }
+
+    #[test]
+    fn grouped_counts_keep_duplicate_evidence_and_distinguish_overlap_from_agreement() {
+        let mut binary = finding("A", "Critical", "pkg", "2");
+        binary.evidence.package_type = "binary".into();
+        let mut deb = finding("A", "Critical", "pkg", "");
+        deb.evidence.package_type = "deb".into();
+        deb.evidence.fix_state = "wont-fix".into();
+        let mut grype = scan("grype", vec![deb.clone(), binary]);
+        grype.ignored.push(("B".into(), "other".into()));
+        let trivy = scan("trivy", vec![finding("A", "MEDIUM", "pkg", ""), finding("B", "CRITICAL", "other", "")]);
+        let report = ImageReports { scans: vec![grype, trivy], ..Default::default() };
+        let groups = group_findings(&report.scans);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].matches.len(), 3);
+        assert_eq!(groups[0].ratings(), (Some(2), Some(0)));
+        assert_eq!(groups[0].highest("grype"), Some(&deb));
+        assert_eq!(groups[0].fix_status("combined"), FixStatus::Upstream);
+        assert_eq!(deb.fix_status(), FixStatus::WontFix);
+        assert!(groups[1].grype_ignored);
+        let overview = security_overview(&[report]);
+        assert_eq!(overview.images[0].scans[0].counts.critical, 1);
+        assert_eq!((overview.totals.critical, overview.distribution_fixes, overview.upstream_fixes), (2, 0, 1));
+        assert_eq!((overview.comparisons[0].both, overview.comparisons[0].same_severity), (1, 0));
+    }
+
+    #[test]
+    fn older_reports_keep_their_matches_without_guessing_fix_provenance() {
+        let old = r#"{"source":"trivy","image_name":"app","image_id":"a","generated":"1","findings":[{"id":"A","severity":"HIGH","package":"p","installed_version":"1","fixed_version":"2","title":"old"}],"critical":0,"high":1,"medium":0,"low":0,"identity_verified":true}"#;
+        let report: VulnerabilityReport = serde_json::from_str(old).unwrap();
+        assert_eq!(report.findings[0].fix_status(), FixStatus::Unspecified);
+        assert!(report.scanner_version.is_empty());
     }
 }

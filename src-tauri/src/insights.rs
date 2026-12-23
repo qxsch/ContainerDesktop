@@ -1,7 +1,7 @@
 use crate::{telemetry, AppState};
 use cd_models::{
     security_overview, DiagnosticsOverview, HelmRelease, HelmReleaseRevision, HelmToolStatus,
-    ImageReports, ImageSbom, ImageSecurity, LocalToolStatus, NetworkDiagnostic, ResourceGraph,
+    ImageReports, ImageSbom, ImageSecurity, LocalToolStatus, MatchEvidence, NetworkDiagnostic, ResourceGraph,
     SbomPackage, SecurityOverview, SupportBundleOptions, SupportBundleResult, TelemetryConfig,
     TelemetryStatus, VulnerabilityFinding, VulnerabilityReport,
 };
@@ -418,7 +418,13 @@ pub async fn image_scan(
         }
         command.env("DOCKER_HOST", endpoint);
         let bytes = run_bounded(&mut command, REPORT_LIMIT).await?;
-        parse_vulnerability_report(&scanner, &image_name, &image_id, &bytes)
+        let mut report = parse_vulnerability_report(&scanner, &image_name, &image_id, &bytes)?;
+        if report.scanner_version.is_empty() {
+            if let Some((version, _)) = crate::tools::managed(&app, &scanner) {
+                report.scanner_version = version;
+            }
+        }
+        Ok::<_, String>(report)
     }
     .await;
     if let Ok(report) = &result {
@@ -432,6 +438,52 @@ pub async fn image_scan(
     result
 }
 
+fn field(value: &Value) -> String {
+    value.as_str().unwrap_or_default().to_string()
+}
+
+fn trivy_evidence(result: &Value, item: &Value) -> MatchEvidence {
+    let mut cvss = Vec::new();
+    for (vendor, scores) in item["CVSS"].as_object().into_iter().flatten() {
+        for (version, key) in [("2", "V2Score"), ("3", "V3Score"), ("4", "V4Score")] {
+            if let Some(score) = scores[key].as_f64() {
+                cvss.push(format!("{vendor} · v{version} {score:.1}"));
+            }
+        }
+    }
+    let class = field(&result["Class"]);
+    let package_type = item["PkgIdentifier"]["PURL"].as_str()
+        .and_then(|p| p.strip_prefix("pkg:")?.split_once('/').map(|(kind, _)| kind))
+        .unwrap_or(&class);
+    MatchEvidence {
+        package_type: package_type.into(),
+        severity_source: field(&item["SeveritySource"]),
+        namespace: field(&item["DataSource"]["ID"]),
+        method: class,
+        cvss,
+        fix_state: field(&item["Status"]),
+    }
+}
+
+fn grype_evidence(item: &Value) -> MatchEvidence {
+    let v = &item["vulnerability"];
+    let cvss = v["cvss"].as_array().into_iter().flatten().filter_map(|entry| {
+        let score = entry["metrics"]["baseScore"].as_f64()?;
+        let version = entry["version"].as_str().map(|s| format!("v{s} ")).unwrap_or_default();
+        let source = entry["source"].as_str().map(|s| format!(" · {s}")).unwrap_or_default();
+        Some(format!("{version}{score:.1}{source}"))
+    }).collect();
+    MatchEvidence {
+        package_type: field(&item["artifact"]["type"]),
+        severity_source: field(&v["severitySource"]),
+        namespace: field(&v["namespace"]),
+        method: item["matchDetails"].as_array().into_iter().flatten()
+            .filter_map(|m| m["type"].as_str()).collect::<Vec<_>>().join(", "),
+        cvss,
+        fix_state: field(&v["fix"]["state"]),
+    }
+}
+
 fn parse_vulnerability_report(
     source: &str,
     image_name: &str,
@@ -441,11 +493,16 @@ fn parse_vulnerability_report(
     let value: Value = serde_json::from_slice(bytes)
         .map_err(|e| format!("The scanner returned invalid JSON: {e}"))?;
     let mut findings = Vec::new();
+    let mut ignored = Vec::new();
+    let (scanner_version, database_built);
     match source {
         "trivy" => {
+            scanner_version = field(&value["TrivyVersion"]);
+            database_built = field(&value["Metadata"]["VulnerabilityDB"]["UpdatedAt"]);
             for result in value["Results"].as_array().into_iter().flatten() {
                 for item in result["Vulnerabilities"].as_array().into_iter().flatten() {
                     findings.push(VulnerabilityFinding {
+                        evidence: trivy_evidence(result, item),
                         id: item["VulnerabilityID"].as_str().unwrap_or_default().into(),
                         severity: item["Severity"].as_str().unwrap_or("UNKNOWN").into(),
                         package: item["PkgName"].as_str().unwrap_or_default().into(),
@@ -465,8 +522,18 @@ fn parse_vulnerability_report(
             }
         }
         "grype" => {
+            let descriptor = &value["descriptor"];
+            scanner_version = field(&descriptor["version"]);
+            let db = &descriptor["db"];
+            database_built = db["status"]["built"].as_str().or_else(|| db["built"].as_str()).unwrap_or_default().into();
+            for item in value["ignoredMatches"].as_array().into_iter().flatten() {
+                if let (Some(id), Some(package)) = (item["vulnerability"]["id"].as_str(), item["artifact"]["name"].as_str()) {
+                    ignored.push((id.to_string(), package.to_string()));
+                }
+            }
             for item in value["matches"].as_array().into_iter().flatten() {
                 findings.push(VulnerabilityFinding {
+                    evidence: grype_evidence(item),
                     id: item["vulnerability"]["id"]
                         .as_str()
                         .unwrap_or_default()
@@ -498,7 +565,7 @@ fn parse_vulnerability_report(
         }
         _ => return Err("Unsupported scanner report.".into()),
     }
-    if findings.len() > 100_000 {
+    if findings.len() + ignored.len() > 100_000 {
         return Err("The scanner report contains too many findings.".into());
     }
     let count = |severity: &str| {
@@ -512,6 +579,9 @@ fn parse_vulnerability_report(
         image_name: image_name.into(),
         image_id: image_id.into(),
         generated: report_time(),
+        scanner_version,
+        database_built,
+        ignored,
         critical: count("critical"),
         high: count("high"),
         medium: count("medium"),
@@ -736,6 +806,27 @@ mod tests {
             parse_vulnerability_report("grype", "alpine:latest", "sha256:abc", grype).unwrap();
         assert_eq!(report.critical, 1);
         assert_eq!(report.findings[0].fixed_version, "2");
+    }
+
+    #[test]
+    fn preserves_ratings_and_fix_scope_without_inventing_a_severity_source() {
+        let trivy = br#"{"Results":[{"Class":"os-pkgs","Vulnerabilities":[{"VulnerabilityID":"A","PkgName":"p","Severity":"MEDIUM","CVSS":{"vendor":{"V3Score":9.8}},"Status":"fix_deferred"},{"VulnerabilityID":"B","PkgName":"p","SeveritySource":"debian","FixedVersion":"3","PkgIdentifier":{"PURL":"pkg:deb/debian/p@1"}}]}]}"#;
+        let t = parse_vulnerability_report("trivy", "test", "a", trivy).unwrap();
+        assert!(t.findings[0].evidence.severity_source.is_empty());
+        assert_eq!(t.findings[0].evidence.cvss, ["vendor · v3 9.8"]);
+        assert_eq!(t.findings[0].fix_status(), cd_models::FixStatus::Deferred);
+        assert_eq!(t.findings[1].evidence.severity_source, "debian");
+        assert_eq!(t.findings[1].fix_status(), cd_models::FixStatus::Distribution);
+
+        let grype = br#"{"descriptor":{"version":"1","db":{"status":{"built":"today"}}},"matches":[{"artifact":{"type":"binary","name":"p"},"matchDetails":[{"type":"cpe-match"}],"vulnerability":{"id":"A","namespace":"nvd:cpe","fix":{"state":"fixed","versions":["2"]},"cvss":[{"version":"3.1","metrics":{"baseScore":9.1}}]}}],"ignoredMatches":[{"artifact":{"name":"p"},"vulnerability":{"id":"B"}}]}"#;
+        let g = parse_vulnerability_report("grype", "test", "a", grype).unwrap();
+        assert_eq!(g.scanner_version, "1");
+        assert_eq!(g.database_built, "today");
+        assert_eq!(g.findings[0].evidence.method, "cpe-match");
+        assert_eq!(g.findings[0].evidence.cvss, ["v3.1 9.1"]);
+        assert_eq!(g.findings[0].fix_status(), cd_models::FixStatus::Upstream);
+        assert_eq!(g.ignored, [("B".into(), "p".into())]);
+        assert_eq!(g.findings.len(), 1);
     }
 
     #[test]
