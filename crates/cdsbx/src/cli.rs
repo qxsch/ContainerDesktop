@@ -1044,7 +1044,13 @@ pub fn run() -> Result<i32> {
             host.publish(&name, port)?;
         }
         Action::Unpublish { name, host: port } => host.unpublish(&name, port)?,
-        Action::Exec { name, argv } => return host.exec(&name, &argv, &mut console),
+        Action::Exec { name, argv } => {
+            if io::stdin().is_terminal() && io::stdout().is_terminal() {
+                terminal::enable_raw_mode()?;
+                console.0 = true;
+            }
+            return host.exec(&name, &argv, &mut console);
+        }
         Action::Shell { name } => {
             terminal::enable_raw_mode()?;
             console.0 = true;
