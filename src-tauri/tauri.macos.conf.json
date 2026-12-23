@@ -1,0 +1,21 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "build": {
+    "beforeDevCommand": { "script": "trunk serve", "cwd": "../ui" },
+    "beforeBundleCommand": null
+  },
+  "bundle": {
+    "targets": ["app", "dmg"],
+    "shortDescription": "Fast, open-source desktop for containers on Docker Desktop, Rancher Desktop, Colima or OrbStack",
+    "longDescription": "Container Desktop is a fast, open-source desktop for containers, images, volumes, networks and an optional Kubernetes cluster, for the Docker engine you already run: Docker Desktop, Rancher Desktop with dockerd (moby), Colima or OrbStack.",
+    "macOS": {
+      "minimumSystemVersion": "13.0",
+      "signingIdentity": "-",
+      "dmg": {
+        "windowSize": { "width": 640, "height": 400 },
+        "appPosition": { "x": 180, "y": 190 },
+        "applicationFolderPosition": { "x": 460, "y": 190 }
+      }
+    }
+  }
+}

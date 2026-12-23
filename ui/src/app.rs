@@ -55,7 +55,7 @@ pub fn App() -> impl IntoView {
 
     Effect::new(move |_| apply_theme(store.theme.get(), store.accent.get()));
 
-    // In System mode, follow Windows when it switches between light and dark.
+    // In System mode, follow the system when it switches between light and dark.
     if let Some(query) = web_sys::window().and_then(|w| w.match_media("(prefers-color-scheme: light)").ok().flatten()) {
         let on_change = Closure::<dyn Fn()>::new(move || {
             if store.theme.get_untracked() == Theme::System {

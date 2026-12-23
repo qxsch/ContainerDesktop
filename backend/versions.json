@@ -48,5 +48,39 @@
     "nvxWindowsZipSha256": "b815c3838f3a5888e80f1b8bf7ea6ab6869a311e6e5a4dfac10767a055e9b121",
     "linux": "7.3.7",
     "linuxTarSha256": "c4cbb90c12f90d59e49320b9ab0b5e7b7de0c15dd56ede5bc0c81ba16b30e59d"
+  },
+  "macos": {
+    "_comment": "The macOS full edition: Lima runs a Debian cloud image (the VM's system) with Docker's static Linux engine. Keys are per processor: arm64 (Apple silicon) and x64 (Intel). The engine, CLI, Compose and buildx versions are the ones above.",
+    "lima": {
+      "version": "2.3.1",
+      "arm64Sha256": "79d2b6c357cfd1c4a93ead440d7f545c5b5e159d1c2090c4a2b418cfa4198bc1",
+      "x64Sha256": "56a2c9f6a78267d333ebd48da3e254898dc5dce81eb16757e8908404de909baf"
+    },
+    "image": {
+      "name": "debian-13-genericcloud",
+      "release": "20261217-2695",
+      "arm64Sha512": "d9edec26f04bb196caa6d49e351be5b2b1e34db01cfb954b4a70da605b4c64e2128b7520c8ca25e226da2c504ca56c35df186c3ee62368aa62b5a615c283135c",
+      "x64Sha512": "95353a3ba8480eb3560ccbb6cff82738d9d0fb066cc30fff9ce8d6978468f8cb82d5b935b8f150d3f481f33dba62be6b2236e7a79111e33569762269867a2e42"
+    },
+    "dockerEngine": {
+      "arm64Sha256": "99b00c61e432feedd1c723fb95c9d8b639e7d46948d527346764f467611d205f",
+      "x64Sha256": "6813af07af22b513006ef8c5a06ce9de8e19342274fdd300999ebd11ef5501d9"
+    },
+    "dockerCli": {
+      "arm64Sha256": "d014808f55a299eb8f61c8c13c47fc673bf8092a92ff87c48b33dc975fe895f6",
+      "x64Sha256": "9c6e016313cca6e838e902a8506e3da2aed0ebcbe0f1d40ca483e65e5523a14d"
+    },
+    "compose": {
+      "arm64Sha256": "775ddf9cfad37b21a29dd83707481d3806c2a83ed2139bc5f19543857d341d81",
+      "x64Sha256": "59ddcb7f6a077b2b11b361fca4c62a1de20fd44054ec6c98188c9bb993db4fbb"
+    },
+    "buildx": {
+      "arm64Sha256": "7a7f10602f0826d36b046e8db012b4cbfaa4ba56f9d2a5d374fe5bb7ae864fc4",
+      "x64Sha256": "52f6c18ba57d1d103aaaecd9c38087af124909c83aa8aa66fd6f130fc6c0619d"
+    },
+    "credentialHelper": {
+      "arm64Sha256": "477e2cfb47d738221a17c2dce777db98e80911f0fea0ea1650de0aed2f65a0cd",
+      "x64Sha256": "598f6cbe04457a826d02c4fa4be0a1eb83f22d4509494e1617bac6364c8d4cb6"
+    }
   }
 }

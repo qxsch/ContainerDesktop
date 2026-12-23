@@ -192,7 +192,7 @@ fn fresh_kube() -> KubeStatus {
         image: "rancher/k3s:v1.37.4-k3s1".into(),
         api_endpoint: "https://127.0.0.1:6443".into(),
         ingress_http: "http://127.0.0.1:8880".into(),
-        kubeconfig_path: "C:\\Users\\demo\\.kube\\container-desktop.yaml".into(),
+        kubeconfig_path: on_mac("C:\\Users\\demo\\.kube\\container-desktop.yaml", "/Users/demo/.kube/container-desktop.yaml"),
         context_name: "container-desktop".into(),
         ..Default::default()
     }
@@ -212,7 +212,7 @@ impl Extra {
                 RdStatus {
                     kind: BackendKind::Bundled,
                     installed: true,
-                    path: "C:\\Users\\demo\\AppData\\Local\\dev.qxsch.containerdesktop\\wsl\\data.vhdx".into(),
+                    path: on_mac("C:\\Users\\demo\\AppData\\Local\\dev.qxsch.containerdesktop\\wsl\\data.vhdx", "/Users/demo/.container-desktop/lima/_disks/cd-data/datadisk"),
                     version: "Docker 29.10.2".into(),
                     phase: RdPhase::Running,
                     app_running: true,
@@ -225,7 +225,7 @@ impl Extra {
             } else {
                 RdStatus {
                     installed: true,
-                    path: "C:\\Program Files\\Rancher Desktop\\resources\\resources\\win32\\bin\\rdctl.exe".into(),
+                    path: on_mac("C:\\Program Files\\Rancher Desktop\\resources\\resources\\win32\\bin\\rdctl.exe", "/Applications/Rancher Desktop.app/Contents/Resources/resources/darwin/bin/rdctl"),
                     version: "1.25.0".into(),
                     phase: RdPhase::Running,
                     app_running: true,
@@ -234,7 +234,7 @@ impl Extra {
                     ..RdStatus::default()
                 }
             },
-            wsl: WslResources {
+            wsl: if crate::platform::is_mac() { demo_mac_resources() } else { WslResources {
                 config_path: "C:\\Users\\demo\\.wslconfig".into(),
                 config_exists: true,
                 settings: WslSettings { memory_mb: Some(16384), processors: Some(8), swap_mb: None, auto_memory_reclaim: Some("gradual".into()), sparse_vhd: Some(true) },
@@ -252,7 +252,8 @@ impl Extra {
                     ]
                 },
                 wsl_version: "2.5.9.0".into(),
-            },
+                ..WslResources::default()
+            } },
             prefs: AppPrefs::default(),
             endpoints: HashMap::new(),
             net_meta: HashMap::new(),
@@ -488,7 +489,7 @@ fn fs_command(cmd: &str, args: &Value) -> Result<String, String> {
             });
             ok(())
         }
-        "fs_download" => ok(format!("C:\\Users\\demo\\Downloads\\{}", arg_str(args, "path").rsplit('/').next().unwrap_or("download"))),
+        "fs_download" => ok(format!("{}{}", on_mac("C:\\Users\\demo\\Downloads\\", "/Users/demo/Downloads/"), arg_str(args, "path").rsplit('/').next().unwrap_or("download"))),
         _ => ok(()),
     }
 }
@@ -956,12 +957,46 @@ fn demo_query(wanted: &str) -> bool {
     search.trim_start_matches('?').split('&').any(|p| p == wanted)
 }
 
+/// A Windows or a macOS path, for the desktop the demo runs on.
+fn on_mac(windows: &str, mac: &str) -> String {
+    if crate::platform::is_mac() { mac } else { windows }.to_string()
+}
+
+/// The VM's limits and disks on macOS: the full edition's Lima VM, or Rancher Desktop's.
+fn demo_mac_resources() -> WslResources {
+    const GIB: u64 = 1 << 30;
+    let full = demo_full();
+    WslResources {
+        config_path: if full { "/Users/demo/.container-desktop/limits.json" } else { "Rancher Desktop preferences" }.into(),
+        config_exists: true,
+        settings: WslSettings { memory_mb: Some(8192), processors: Some(6), ..Default::default() },
+        host_cpus: 12,
+        host_memory: 36 * GIB,
+        disks: if full {
+            vec![
+                VmDisk { name: "container-desktop".into(), path: "/Users/demo/.container-desktop/lima/container-desktop/diffdisk".into(), size: 1_480_000_000 },
+                VmDisk { name: "container-desktop-data".into(), path: "/Users/demo/.container-desktop/lima/_disks/cd-data/datadisk".into(), size: 13_400_000_000 },
+            ]
+        } else {
+            vec![
+                VmDisk { name: "rancher-desktop basedisk".into(), path: "/Users/demo/Library/Application Support/rancher-desktop/lima/0/basedisk".into(), size: 640_000_000 },
+                VmDisk { name: "rancher-desktop diffdisk".into(), path: "/Users/demo/Library/Application Support/rancher-desktop/lima/0/diffdisk".into(), size: 21_400_000_000 },
+            ]
+        },
+        wsl_version: if full { "Lima 2.3.1" } else { "Rancher Desktop v1.25.0" }.into(),
+        editable: true,
+        note: (!full).then(|| "Rancher Desktop keeps these limits in its preferences and restarts its VM to apply them.".to_string()),
+        auto_processors: full.then_some(6),
+        auto_memory_mb: full.then_some(8192),
+    }
+}
+
 /// The full edition's data disk. `&disk=full` in the address plays one that is nearly full.
 fn demo_data_disk() -> DataDisk {
     const GIB: u64 = 1 << 30;
     let full = demo_query("disk=full");
     let mut disk = DataDisk {
-        path: "C:\\Users\\demo\\AppData\\Local\\dev.qxsch.containerdesktop\\wsl\\data.vhdx".into(),
+        path: on_mac("C:\\Users\\demo\\AppData\\Local\\dev.qxsch.containerdesktop\\wsl\\data.vhdx", "/Users/demo/.container-desktop/lima/_disks/cd-data/datadisk"),
         limit: 32 * GIB,
         file_size: if full { 30 * GIB } else { 13_400_000_000 },
         used: Some(if full { 28 * GIB } else { 12 * GIB }),
@@ -1486,7 +1521,7 @@ pub fn handle(cmd: &str, args: &Value) -> Result<String, String> {
             }
             x(|e| e.wsl.settings = settings);
             if cmd == "wsl_apply" {
-                rd_cycle("Shutting down WSL to apply the new limits…", if demo_full() { "Restarting the built-in backend…" } else { "Restarting Rancher Desktop…" });
+                rd_cycle(if crate::platform::is_mac() { "Stopping the VM to apply the new limits…" } else { "Shutting down WSL to apply the new limits…" }, if demo_full() { "Restarting the built-in backend…" } else { "Restarting Rancher Desktop…" });
             }
             ok(())
         }

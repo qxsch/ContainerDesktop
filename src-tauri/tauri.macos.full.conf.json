@@ -1,0 +1,13 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "shortDescription": "Fast, open-source desktop for containers with its own Docker engine",
+    "longDescription": "Container Desktop is a fast, open-source desktop for containers, images, volumes, networks and an optional Kubernetes cluster. This edition brings its own Docker Engine in a Lima VM on Apple's Virtualization framework, with the docker CLI, Compose, Buildx and multi-platform builds.",
+    "resources": {
+      "../backend/dist-macos/backend/": "backend/",
+      "../backend/dist-macos/bin/": "bin/",
+      "../backend/dist-macos/lima/": "lima/",
+      "../backend/dist-macos/licenses/": "licenses/"
+    }
+  }
+}

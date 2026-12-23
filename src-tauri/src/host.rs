@@ -129,19 +129,23 @@ pub async fn wsl_resources() -> Result<WslResources, String> {
     Ok(wsl::resources().await)
 }
 
+/// Saves the VM's limits: to `.wslconfig` on Windows; on macOS for the full edition's own VM, or to Rancher Desktop.
 #[tauri::command(rename_all = "snake_case")]
-pub fn wsl_save(settings: WslSettings) -> Result<(), String> {
-    wsl::save(&settings).map_err(err)
+pub async fn wsl_save(settings: WslSettings) -> Result<(), String> {
+    wsl::save_limits(&settings).await.map_err(err)
 }
 
-/// Saves the settings, then restarts the engine host with a WSL shutdown so they take effect.
+/// Saves the settings, then restarts the engine host so they take effect: with a WSL shutdown on Windows; on macOS
+/// the full edition restarts its VM, and Rancher Desktop restarts by itself when its limits change.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn wsl_apply(app: AppHandle, state: State<'_, AppState>, settings: WslSettings) -> Result<(), String> {
-    wsl::save(&settings).map_err(err)?;
+    wsl::save_limits(&settings).await.map_err(err)?;
     let manager = state.manager.clone();
     tauri::async_runtime::spawn(async move {
         if backend::is_bundled() {
             let _ = backend::restart_with_wsl_shutdown().await;
+        } else if cfg!(target_os = "macos") {
+            let _ = (app, manager);
         } else {
             let notify = app.clone();
             let _ = rancher::restart_with_wsl_shutdown(move || publish_rd(&notify), move || manager.status().connected).await;
@@ -284,7 +288,9 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .tooltip("Container Desktop")
         .menu(&menu)
-        .show_menu_on_left_click(false)
+        // The menu bar of macOS opens a status item's menu on a click; Windows opens the window and keeps the menu for
+        // a right click.
+        .show_menu_on_left_click(cfg!(target_os = "macos"))
         .on_menu_event(|app, event| match event.id().as_ref() {
             "open" => show_main_window(app),
             "s2s-start" | "s2s-stop" => {
@@ -313,6 +319,9 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
+            if cfg!(target_os = "macos") {
+                return;
+            }
             if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
                 show_main_window(tray.app_handle());
             }

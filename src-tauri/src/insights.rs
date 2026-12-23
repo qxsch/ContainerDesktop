@@ -561,7 +561,7 @@ pub async fn diagnostics_overview(
 ) -> Result<DiagnosticsOverview, String> {
     let status = state.manager.status();
     let backend_status = if cd_engine::backend::is_bundled() {
-        "Managed WSL backend"
+        if cfg!(target_os = "macos") { "Managed Lima backend" } else { "Managed WSL backend" }
     } else {
         "External engine"
     };

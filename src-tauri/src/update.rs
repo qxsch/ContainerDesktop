@@ -1,7 +1,7 @@
 //! Updates from the GitHub releases. By default the app checks shortly after it starts and then every
-//! 22 hours plus up to two more. When the user agrees, it downloads the MSI, checks it against
-//! the SHA-256 file published with the release and hands it to a small helper, which installs
-//! it once the app has closed, deletes it and starts the app again.
+//! 22 hours plus up to two more. When the user agrees, it downloads the installer of its platform and edition (an
+//! MSI on Windows, a disk image on macOS), checks it against the SHA-256 file published with the release and hands
+//! it to a small helper, which installs it once the app has closed, deletes it and starts the app again.
 
 use crate::{host, toast};
 use cd_models::{events, UpdateOutcome, UpdatePhase, UpdateRelease, UpdateStatus};
@@ -64,6 +64,25 @@ struct Release {
     checksum_url: String,
 }
 
+/// Which kind of installer this platform takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Platform {
+    /// `-x64-<edition>.msi`
+    Windows,
+    /// `-macos-<arm64|x64>-<edition>.dmg`
+    Mac { arm: bool },
+}
+
+impl Platform {
+    fn current() -> Platform {
+        if cfg!(target_os = "macos") {
+            Platform::Mac { arm: cfg!(target_arch = "aarch64") }
+        } else {
+            Platform::Windows
+        }
+    }
+}
+
 /// Which installer this installation updates to. The two editions share one release.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Edition {
@@ -97,6 +116,10 @@ fn stable_version(text: &str) -> Option<Version> {
 
 /// Only GitHub's current Latest counts. A pre-release can later be promoted without changing its stable tag.
 fn parse_release(json: &str, edition: Edition) -> Result<Option<Release>, String> {
+    parse_release_for(json, edition, Platform::current())
+}
+
+fn parse_release_for(json: &str, edition: Edition, platform: Platform) -> Result<Option<Release>, String> {
     let gh: GhRelease = serde_json::from_str(json).map_err(|e| format!("GitHub sent an unexpected answer ({e})"))?;
     if gh.draft || gh.prerelease {
         return Ok(None);
@@ -107,7 +130,7 @@ fn parse_release(json: &str, edition: Edition) -> Result<Option<Release>, String
     let Some(msi) = gh
         .assets
         .iter()
-        .find(|a| installer_version(&a.name, edition).as_ref() == Some(&version))
+        .find(|a| installer_version_for(&a.name, edition, platform).as_ref() == Some(&version))
     else {
         return Ok(None);
     };
@@ -136,12 +159,24 @@ fn parse_release(json: &str, edition: Edition) -> Result<Option<Release>, String
 /// edition and `ContainerDesktop-<version>-x64-full.msi` for the full one, made of characters that are safe in a file
 /// name. Updaters before 0.8.0 take the first `ContainerDesktop-*-x64.msi` of a release; neither edition's name ends
 /// that way any more, so they cannot pick the full edition by mistake.
+///
+/// On macOS, `ContainerDesktop-<version>-macos-<arm64|x64>-<ui|full>.dmg`, for the Mac's processor.
+#[cfg(test)]
 fn installer_version(name: &str, edition: Edition) -> Option<Version> {
+    installer_version_for(name, edition, Platform::Windows)
+}
+
+fn installer_version_for(name: &str, edition: Edition, platform: Platform) -> Option<Version> {
     let lower = name.to_ascii_lowercase();
     let rest = lower.strip_prefix("containerdesktop-")?;
-    let version = match edition {
-        Edition::UiOnly => rest.strip_suffix("-x64-ui.msi").or_else(|| rest.strip_suffix("-x64.msi")),
-        Edition::Full => rest.strip_suffix("-x64-full.msi"),
+    let version = match (platform, edition) {
+        (Platform::Windows, Edition::UiOnly) => rest.strip_suffix("-x64-ui.msi").or_else(|| rest.strip_suffix("-x64.msi")),
+        (Platform::Windows, Edition::Full) => rest.strip_suffix("-x64-full.msi"),
+        (Platform::Mac { arm }, edition) => {
+            let arch = if arm { "arm64" } else { "x64" };
+            let kind = if edition == Edition::Full { "full" } else { "ui" };
+            rest.strip_suffix(format!("-macos-{arch}-{kind}.dmg").as_str())
+        }
     }?;
     stable_version(version)
 }
@@ -182,8 +217,28 @@ fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
-/// What msiexec's exit code means for the person who started the update.
+/// What the installer helper's exit code means for the person who started the update.
 fn outcome(code: i32, current: &str) -> UpdateOutcome {
+    if cfg!(target_os = "macos") {
+        mac_outcome(code, current)
+    } else {
+        msi_outcome(code, current)
+    }
+}
+
+/// The exit codes of [`MAC_HELPER`].
+fn mac_outcome(code: i32, current: &str) -> UpdateOutcome {
+    let (ok, message) = match code {
+        0 => (true, format!("Container Desktop was updated to {current}.")),
+        10 => (false, "The downloaded disk image could not be opened, so Container Desktop is unchanged.".to_string()),
+        12 => (false, "Container Desktop's folder cannot be changed without an administrator. The update's disk image is open in the Finder: drag Container Desktop to Applications to finish.".to_string()),
+        _ => (false, format!("The update did not install (error {code}), so Container Desktop is unchanged.")),
+    };
+    UpdateOutcome { ok, message }
+}
+
+/// What msiexec's exit code means for the person who started the update.
+fn msi_outcome(code: i32, current: &str) -> UpdateOutcome {
     let (ok, message) = match code {
         0 => (true, format!("Container Desktop was updated to {current}.")),
         3010 | 1641 => (true, format!("Container Desktop was updated to {current}. Restart Windows to finish the update.")),
@@ -216,7 +271,7 @@ pub(crate) fn describe(err: &reqwest::Error) -> String {
     }
 }
 
-/// HTTPS through the Windows certificate store and proxy settings, like the k3s release feed.
+/// HTTPS through the system's certificate store and proxy settings, like the k3s release feed.
 pub(crate) fn client(timeout: Option<Duration>) -> Result<reqwest::Client, String> {
     let builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
@@ -316,6 +371,7 @@ async fn fetch_installer(
 /// Runs in a hidden `cmd.exe` that outlives the app: waits for msiexec, deletes the installer
 /// and starts the app again with msiexec's exit code. The paths arrive in environment variables
 /// that are expanded late (`!VAR!`), so no character in a path can change the command.
+#[cfg_attr(not(windows), allow(dead_code))]
 const HELPER: &str = r#"/d /v:on /s /c "start "" /wait "!CD_MSIEXEC!" /i "!CD_MSI!" /passive /norestart & set "CD_RC=!ERRORLEVEL!" & del /f /q "!CD_MSI!" & start "" /d "!CD_DIR!" "!CD_APP!" --update-result !CD_RC!""#;
 
 #[cfg(windows)]
@@ -350,9 +406,73 @@ fn launch_installer(msi: &Path) -> Result<(), String> {
         .map_err(|e| format!("Could not start the installer: {e}"))
 }
 
-#[cfg(not(windows))]
+/// Runs in a detached `/bin/sh` that outlives the app: waits until the app has quit, copies the app from the disk
+/// image over this installation (keeping the old one until the new one is in place), deletes the disk image and
+/// starts the app again with its exit code. When the app's folder is not writable, it opens the disk image in the
+/// Finder instead, so the user can drag the app to Applications. The paths arrive in environment variables.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MAC_HELPER: &str = r#"
+while kill -0 "$CD_PID" 2>/dev/null; do sleep 0.5; done
+mnt=$(mktemp -d "${TMPDIR:-/tmp}/cd-update.XXXXXX") || exit 1
+rc=0
+if hdiutil attach -nobrowse -noautoopen -readonly -mountpoint "$mnt" "$CD_DMG" >/dev/null 2>&1; then
+  src=$(find "$mnt" -maxdepth 1 -name '*.app' -print | head -n 1)
+  dir=$(dirname "$CD_APP")
+  if [ -z "$src" ]; then
+    rc=10
+  elif [ ! -w "$dir" ] || [ ! -w "$CD_APP" ]; then
+    rc=12
+  else
+    staged="$CD_APP.cd-update"
+    old="$CD_APP.cd-old"
+    rm -rf "$staged" "$old"
+    if ditto "$src" "$staged" && mv "$CD_APP" "$old"; then
+      if mv "$staged" "$CD_APP"; then rm -rf "$old"; else mv "$old" "$CD_APP"; rc=11; fi
+    else
+      rc=11
+    fi
+    rm -rf "$staged"
+  fi
+  hdiutil detach -quiet "$mnt" >/dev/null 2>&1 || hdiutil detach -force -quiet "$mnt" >/dev/null 2>&1
+else
+  rc=10
+fi
+rmdir "$mnt" 2>/dev/null
+if [ "$rc" = 12 ]; then open "$CD_DMG"; else rm -f "$CD_DMG"; fi
+open -n "$CD_APP" --args --update-result "$rc"
+"#;
+
+/// The `.app` bundle this process runs from.
+#[cfg(target_os = "macos")]
+fn app_bundle() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    exe.ancestors().find(|p| p.extension().is_some_and(|e| e == "app")).map(Path::to_path_buf)
+}
+
+#[cfg(target_os = "macos")]
+fn launch_installer(dmg: &Path) -> Result<(), String> {
+    use std::os::unix::process::CommandExt as _;
+    use std::process::{Command, Stdio};
+    let app = app_bundle().ok_or_else(|| "Updates install into an installed Container Desktop.app only.".to_string())?;
+    Command::new("/bin/sh")
+        .args(["-c", MAC_HELPER])
+        .env("CD_PID", std::process::id().to_string())
+        .env("CD_DMG", dmg)
+        .env("CD_APP", &app)
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        // Its own process group, so quitting the app does not end it.
+        .process_group(0)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Could not start the installer: {e}"))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn launch_installer(_msi: &Path) -> Result<(), String> {
-    Err("Updates install on Windows only.".to_string())
+    Err("Updates install on Windows and macOS only.".to_string())
 }
 
 fn automatic_by_default() -> bool {
@@ -610,6 +730,38 @@ pub async fn install(app: AppHandle) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// The Windows installers, which most of these tests are about.
+    fn parse_release(json: &str, edition: Edition) -> Result<Option<Release>, String> {
+        parse_release_for(json, edition, Platform::Windows)
+    }
+
+    #[test]
+    fn macs_update_to_the_disk_image_of_their_processor_and_edition() {
+        let assets = [
+            "ContainerDesktop-0.9.0-x64-ui.msi",
+            "ContainerDesktop-0.9.0-x64-ui.msi.sha256",
+            "ContainerDesktop-0.9.0-macos-x64-ui.dmg",
+            "ContainerDesktop-0.9.0-macos-x64-ui.dmg.sha256",
+            "ContainerDesktop-0.9.0-macos-arm64-full.dmg",
+            "ContainerDesktop-0.9.0-macos-arm64-full.dmg.sha256",
+            "ContainerDesktop-0.9.0-macos-arm64-ui.dmg",
+            "ContainerDesktop-0.9.0-macos-arm64-ui.dmg.sha256",
+        ];
+        let json = release_json("v0.9.0", &assets);
+        let arm = Platform::Mac { arm: true };
+        let intel = Platform::Mac { arm: false };
+        assert_eq!(parse_release_for(&json, Edition::UiOnly, arm).unwrap().unwrap().msi_name, "ContainerDesktop-0.9.0-macos-arm64-ui.dmg");
+        assert_eq!(parse_release_for(&json, Edition::Full, arm).unwrap().unwrap().msi_name, "ContainerDesktop-0.9.0-macos-arm64-full.dmg");
+        assert_eq!(parse_release_for(&json, Edition::UiOnly, intel).unwrap().unwrap().msi_name, "ContainerDesktop-0.9.0-macos-x64-ui.dmg");
+        assert!(parse_release_for(&json, Edition::Full, intel).unwrap().is_none());
+        // A release with Windows installers only offers Macs nothing.
+        let windows_only = release_json("v0.9.0", &assets[..2]);
+        assert!(parse_release_for(&windows_only, Edition::UiOnly, arm).unwrap().is_none());
+        assert!(installer_version_for("ContainerDesktop-1 & x-macos-arm64-ui.dmg", Edition::UiOnly, arm).is_none());
+        assert!(mac_outcome(0, "0.9.0").ok);
+        assert!(mac_outcome(12, "0.9.0").message.contains("drag"));
+    }
+
     fn release_json(tag: &str, assets: &[&str]) -> String {
         let assets: Vec<String> = assets
             .iter()
@@ -786,12 +938,13 @@ mod tests {
 
     #[test]
     fn explains_the_installer_result() {
+        assert!(msi_outcome(0, "0.6.0").ok);
+        assert!(msi_outcome(0, "0.6.0").message.contains("0.6.0"));
+        assert!(msi_outcome(3010, "0.6.0").message.contains("Restart Windows"));
+        assert!(!msi_outcome(1602, "0.6.0").ok);
+        assert!(msi_outcome(1602, "0.6.0").message.contains("cancelled"));
+        assert!(msi_outcome(1603, "0.6.0").message.contains("1603"));
         assert!(outcome(0, "0.6.0").ok);
-        assert!(outcome(0, "0.6.0").message.contains("0.6.0"));
-        assert!(outcome(3010, "0.6.0").message.contains("Restart Windows"));
-        assert!(!outcome(1602, "0.6.0").ok);
-        assert!(outcome(1602, "0.6.0").message.contains("cancelled"));
-        assert!(outcome(1603, "0.6.0").message.contains("1603"));
         let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(result_from_args(&args(&["app.exe", "--update-result", "1602"])), Some(1602));
         assert_eq!(result_from_args(&args(&["app.exe", "--update-result"])), None);

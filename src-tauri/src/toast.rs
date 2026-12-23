@@ -1,7 +1,9 @@
-//! Windows notifications for updates and low disk space. They carry the app's name and icon through the
-//! AppUserModelID that the MSI's Start menu shortcut registers (the bundle identifier).
+//! Notifications for updates and low disk space. On Windows they carry the app's name and icon through the
+//! AppUserModelID that the MSI's Start menu shortcut registers (the bundle identifier), and the update has Update now
+//! and What's new buttons. On macOS they are plain notifications of the app; the window and the menu bar icon offer
+//! the update.
 
-use cd_models::{DataDisk, DiskCause, DiskLevel};
+use cd_models::{DataDisk, DiskCause, DiskLevel, HOST_DRIVE};
 use tauri::AppHandle;
 
 /// Shows (or replaces) the update notification. Errors are ignored: without a registered
@@ -9,7 +11,17 @@ use tauri::AppHandle;
 pub fn show_update(app: &AppHandle, version: &str, current: &str) {
     #[cfg(windows)]
     let _ = imp::show(app, version, current);
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        use tauri_plugin_notification::NotificationExt as _;
+        let _ = app
+            .notification()
+            .builder()
+            .title(format!("Container Desktop {version} is available"))
+            .body(format!("You have {current}. Open Container Desktop to update or to see what's new."))
+            .show();
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = (app, version, current);
 }
 
@@ -26,8 +38,34 @@ pub fn sync_disk(app: &AppHandle, disk: Option<&DataDisk>) {
     if let Err(e) = imp::sync_disk(app, disk) {
         eprintln!("Cannot update the disk space notification: {e}");
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        use std::sync::Mutex;
+        use tauri_plugin_notification::NotificationExt as _;
+        static SHOWN: Mutex<Option<(DiskCause, String)>> = Mutex::new(None);
+        let mut shown = SHOWN.lock().unwrap();
+        let previous = shown.as_ref().map(|(cause, reason)| (*cause, reason.as_str()));
+        match disk_action(previous, disk) {
+            DiskAction::Keep => {}
+            DiskAction::Clear => *shown = None,
+            DiskAction::Show { cause, reason, silent } => {
+                // A notification cannot be replaced quietly here, so only a new cause shows one.
+                if !silent {
+                    let _ = app.notification().builder().title(disk_title(cause)).body(reason).show();
+                }
+                *shown = Some((cause, reason.to_owned()));
+            }
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = (app, disk);
+}
+
+fn disk_title(cause: DiskCause) -> String {
+    match cause {
+        DiskCause::DataDisk => "The data disk is almost full".to_string(),
+        DiskCause::WindowsDrive => format!("The {HOST_DRIVE} is almost full"),
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -63,11 +101,11 @@ fn escape(text: &str) -> String {
 }
 
 fn disk_xml(cause: DiskCause, reason: &str) -> String {
-    let title = match cause {
-        DiskCause::DataDisk => "The data disk is almost full",
-        DiskCause::WindowsDrive => "The Windows drive is almost full",
-    };
-    format!(r#"<toast><visual><binding template="ToastGeneric"><text>{title}</text><text>{}</text></binding></visual></toast>"#, escape(reason))
+    format!(
+        r#"<toast><visual><binding template="ToastGeneric"><text>{}</text><text>{}</text></binding></visual></toast>"#,
+        escape(&disk_title(cause)),
+        escape(reason)
+    )
 }
 
 fn update_xml(version: &str, current: &str) -> String {
@@ -224,7 +262,7 @@ mod tests {
         assert!(xml.contains("The data disk is almost full"));
         assert!(xml.contains("Space &lt; 5 GiB &amp; falling"));
         assert!(!xml.contains("<actions>"));
-        assert!(disk_xml(DiskCause::WindowsDrive, "Low space").contains("The Windows drive is almost full"));
+        assert!(disk_xml(DiskCause::WindowsDrive, "Low space").contains(&format!("The {} is almost full", escape(HOST_DRIVE))));
     }
 
     #[test]

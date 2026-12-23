@@ -1,0 +1,90 @@
+name: Apple signing
+description: >-
+  Imports a Developer ID Application certificate into a temporary keychain and writes the App Store Connect API key
+  for notarization. Without a certificate it changes nothing and reports the ad hoc identity "-", so builds stay
+  unsigned for Gatekeeper exactly as before. Run the "cleanup" mode at the end of the job.
+
+inputs:
+  certificate:
+    description: Base64 of the exported .p12 (certificate and private key). Empty for ad hoc signing.
+    default: ""
+  certificate-password:
+    description: Password of the .p12.
+    default: ""
+  identity:
+    description: Signing identity to use. Default, the keychain's first "Developer ID Application" identity.
+    default: ""
+  api-key-p8:
+    description: Contents of the App Store Connect API key (AuthKey_XXXX.p8). Empty to skip notarization.
+    default: ""
+  api-key-id:
+    description: The API key's ID (Key ID column in App Store Connect).
+    default: ""
+  api-issuer:
+    description: The issuer ID shown above the API keys table in App Store Connect.
+    default: ""
+  cleanup:
+    description: "true: delete the temporary keychain and key instead."
+    default: "false"
+
+outputs:
+  identity:
+    description: The signing identity, or "-" for ad hoc.
+    value: ${{ steps.import.outputs.identity }}
+
+runs:
+  using: composite
+  steps:
+    - id: import
+      if: inputs.cleanup != 'true'
+      shell: bash
+      env:
+        CERTIFICATE: ${{ inputs.certificate }}
+        CERTIFICATE_PASSWORD: ${{ inputs.certificate-password }}
+        IDENTITY: ${{ inputs.identity }}
+        API_KEY_P8: ${{ inputs.api-key-p8 }}
+        API_KEY_ID: ${{ inputs.api-key-id }}
+        API_ISSUER: ${{ inputs.api-issuer }}
+      run: |
+        set -euo pipefail
+        if [ -z "$CERTIFICATE" ]; then
+          echo "No signing certificate: signing ad hoc, without notarization"
+          echo "identity=-" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        keychain="$RUNNER_TEMP/apple-signing.keychain-db"
+        password=$(openssl rand -hex 24)
+        security create-keychain -p "$password" "$keychain"
+        security set-keychain-settings -lut 21600 "$keychain"
+        security unlock-keychain -p "$password" "$keychain"
+        umask 077
+        printf '%s' "$CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/apple-signing.p12"
+        security import "$RUNNER_TEMP/apple-signing.p12" -k "$keychain" -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+        rm -f "$RUNNER_TEMP/apple-signing.p12"
+        security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" > /dev/null
+        # Search the temporary keychain first, then the user's.
+        existing=$(security list-keychains -d user | tr -d '"' | xargs)
+        security list-keychains -d user -s "$keychain" $existing
+        if [ -z "$IDENTITY" ]; then
+          IDENTITY=$(security find-identity -v -p codesigning "$keychain" | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -1)
+        fi
+        [ -n "$IDENTITY" ] || { echo "::error::The certificate holds no Developer ID Application identity"; exit 1; }
+        echo "Signing as $IDENTITY"
+        echo "identity=$IDENTITY" >> "$GITHUB_OUTPUT"
+        # Tauri and macos/release/notarize.sh notarize when these three are set.
+        if [ -n "$API_KEY_P8" ] && [ -n "$API_KEY_ID" ] && [ -n "$API_ISSUER" ]; then
+          printf '%s\n' "$API_KEY_P8" > "$RUNNER_TEMP/apple-api-key.p8"
+          {
+            echo "APPLE_API_KEY_PATH=$RUNNER_TEMP/apple-api-key.p8"
+            echo "APPLE_API_KEY=$API_KEY_ID"
+            echo "APPLE_API_ISSUER=$API_ISSUER"
+          } >> "$GITHUB_ENV"
+        else
+          echo "::warning::No App Store Connect API key: signed but not notarized, so Gatekeeper still warns"
+        fi
+
+    - if: inputs.cleanup == 'true'
+      shell: bash
+      run: |
+        security delete-keychain "$RUNNER_TEMP/apple-signing.keychain-db" 2>/dev/null || true
+        rm -f "$RUNNER_TEMP/apple-api-key.p8" "$RUNNER_TEMP/apple-signing.p12"

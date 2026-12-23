@@ -57,3 +57,16 @@ Only the full installer bundles [cdsbx](../docs/cdsbx.md), and it is experimenta
 ## Source code
 
 `licenses\sources.txt` in the installation folder lists where to download the source code of everything the full installer bundles, pinned to the versions in it: the Docker Engine components, QEMU and the tonistiigi/binfmt revision that built the emulators (with the patches it applies to QEMU), the Windows command line tools and, for every Alpine package in the system disk, its recipe in aports at the commit the package was built from, its upstream sources (with Alpine's copies of them, where Alpine's distfiles mirror has one) and Alpine's patches. Its last sections cover the experimental cdsbx runtime the same way: this repository's commit, NVX, OpenVMM, Linux, the Docker components of the docker image and every Alpine package in the guest images. `backend/third-party.sh` and `scripts/cdsbx/notices.sh` write it with the notices, and every release carries the same file next to its installers as `ContainerDesktop-<version>-sources.txt`.
+
+## macOS full edition
+
+The macOS full edition's app bundle carries the software below in `Contents/Resources`, with the license files in `Contents/Resources/licenses/macos` and the links to all sources in `Contents/Resources/licenses/sources.txt`. `scripts/fetch-macos-tools.sh` downloads each piece, checks it against the checksums in `backend/versions.json` (the `macos` section) and fetches its license and NOTICE files at the version shipped.
+
+| Component | License | Source | License files |
+| --- | --- | --- | --- |
+| Lima (`lima/bin/limactl` and the Linux guest agent) | Apache-2.0 | https://github.com/lima-vm/lima | `licenses/macos/lima` (LICENSE) |
+| Docker CLI (`bin/docker`), Compose and Buildx (`bin/cli-plugins`) | Apache-2.0 | https://github.com/docker/cli, https://github.com/docker/compose, https://github.com/docker/buildx | `licenses/macos/docker-cli`, `compose`, `buildx` |
+| docker-credential-osxkeychain | MIT | https://github.com/docker/docker-credential-helpers | `licenses/macos/docker-credential-helpers` (LICENSE) |
+| Docker Engine, containerd, runc, tini: the official static Linux build (`backend/guest/docker-<version>.tgz`), installed in the VM | Apache-2.0 (tini: MIT) | https://github.com/moby/moby, https://github.com/containerd/containerd, https://github.com/opencontainers/runc, https://github.com/krallin/tini | `licenses/macos/moby` (LICENSE, NOTICE) |
+
+The VM's system is the Debian 13 cloud image named in `backend/versions.json`, downloaded from cloud.debian.org on the first start and checked against its SHA-512 (or bundled with `--bundle-image`). Its packages keep their Debian licenses (`/usr/share/doc/*/copyright` in the VM); QEMU's user-mode emulators (GPL-2.0) are installed in the VM from Debian's `qemu-user-binfmt` package.

@@ -276,7 +276,8 @@ pub enum DiskLevel {
     Warn,
 }
 
-/// What a data disk warning is about: raising the limit helps with the first, only freeing space with the second.
+/// What a data disk warning is about: raising the limit helps with the first, only freeing space with the second
+/// (`WindowsDrive` is the drive that holds the data disk, on macOS the Mac's disk; the name stays for the wire format).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum DiskCause {
@@ -306,6 +307,9 @@ pub struct DataDisk {
 
 const GIB: u64 = 1 << 30;
 
+/// The drive that holds the data disk, the way the backend's sentences name it.
+pub const HOST_DRIVE: &str = if cfg!(target_os = "macos") { "Mac's disk" } else { "Windows drive" };
+
 impl DataDisk {
     /// Rates how full the disk and the Windows drive are, see [`DiskLevel`].
     pub fn assess(&mut self) {
@@ -328,11 +332,11 @@ impl DataDisk {
         if let Some(free) = self.host_free {
             let headroom = self.limit.saturating_sub(self.file_size);
             if free < 10 * GIB {
-                raise(DiskLevel::Warn, format!("Only {} are left on the Windows drive with the data disk.", gib(free)), DiskCause::WindowsDrive);
+                raise(DiskLevel::Warn, format!("Only {} are left on the {HOST_DRIVE} with the data disk.", gib(free)), DiskCause::WindowsDrive);
             } else if free < headroom {
                 raise(
                     DiskLevel::Notice,
-                    format!("The Windows drive has {} free, less than the {} the data disk may still grow by.", gib(free), gib(headroom)),
+                    format!("The {HOST_DRIVE} has {} free, less than the {} the data disk may still grow by.", gib(free), gib(headroom)),
                     DiskCause::WindowsDrive,
                 );
             }
@@ -377,7 +381,7 @@ pub struct VmDisk {
     pub size: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct WslResources {
     pub config_path: String,
     pub config_exists: bool,
@@ -385,7 +389,42 @@ pub struct WslResources {
     pub host_cpus: u32,
     pub host_memory: u64,
     pub disks: Vec<VmDisk>,
+    /// What runs the VM and its version: WSL on Windows, Lima or Rancher Desktop on macOS.
     pub wsl_version: String,
+    /// Whether this app can change the limits. On macOS it can for its own backend and for Rancher Desktop; other
+    /// engines keep their limits in their own settings.
+    #[serde(default = "yes")]
+    pub editable: bool,
+    /// Where the limits are kept and when they apply, when that differs from `.wslconfig`.
+    #[serde(default)]
+    pub note: Option<String>,
+    /// What "automatic" means, when the app picks it rather than WSL.
+    #[serde(default)]
+    pub auto_processors: Option<u32>,
+    #[serde(default)]
+    pub auto_memory_mb: Option<u64>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Default for WslResources {
+    fn default() -> Self {
+        Self {
+            config_path: String::new(),
+            config_exists: false,
+            settings: WslSettings::default(),
+            host_cpus: 0,
+            host_memory: 0,
+            disks: Vec::new(),
+            wsl_version: String::new(),
+            editable: true,
+            note: None,
+            auto_processors: None,
+            auto_memory_mb: None,
+        }
+    }
 }
 
 // ----- app preferences kept by the shell -----
@@ -495,8 +534,8 @@ mod tests {
         big.assess();
         assert_eq!(big.level, DiskLevel::Warn);
         // The Windows drive: less free than the disk may still grow by, then less than 10 GiB.
-        assert_eq!(rate(10, 53, 11, 40), (DiskLevel::Notice, "The Windows drive has 40 GiB free, less than the 53 GiB the data disk may still grow by.".into()));
-        assert_eq!(rate(10, 53, 11, 8), (DiskLevel::Warn, "Only 8 GiB are left on the Windows drive with the data disk.".into()));
+        assert_eq!(rate(10, 53, 11, 40), (DiskLevel::Notice, format!("The {HOST_DRIVE} has 40 GiB free, less than the 53 GiB the data disk may still grow by.")));
+        assert_eq!(rate(10, 53, 11, 8), (DiskLevel::Warn, format!("Only 8 GiB are left on the {HOST_DRIVE} with the data disk.")));
         // The first pressing reason is the one shown.
         assert_eq!(rate(58, 5, 59, 8).0, DiskLevel::Warn);
         assert!(rate(58, 5, 59, 8).1.starts_with("The data disk is 92% full"));

@@ -337,7 +337,7 @@ fn ProjectDetail(name: String) -> impl IntoView {
                                 view! {
                                     <span class="mono" title=dir.clone()>{if dir.is_empty() { "Unknown folder".to_string() } else { dir.clone() }}</span>
                                     {(!dir.is_empty() && p.files_available).then(|| view! {
-                                        <button class="btn ghost icon-only sm" title="Show in Explorer" on:click=move |_| {
+                                        <button class="btn ghost icon-only sm" title=format!("Show in {}", crate::platform::file_manager()) on:click=move |_| {
                                             let path = reveal.clone();
                                             leptos::task::spawn_local(async move { if let Err(e) = api::reveal_path(&path).await { store.toast(ToastKind::Bad, e) } });
                                         }><Icon name="folder" size=14/></button>
@@ -549,7 +549,7 @@ fn FileTab(name: String, files: Signal<bool>) -> impl IntoView {
                                     <span class="faint">{fmt::count(lines as u64, "line")}</span>
                                     <span class="spacer"></span>
                                     <button class="btn ghost icon-only sm" title="Copy" on:click=move |_| { api::copy_text(&copy); store.toast(ToastKind::Info, "Compose file copied"); }><Icon name="copy" size=14/></button>
-                                    <button class="btn ghost icon-only sm" title="Show in Explorer" on:click=move |_| {
+                                    <button class="btn ghost icon-only sm" title=format!("Show in {}", crate::platform::file_manager()) on:click=move |_| {
                                         let path = reveal.clone();
                                         leptos::task::spawn_local(async move { if let Err(e) = api::reveal_path(&path).await { store.toast(ToastKind::Bad, e) } });
                                     }><Icon name="folder" size=14/></button>
@@ -712,7 +712,7 @@ fn DeployForm() -> impl IntoView {
                                     <div class="field">
                                         <label class="field-label">"Compose file"</label>
                                         <div class="path-pick">
-                                            <input class="input mono" placeholder="C:\\src\\app\\compose.yaml" prop:value=move || file.get() on:input=move |ev| { file.set(event_target_value(&ev)); changed(); }/>
+                                            <input class="input mono" placeholder=if crate::platform::is_mac() { "/Users/you/project/compose.yaml" } else { "C:\\src\\app\\compose.yaml" } prop:value=move || file.get() on:input=move |ev| { file.set(event_target_value(&ev)); changed(); }/>
                                             <button class="btn" on:click=move |_| browse(false)><Icon name="folder" size=15/>"Browse"</button>
                                         </div>
                                     </div>

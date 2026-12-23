@@ -461,11 +461,40 @@ pub async fn pick_path(window: tauri::WebviewWindow, folder: bool, title: String
         });
         rx.await.map_err(|e| e.to_string())?
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        // Every file can be chosen: the filters are Windows patterns, and names like Dockerfile have no type.
+        let _ = (window, filters);
+        let out = Command::new("osascript")
+            .args(["-e", &pick_script(folder, &title, start.as_deref().unwrap_or_default())])
+            .output()
+            .await
+            .map_err(|e| e.to_string())?;
+        if out.status.success() {
+            let path = String::from_utf8_lossy(&out.stdout).trim_end_matches('\n').to_string();
+            return Ok(Some(if path.len() > 1 { path.trim_end_matches('/').to_string() } else { path }));
+        }
+        let error = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        // -128: the user cancelled.
+        if error.contains("(-128)") { Ok(None) } else { Err(error) }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (window, folder, title, start, filters);
-        Err("Type the path; the file dialog is only available on Windows.".into())
+        Err("Type the path; there is no file dialog on this system.".into())
     }
+}
+
+/// The AppleScript that shows the macOS open dialog and prints the chosen path. It starts in `start`, or in the
+/// folder of that file, when it exists.
+#[cfg(target_os = "macos")]
+fn pick_script(folder: bool, title: &str, start: &str) -> String {
+    use cd_engine::platform::applescript_string;
+    let start = std::path::Path::new(start);
+    let dir = if start.is_dir() { Some(start) } else { start.parent() }.filter(|d| d.is_absolute() && d.is_dir());
+    let location = dir.map(|d| format!(" default location (POSIX file {})", applescript_string(&d.to_string_lossy()))).unwrap_or_default();
+    let what = if folder { "folder" } else { "file" };
+    format!("activate\nPOSIX path of (choose {what} with prompt {}{location})", applescript_string(title))
 }
 
 #[cfg(windows)]
@@ -521,6 +550,15 @@ mod dialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_open_dialog_script_quotes_text_and_starts_in_an_existing_folder() {
+        assert_eq!(pick_script(true, "Say \"hi\"", ""), "activate\nPOSIX path of (choose folder with prompt \"Say \\\"hi\\\"\")");
+        assert_eq!(pick_script(false, "File", "/usr/none.txt"), "activate\nPOSIX path of (choose file with prompt \"File\" default location (POSIX file \"/usr\"))");
+        assert!(!pick_script(true, "Folder", "/no/such/dir").contains("default location"));
+    }
+
 
     #[test]
     fn failures_are_explained_by_their_error_line() {

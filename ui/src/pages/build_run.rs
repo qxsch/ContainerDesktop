@@ -252,7 +252,7 @@ fn BuildForm(spec: BuildSpec) -> impl IntoView {
                         <div class="field span-2">
                             <label class="field-label">"Build context"</label>
                             <div class="path-pick">
-                                <input class="input mono" placeholder="C:\\src\\app" prop:value=move || context.get() on:input=move |ev| context.set(event_target_value(&ev))/>
+                                <input class="input mono" placeholder=crate::platform::example_folder() prop:value=move || context.get() on:input=move |ev| context.set(event_target_value(&ev))/>
                                 <button class="btn" on:click=browse_context><Icon name="folder" size=15/>"Browse"</button>
                             </div>
                         </div>

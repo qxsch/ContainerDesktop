@@ -1,4 +1,5 @@
-//! Makes the bundled engine the one the `docker` CLI uses: a Docker context that points at the relay's pipe,
+//! Makes the bundled engine the one the `docker` CLI uses: a Docker context that points at its endpoint (the relay's
+//! pipe on Windows, the forwarded socket on macOS),
 //! and the folder with the `compose` and `buildx` plugins in the CLI's configuration.
 
 use crate::contexts::{self, config_dir};
@@ -7,8 +8,6 @@ use std::path::Path;
 
 /// The Docker context of the bundled engine.
 pub const CONTEXT: &str = "container-desktop";
-const CONTEXT_DESCRIPTION: &str = "Container Desktop backend (WSL 2)";
-
 /// Adds `dir` to `cliPluginsExtraDirs`. Returns whether the configuration changed.
 fn add_plugin_dir(config: &mut Value, dir: &str) -> bool {
     let Some(map) = config.as_object_mut() else { return false };
@@ -69,10 +68,10 @@ fn update_config(path: &Path, plugin_dir: Option<&str>, adopt: bool) -> std::io:
     std::fs::write(path, text)
 }
 
-/// Sets the `docker` CLI up for the bundled engine. `adopt` also makes it the CLI's current context; the
-/// caller sets that once, so a later choice of the user for another engine is respected.
-pub fn apply(plugin_dir: Option<&Path>, adopt: bool) -> std::io::Result<()> {
-    contexts::write_context(CONTEXT, CONTEXT_DESCRIPTION, super::relay::PIPE_ENDPOINT)?;
+/// Sets the `docker` CLI up for the bundled engine at `endpoint`. `adopt` also makes it the CLI's current context;
+/// the caller sets that once, so a later choice of the user for another engine is respected.
+pub fn apply(endpoint: &str, description: &str, plugin_dir: Option<&Path>, adopt: bool) -> std::io::Result<()> {
+    contexts::write_context(CONTEXT, description, endpoint)?;
     let plugin_dir = plugin_dir.filter(|d| d.is_dir()).map(|d| d.to_string_lossy().to_string());
     update_config(&config_dir().join("config.json"), plugin_dir.as_deref(), adopt)
 }

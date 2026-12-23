@@ -173,7 +173,22 @@ pub fn drive_space(path: &Path) -> Option<(u64, u64)> {
     (ok != 0).then_some((free, total))
 }
 
-#[cfg(not(windows))]
+/// Free and total bytes of the volume that holds `path`.
+#[cfg(unix)]
+pub fn drive_space(path: &Path) -> Option<(u64, u64)> {
+    use std::ffi::CString;
+    let dir = if path.is_dir() { path } else { path.parent()? };
+    let dir = CString::new(dir.as_os_str().as_encoded_bytes()).ok()?;
+    // SAFETY: a valid NUL-terminated path and a zeroed out-structure that statvfs fills in.
+    let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(dir.as_ptr(), &mut stats) } != 0 {
+        return None;
+    }
+    let block = stats.f_frsize as u64;
+    Some((stats.f_bavail as u64 * block, stats.f_blocks as u64 * block))
+}
+
+#[cfg(not(any(windows, unix)))]
 pub fn drive_space(_path: &Path) -> Option<(u64, u64)> {
     None
 }

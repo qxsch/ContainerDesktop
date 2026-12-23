@@ -1,0 +1,127 @@
+name: homebrew
+
+# Updates the Homebrew tap to the Latest release, from the templates in macos/homebrew:
+#
+#   Casks/container-desktop.rb       brew install --cask qxsch/tap/container-desktop        (UI edition)
+#   Casks/container-desktop-full.rb  brew install --cask qxsch/tap/container-desktop-full   (full edition)
+#   Formula/cdsbx.rb                 brew install qxsch/tap/cdsbx                           (Apple silicon)
+#
+# Run it after release.yml and cdsbx-macos.yml have attached the macOS assets; a package whose assets are missing
+# is skipped. The tap is the repository variable HOMEBREW_TAP, by default qxsch/homebrew-tap (Homebrew finds
+# OWNER/homebrew-NAME as OWNER/NAME). Pushing needs the secret HOMEBREW_TAP_DEPLOY_KEY, the private half
+# of an SSH key whose public half is a deploy key with write access on that repository. The tap needs a first commit
+# (a README, for example), or it cannot be checked out.
+#
+# The casks pass Gatekeeper only when the disk images are signed and notarized (see release.yml); Homebrew quarantines
+# what a cask installs. The cdsbx formula also works with ad hoc signatures.
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Check the Latest release and write the tap files without pushing them
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: homebrew
+  cancel-in-progress: false
+
+env:
+  TAP: ${{ vars.HOMEBREW_TAP || 'qxsch/homebrew-tap' }}
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_ANALYTICS: "1"
+
+jobs:
+  homebrew:
+    name: Update the Homebrew tap
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Find the Latest release
+        id: latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          fields=$(gh api "repos/$GH_REPO/releases/latest" --jq '[.tag_name, .draft, .prerelease] | @tsv')
+          IFS=$'\t' read -r tag draft prerelease <<<"$fields"
+          [ "$draft" = false ] && [ "$prerelease" = false ] || { echo "::error::$tag is a draft or a pre-release"; exit 1; }
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          mkdir -p "$RUNNER_TEMP/sums"
+          gh release download "$tag" --pattern '*.sha256' --dir "$RUNNER_TEMP/sums"
+          echo "Latest release: $tag"
+
+      - name: Version from the tag
+        id: version
+        shell: pwsh
+        run: ./scripts/set-version.ps1 -Tag "${{ steps.latest.outputs.tag }}"
+
+      - name: Check out the tap
+        if: ${{ !inputs.dry_run }}
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.TAP }}
+          ssh-key: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+          path: tap
+
+      - name: Write the tap files
+        run: |
+          set -euo pipefail
+          mkdir -p tap
+          python3 macos/homebrew/render.py --repo "$GITHUB_REPOSITORY" --tag "${{ steps.latest.outputs.tag }}" \
+            --version "${{ steps.version.outputs.version }}" --checksums "$RUNNER_TEMP/sums" --out tap
+
+      # In a throwaway local tap, so that a broken file never reaches users.
+      - name: Check them with brew style and brew audit
+        run: |
+          set -euo pipefail
+          brew tap-new --no-git local/check > /dev/null
+          check=$(brew --repository local/check)
+          names=()
+          for folder in Casks Formula; do
+            [ -d "tap/$folder" ] || continue
+            mkdir -p "$check/$folder"
+            for file in tap/"$folder"/*.rb; do
+              cp "$file" "$check/$folder/"
+              names+=("$folder:$(basename "$file" .rb)")
+            done
+          done
+          brew trust local/check > /dev/null 2>&1 || true
+          brew style "$check"
+          for name in ${names[@]+"${names[@]}"}; do
+            if [ "${name%%:*}" = Casks ]; then
+              brew audit --strict --cask "local/check/${name#*:}"
+            else
+              brew audit --strict --formula "local/check/${name#*:}"
+            fi
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: homebrew-tap-${{ steps.version.outputs.version }}
+          path: |
+            tap/Casks
+            tap/Formula
+          if-no-files-found: error
+
+      - name: Push to the tap
+        if: ${{ !inputs.dry_run }}
+        working-directory: tap
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          git add Casks Formula 2> /dev/null || git add -A
+          if git diff --cached --quiet; then
+            echo "The tap is already at $VERSION"
+            exit 0
+          fi
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -q -m "Container Desktop and cdsbx $VERSION"
+          git push
+          echo "Pushed $VERSION to $TAP"

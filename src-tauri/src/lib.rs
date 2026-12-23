@@ -247,7 +247,12 @@ fn cleanup(app: &AppHandle) {
 }
 
 pub fn run() {
-    tauri::Builder::default()
+    // Before any thread starts: the Finder gives apps a minimal PATH, without the docker CLI and friends.
+    cd_engine::platform::augment_path();
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "macos")]
+    let builder = builder.plugin(tauri_plugin_notification::init());
+    builder
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| host::show_main_window(app)))
         .plugin(tauri_plugin_opener::init())
         .on_window_event(|window, event| {
@@ -447,9 +452,11 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error while building Container Desktop")
-        .run(|app, event| {
-            if let tauri::RunEvent::Exit = event {
-                cleanup(app);
-            }
+        .run(|app, event| match event {
+            tauri::RunEvent::Exit => cleanup(app),
+            // A click on the Dock icon brings back a window that was closed to the menu bar.
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Reopen { .. } => host::show_main_window(app),
+            _ => {}
         });
 }

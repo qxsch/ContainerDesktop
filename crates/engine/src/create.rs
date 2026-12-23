@@ -20,10 +20,15 @@ fn said(e: DockerError) -> anyhow::Error {
     }
 }
 
-/// A folder on this machine as the engine sees it: the engine runs in a Linux VM that has the Windows
-/// drives under /mnt.
+/// A folder on this machine as the engine sees it: on Windows the engine runs in a Linux VM that has the Windows
+/// drives under /mnt. On macOS the engine's VM shares the Mac's folders at the same paths, so only `~` needs expanding.
 fn engine_path(path: &str) -> String {
     let path = path.trim();
+    if !cfg!(windows) && (path == "~" || path.starts_with("~/")) {
+        if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+            return format!("{}{}", home.to_string_lossy().trim_end_matches('/'), &path[1..]);
+        }
+    }
     let bytes = path.as_bytes();
     if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes.get(2), None | Some(b'\\' | b'/')) {
         let drive = bytes[0].to_ascii_lowercase() as char;
@@ -274,6 +279,15 @@ mod tests {
 
     fn run(image: &str) -> m::ContainerCreate {
         m::ContainerCreate { image: image.to_string(), start: true, ..Default::default() }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn mac_folders_stay_where_they_are() {
+        assert_eq!(engine_path("/Users/me/code"), "/Users/me/code");
+        let home = std::env::var("HOME").unwrap();
+        assert_eq!(engine_path("~/code"), format!("{}/code", home.trim_end_matches('/')));
+        assert_eq!(engine_path("~other/code"), "~other/code");
     }
 
     #[test]

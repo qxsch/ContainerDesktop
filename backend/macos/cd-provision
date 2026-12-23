@@ -1,0 +1,156 @@
+#!/bin/sh
+# Container Desktop backend for macOS: prepares the Lima VM for the engine and starts it. Lima runs this as root at
+# every boot of the `container-desktop` VM (a provision script of mode "system"), after it mounted the data disk.
+#
+# The VM itself is a pinned Debian cloud image that holds only the system; an update of the app replaces it whole.
+# The engine comes from the app as well: Docker's static Linux binaries, which this script installs from the folder
+# the app mounts read-only at /opt/container-desktop. Images, containers, volumes, the build cache and
+# /etc/docker/daemon.json live on the data disk (`cd-data`), which outlives every update.
+#
+# Usage: cd-provision <guest folder> <data disk mount point>
+set -eu
+
+GUEST=${1:-/opt/container-desktop}
+DATA_ROOT=${2:-/mnt/lima-cd-data}
+DATA_DIRS="/var/lib/docker /etc/docker"
+MARKER=/usr/local/lib/container-desktop/engine
+USER_NAME=${LIMA_CIDATA_USER:-}
+
+say() { echo "cd-provision: $*"; }
+
+# ---- the data disk ----
+
+if ! mountpoint -q "$DATA_ROOT"; then
+  say "ERROR the data disk is not mounted at $DATA_ROOT"
+  exit 1
+fi
+# The app raises the disk's limit while the VM is off; the file system grows into the new space here, online.
+device=$(findmnt -n -o SOURCE "$DATA_ROOT")
+if [ -n "$device" ] && resize2fs "$device" > /var/log/cd-data-resize.log 2>&1; then
+  grep -q ' is now ' /var/log/cd-data-resize.log && say "the data disk grew to $(df -h "$DATA_ROOT" | awk 'NR == 2 { print $2 }')"
+fi
+for dir in $DATA_DIRS; do
+  mountpoint -q "$dir" && continue
+  kept=$DATA_ROOT$dir
+  if [ ! -d "$kept" ]; then
+    mkdir -p "$kept"
+    [ -d "$dir" ] && cp -a "$dir/." "$kept/"
+  fi
+  mkdir -p "$dir"
+  mount --bind "$kept" "$dir"
+done
+# A new data disk starts with the same build cache limit as on Windows.
+if [ ! -s /etc/docker/daemon.json ]; then
+  cat > /etc/docker/daemon.json <<'EOF'
+{
+  "builder": {
+    "gc": {
+      "enabled": true,
+      "defaultMaxUsedSpace": "20GB"
+    }
+  }
+}
+EOF
+fi
+
+# ---- the engine ----
+
+archive=$(ls "$GUEST"/docker-*.tgz 2>/dev/null | head -n 1)
+if [ -z "$archive" ]; then
+  say "ERROR the engine archive is missing in $GUEST"
+  exit 1
+fi
+wanted=$(basename "$archive" .tgz)
+if [ "$(cat "$MARKER" 2>/dev/null)" != "$wanted" ] || [ ! -x /usr/local/bin/dockerd ]; then
+  say "installing $wanted"
+  systemctl stop docker.service 2>/dev/null || true
+  tar -xzf "$archive" -C /usr/local/bin --strip-components=1
+  mkdir -p "$(dirname "$MARKER")"
+  echo "$wanted" > "$MARKER"
+fi
+
+# Docker sets up container networking with iptables; the Debian cloud image only has nftables.
+if ! command -v iptables > /dev/null 2>&1; then
+  firewall=nftables
+else
+  firewall=iptables
+fi
+
+# The socket belongs to the VM's user, so that Lima can forward it to the Mac without root.
+group=root
+[ -n "$USER_NAME" ] && group=$(id -gn "$USER_NAME" 2>/dev/null || echo root)
+
+cat > /etc/systemd/system/docker.service <<EOF
+[Unit]
+Description=Docker Engine (Container Desktop)
+After=network-online.target nss-lookup.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+ExecStart=/usr/local/bin/dockerd -H unix:///var/run/docker.sock --group $group --firewall-backend $firewall
+ExecReload=/bin/kill -s HUP \$MAINPID
+Restart=always
+RestartSec=2
+TimeoutStartSec=0
+TimeoutStopSec=60
+LimitNOFILE=infinity
+LimitNPROC=infinity
+TasksMax=infinity
+Delegate=yes
+KillMode=process
+OOMScoreAdjust=-500
+
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload
+systemctl enable docker.service > /dev/null 2>&1
+systemctl restart docker.service
+
+# Containers started with bind mounts need the root mount to propagate.
+mount --make-rshared / 2>/dev/null || true
+
+for _ in $(seq 1 60); do
+  if /usr/local/bin/docker version > /dev/null 2>&1; then
+    say READY
+    break
+  fi
+  sleep 1
+done
+/usr/local/bin/docker version > /dev/null 2>&1 || { say "ERROR the engine did not start, see journalctl -u docker"; exit 1; }
+
+# ---- emulators for other processors ----
+
+# Rosetta (registered by Lima) runs linux/amd64 on Apple silicon. QEMU adds arm, arm64 on Intel Macs, riscv64, ppc64le
+# and s390x, for `docker run --platform` and multi-platform builds. Debian's package is installed once, in the
+# background so the engine does not wait for it; the system disk keeps it until an update replaces the system.
+emulators=/usr/local/lib/container-desktop/emulators
+mkdir -p "$(dirname "$emulators")"
+cat > "$emulators" <<'SCRIPT'
+#!/bin/sh
+set -e
+binfmt=/proc/sys/fs/binfmt_misc
+if ! dpkg -s qemu-user-binfmt > /dev/null 2>&1; then
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq
+  apt-get install -y -qq --no-install-recommends qemu-user-binfmt
+fi
+# Debian leaves 32-bit arm out on arm64, assuming the processor runs it; Apple silicon does not.
+if [ "$(uname -m)" = aarch64 ] && [ -x /usr/libexec/qemu-binfmt/arm-binfmt-P ] && [ ! -e "$binfmt/qemu-arm" ]; then
+  line=':qemu-arm:M::\x7fELF\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x28\x00:\xff\xff\xff\xff\xff\xff\xff\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff:/usr/libexec/qemu-binfmt/arm-binfmt-P:POF'
+  printf '%s\n' "$line" > /etc/binfmt.d/cd-qemu-arm.conf
+  printf '%s\n' "$line" > "$binfmt/register"
+fi
+# Rosetta runs amd64 faster than QEMU, so QEMU's registration for it goes.
+if [ -e "$binfmt/rosetta" ] && [ -e "$binfmt/qemu-x86_64" ]; then
+  echo -1 > "$binfmt/qemu-x86_64"
+fi
+SCRIPT
+chmod 0755 "$emulators"
+if dpkg -s qemu-user-binfmt > /dev/null 2>&1; then
+  "$emulators" || say "could not register the emulators"
+else
+  systemd-run --unit=cd-emulators --collect --no-block "$emulators" > /dev/null 2>&1 || say "could not schedule the emulators' installation"
+fi
+exit 0

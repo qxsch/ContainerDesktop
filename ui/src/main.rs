@@ -19,6 +19,7 @@ mod icons;
 mod logparse;
 mod markdown;
 mod pages;
+mod platform;
 mod store;
 
 use leptos::prelude::*;
