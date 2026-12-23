@@ -1044,6 +1044,53 @@ fn network_detail(id: &str) -> Result<NetworkDetail, String> {
     Ok(NetworkDetail { summary, attachable: meta.attachable, ipv6: meta.ipv6, ingress: false, ipam_driver: "default".into(), pools, options, labels, endpoints })
 }
 
+/// Built like the engine's: every network with the containers attached to it, then the ports running containers publish.
+fn demo_topology() -> Result<ResourceGraph, String> {
+    let networks = with(|d| d.networks.clone());
+    let containers = with(|d| d.containers.clone());
+    let mut graph = ResourceGraph::default();
+    for network in &networks {
+        let network_node = format!("network:{}", network.id);
+        graph.nodes.push(GraphNode {
+            id: network_node.clone(),
+            kind: "network".into(),
+            title: network.name.clone(),
+            detail: format!("{} · {}", network.driver, network.subnet),
+            state: if network.internal { "internal" } else { "ready" }.into(),
+        });
+        for endpoint in network_detail(&network.id)?.endpoints {
+            let container = containers.iter().find(|c| c.id == endpoint.container_id);
+            let container_node = format!("container:{}", endpoint.container_id);
+            if !graph.nodes.iter().any(|n| n.id == container_node) {
+                graph.nodes.push(GraphNode {
+                    id: container_node.clone(),
+                    kind: "container".into(),
+                    title: container.map(|c| c.name.clone()).unwrap_or(endpoint.container_name),
+                    detail: container.map(|c| c.image.clone()).unwrap_or_default(),
+                    state: container.map(|c| c.state.clone()).unwrap_or_else(|| "unknown".into()),
+                });
+            }
+            graph.edges.push(GraphEdge { source: container_node, target: network_node.clone(), label: endpoint.ipv4, kind: "attachment".into() });
+        }
+    }
+    for container in containers.iter().filter(|c| c.is_running()) {
+        for port in &container.ports {
+            let Some(host_port) = port.public_port else { continue };
+            let port_node = format!("port:{}:{}:{}", container.id, host_port, port.private_port);
+            graph.nodes.push(GraphNode {
+                id: port_node.clone(),
+                kind: "port".into(),
+                title: format!("{}:{host_port}", port.ip),
+                detail: format!("{}/{}", port.private_port, port.proto),
+                state: "published".into(),
+            });
+            graph.edges.push(GraphEdge { source: port_node, target: format!("container:{}", container.id), label: "publishes".into(), kind: "port".into() });
+        }
+    }
+    graph.nodes.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(graph)
+}
+
 fn network_command(cmd: &str, args: &Value) -> Result<String, String> {
     match cmd {
         "create_network" => {
@@ -1254,18 +1301,7 @@ fn update_command(cmd: &str, args: &Value) -> Result<String, String> {
 
 pub fn handle(cmd: &str, args: &Value) -> Result<String, String> {
     match cmd {
-        "network_topology" => ok(ResourceGraph {
-            nodes: vec![
-                GraphNode { id: "port:8080".into(), kind: "port".into(), title: "localhost:8080".into(), detail: "tcp".into(), state: "published".into() },
-                GraphNode { id: "container:web".into(), kind: "container".into(), title: "shop-web-1".into(), detail: "172.18.0.2".into(), state: "running".into() },
-                GraphNode { id: "network:shop".into(), kind: "network".into(), title: "shop_default".into(), detail: "bridge".into(), state: "ready".into() },
-            ],
-            edges: vec![
-                GraphEdge { source: "port:8080".into(), target: "container:web".into(), label: "3000/tcp".into(), kind: "published".into() },
-                GraphEdge { source: "container:web".into(), target: "network:shop".into(), label: "attached".into(), kind: "attachment".into() },
-            ],
-            warnings: vec![],
-        }),
+        "network_topology" => demo_topology().and_then(ok),
         "network_diagnose" => ok(NetworkDiagnostic {
             source: "shop-web-1".into(),
             destination: arg_str(args, "destination"),

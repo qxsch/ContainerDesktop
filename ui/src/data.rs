@@ -231,9 +231,6 @@ async fn refresh(store: Store, page: Page, force: bool) {
             store.wsl.set(Some(res));
         }
     }
-    if matches!(page, Page::Networks | Page::Kubernetes) {
-        store.topology.set(None);
-    }
     if page == Page::Diagnostics {
         return;
     }
@@ -279,10 +276,6 @@ async fn refresh(store: Store, page: Page, force: bool) {
                     store.s2s.set(s);
                 }
             }
-            match api::network_topology().await {
-                Ok(graph) => store.topology.set(Some(graph)),
-                Err(message) => store.toast(ToastKind::Bad, format!("Could not load network topology: {message}")),
-            }
             store.networks_loaded.set(true);
         }
         Page::Builds | Page::Settings => {
@@ -299,12 +292,21 @@ async fn refresh(store: Store, page: Page, force: bool) {
                         Ok(o) => store.kube_overview.set(Some(o)),
                         Err(_) => store.kube_overview.set(None),
                     }
+                    // Only replace on change, so a refresh keeps the graph the user is arranging.
                     match api::kube_graph().await {
-                        Ok(graph) => store.topology.set(Some(graph)),
-                        Err(message) => store.toast(ToastKind::Bad, format!("Could not load Kubernetes graph: {message}")),
+                        Ok(graph) => {
+                            if store.topology.with_untracked(|t| t.as_ref() != Some(&graph)) {
+                                store.topology.set(Some(graph));
+                            }
+                        }
+                        Err(message) => {
+                            store.topology.set(None);
+                            store.toast(ToastKind::Bad, format!("Could not load Kubernetes graph: {message}"));
+                        }
                     }
                 } else {
                     store.kube_overview.set(None);
+                    store.topology.set(None);
                 }
             }
             // The Images dialog can push to the cluster, so keep the image list fresh too.

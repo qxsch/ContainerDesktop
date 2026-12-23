@@ -235,6 +235,8 @@ pub struct Store {
     pub drawer_width: RwSignal<f64>,
     pub files: RwSignal<Option<FilesSubject>>,
     pub network_detail: RwSignal<Option<String>>,
+    /// The network whose topology dialog is open.
+    pub network_topology: RwSignal<Option<String>>,
     pub network_create: RwSignal<bool>,
     /// The New container dialog, holding the image it starts from (empty for none).
     pub container_create: RwSignal<Option<String>>,
@@ -331,6 +333,7 @@ impl Store {
             drawer_width: RwSignal::new(load_pref("cd.drawer_w").and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_DRAWER_WIDTH)),
             files: RwSignal::new(None),
             network_detail: RwSignal::new(None),
+            network_topology: RwSignal::new(None),
             network_create: RwSignal::new(false),
             container_create: RwSignal::new(None),
             volume_create: RwSignal::new(None),

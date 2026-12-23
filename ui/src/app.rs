@@ -109,6 +109,8 @@ pub fn App() -> impl IntoView {
             store.network_create.set(false);
         } else if store.network_detail.get_untracked().is_some() {
             store.network_detail.set(None);
+        } else if store.network_topology.get_untracked().is_some() {
+            store.network_topology.set(None);
         } else if store.files.get_untracked().is_some() {
             store.files.set(None);
         } else if store.drawer.get_untracked().is_some() {

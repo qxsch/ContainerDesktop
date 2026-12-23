@@ -20,6 +20,7 @@ enum Tab {
     Terminal,
     Files,
     Stats,
+    Topology,
     Config,
 }
 
@@ -102,9 +103,10 @@ fn DrawerBody(id: String) -> impl IntoView {
         (Tab::Terminal, "Terminal"),
         (Tab::Files, "Files"),
         (Tab::Stats, "Stats"),
+        (Tab::Topology, "Topology"),
         (Tab::Config, "Config"),
     ];
-    let (id_overview, id_logs, id_stats, id_config, id_term, id_files) = (id.clone(), id.clone(), id.clone(), id.clone(), id.clone(), id.clone());
+    let (id_overview, id_logs, id_stats, id_config, id_term, id_files, id_topology) = (id.clone(), id.clone(), id.clone(), id.clone(), id.clone(), id.clone(), id.clone());
     let running = Signal::derive(move || summary.get().map(|c| c.state == "running").unwrap_or(false));
 
     let dragging = RwSignal::new(false);
@@ -160,13 +162,18 @@ fn DrawerBody(id: String) -> impl IntoView {
                     <button class=move || if tab.get() == t { "on" } else { "" } on:click=move |_| tab.set(t)>{label}</button>
                 }).collect_view()}
             </div>
-            <div class=move || if matches!(tab.get(), Tab::Logs | Tab::Terminal | Tab::Files) { "drawer-body flush" } else { "drawer-body" }>
+            <div class=move || match tab.get() {
+                Tab::Logs | Tab::Terminal | Tab::Files => "drawer-body flush",
+                Tab::Topology => "drawer-body topology-panel",
+                _ => "drawer-body",
+            }>
                 {move || match tab.get() {
                     Tab::Overview => view! { <OverviewTab id=id_overview.clone() summary=summary detail=detail/> }.into_any(),
                     Tab::Logs => view! { <LogsView id=id_logs.clone()/> }.into_any(),
                     Tab::Terminal => view! { <TerminalView id=id_term.clone() running=running/> }.into_any(),
                     Tab::Files => view! { <FileBrowser base=FsTarget::Container { id: id_files.clone() }/> }.into_any(),
                     Tab::Stats => view! { <StatsTab id=id_stats.clone()/> }.into_any(),
+                    Tab::Topology => view! { <TopologyTab id=id_topology.clone() summary=summary/> }.into_any(),
                     Tab::Config => view! { <ConfigTab id=id_config.clone() detail=detail/> }.into_any(),
                 }}
             </div>
@@ -286,6 +293,33 @@ fn ConfigTab(id: String, detail: RwSignal<Option<Result<ContainerDetail, String>
                 }.into_any()
             }}
         })}
+    }
+}
+
+/// The container, or its whole compose project, with the ports they publish and the networks they are on.
+#[component]
+fn TopologyTab(id: String, summary: Memo<Option<ContainerSummary>>) -> impl IntoView {
+    let store = expect_context::<Store>();
+    let topology = crate::graph::load_network_topology(store);
+    let project = Memo::new(move |_| summary.with(|c| c.as_ref().and_then(|c| c.compose_project.clone())));
+    let group = {
+        let id = id.clone();
+        Memo::new(move |_| match project.get() {
+            Some(p) => store.containers.with(|cs| cs.iter().filter(|c| c.compose_project.as_deref() == Some(p.as_str())).map(|c| c.id.clone()).collect::<Vec<_>>()),
+            None => vec![id.clone()],
+        })
+    };
+    let focus = format!("container:{id}");
+    let graph = Memo::new(move |_| topology.with(|t| t.as_ref().map(|r| r.as_ref().map(|g| crate::graph::containers_view(g, &group.get())).map_err(Clone::clone))));
+    view! {
+        <p class="muted topology-scope">{move || match project.get() {
+            Some(p) => {
+                let n = group.with(Vec::len);
+                format!("The {p} compose project ({n} container{}), the ports it publishes and the networks it uses.", if n == 1 { "" } else { "s" })
+            }
+            None => "This container, the ports it publishes and the networks it is on.".to_string(),
+        }}</p>
+        <crate::graph::TopologyView graph=graph focus=focus empty_title="Not on a network" empty_text="Only running containers are attached to networks. Start it to see its connections."/>
     }
 }
 

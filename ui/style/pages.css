@@ -16,17 +16,46 @@
 }
 
 .resource-graph {
-  overflow: auto;
+  position: relative;
+  overflow: hidden;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   background: var(--bg-2);
-  padding: 10px;
 }
-.resource-graph svg { display: block; min-width: 100%; }
+.resource-graph svg { display: block; width: 100%; height: 100%; cursor: grab; user-select: none; touch-action: none; }
+.resource-graph svg.panning { cursor: grabbing; }
+.graph-node { cursor: move; }
+.graph-node rect { transition: stroke-width .12s; }
+.graph-node.linked rect { stroke-width: 3px; }
+.graph-node.dragging rect { filter: drop-shadow(0 4px 10px rgba(0, 0, 0, .35)); }
 .graph-title { fill: var(--text); font-size: 13px; font-weight: 600; }
 .graph-detail, .graph-edge-label { fill: var(--text-2); font-size: 11px; }
 .graph-edge-label { text-anchor: middle; paint-order: stroke; stroke: var(--bg-2); stroke-width: 5px; stroke-linejoin: round; }
-.topology-card, .network-trace, .image-insights { margin-top: 14px; }
+/* A wide invisible stroke so a thin edge is easy to hover. */
+.graph-edge-hit { fill: none; stroke: transparent; stroke-width: 14px; pointer-events: stroke; }
+.graph-edges-hot { pointer-events: none; }
+.graph-edges-hot .graph-edge-line { stroke: var(--accent); stroke-width: 3.5px; }
+.graph-edges-hot .graph-edge-label { fill: var(--text); font-weight: 700; }
+.graph-node.focus rect { stroke-width: 3.5px; filter: drop-shadow(0 0 6px var(--accent)); }
+.graph-toolbar {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  display: flex;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  box-shadow: var(--shadow-sm);
+}
+.graph-hint { position: absolute; left: 10px; bottom: 6px; font-size: 11px; color: var(--text-3); pointer-events: none; }
+/* The container drawer's Topology tab and the network topology dialog: the graph takes the remaining height. */
+.topology-panel { display: flex; flex-direction: column; }
+.topology-panel .resource-graph { flex: 1 1 0; min-height: 240px; }
+.modal-body.topology-panel { padding: 16px 22px 22px; }
+.topology-scope { margin: 0 0 12px; }
+.network-trace, .image-insights { margin-top: 14px; }
 .diagnostics-page > section { margin-top: 14px; }
 .diagnostics-summary { margin: 0 0 14px; }
 .diagnostic-stat { display: grid; gap: 7px; min-width: 0; }
