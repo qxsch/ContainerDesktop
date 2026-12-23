@@ -1,0 +1,110 @@
+use cd_automation::Broker;
+use cd_engine::EngineManager;
+use cd_models::mcp::{Admin, Dashboard};
+use cd_models::sandbox::{Inventory, Manage, Review};
+use std::sync::Arc;
+use tauri::{AppHandle, Manager, State};
+
+pub struct Automation(pub Result<Arc<Broker>, String>);
+
+pub fn setup(app: &AppHandle, manager: Arc<EngineManager>) {
+    let broker = app
+        .path()
+        .app_local_data_dir()
+        .map_err(super::err)
+        .and_then(|dir| {
+            let runtime = std::env::current_exe()
+                .map_err(super::err)?
+                .with_file_name("bin")
+                .join("cdsbx-runtime");
+            #[cfg(debug_assertions)]
+            let runtime = std::env::var_os("CDSBX_RUNTIME")
+                .map(std::path::PathBuf::from)
+                .unwrap_or(runtime);
+            Broker::open(dir.join("mcp"), manager, runtime).map_err(super::err)
+        });
+    if let Ok(service) = &broker {
+        #[cfg(feature = "sandbox")]
+        {
+            use tauri::Emitter;
+            let mut pending = service.pending();
+            let handle = app.clone();
+            tauri::async_runtime::spawn(async move {
+                while pending.changed().await.is_ok() {
+                    let count = *pending.borrow_and_update();
+                    if let Err(e) = handle.emit(cd_models::events::MCP_PENDING, count) {
+                        eprintln!("MCP approval notification: {e}");
+                    }
+                }
+            });
+        }
+        tauri::async_runtime::spawn(service.clone().serve());
+    }
+    app.manage(Automation(broker));
+}
+
+#[tauri::command]
+pub fn mcp_dashboard(state: State<'_, Automation>) -> Result<Dashboard, String> {
+    state
+        .0
+        .as_ref()
+        .map(|b| b.dashboard())
+        .map_err(Clone::clone)
+}
+
+#[tauri::command]
+pub async fn sandbox_inventory(state: State<'_, Automation>) -> Result<Inventory, String> {
+    #[cfg(feature = "sandbox")]
+    {
+        let broker = state.0.clone()?;
+        tauri::async_runtime::spawn_blocking(move || broker.inventory().map_err(super::err))
+            .await
+            .map_err(super::err)?
+    }
+    #[cfg(not(feature = "sandbox"))]
+    {
+        let _ = state;
+        Ok(Inventory::default())
+    }
+}
+
+#[tauri::command]
+pub async fn sandbox_manage(
+    state: State<'_, Automation>,
+    command: Manage,
+) -> Result<Review, String> {
+    #[cfg(feature = "sandbox")]
+    {
+        let broker = state.0.clone()?;
+        tauri::async_runtime::spawn_blocking(move || broker.manage(command).map_err(super::err))
+            .await
+            .map_err(super::err)?
+    }
+    #[cfg(not(feature = "sandbox"))]
+    {
+        let _ = (state, command);
+        Err("Sandboxes require the full edition".into())
+    }
+}
+
+#[tauri::command]
+pub async fn mcp_admin(
+    state: State<'_, Automation>,
+    command: Admin,
+) -> Result<Option<String>, String> {
+    let broker = state.0.clone()?;
+    tauri::async_runtime::spawn_blocking(move || broker.admin(command).map_err(super::err))
+        .await
+        .map_err(super::err)?
+}
+
+#[tauri::command]
+pub async fn mcp_recipes(
+    state: State<'_, Automation>,
+    project: String,
+) -> Result<Vec<String>, String> {
+    let broker = state.0.clone()?;
+    tauri::async_runtime::spawn_blocking(move || broker.recipes(&project).map_err(super::err))
+        .await
+        .map_err(super::err)?
+}

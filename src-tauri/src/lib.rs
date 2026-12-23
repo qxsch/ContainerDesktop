@@ -1,5 +1,6 @@
 //! Tauri shell: wires the engine layer to the UI through commands and events.
 
+mod automation;
 mod azure;
 mod cluster;
 mod create;
@@ -60,6 +61,9 @@ impl cd_engine::Emitter for TauriEmitter {
         host::tray_for_stats(&self.0, snapshot);
     }
     fn event(&self, event: &EngineEvent) {
+        if let Ok(broker) = &self.0.state::<automation::Automation>().0 {
+            broker.event(event);
+        }
         let _ = self.0.emit(events::ENGINE_EVENT, event);
     }
     fn changed(&self) {
@@ -200,6 +204,9 @@ fn open_url(app: AppHandle, url: String) -> Result<(), String> {
 }
 
 fn cleanup(app: &AppHandle) {
+    if let Ok(broker) = &app.state::<automation::Automation>().0 {
+        broker.shutdown();
+    }
     let state = app.state::<AppState>();
     state.terminals.lock().unwrap().clear();
     cd_engine::fs::clear_image_cache();
@@ -236,6 +243,7 @@ pub fn run() {
                 contexts::AUTO.to_string()
             };
             let manager = EngineManager::new(initial_context);
+            automation::setup(app.handle(), manager.clone());
             let prefs = host::load_prefs(app.handle());
             app.manage(AppState {
                 manager: manager.clone(),
@@ -280,6 +288,11 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            automation::mcp_dashboard,
+            automation::mcp_admin,
+            automation::mcp_recipes,
+            automation::sandbox_inventory,
+            automation::sandbox_manage,
             engine_status,
             list_contexts,
             selected_context,

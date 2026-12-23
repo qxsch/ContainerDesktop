@@ -26,11 +26,15 @@
     <!-- A machine-wide startup default, not a policy: the app never writes the user's session choice here. -->
     <Property Id="DISABLEAUTOUPDATECHECK" Value="0" Secure="yes" />
     <DirectoryRef Id="INSTALLDIR">
+      <Component Id="CdMcpAdapter" Guid="C49E591C-F876-4BA5-8090-8565B38A4504" Win64="yes">
+        <File Id="CdMcpExe" Source="$(sys.SOURCEFILEDIR)..\..\target\release\cd-mcp.exe" KeyPath="yes" />
+      </Component>
       <Component Id="CdUpdateDefault" Guid="A31E564D-810D-47A8-9142-CCB5010279E5" Win64="yes">
         <RegistryValue Root="HKLM" Key="Software\qxsch\Container Desktop" Name="DisableAutoUpdateCheck" Type="integer" Value="[DISABLEAUTOUPDATECHECK]" KeyPath="yes" />
       </Component>
     </DirectoryRef>
     <ComponentGroup Id="CdInstallerExtras">
+      <ComponentRef Id="CdMcpAdapter" />
       <ComponentRef Id="CdUpdateDefault" />
     </ComponentGroup>
   </Fragment>

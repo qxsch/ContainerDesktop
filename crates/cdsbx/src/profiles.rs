@@ -542,6 +542,9 @@ impl Host {
             .with_context(|| format!("reading local profile {name}; build it first"))?;
         Ok(serde_json::from_slice(&bytes)?)
     }
+    pub fn registered_plan(&self, name: &str) -> Result<BuildPlan> {
+        Ok(self.registered(name)?.plan)
+    }
     pub fn profile_lock(&self, name: &str) -> Result<String> {
         let record = self.registered(name)?;
         let lock = serde_json::json!({
@@ -668,8 +671,27 @@ impl Host {
         self.plan_profile(&old.source, Some(old.parent), Some(name.into()))
     }
     pub fn build_profile(&self, plan: BuildPlan, refresh: bool) -> Result<Config> {
+        self.install_profile(plan, refresh, None)
+    }
+    pub fn install_profile(
+        &self,
+        plan: BuildPlan,
+        refresh: bool,
+        expected: Option<Option<&str>>,
+    ) -> Result<Config> {
         let _lock = self.lock("profiles")?;
         let path = self.profile_file(&plan.name)?;
+        if let Some(expected) = expected {
+            let current = if path.try_exists()? {
+                Some(plan_id(&self.registered(&plan.name)?.plan)?)
+            } else {
+                None
+            };
+            ensure!(
+                current.as_deref() == expected,
+                "profile changed; refresh and review again"
+            );
+        }
         if !refresh && path.try_exists()? {
             let previous = self.registered(&plan.name)?;
             if plan_id(&previous.plan)? == plan_id(&plan)? {

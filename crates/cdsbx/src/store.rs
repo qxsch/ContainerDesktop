@@ -497,7 +497,18 @@ impl Host {
         all.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(all)
     }
-    pub fn create(&self, name: &str, mut config: Config) -> Result<()> {
+    pub fn create(&self, name: &str, config: Config) -> Result<()> {
+        self.create_snapshot(name, config, false)
+    }
+    /// Stage committed blobs without changing the user's index or checking out files on Windows.
+    pub fn create_from_head(&self, name: &str, config: Config) -> Result<()> {
+        ensure!(
+            config.workspace.is_some() && !config.git_clone,
+            "HEAD requires a workspace copy"
+        );
+        self.create_snapshot(name, config, true)
+    }
+    fn create_snapshot(&self, name: &str, mut config: Config, head: bool) -> Result<()> {
         let dir = self.resolve(name)?;
         let _lock = self.lock(&format!("vm-{name}"))?;
         let _images = config
@@ -515,7 +526,11 @@ impl Host {
         self.root_image(&config)?;
         ensure!(!dir.try_exists()?, "sandbox already exists");
         let stage = tempfile::tempdir_in(self.root.join("sessions"))?;
-        crate::workspace::stage(&config, stage.path())?;
+        if head {
+            crate::workspace::stage_head(&config, stage.path())?;
+        } else {
+            crate::workspace::stage(&config, stage.path())?;
+        }
         disk(&stage.path().join("data.ext4"), config.disk_bytes())?;
         let info = Info {
             name: name.into(),
@@ -715,6 +730,38 @@ impl Host {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+    /// Change runtime limits without reimporting a workspace or replacing the private disk.
+    pub fn update_limits(
+        &self,
+        name: &str,
+        cpus: u32,
+        memory_mib: u64,
+        idle_stop: Option<u64>,
+        expected: &str,
+    ) -> Result<()> {
+        let _lock = self.lock(&format!("vm-{name}"))?;
+        let mut record = self.read(name)?;
+        ensure!(
+            record.info.state == State::Stopped,
+            "stop the sandbox before editing"
+        );
+        ensure!(
+            crate::plan_id(&record.info.config)? == expected,
+            "sandbox changed; refresh and review again"
+        );
+        let config = &mut record.info.config;
+        ensure!(
+            idle_stop != Some(0)
+                && !matches!((config.idle_pause_secs, idle_stop), (Some(p), Some(s)) if p >= s),
+            "idle stop must follow idle pause"
+        );
+        config.resources.cpus = Some(cpus);
+        config.resources.memory_mib = Some(memory_mib);
+        config.idle_stop_secs = idle_stop;
+        config.check_grants()?;
+        record.info.memory_mib = memory_mib;
+        save(&self.resolve(name)?, &record)
     }
     pub fn stop(&self, name: &str) -> Result<()> {
         let dir = self.resolve(name)?;
