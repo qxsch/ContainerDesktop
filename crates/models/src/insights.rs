@@ -105,6 +105,17 @@ pub struct ImageSbom {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct MatchEvidence {
+    pub package_type: String,
+    pub severity_source: String,
+    pub namespace: String,
+    pub method: String,
+    pub cvss: Vec<String>,
+    pub fix_state: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct VulnerabilityFinding {
     pub id: String,
     pub severity: String,
@@ -112,6 +123,8 @@ pub struct VulnerabilityFinding {
     pub installed_version: String,
     pub fixed_version: String,
     pub title: String,
+    #[serde(default)]
+    pub evidence: MatchEvidence,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -121,6 +134,13 @@ pub struct VulnerabilityReport {
     pub image_id: String,
     pub generated: String,
     pub findings: Vec<VulnerabilityFinding>,
+    #[serde(default)]
+    pub scanner_version: String,
+    #[serde(default)]
+    pub database_built: String,
+    /// Explicit exclusions are not findings. Only use these keys to explain another scanner's results.
+    #[serde(default)]
+    pub ignored: Vec<(String, String)>,
     pub critical: u32,
     pub high: u32,
     pub medium: u32,

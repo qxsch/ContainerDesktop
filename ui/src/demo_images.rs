@@ -262,7 +262,7 @@ fn name_of(id: &str) -> String {
 fn scan(id: &str, scanner: &str, generated: i64) -> VulnerabilityReport {
     let kind = kind_of(id);
     let pkgs = packages(kind);
-    let findings: Vec<VulnerabilityFinding> = ADVISORIES
+    let mut findings: Vec<VulnerabilityFinding> = ADVISORIES
         .iter()
         .filter(|a| a.7.contains(&kind))
         .filter(|a| match a.6 {
@@ -271,21 +271,51 @@ fn scan(id: &str, scanner: &str, generated: i64) -> VulnerabilityReport {
             By::Grype => scanner == "grype",
         })
         .filter_map(|&(adv, trivy, grype, package, fixed, title, _, _)| {
-            let installed = pkgs.iter().find(|p| p.0 == package)?.1;
+            let &(_, installed, package_type) = pkgs.iter().find(|p| p.0 == package)?;
             let severity = match (scanner, grype) {
                 ("trivy", _) => trivy.to_string(),
                 (_, "") => capitalized(trivy),
                 (_, g) => g.to_string(),
             };
-            Some(VulnerabilityFinding { id: adv.into(), severity, package: package.into(), installed_version: installed.into(), fixed_version: fixed.into(), title: title.into() })
+            let evidence = MatchEvidence {
+                package_type: package_type.into(),
+                severity_source: if scanner == "trivy" { "Demo vendor".into() } else { String::new() },
+                namespace: format!("demo:{package_type}"),
+                method: if scanner == "trivy" { "Package inventory" } else { "exact-direct-match" }.into(),
+                fix_state: if !fixed.is_empty() { "fixed" } else if scanner == "trivy" { "fix_deferred" } else { "not-fixed" }.into(),
+                ..Default::default()
+            };
+            Some(VulnerabilityFinding { id: adv.into(), severity, package: package.into(), installed_version: installed.into(), fixed_version: fixed.into(), title: title.into(), evidence })
         })
         .collect();
+    // Two catalog entries for one package, with a version reported only for the binary.
+    if matches!(kind, Nginx | Python) {
+        if let Some(package) = findings.iter_mut().find(|f| f.package == "curl") {
+            package.fixed_version.clear();
+            package.evidence.fix_state = "will_not_fix".into();
+            if scanner == "grype" {
+                package.severity = "Critical".into();
+                package.evidence.fix_state = "wont-fix".into();
+                let mut binary = package.clone();
+                binary.installed_version = "7.88.1".into();
+                binary.fixed_version = "8.1.0".into();
+                binary.evidence = MatchEvidence {
+                    package_type: "binary".into(), namespace: "demo:cpe".into(), method: "cpe-match".into(),
+                    cvss: vec!["v3.1 9.1 · Demo".into()], fix_state: "fixed".into(), ..Default::default()
+                };
+                findings.push(binary);
+            }
+        }
+    }
     let counts = SeverityCounts::of(&findings);
     VulnerabilityReport {
         source: scanner.into(),
         image_name: name_of(id),
         image_id: id.into(),
         generated: generated.to_string(),
+        scanner_version: "Demo".into(),
+        database_built: String::from(js_sys::Date::new(&(((generated - 3600) * 1000) as f64).into()).to_iso_string()),
+        ignored: if scanner == "grype" && matches!(kind, Nginx | Python) { vec![("CVE-2026-3378".into(), "libgnutls30".into())] } else { Vec::new() },
         critical: counts.critical,
         high: counts.high,
         medium: counts.medium,

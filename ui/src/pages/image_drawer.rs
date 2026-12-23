@@ -8,11 +8,13 @@ use crate::fmt;
 use crate::pages::drawer::{drawer_resizer, mini_stat};
 use crate::pages::files::FileBrowser;
 use crate::pages::images::{delete_images, image_label};
-use crate::pages::scanners::{self, advisory_url, scan_activity, scan_button, sev_class, severity_bar, severity_legend, severity_pills};
+use crate::pages::scanners::{self, scan_activity, scan_button, sev_class, severity_bar, severity_legend, severity_pills};
 use crate::store::*;
 use cd_models::*;
 use leptos::prelude::*;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
+
+mod findings;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -27,7 +29,7 @@ type Loaded<T> = RwSignal<Option<Result<T, String>>>;
 
 /// Rows shown at once in the package and vulnerability lists; the search narrows them down.
 const PACKAGE_ROWS: usize = 400;
-const FINDING_ROWS: usize = 300;
+const FINDING_ROWS: usize = 100;
 
 #[component]
 pub fn ImageDrawer() -> impl IntoView {
@@ -36,7 +38,7 @@ pub fn ImageDrawer() -> impl IntoView {
 }
 
 pub fn vulnerability_count(n: u32) -> String {
-    if n == 1 { "1 known vulnerability".to_string() } else { format!("{n} known vulnerabilities") }
+    fmt::count(n.into(), "finding")
 }
 
 #[component]
@@ -164,7 +166,7 @@ fn ImageDrawerBody(id: String) -> impl IntoView {
     let finding_count = Signal::derive(move || {
         reports.with(|r| {
             r.as_ref().filter(|r| !r.scans.is_empty()).map(|r| {
-                let counts = SeverityCounts::of(&r.combined());
+                let counts = r.summary().combined;
                 (counts.total().to_string(), counts.worst().map(sev_class).unwrap_or("clean"))
             })
         })
@@ -287,7 +289,7 @@ fn OverviewTab(id: String, summary: Memo<Option<ImageSummary>>, detail: Loaded<I
             Some(s) => {
                 lines.push(scanners::scanned_line(s));
                 if counts.total() > 0 {
-                    lines.push(format!("{} with a fix available", s.fixable));
+                    lines.push(format!("{} with a reported fix version", s.fixable));
                 }
             }
             None => lines.push("Trivy and Grype check the packages in this image against vulnerability databases, right on this machine.".to_string()),
@@ -595,7 +597,8 @@ fn PackagesTab(id: String, reports: Memo<Option<ImageReports>>, loaded: RwSignal
         reports.with(|r| {
             let mut m: HashMap<String, SeverityCounts> = HashMap::new();
             if let Some(r) = r {
-                for f in r.combined() {
+                let groups = group_findings(&r.scans);
+                for f in groups.iter().filter_map(|g| g.highest("combined")) {
                     m.entry(f.package.clone()).or_default().add(severity_rank(&f.severity));
                 }
             }
@@ -763,70 +766,52 @@ fn PackagesTab(id: String, reports: Memo<Option<ImageReports>>, loaded: RwSignal
 fn VulnerabilitiesTab(id: String, reports: Memo<Option<ImageReports>>, loaded: RwSignal<bool>) -> impl IntoView {
     let store = expect_context::<Store>();
     let source = RwSignal::new("combined".to_string());
+    let raw = RwSignal::new(false);
+    let metadata = RwSignal::new(false);
     let severities = RwSignal::new([false; 5]);
-    let fix_only = RwSignal::new(false);
+    let comparison = RwSignal::new(String::new());
+    let fix = RwSignal::new(String::new());
     let query = RwSignal::new(String::new());
-    // Finding shown with its details, by advisory and package.
-    let open = RwSignal::new(None::<String>);
-    // Advisory (takes the spare room), severity, package, installed, fixed in.
-    let cols = ColumnSizes::new(&[(300.0, 180.0), (104.0, 92.0), (190.0, 120.0), (130.0, 96.0), (130.0, 96.0)]);
-
-    let sources = Memo::new(move |_| reports.with(|r| r.as_ref().map(|r| r.scans.iter().map(|s| (s.source.clone(), s.generated.clone(), s.findings.len())).collect::<Vec<_>>()).unwrap_or_default()));
-    let findings = Memo::new(move |_| {
-        let src = source.get();
+    let open = RwSignal::new(None::<findings::Row>);
+    let page = RwSignal::new(0usize);
+    let cols = ColumnSizes::new(&[(265., 145.), (160., 101.), (102., 84.), (100., 78.), (100., 78.), (144., 98.)]);
+    let groups = Memo::new(move |_| reports.with(|r| r.as_ref().map(|r| group_findings(&r.scans)).unwrap_or_default()));
+    let sources = Memo::new(move |_| {
+        let raw = raw.get();
         reports.with(|r| {
             let Some(r) = r else { return Vec::new() };
-            match r.scan(&src) {
-                Some(scan) if src != "combined" => {
-                    let mut list = scan.findings.clone();
-                    list.sort_by(|a, b| severity_rank(&a.severity).cmp(&severity_rank(&b.severity)).then(a.id.cmp(&b.id)));
-                    list
-                }
-                _ => r.combined(),
-            }
-        })
-    });
-    let reported_by = Memo::new(move |_| {
-        reports.with(|r| {
-            let mut m: HashMap<(String, String), Vec<String>> = HashMap::new();
-            for scan in r.iter().flat_map(|r| &r.scans) {
-                for f in &scan.findings {
-                    let by = m.entry((f.id.clone(), f.package.clone())).or_default();
-                    if !by.contains(&scan.source) {
-                        by.push(scan.source.clone());
-                    }
-                }
-            }
-            m
-        })
-    });
-    let comparison = Memo::new(move |_| {
-        reports.with(|r| {
-            let r = r.as_ref()?;
-            let (trivy, grype) = (r.scan("trivy")?, r.scan("grype")?);
-            let keys = |s: &VulnerabilityReport| s.findings.iter().map(|f| (f.id.clone(), f.package.clone())).collect::<HashSet<_>>();
-            let (t, g) = (keys(trivy), keys(grype));
-            let both = t.intersection(&g).count();
-            Some((both, t.len() - both, g.len() - both))
-        })
-    });
-    let counts = Memo::new(move |_| findings.with(|f| SeverityCounts::of(f)));
-    let fixable = Memo::new(move |_| findings.with(|f| f.iter().filter(|f| has_fix(f)).count()));
-    let shown = Memo::new(move |_| {
-        let q = query.get().to_lowercase();
-        let sev = severities.get();
-        let any = sev.iter().any(|s| *s);
-        let fix = fix_only.get();
-        findings.with(|list| {
-            list.iter()
-                .filter(|f| !any || sev[severity_rank(&f.severity) as usize])
-                .filter(|f| !fix || has_fix(f))
-                .filter(|f| q.is_empty() || f.id.to_lowercase().contains(&q) || f.package.to_lowercase().contains(&q) || f.title.to_lowercase().contains(&q))
-                .cloned()
-                .collect::<Vec<_>>()
+            let mut tabs = r.scans.iter().map(|s| {
+                let count = if raw { s.findings.len() } else { groups.with(|gs| gs.iter().filter(|g| g.highest(&s.source).is_some()).count()) };
+                (s.source.clone(), s.generated.clone(), count)
+            }).collect::<Vec<_>>();
+            tabs.sort_by_key(|(scanner, _, _)| scanner != "trivy");
+            tabs
         })
     });
     let has_scans = Memo::new(move |_| sources.with(|s| !s.is_empty()));
+    let both = Memo::new(move |_| sources.with(|s| s.len() == 2));
+    let rows = Memo::new(move |_| groups.with(|gs| findings::rows(gs, &source.get(), raw.get())));
+    let counts = Memo::new(move |_| {
+        let mut counts = SeverityCounts::default();
+        rows.with(|rs| rs.iter().for_each(|r| counts.add(r.rank)));
+        counts
+    });
+    let shown = Memo::new(move |_| {
+        let q = query.get().trim().to_lowercase();
+        let sev = severities.get();
+        let (filter, fix) = (comparison.get(), fix.get());
+        groups.with(|gs| rows.with(|list| list.iter().copied()
+            .filter(|r| findings::selected(&sev, r.rank) && r.matches(gs, &q, &filter, &fix))
+            .collect::<Vec<_>>()))
+    });
+    Effect::new(move |_| {
+        shown.track();
+        groups.track();
+        source.track();
+        raw.track();
+        open.set(None);
+        page.set(0);
+    });
 
     let (id_empty, id_head) = (id.clone(), id.clone());
     view! {
@@ -851,25 +836,40 @@ fn VulnerabilitiesTab(id: String, reports: Memo<Option<ImageReports>>, loaded: R
         }}
         <div class="vuln-view" style=move || if has_scans.get() { "" } else { "display:none" }>
             <div class="pane-head">
-                {move || (sources.with(Vec::len) > 1).then(|| view! {
+                {move || both.get().then(|| view! {
                     <div class="seg">
-                        <button class=move || if source.with(|s| s == "combined") { "on" } else { "" } on:click=move |_| source.set("combined".into())>"Combined"</button>
+                        <button class=move || if source.with(|s| s == "combined") { "on" } else { "" } on:click=move |_| source.set("combined".into())>
+                            "Combined"<span class="count">{move || groups.with(|gs| if raw.get() { gs.iter().map(|g| g.matches.len()).sum() } else { gs.len() })}</span>
+                        </button>
                         {sources.get().into_iter().map(|(name, _, n)| {
                             let (key, on) = (name.clone(), name.clone());
                             view! {
-                                <button class=move || if source.with(|s| *s == on) { "on" } else { "" } on:click=move |_| source.set(key.clone())>
+                                <button class=move || if source.with(|s| *s == on) { "on" } else { "" } on:click=move |_| {
+                                    if comparison.with_untracked(|f| matches!(f.as_str(), "trivy" | "grype") && *f != key) {
+                                        comparison.set(String::new());
+                                    }
+                                    source.set(key.clone());
+                                }>
                                     {scanners::title(&name)}<span class="count">{n}</span>
                                 </button>
                             }
                         }).collect_view()}
                     </div>
                 })}
-                <span class="faint pane-when">{move || sources.get().into_iter().map(|(name, when, _)| format!("{} {}", scanners::title(&name), fmt::ago_unix(when.parse().unwrap_or_default()))).collect::<Vec<_>>().join(" · ")}</span>
+                <button class=move || if raw.get() { "chip-toggle on" } else { "chip-toggle" }
+                    aria-pressed=move || raw.get().to_string() title="Show the original matches, including repeats"
+                    on:click=move |_| raw.update(|v| *v = !*v)>"Raw matches"</button>
                 <span class="pane-actions">
                     {scan_button(store, id_head.clone(), "trivy", "Trivy", false)}
                     {scan_button(store, id_head.clone(), "grype", "Grype", false)}
                 </span>
             </div>
+            <button class="link-button scan-when" aria-expanded=move || metadata.get().to_string() on:click=move |_| metadata.update(|v| *v = !*v)>
+                <Icon name="info" size=14/>
+                {move || sources.get().into_iter().map(|(name, when, _)| format!("{} {}", scanners::title(&name), fmt::ago_unix(when.parse().unwrap_or_default()))).collect::<Vec<_>>().join(" · ")}
+                <span>"Scan details"</span>
+            </button>
+            {move || metadata.get().then(|| reports.with(|r| r.as_ref().map(findings::metadata)))}
             {scan_activity(store, id.clone())}
             <div class="sev-tiles">
                 {(0..5u8).map(|rank| view! {
@@ -880,6 +880,7 @@ fn VulnerabilitiesTab(id: String, reports: Memo<Option<ImageReports>>, loaded: R
                             format!("sev-tile {}{}{}", sev_class(rank), if on { " on" } else { "" }, if n == 0 { " zero" } else { "" })
                         }
                         title="Show only this severity (combine several)"
+                        aria-pressed=move || severities.get()[rank as usize].to_string()
                         on:click=move |_| severities.update(|s| s[rank as usize] = !s[rank as usize])
                     >
                         <span class="sev-tile-n num">{move || counts.get().as_array()[rank as usize]}</span>
@@ -887,33 +888,45 @@ fn VulnerabilitiesTab(id: String, reports: Memo<Option<ImageReports>>, loaded: R
                     </button>
                 }).collect_view()}
             </div>
-            {move || comparison.get().map(|(both, trivy, grype)| {
-                let text = if trivy == 0 && grype == 0 {
-                    format!("Trivy and Grype report the same {}.", fmt::count(both as u64, "finding"))
-                } else {
-                    format!("Trivy and Grype agree on {both}; {trivy} only Trivy and {grype} only Grype report. Their databases differ, so Combined lists each advisory once, at the higher severity.")
-                };
-                view! {
-                    <div class="fb-banner compare-note">
-                        <Icon name="info" size=15/>
-                        <span>{text}</span>
-                    </div>
-                }
-            })}
-            <div class="pane-filters">
+            <div class="pane-filters finding-filters">
                 <div class="input-wrap">
                     <Icon name="search" size=15/>
-                    <input class="input" placeholder="Search advisory, package or title…" prop:value=move || query.get() on:input=move |ev| query.set(event_target_value(&ev))/>
+                    <input class="input" placeholder="Search advisory, package or version…" prop:value=move || query.get() on:input=move |ev| query.set(event_target_value(&ev))/>
                 </div>
-                <button class=move || if fix_only.get() { "chip-toggle on" } else { "chip-toggle" } on:click=move |_| fix_only.update(|v| *v = !*v)>
-                    <Icon name="check-circle" size=13/>{move || format!("Has a fix ({})", fixable.get())}
-                </button>
-                {move || (severities.get().iter().any(|s| *s) || fix_only.get() || !query.with(String::is_empty)).then(|| view! {
+                <select class="input" aria-label="Compare scanner findings" prop:value=move || comparison.get() on:change=move |ev| comparison.set(event_target_value(&ev))>
+                    <option value="">"All findings"</option>
+                    <option value="different" disabled=move || !both.get()>"Disagreements"</option>
+                    <option value="both" disabled=move || !both.get()>"Both scanners"</option>
+                    <option value="trivy" disabled=move || !both.get() || source.get() == "grype">"Trivy only"</option>
+                    <option value="grype" disabled=move || !both.get() || source.get() == "trivy">"Grype only"</option>
+                    <option value="duplicates">"Duplicate matches"</option>
+                </select>
+                <select class="input" aria-label="Fix status" prop:value=move || fix.get() on:change=move |ev| fix.set(event_target_value(&ev))>
+                    <option value="">"All fix states"</option>
+                    <option value="reported">"Version reported"</option>
+                    {[FixStatus::Distribution, FixStatus::Upstream, FixStatus::Unspecified, FixStatus::Deferred, FixStatus::WontFix, FixStatus::Unknown].into_iter()
+                        .map(|s| view! { <option value=scanners::fix_label(s)>{scanners::fix_label(s)}</option> }).collect_view()}
+                </select>
+            </div>
+            <div class="finding-results">
+                <span class="muted" aria-live="polite">{move || {
+                    let n = shown.with(Vec::len);
+                    if raw.get() { format!("{n} raw {}", if n == 1 { "match" } else { "matches" }) } else { fmt::count(n as u64, "finding") }
+                }}</span>
+                {move || (severities.get().contains(&true) || !fix.with(String::is_empty) || !comparison.with(String::is_empty) || !query.with(String::is_empty)).then(|| view! {
                     <button class="btn sm ghost" on:click=move |_| {
                         severities.set([false; 5]);
-                        fix_only.set(false);
+                        fix.set(String::new());
+                        comparison.set(String::new());
                         query.set(String::new());
                     }>"Clear filters"</button>
+                })}
+                {move || (shown.with(Vec::len) > FINDING_ROWS).then(|| view! {
+                    <span class="pane-actions">
+                        <button class="btn sm" disabled=move || page.get() == 0 on:click=move |_| page.update(|p| *p = p.saturating_sub(1))>"Previous"</button>
+                        <span>{move || format!("Page {} of {}", page.get() + 1, shown.with(Vec::len).div_ceil(FINDING_ROWS))}</span>
+                        <button class="btn sm" disabled=move || (page.get() + 1) * FINDING_ROWS >= shown.with(Vec::len) on:click=move |_| page.update(|p| *p += 1)>"Next"</button>
+                    </span>
                 })}
             </div>
             <div class="table-wrap vuln-table" node_ref=cols.wrap()>
@@ -921,81 +934,23 @@ fn VulnerabilitiesTab(id: String, reports: Memo<Option<ImageReports>>, loaded: R
                     {cols.colgroup()}
                     <thead><tr>
                         <th>"Advisory"{cols.handle(0)}</th>
-                        <th>"Severity"{cols.handle(1)}</th>
-                        <th>"Package"{cols.handle(2)}</th>
-                        <th>"Installed"{cols.handle(3)}</th>
-                        <th>"Fixed in"</th>
+                        <th>"Package"{cols.handle(1)}</th>
+                        <th class:rating-active=move || !raw.get() && source.get() == "combined">{move || if !raw.get() && both.get() { "Combined" } else { "Severity" }}{cols.handle(2)}</th>
+                        <th class:rating-active=move || !raw.get() && source.get() == "trivy">{move || if raw.get() { "Scanner" } else { "Trivy" }}{cols.handle(3)}</th>
+                        <th class:rating-active=move || !raw.get() && source.get() == "grype">{move || if raw.get() { "Type" } else { "Grype" }}{cols.handle(4)}</th>
+                        <th>"Fix report"</th>
                     </tr></thead>
                     <tbody>
                         {move || {
-                            let by = reported_by.get();
-                            let several = sources.with(Vec::len) > 1;
-                            shown.with(|list| list.iter().take(FINDING_ROWS).map(|f| {
-                                let scanners_of = if several { by.get(&(f.id.clone(), f.package.clone())).cloned().unwrap_or_default() } else { Vec::new() };
-                                finding_row(store, f.clone(), scanners_of, open)
-                            }).collect_view())
+                            let source = source.get();
+                            let scanned = sources.with(|s| ["trivy", "grype"].map(|key| s.iter().any(|(name, _, _)| name == key)));
+                            groups.with(|gs| shown.with(|list| list.iter().skip(page.get() * FINDING_ROWS).take(FINDING_ROWS)
+                                .map(|&row| findings::finding_row(store, row, gs, &source, scanned, open)).collect_view()))
                         }}
                     </tbody>
                 </table>
-                {move || shown.with(Vec::is_empty).then(|| view! { <p class="muted table-note">{move || if findings.with(Vec::is_empty) { "No known vulnerabilities. Nice." } else { "No finding matches the filters." }}</p> })}
-                {move || {
-                    let n = shown.with(Vec::len);
-                    (n > FINDING_ROWS).then(|| view! { <p class="muted table-note">{format!("Showing {FINDING_ROWS} of {n}. Filter or search to narrow the list.")}</p> })
-                }}
+                {move || shown.with(Vec::is_empty).then(|| view! { <p class="muted table-note">{move || if rows.with(Vec::is_empty) { "No findings reported." } else { "No finding matches the filters." }}</p> })}
             </div>
         </div>
-    }
-}
-
-/// A finding, and its details under it once the row is clicked.
-fn finding_row(store: Store, f: VulnerabilityFinding, by: Vec<String>, open: RwSignal<Option<String>>) -> impl IntoView {
-    let rank = severity_rank(&f.severity);
-    let key = format!("{}\u{1f}{}", f.id, f.package);
-    let (toggle, is_open, is_open2) = (key.clone(), key.clone(), key);
-    let fix = has_fix(&f);
-    let title = if f.title.is_empty() { "No description".to_string() } else { f.title.clone() };
-    let more = f.clone();
-    view! {
-        <tr
-            class=format!("row clickable {}", sev_class(rank))
-            class:open=move || open.with(|o| o.as_deref() == Some(is_open.as_str()))
-            on:click=move |_| open.update(|o| *o = if o.as_deref() == Some(toggle.as_str()) { None } else { Some(toggle.clone()) })
-        >
-            <td>
-                <div class="adv-cell">
-                    <span class="mono">{f.id.clone()}</span>
-                    <span class="faint adv-title" title=title.clone()>{title.clone()}</span>
-                </div>
-            </td>
-            <td><span class=format!("sev-badge {}", sev_class(rank))>{severity_label(rank)}</span></td>
-            <td class="mono ellipsis" title=f.package.clone()>{f.package.clone()}</td>
-            <td class="mono ellipsis faint">{f.installed_version.clone()}</td>
-            <td class="mono ellipsis">{if fix {
-                view! { <span class="fix-version">{f.fixed_version.clone()}</span> }.into_any()
-            } else {
-                view! { <span class="faint">"no fix"</span> }.into_any()
-            }}</td>
-        </tr>
-        {move || open.with(|o| o.as_deref() == Some(is_open2.as_str())).then(|| {
-            let f = more.clone();
-            let url = advisory_url(&f.id);
-            let id_copy = f.id.clone();
-            view! {
-                <tr class=format!("detail-row {}", sev_class(rank))><td colspan="5">
-                    <div class="vuln-detail">
-                        <dl class="kv narrow">
-                            <dt>"Summary"</dt><dd>{if f.title.is_empty() { "No description".to_string() } else { f.title.clone() }}</dd>
-                            <dt>"Package"</dt><dd class="mono">{format!("{} {}", f.package, f.installed_version)}</dd>
-                            <dt>"Fixed in"</dt><dd class="mono">{if fix { f.fixed_version.clone() } else { "No fixed version yet".to_string() }}</dd>
-                            {(!by.is_empty()).then(|| view! { <dt>"Reported by"</dt><dd>{by.iter().map(|s| scanners::title(s)).collect::<Vec<_>>().join(" and ")}</dd> })}
-                        </dl>
-                        <div class="vuln-actions">
-                            {url.map(|u| view! { <button class="btn sm" on:click=move |ev| { ev.stop_propagation(); open_external(store, u.clone()); }><Icon name="external" size=14/>"Open advisory"</button> })}
-                            <button class="btn sm ghost" on:click=move |ev| { ev.stop_propagation(); api::copy_text(&id_copy); store.toast(ToastKind::Info, format!("{id_copy} copied")); }><Icon name="copy" size=14/>"Copy ID"</button>
-                        </div>
-                    </div>
-                </td></tr>
-            }
-        })}
     }
 }
