@@ -2,7 +2,7 @@
 
 use crate::api;
 use crate::fmt;
-use crate::store::{Page, Store, ToastKind};
+use crate::store::{OpKind, Operation, Page, Store, ToastKind};
 use cd_models::*;
 use leptos::prelude::*;
 use std::cell::{Cell, RefCell};
@@ -18,6 +18,76 @@ thread_local! {
     static LOG_PENDING: RefCell<HashMap<String, Vec<LogBatch>>> = RefCell::new(HashMap::new());
     static EXEC_SINKS: RefCell<HashMap<String, Rc<dyn Fn(ExecOutput)>>> = RefCell::new(HashMap::new());
     static EXEC_PENDING: RefCell<HashMap<String, Vec<ExecOutput>>> = RefCell::new(HashMap::new());
+    static OP_PENDING: RefCell<HashMap<String, Vec<OperationOutput>>> = RefCell::new(HashMap::new());
+}
+
+const OP_LINES: usize = 20_000;
+const KEEP_OPS: usize = 30;
+
+/// Follows an operation the backend started, replaying output that arrived before the id came back.
+pub fn track(store: Store, id: String, kind: OpKind, subject: &str, title: impl Into<String>) -> Operation {
+    let op = Operation {
+        id: id.clone(),
+        kind,
+        subject: subject.to_string(),
+        title: title.into(),
+        started: fmt::now_ms(),
+        lines: ArcRwSignal::new(Vec::new()),
+        done: ArcRwSignal::new(None),
+        dismissed: ArcRwSignal::new(false),
+    };
+    store.ops.update(|ops| {
+        ops.insert(0, op.clone());
+        // Finished operations go first when the list is long; running ones always stay.
+        while ops.len() > KEEP_OPS {
+            match ops.iter().rposition(|o| !o.running()) {
+                Some(i) => {
+                    ops.remove(i);
+                }
+                None => break,
+            }
+        }
+    });
+    for out in OP_PENDING.with(|p| p.borrow_mut().remove(&id)).unwrap_or_default() {
+        apply_op(store, &op, out);
+    }
+    op
+}
+
+fn route_op(store: Store, out: OperationOutput) {
+    match store.ops.with_untracked(|ops| ops.iter().find(|o| o.id == out.op_id).cloned()) {
+        Some(op) => apply_op(store, &op, out),
+        None => OP_PENDING.with(|p| {
+            let mut pending = p.borrow_mut();
+            if pending.len() > 16 {
+                pending.clear();
+            }
+            pending.entry(out.op_id.clone()).or_default().push(out);
+        }),
+    }
+}
+
+fn apply_op(store: Store, op: &Operation, out: OperationOutput) {
+    if !out.lines.is_empty() {
+        op.lines.update(|lines| {
+            lines.extend(out.lines);
+            if lines.len() > OP_LINES {
+                lines.drain(..lines.len() - OP_LINES);
+            }
+        });
+    }
+    let Some(result) = out.done else { return };
+    let took = fmt::duration_ms(result.duration_ms);
+    let what = if op.subject.is_empty() { op.title.clone() } else { format!("{} · {}", op.title, op.subject) };
+    if result.success {
+        store.toast(ToastKind::Ok, format!("{what} finished in {took}"));
+    } else if result.cancelled {
+        store.toast(ToastKind::Info, format!("{what} was cancelled"));
+    } else {
+        store.toast(ToastKind::Bad, format!("{what} failed: {}", result.error));
+    }
+    op.done.set(Some(result));
+    store.reload();
 }
 
 /// Routes a terminal session to `sink`, replaying output that arrived before the subscription.
@@ -112,6 +182,7 @@ pub fn init(store: Store) {
 
     api::listen::<LogBatch>(events::LOGS, route_log);
     api::listen::<ExecOutput>(events::EXEC, route_exec);
+    api::listen::<OperationOutput>(events::OPERATION, move |out| route_op(store, out));
     api::listen::<RdStatus>(events::RD, move |status| {
         let was_running = store.rd.with_untracked(|r| r.phase) == RdPhase::Running;
         let now_running = status.phase == RdPhase::Running;
@@ -132,6 +203,15 @@ pub fn init(store: Store) {
         }
     });
     api::listen::<PullProgress>(events::PULL, move |progress| store.pull.set(Some(progress)));
+    api::listen::<ToolInstallProgress>(events::TOOL_INSTALL, move |progress| {
+        store.tool_installs.update(|m| {
+            if matches!(progress.phase.as_str(), "done" | "failed") {
+                m.remove(&progress.name);
+            } else {
+                m.insert(progress.name.clone(), progress);
+            }
+        })
+    });
 
     // The installer helper starts the app with how the update went; say it once.
     let told = Rc::new(Cell::new(false));
@@ -194,6 +274,29 @@ pub fn init(store: Store) {
     });
 }
 
+/// The security summary of every scanned image and, for the Security page, the roll-up of all reports.
+pub async fn load_security(store: Store, overview: bool) {
+    if let Ok(list) = api::image_security().await {
+        let map: HashMap<String, ImageSecurity> = list.into_iter().map(|s| (s.image_id.clone(), s)).collect();
+        if store.image_security.with_untracked(|m| m != &map) {
+            store.image_security.set(map);
+        }
+    }
+    if overview {
+        match api::image_security_overview().await {
+            Ok(o) => {
+                if store.security.with_untracked(|s| s.as_ref() != Some(&o)) {
+                    store.security.set(Some(o));
+                }
+            }
+            Err(e) => {
+                store.security.set(Some(SecurityOverview::default()));
+                store.toast(ToastKind::Bad, e);
+            }
+        }
+    }
+}
+
 /// Fetches the data the visible page needs. Overlapping requests are coalesced into one re-run.
 pub fn request(store: Store, page: Page, force: bool) {
     if IN_FLIGHT.with(|f| f.replace(true)) {
@@ -231,9 +334,6 @@ async fn refresh(store: Store, page: Page, force: bool) {
             store.wsl.set(Some(res));
         }
     }
-    if matches!(page, Page::Networks | Page::Kubernetes) {
-        store.topology.set(None);
-    }
     if page == Page::Diagnostics {
         return;
     }
@@ -264,11 +364,12 @@ async fn refresh(store: Store, page: Page, force: bool) {
         }
     }
     match page {
-        Page::Images => {
+        Page::Images | Page::Security => {
             if let Ok(l) = api::list_images().await {
                 store.images.set(l);
             }
             store.images_loaded.set(true);
+            load_security(store, page == Page::Security).await;
         }
         Page::Networks => {
             if let Ok(l) = api::list_networks().await {
@@ -279,17 +380,30 @@ async fn refresh(store: Store, page: Page, force: bool) {
                     store.s2s.set(s);
                 }
             }
-            match api::network_topology().await {
-                Ok(graph) => store.topology.set(Some(graph)),
-                Err(message) => store.toast(ToastKind::Bad, format!("Could not load network topology: {message}")),
-            }
             store.networks_loaded.set(true);
         }
         Page::Builds | Page::Settings => {
             if let Ok(b) = api::list_builders().await {
                 store.builders.set(Some(b));
             }
+            if page == Page::Builds {
+                match api::build_history().await {
+                    Ok(list) => store.builds.set(Some(list)),
+                    Err(_) => store.builds.set(Some(Vec::new())),
+                }
+            }
         }
+        Page::Compose => match api::compose_projects().await {
+            Ok(list) => {
+                if store.compose.with_untracked(|c| c.as_ref() != Some(&list)) {
+                    store.compose.set(Some(list));
+                }
+            }
+            Err(e) => {
+                store.compose.set(Some(Vec::new()));
+                store.toast(ToastKind::Bad, e);
+            }
+        },
         Page::Kubernetes => {
             if let Ok(status) = api::kube_status().await {
                 let running = status.state == KubeState::Running;
@@ -299,12 +413,21 @@ async fn refresh(store: Store, page: Page, force: bool) {
                         Ok(o) => store.kube_overview.set(Some(o)),
                         Err(_) => store.kube_overview.set(None),
                     }
+                    // Only replace on change, so a refresh keeps the graph the user is arranging.
                     match api::kube_graph().await {
-                        Ok(graph) => store.topology.set(Some(graph)),
-                        Err(message) => store.toast(ToastKind::Bad, format!("Could not load Kubernetes graph: {message}")),
+                        Ok(graph) => {
+                            if store.topology.with_untracked(|t| t.as_ref() != Some(&graph)) {
+                                store.topology.set(Some(graph));
+                            }
+                        }
+                        Err(message) => {
+                            store.topology.set(None);
+                            store.toast(ToastKind::Bad, format!("Could not load Kubernetes graph: {message}"));
+                        }
                     }
                 } else {
                     store.kube_overview.set(None);
+                    store.topology.set(None);
                 }
             }
             // The Images dialog can push to the cluster, so keep the image list fresh too.

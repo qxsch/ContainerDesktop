@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 
 mod insights;
 pub use insights::*;
+mod security;
+pub use security::*;
 
 pub mod mcp;
 pub mod sandbox;
@@ -161,6 +163,33 @@ pub struct ImageSummary {
     pub dangling: bool,
 }
 
+/// What `docker image inspect` tells about an image: where it comes from and how its containers start.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct ImageDetail {
+    pub id: String,
+    pub repo_tags: Vec<String>,
+    pub repo_digests: Vec<String>,
+    pub created: String,
+    pub size: u64,
+    pub os: String,
+    pub architecture: String,
+    pub variant: String,
+    pub author: String,
+    pub entrypoint: Vec<String>,
+    pub cmd: Vec<String>,
+    pub working_dir: String,
+    pub user: String,
+    pub env: Vec<String>,
+    pub exposed_ports: Vec<String>,
+    pub volumes: Vec<String>,
+    pub labels: BTreeMap<String, String>,
+    /// The health check command, empty when the image has none.
+    pub healthcheck: Vec<String>,
+    pub stop_signal: String,
+    /// Filesystem layers.
+    pub layers: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct VolumeSummary {
     pub name: String,
@@ -255,6 +284,16 @@ pub struct LogLine {
     pub ts: Option<String>,
     pub text: String,
     pub stderr: bool,
+    /// The service or container a line came from, in a log that merges several containers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+/// One container of a merged log and the name its lines are tagged with.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct LogTarget {
+    pub id: String,
+    pub label: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -291,18 +330,24 @@ pub mod events {
     pub const S2S: &str = "cd://s2s";
     /// A `PullProgress` while an image is pulled for a new container.
     pub const PULL: &str = "cd://pull";
+    /// A `ToolInstallProgress` while a scanner is downloaded and unpacked.
+    pub const TOOL_INSTALL: &str = "cd://tool-install";
+    /// An `OperationOutput` while a Compose or build command runs.
+    pub const OPERATION: &str = "cd://operation";
 }
 
 mod azure;
 mod create;
 mod fs;
 mod net;
+mod ops;
 mod system;
 mod update;
 pub use azure::*;
 pub use create::*;
 pub use fs::*;
 pub use net::*;
+pub use ops::*;
 pub use system::*;
 pub use update::*;
 

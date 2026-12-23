@@ -700,15 +700,7 @@ fn RunningView(busy: RwSignal<bool>, apply_open: RwSignal<bool>) -> impl IntoVie
                             </table>
                         }.into_any()
                     }
-                    KTab::Graph => {
-                        let graph = store.topology.get();
-                        graph.map(|graph| view! {
-                            <div class="kube-graph-panel">
-                                {graph.warnings.iter().map(|warning| view! { <div class="diagnostic-error">{warning.clone()}</div> }).collect_view()}
-                                <crate::graph::ResourceGraphView graph=graph height=520/>
-                            </div>
-                        }.into_any()).unwrap_or_else(|| empty_state("network", "Graph unavailable", "Start the Kubernetes cluster and refresh the page to inspect its resources.").into_any())
-                    }
+                    KTab::Graph => view! { <KubeGraph/> }.into_any(),
                     KTab::Helm => {
                         let releases = helm_releases.with(|items| items.iter().filter(|release| matches_ns(&release.namespace)).cloned().collect::<Vec<_>>());
                         let status = helm_status.get();
@@ -792,6 +784,21 @@ fn RunningView(busy: RwSignal<bool>, apply_open: RwSignal<bool>) -> impl IntoVie
         })}
 
         {move || apply_open.get().then(|| view! { <ApplyDialog open=apply_open/> })}
+    }
+}
+
+/// The cluster's resources and how they relate. Stays mounted across refreshes so the user keeps their
+/// zoom and the nodes they moved.
+#[component]
+fn KubeGraph() -> impl IntoView {
+    let store = expect_context::<Store>();
+    let graph = Memo::new(move |_| Some(store.topology.get().ok_or_else(|| "Start the Kubernetes cluster and refresh the page to inspect its resources.".to_string())));
+    let warnings = Memo::new(move |_| store.topology.with(|t| t.as_ref().map(|g| g.warnings.clone()).unwrap_or_default()));
+    view! {
+        <div class="kube-graph-panel">
+            {move || warnings.get().into_iter().map(|warning| view! { <div class="diagnostic-error">{warning}</div> }).collect_view()}
+            <crate::graph::TopologyView graph=graph height=520 empty_title="No resources" empty_text="The cluster has no resources to relate yet."/>
+        </div>
     }
 }
 

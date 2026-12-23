@@ -1,17 +1,14 @@
 use crate::api;
 use crate::charts::{self, Series};
 use crate::components::*;
-use crate::data;
 use crate::fmt;
 use crate::pages::files::FileBrowser;
+use crate::pages::logs::{LogSource, LogViewer};
 use crate::pages::terminal::TerminalView;
 use crate::store::*;
 use cd_models::*;
 use leptos::prelude::*;
-use std::rc::Rc;
 
-const MAX_LOG_LINES: usize = 5000;
-const VISIBLE_LOG_LINES: usize = 1500;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -20,6 +17,7 @@ enum Tab {
     Terminal,
     Files,
     Stats,
+    Topology,
     Config,
 }
 
@@ -102,12 +100,53 @@ fn DrawerBody(id: String) -> impl IntoView {
         (Tab::Terminal, "Terminal"),
         (Tab::Files, "Files"),
         (Tab::Stats, "Stats"),
+        (Tab::Topology, "Topology"),
         (Tab::Config, "Config"),
     ];
-    let (id_overview, id_logs, id_stats, id_config, id_term, id_files) = (id.clone(), id.clone(), id.clone(), id.clone(), id.clone(), id.clone());
+    let (id_overview, id_logs, id_stats, id_config, id_term, id_files, id_topology) = (id.clone(), id.clone(), id.clone(), id.clone(), id.clone(), id.clone(), id.clone());
     let running = Signal::derive(move || summary.get().map(|c| c.state == "running").unwrap_or(false));
 
     let dragging = RwSignal::new(false);
+
+    view! {
+        <div class="scrim" on:click=close></div>
+        <aside class=move || if dragging.get() { "drawer dragging" } else { "drawer" } style=move || format!("width:min({}px,96vw)", store.drawer_width.get())>
+            {drawer_resizer(store, dragging)}
+            <div class="drawer-head">
+                {move || summary.get().map(|c| view! { <span class=format!("dot {}", c.state)></span> })}
+                <div class="titles">
+                    <h2>{move || summary.get().map(|c| c.name).unwrap_or_else(|| "Container".to_string())}</h2>
+                    <div class="sub">{move || summary.get().map(|c| format!("{} · {}", c.image, short_id(&c.id))).unwrap_or_default()}</div>
+                </div>
+                <span style="display:inline-flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">{actions}</span>
+                <button class="btn ghost icon-only" title="Close (Esc)" on:click=close><Icon name="x" size=18/></button>
+            </div>
+            <div class="tabs">
+                {tabs.into_iter().map(|(t, label)| view! {
+                    <button class=move || if tab.get() == t { "on" } else { "" } on:click=move |_| tab.set(t)>{label}</button>
+                }).collect_view()}
+            </div>
+            <div class=move || match tab.get() {
+                Tab::Logs | Tab::Terminal | Tab::Files => "drawer-body flush",
+                Tab::Topology => "drawer-body topology-panel",
+                _ => "drawer-body",
+            }>
+                {move || match tab.get() {
+                    Tab::Overview => view! { <OverviewTab id=id_overview.clone() summary=summary detail=detail/> }.into_any(),
+                    Tab::Logs => view! { <LogViewer source=LogSource::Container(id_logs.clone())/> }.into_any(),
+                    Tab::Terminal => view! { <TerminalView id=id_term.clone() running=running/> }.into_any(),
+                    Tab::Files => view! { <FileBrowser base=FsTarget::Container { id: id_files.clone() }/> }.into_any(),
+                    Tab::Stats => view! { <StatsTab id=id_stats.clone()/> }.into_any(),
+                    Tab::Topology => view! { <TopologyTab id=id_topology.clone() summary=summary/> }.into_any(),
+                    Tab::Config => view! { <ConfigTab id=id_config.clone() detail=detail/> }.into_any(),
+                }}
+            </div>
+        </aside>
+    }
+}
+
+/// The handle on the left edge of a drawer. The container and image drawers share one width.
+pub fn drawer_resizer(store: Store, dragging: RwSignal<bool>) -> impl IntoView {
     let on_down = move |ev: web_sys::PointerEvent| {
         use wasm_bindgen::JsCast;
         if let Some(el) = ev.target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()) {
@@ -130,51 +169,23 @@ fn DrawerBody(id: String) -> impl IntoView {
             save_pref("cd.drawer_w", &store.drawer_width.get_untracked().to_string());
         }
     };
-
     view! {
-        <div class="scrim" on:click=close></div>
-        <aside class=move || if dragging.get() { "drawer dragging" } else { "drawer" } style=move || format!("width:min({}px,96vw)", store.drawer_width.get())>
-            <div
-                class="drawer-resize"
-                title="Drag to resize · double-click to reset"
-                on:pointerdown=on_down
-                on:pointermove=on_move
-                on:pointerup=on_up
-                on:pointercancel=on_up
-                on:dblclick=move |_| {
-                    store.drawer_width.set(DEFAULT_DRAWER_WIDTH);
-                    save_pref("cd.drawer_w", &DEFAULT_DRAWER_WIDTH.to_string());
-                }
-            ></div>
-            <div class="drawer-head">
-                {move || summary.get().map(|c| view! { <span class=format!("dot {}", c.state)></span> })}
-                <div class="titles">
-                    <h2>{move || summary.get().map(|c| c.name).unwrap_or_else(|| "Container".to_string())}</h2>
-                    <div class="sub">{move || summary.get().map(|c| format!("{} · {}", c.image, short_id(&c.id))).unwrap_or_default()}</div>
-                </div>
-                <span style="display:inline-flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">{actions}</span>
-                <button class="btn ghost icon-only" title="Close (Esc)" on:click=close><Icon name="x" size=18/></button>
-            </div>
-            <div class="tabs">
-                {tabs.into_iter().map(|(t, label)| view! {
-                    <button class=move || if tab.get() == t { "on" } else { "" } on:click=move |_| tab.set(t)>{label}</button>
-                }).collect_view()}
-            </div>
-            <div class=move || if matches!(tab.get(), Tab::Logs | Tab::Terminal | Tab::Files) { "drawer-body flush" } else { "drawer-body" }>
-                {move || match tab.get() {
-                    Tab::Overview => view! { <OverviewTab id=id_overview.clone() summary=summary detail=detail/> }.into_any(),
-                    Tab::Logs => view! { <LogsView id=id_logs.clone()/> }.into_any(),
-                    Tab::Terminal => view! { <TerminalView id=id_term.clone() running=running/> }.into_any(),
-                    Tab::Files => view! { <FileBrowser base=FsTarget::Container { id: id_files.clone() }/> }.into_any(),
-                    Tab::Stats => view! { <StatsTab id=id_stats.clone()/> }.into_any(),
-                    Tab::Config => view! { <ConfigTab id=id_config.clone() detail=detail/> }.into_any(),
-                }}
-            </div>
-        </aside>
+        <div
+            class="drawer-resize"
+            title="Drag to resize · double-click to reset"
+            on:pointerdown=on_down
+            on:pointermove=on_move
+            on:pointerup=on_up
+            on:pointercancel=on_up
+            on:dblclick=move |_| {
+                store.drawer_width.set(DEFAULT_DRAWER_WIDTH);
+                save_pref("cd.drawer_w", &DEFAULT_DRAWER_WIDTH.to_string());
+            }
+        ></div>
     }
 }
 
-fn mini_stat(label: &'static str, value: impl Fn() -> String + Send + Sync + 'static, sub: impl Fn() -> String + Send + Sync + 'static) -> impl IntoView {
+pub(crate) fn mini_stat(label: &'static str, value: impl Fn() -> String + Send + Sync + 'static, sub: impl Fn() -> String + Send + Sync + 'static) -> impl IntoView {
     view! {
         <div class="card" style="padding:12px 14px">
             <div class="faint" style="font-size:11.5px;font-weight:600">{label}</div>
@@ -280,12 +291,39 @@ fn ConfigTab(id: String, detail: RwSignal<Option<Result<ContainerDetail, String>
             <div class="section-title">"Labels"</div>
             {if d.labels.is_empty() { view! { <span class="faint">"No labels"</span> }.into_any() } else {
                 view! {
-                    <dl class="kv" style="grid-template-columns:minmax(120px,40%) 1fr;font-size:12px">
+                    <dl class="kv" style="grid-template-columns:fit-content(45%) 1fr;font-size:12px">
                         {d.labels.iter().map(|(k, v)| view! { <dt class="mono">{k.clone()}</dt><dd class="mono">{v.clone()}</dd> }).collect_view()}
                     </dl>
                 }.into_any()
             }}
         })}
+    }
+}
+
+/// The container, or its whole compose project, with the ports they publish and the networks they are on.
+#[component]
+fn TopologyTab(id: String, summary: Memo<Option<ContainerSummary>>) -> impl IntoView {
+    let store = expect_context::<Store>();
+    let topology = crate::graph::load_network_topology(store);
+    let project = Memo::new(move |_| summary.with(|c| c.as_ref().and_then(|c| c.compose_project.clone())));
+    let group = {
+        let id = id.clone();
+        Memo::new(move |_| match project.get() {
+            Some(p) => store.containers.with(|cs| cs.iter().filter(|c| c.compose_project.as_deref() == Some(p.as_str())).map(|c| c.id.clone()).collect::<Vec<_>>()),
+            None => vec![id.clone()],
+        })
+    };
+    let focus = format!("container:{id}");
+    let graph = Memo::new(move |_| topology.with(|t| t.as_ref().map(|r| r.as_ref().map(|g| crate::graph::containers_view(g, &group.get())).map_err(Clone::clone))));
+    view! {
+        <p class="muted topology-scope">{move || match project.get() {
+            Some(p) => {
+                let n = group.with(Vec::len);
+                format!("The {p} compose project ({n} container{}), the ports it publishes and the networks it uses.", if n == 1 { "" } else { "s" })
+            }
+            None => "This container, the ports it publishes and the networks it is on.".to_string(),
+        }}</p>
+        <crate::graph::TopologyView graph=graph focus=focus empty_title="Not on a network" empty_text="Only running containers are attached to networks. Start it to see its connections."/>
     }
 }
 
@@ -338,181 +376,4 @@ fn StatsTab(id: String) -> impl IntoView {
             }.into_any()
         }}
     }
-}
-
-struct LogState {
-    stream: Option<String>,
-    disposed: bool,
-    seq: u64,
-}
-
-#[component]
-fn LogsView(id: String) -> impl IntoView {
-    let store = expect_context::<Store>();
-    let lines: RwSignal<Vec<(u64, LogLine)>> = RwSignal::new(Vec::new());
-    let filter = RwSignal::new(String::new());
-    let follow = RwSignal::new(true);
-    let wrap = RwSignal::new(false);
-    let timestamps = RwSignal::new(false);
-    let ended = RwSignal::new(false);
-    let state = StoredValue::new_local(LogState { stream: None, disposed: false, seq: 0 });
-    let view_ref = NodeRef::<leptos::html::Div>::new();
-
-    let stop_stream = move || {
-        if let Some(stream_id) = state.try_update_value(|s| s.stream.take()).flatten() {
-            data::unsubscribe_logs(&stream_id);
-            leptos::task::spawn_local(async move {
-                let _ = api::stop_logs(&stream_id).await;
-            });
-        }
-    };
-
-    Effect::new(move |_| {
-        let with_ts = timestamps.get();
-        stop_stream();
-        lines.set(Vec::new());
-        ended.set(false);
-        let id = id.clone();
-        leptos::task::spawn_local(async move {
-            match api::start_logs(&id, Some(400), with_ts).await {
-                Ok(stream_id) => {
-                    if state.with_value(|s| s.disposed) {
-                        let _ = api::stop_logs(&stream_id).await;
-                        return;
-                    }
-                    let sink: Rc<dyn Fn(LogBatch)> = Rc::new(move |batch: LogBatch| {
-                        if batch.ended {
-                            ended.set(true);
-                        }
-                        if batch.lines.is_empty() {
-                            return;
-                        }
-                        let mut seq = state.with_value(|s| s.seq);
-                        let numbered: Vec<(u64, LogLine)> = batch
-                            .lines
-                            .into_iter()
-                            .map(|l| {
-                                seq += 1;
-                                (seq, l)
-                            })
-                            .collect();
-                        state.update_value(|s| s.seq = seq);
-                        lines.update(|v| {
-                            v.extend(numbered);
-                            if v.len() > MAX_LOG_LINES {
-                                let excess = v.len() - MAX_LOG_LINES;
-                                v.drain(..excess);
-                            }
-                        });
-                    });
-                    data::subscribe_logs(&stream_id, sink);
-                    state.update_value(|s| s.stream = Some(stream_id));
-                }
-                Err(e) => store.toast(ToastKind::Bad, format!("Could not open logs: {e}")),
-            }
-        });
-    });
-
-    on_cleanup(move || {
-        state.update_value(|s| s.disposed = true);
-        stop_stream();
-    });
-
-    let visible = move || {
-        let needle = filter.get().to_lowercase();
-        lines.with(|v| {
-            let mut out: Vec<(u64, LogLine)> = v
-                .iter()
-                .rev()
-                .filter(|(_, l)| needle.is_empty() || l.text.to_lowercase().contains(&needle))
-                .take(VISIBLE_LOG_LINES)
-                .cloned()
-                .collect();
-            out.reverse();
-            out
-        })
-    };
-
-    Effect::new(move |_| {
-        lines.track();
-        if follow.get_untracked() {
-            request_animation_frame(move || {
-                if let Some(el) = view_ref.get_untracked() {
-                    el.set_scroll_top(el.scroll_height());
-                }
-            });
-        }
-    });
-
-    let copy_all = move |_| {
-        let text = lines.with(|v| v.iter().map(|(_, l)| strip_ansi(&l.text)).collect::<Vec<_>>().join("\n"));
-        api::copy_text(&text);
-        store.toast(ToastKind::Info, "Logs copied");
-    };
-
-    view! {
-        <div class="log-toolbar">
-            <div class="input-wrap">
-                <Icon name="search" size=15/>
-                <input class="input" style="height:30px" placeholder="Filter lines" prop:value=move || filter.get() on:input=move |ev| filter.set(event_target_value(&ev))/>
-            </div>
-            <button class=move || if follow.get() { "btn sm primary" } else { "btn sm" } on:click=move |_| {
-                let next = !follow.get_untracked();
-                follow.set(next);
-                if next {
-                    if let Some(el) = view_ref.get_untracked() {
-                        el.set_scroll_top(el.scroll_height());
-                    }
-                }
-            }><Icon name="arrow-down" size=14/>"Follow"</button>
-            <button class=move || if wrap.get() { "btn sm primary" } else { "btn sm" } on:click=move |_| wrap.update(|w| *w = !*w)>"Wrap"</button>
-            <button class=move || if timestamps.get() { "btn sm primary" } else { "btn sm" } on:click=move |_| timestamps.update(|t| *t = !*t)><Icon name="clock" size=14/>"Time"</button>
-            <span style="flex:1"></span>
-            <span class="faint num" style="font-size:12px">{move || format!("{} lines", lines.with(|v| v.len()))}</span>
-            <button class="btn sm ghost icon-only" title="Copy" on:click=copy_all><Icon name="copy" size=14/></button>
-            <button class="btn sm ghost icon-only" title="Clear" on:click=move |_| lines.set(Vec::new())><Icon name="trash" size=14/></button>
-        </div>
-        <div
-            class=move || if wrap.get() { "log-view wrap" } else { "log-view" }
-            node_ref=view_ref
-            on:scroll=move |_| {
-                if let Some(el) = view_ref.get_untracked() {
-                    let at_bottom = el.scroll_height() - el.scroll_top() - el.client_height() < 36;
-                    if follow.get_untracked() != at_bottom {
-                        follow.set(at_bottom);
-                    }
-                }
-            }
-        >
-            <For each=visible key=|(seq, _)| *seq let:item>
-                {
-                    let (_, line) = item;
-                    view! {
-                        <div class=if line.stderr { "log-line err" } else { "log-line" }>
-                            {line.ts.clone().map(|ts| view! { <span class="ts">{ts.replace('T', " ").chars().take(23).collect::<String>()}</span> })}
-                            <span class="msg" inner_html=fmt::ansi_to_html(&line.text)></span>
-                        </div>
-                    }
-                }
-            </For>
-            {move || (lines.with(|v| v.is_empty())).then(|| view! { <div class="faint" style="padding:18px 16px">{if ended.get() { "No log output." } else { "Waiting for log output…" }}</div> })}
-        </div>
-    }
-}
-
-fn strip_ansi(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\u{1b}' && chars.peek() == Some(&'[') {
-            for n in chars.by_ref() {
-                if n.is_ascii_alphabetic() {
-                    break;
-                }
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
 }

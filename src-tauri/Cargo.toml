@@ -31,10 +31,11 @@ base64 = "0.23"
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "system-proxy"] }
 semver = "1"
 sha2 = "0.10"
+zip = { version = "9.10.0", default-features = false, features = ["deflate-flate2"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 tauri-plugin-notification = "2"
 
 [target."cfg(windows)".dependencies]
 winreg = "0.56"
-windows = { version = "0.62", features = ["Win32_Graphics_Dwm", "Win32_Foundation", "Foundation", "Data_Xml_Dom", "UI_Notifications"] }
+windows = { version = "0.62", features = ["Win32_Graphics_Dwm", "Win32_Foundation", "Foundation", "Data_Xml_Dom", "UI_Notifications", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_Shell_Common"] }

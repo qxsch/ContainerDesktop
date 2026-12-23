@@ -3,7 +3,7 @@ use crate::components::*;
 use crate::fmt;
 use crate::pages::azure::{tunnel_look, tunnel_state};
 use crate::store::*;
-use cd_models::{s2s_applicable, NetworkDiagnostic, ResourceGraph, S2sHub};
+use cd_models::{s2s_applicable, NetworkDiagnostic, S2sHub};
 use leptos::prelude::*;
 
 /// One card per Azure connection: its state, its networks and the traffic.
@@ -46,7 +46,6 @@ fn hub_card(store: Store, hub: S2sHub) -> impl IntoView {
 pub fn Networks() -> impl IntoView {
     let store = expect_context::<Store>();
     let query = RwSignal::new(String::new());
-    let topology_open = RwSignal::new(false);
     let trace_open = RwSignal::new(false);
     let trace_source = RwSignal::new(String::new());
     let trace_destination = RwSignal::new(String::new());
@@ -67,8 +66,9 @@ pub fn Networks() -> impl IntoView {
     // Memos, so the table (and a column drag) is only rebuilt when it switches between loading, empty and filled.
     let loading = Memo::new(move |_| !store.networks_loaded.get() && store.connected());
     let no_rows = Memo::new(move |_| rows.with(|r| r.is_empty()));
-    // Preferred and minimum widths: name (also takes any spare room), driver, subnet, gateway, containers, Azure, actions.
-    let cols = ColumnSizes::new(&[(280.0, 160.0), (130.0, 106.0), (150.0, 120.0), (130.0, 100.0), (120.0, 112.0), (150.0, 110.0), (128.0, 128.0)]);
+    // Preferred and minimum widths: name (also takes any spare room), driver, subnet, gateway, containers, Azure, and
+    // the actions (four 28px buttons, three 4px gaps and 14px padding on each side).
+    let cols = ColumnSizes::new(&[(280.0, 160.0), (130.0, 106.0), (150.0, 120.0), (130.0, 100.0), (120.0, 112.0), (150.0, 110.0), (152.0, 152.0)]);
     let strip = move || {
         let (hubs, progress, error) = store.s2s.with(|s| (s.hubs.clone(), s.progress.clone(), s.error.clone()));
         (!hubs.is_empty() || progress.is_some() || error.is_some()).then(|| view! {
@@ -106,24 +106,12 @@ pub fn Networks() -> impl IntoView {
                         <Icon name="search" size=16/>
                         <input class="input" placeholder="Search networks…" prop:value=move || query.get() on:input=move |ev| query.set(event_target_value(&ev))/>
                     </div>
-                    <button class="btn" class:primary=move || topology_open.get() on:click=move |_| topology_open.update(|open| *open = !*open)><Icon name="network" size=15/>"Topology"</button>
                     <button class="btn" class:primary=move || trace_open.get() on:click=move |_| trace_open.update(|open| *open = !*open)><Icon name="activity" size=15/>"Trace request"</button>
                     <button class="btn" on:click=prune><Icon name="trash" size=15/>"Prune unused"</button>
                     <button class="btn primary" on:click=move |_| store.network_create.set(true)><Icon name="plus" size=15/>"Create network"</button>
                 },
             )}
             {strip}
-            {move || topology_open.get().then(|| {
-                let graph: Option<ResourceGraph> = store.topology.get();
-                view! {
-                    <section class="card topology-card">
-                        <div class="card-head"><h3>"Network topology"</h3><span class="hint">"Relationships from engine network inspection"</span></div>
-                        {graph.map(|graph| view! {
-                            <crate::graph::ResourceGraphView graph=graph height=420/>
-                        }.into_any()).unwrap_or_else(|| view! { <p class="muted diagnostic-empty">"Topology is unavailable. Refresh the page after connecting an engine."</p> }.into_any())}
-                    </section>
-                }
-            })}
             {move || trace_open.get().then(|| view! {
                 <section class="card network-trace">
                     <div class="card-head"><h3>"Network request trace"</h3><span class="hint">"DNS, TCP, routing and optional HTTP probes run from the selected container."</span></div>
@@ -209,6 +197,7 @@ pub fn Networks() -> impl IntoView {
                                         let id = network.id.clone();
                                         let open_id = network.id.clone();
                                         let inspect_id = network.id.clone();
+                                        let topology_id = network.id.clone();
                                         let name = network.name.clone();
                                         let full_name = network.name.clone();
                                         let label = network.name.clone();
@@ -252,6 +241,10 @@ pub fn Networks() -> impl IntoView {
                                                             }><Icon name="cloud" size=15/></button>
                                                         }
                                                     })}
+                                                    <button class="btn ghost icon-only sm" title="Topology" on:click=move |ev| {
+                                                        ev.stop_propagation();
+                                                        store.network_topology.set(Some(topology_id.clone()));
+                                                    }><Icon name="network" size=15/></button>
                                                     <button class="btn ghost icon-only sm" title="Inspect and connect containers" on:click=move |ev| {
                                                         ev.stop_propagation();
                                                         store.network_detail.set(Some(inspect_id.clone()));

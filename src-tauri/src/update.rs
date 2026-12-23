@@ -199,7 +199,7 @@ fn parse_checksum(text: &str, file: &str) -> Option<String> {
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -257,7 +257,7 @@ pub fn result_from_args(args: &[String]) -> Option<i32> {
 }
 
 /// The innermost cause of an HTTP error, which is the part that tells people what went wrong.
-fn describe(err: &reqwest::Error) -> String {
+pub(crate) fn describe(err: &reqwest::Error) -> String {
     let mut cause: &dyn std::error::Error = err;
     while let Some(next) = cause.source() {
         cause = next;
@@ -272,7 +272,7 @@ fn describe(err: &reqwest::Error) -> String {
 }
 
 /// HTTPS through the system's certificate store and proxy settings, like the k3s release feed.
-fn client(timeout: Option<Duration>) -> Result<reqwest::Client, String> {
+pub(crate) fn client(timeout: Option<Duration>) -> Result<reqwest::Client, String> {
     let builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .user_agent(concat!("ContainerDesktop/", env!("CARGO_PKG_VERSION")));

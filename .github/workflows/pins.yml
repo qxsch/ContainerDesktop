@@ -1,0 +1,28 @@
+name: Pinned dependencies
+
+# Upstream projects release independently of this repository, so every pull request checks that the pinned WSL, Trivy,
+# Grype and Syft releases in backend/versions.json are still the latest stable ones. An outdated pin is reported as a
+# warning with the new release's checksum; it never fails the check.
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pins-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pins:
+    name: Pinned dependencies are current
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compare the pins with the latest stable releases
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: ./scripts/check-pins.ps1

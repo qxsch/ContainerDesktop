@@ -22,6 +22,7 @@ pub fn NetworkDialogs() -> impl IntoView {
     let store = expect_context::<Store>();
     view! {
         {move || store.network_detail.get().map(|id| view! { <NetworkDetailDialog id=id/> })}
+        {move || store.network_topology.get().map(|id| view! { <NetworkTopologyDialog id=id/> })}
         {move || store.network_create.get().then(|| view! { <CreateNetworkDialog/> })}
         {move || store.azure_network.get().map(|network| view! { <crate::pages::azure::AzureDialog network=network/> })}
     }
@@ -136,6 +137,41 @@ fn CreateNetworkDialog() -> impl IntoView {
                     <button class="btn" on:click=move |_| close()>"Cancel"</button>
                     <button class="btn primary" disabled=move || busy.get() on:click=submit>{move || if busy.get() { "Creating…" } else { "Create network" }}</button>
                 </div>
+            </div>
+        </div>
+    }
+}
+
+/// Everything on one network: the containers attached to it, their addresses and the ports they publish.
+#[component]
+fn NetworkTopologyDialog(id: String) -> impl IntoView {
+    let store = expect_context::<Store>();
+    let topology = crate::graph::load_network_topology(store);
+    let summary = {
+        let id = id.clone();
+        Memo::new(move |_| store.networks.with(|l| l.iter().find(|n| n.id == id).cloned()))
+    };
+    let close = move || store.network_topology.set(None);
+    let graph = Memo::new(move |_| topology.with(|t| t.as_ref().map(|r| r.as_ref().map(|g| crate::graph::network_view(g, &id)).map_err(Clone::clone))));
+    let body = view! { <crate::graph::TopologyView graph=graph empty_title="Nothing attached" empty_text="No running container is connected to this network."/> };
+
+    view! {
+        <div class="modal-wrap" on:click=move |_| close()>
+            <div class="modal wide tall" on:click=|ev| ev.stop_propagation()>
+                <div class="modal-head">
+                    <div>
+                        <h3>{move || summary.get().map(|n| format!("{} topology", n.name)).unwrap_or_else(|| "Network topology".to_string())}</h3>
+                        <div class="cell-main" style="margin-top:6px;gap:6px;flex-wrap:wrap">
+                            {move || summary.get().map(|n| view! {
+                                <span class="chip tone-blue">{n.driver.clone()}</span>
+                                {(!n.subnet.is_empty()).then(|| view! { <span class="chip tone-slate mono">{n.subnet.clone()}</span> })}
+                                <span class="faint">{format!("{} container{}", n.containers, if n.containers == 1 { "" } else { "s" })}</span>
+                            })}
+                        </div>
+                    </div>
+                    <button class="btn ghost icon-only" title="Close (Esc)" on:click=move |_| close()><Icon name="x" size=18/></button>
+                </div>
+                <div class="modal-body topology-panel">{body}</div>
             </div>
         </div>
     }
