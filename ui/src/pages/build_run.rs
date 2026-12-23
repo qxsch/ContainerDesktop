@@ -380,10 +380,14 @@ fn record_row(store: Store, r: BuildRecord, open: RwSignal<Option<String>>) -> i
     let raw = RwSignal::new(false);
     view! {
         <tr class="row clickable" class:open=shown on:click=move |_| open.update(|o| *o = if o.as_deref() == Some(toggle.as_str()) { None } else { Some(toggle.clone()) })>
-            <td class="build-state">{if running { view! { <span class="op-big working"></span> }.into_any() } else { op_icon(Some(&record_status(&r))) }}</td>
             <td>
-                <div class="cell-main"><strong class="mono">{name}</strong>{(more > 0).then(|| view! { <span class="badge">{format!("+{more}")}</span> })}{(!r.spec.target.is_empty()).then(|| view! { <span class="badge info">{r.spec.target.clone()}</span> })}</div>
-                <div class="faint mono ellipsis" title=r.spec.context.clone()>{r.spec.context.clone()}</div>
+                <div class="build-name">
+                    <span class="build-state">{if running { view! { <span class="op-big working"></span> }.into_any() } else { op_icon(Some(&record_status(&r))) }}</span>
+                    <div>
+                        <div class="cell-main"><strong class="mono">{name}</strong>{(more > 0).then(|| view! { <span class="badge">{format!("+{more}")}</span> })}{(!r.spec.target.is_empty()).then(|| view! { <span class="badge info">{r.spec.target.clone()}</span> })}</div>
+                        <div class="faint mono ellipsis" title=r.spec.context.clone()>{r.spec.context.clone()}</div>
+                    </div>
+                </div>
             </td>
             <td class="faint">{fmt::ago_unix(r.started)}</td>
             <td class="num">{if running { "—".to_string() } else { fmt::duration_ms(r.duration_ms) }}</td>
@@ -403,7 +407,7 @@ fn record_row(store: Store, r: BuildRecord, open: RwSignal<Option<String>>) -> i
         {move || open.with(|o| o.as_deref() == Some(is_open2.as_str())).then(|| {
             let (progress, log, digest, error) = (progress.clone(), log.clone(), digest.clone(), error.clone());
             view! {
-                <tr class="detail-row"><td colspan="6">
+                <tr class="detail-row"><td colspan="5">
                     <div class="build-detail">
                         <div class="row-between">
                             <span class="faint">{if digest.is_empty() { String::new() } else { format!("Image {}", &digest[..digest.len().min(19)]) }}</span>
@@ -428,6 +432,9 @@ fn record_row(store: Store, r: BuildRecord, open: RwSignal<Option<String>>) -> i
 /// Running builds, live, and the history below them.
 pub fn builds_section(store: Store) -> impl IntoView {
     let open: RwSignal<Option<String>> = RwSignal::new(None);
+    // Preferred and minimum widths: image (also takes any spare room), started, duration, steps, actions.
+    let cols = ColumnSizes::new(&[(360.0, 200.0), (130.0, 100.0), (110.0, 86.0), (150.0, 100.0), (132.0, 132.0)]);
+    let table_class = move || format!("{} builds-table", (cols.table_class())());
     let live = move || store.ops.with(|ops| ops.iter().filter(|o| o.kind == OpKind::Build && !o.dismissed.get()).cloned().collect::<Vec<_>>());
     let clear = move |_| {
         store.confirm("Clear the build history?", "The list of earlier builds and their output is removed. Images and the build cache stay.", "Clear history", true, move || {
@@ -465,9 +472,16 @@ pub fn builds_section(store: Store) -> impl IntoView {
                         ().into_any()
                     } else {
                         view! {
-                            <div class="table-wrap">
-                                <table class="table builds-table">
-                                    <thead><tr><th style="width:44px"></th><th>"Image"</th><th>"Started"</th><th>"Duration"</th><th>"Steps"</th><th class="right">"Actions"</th></tr></thead>
+                            <div class="table-wrap" node_ref=cols.wrap()>
+                                <table class=table_class style=cols.table_style()>
+                                    {cols.colgroup()}
+                                    <thead><tr>
+                                        <th>"Image"{cols.handle(0)}</th>
+                                        <th>"Started"{cols.handle(1)}</th>
+                                        <th>"Duration"{cols.handle(2)}</th>
+                                        <th>"Steps"{cols.handle(3)}</th>
+                                        <th class="right">"Actions"</th>
+                                    </tr></thead>
                                     <tbody>{list.into_iter().map(|r| record_row(store, r, open)).collect_view()}</tbody>
                                 </table>
                             </div>

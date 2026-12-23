@@ -76,6 +76,77 @@
   padding: 14px 12px 6px;
   white-space: nowrap;
 }
+/* Foldable sidebar sections: the title is a button, the links fold with an animated grid row. */
+.nav-group {
+  display: flex;
+  flex-direction: column;
+}
+button.nav-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: color 0.15s;
+}
+button.nav-label:hover {
+  color: var(--text-2);
+}
+.nav-label-text {
+  flex: 1;
+}
+button.nav-label .icon {
+  display: flex;
+  opacity: 0;
+  transition: opacity 0.15s, transform 0.2s var(--ease);
+}
+.nav:hover button.nav-label .icon,
+button.nav-label:focus-visible .icon,
+.nav-group.closed button.nav-label .icon {
+  opacity: 1;
+}
+.nav-group.closed button.nav-label .icon {
+  transform: rotate(-90deg);
+}
+.nav-label-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 3px rgba(var(--accent-rgb), 0.18);
+}
+.nav-group-items {
+  display: grid;
+  grid-template-rows: 1fr;
+  transition: grid-template-rows 0.22s var(--ease);
+}
+.nav-group.closed .nav-group-items {
+  grid-template-rows: 0fr;
+}
+/* Clips the folding links; the extra room on the left keeps the active page's accent bar visible. */
+.nav-group-items > div {
+  min-height: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-left: -12px;
+  padding-left: 12px;
+}
+.app.collapsed .nav-group.closed .nav-group-items {
+  grid-template-rows: 1fr;
+}
+/* The icon-only sidebar has no section titles; a hairline keeps the sections apart. */
+.app.collapsed .nav-group + .nav-group {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
 .nav-item {
   position: relative;
   display: flex;

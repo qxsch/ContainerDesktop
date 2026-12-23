@@ -393,8 +393,9 @@ button.card:hover {
   color: var(--text-2);
 }
 .compose-services td { white-space: nowrap; }
-.compose-services td .ellipsis { display: inline-block; max-width: 240px; vertical-align: middle; }
+.compose-services td .ellipsis { display: inline-block; vertical-align: middle; }
 .ctr-chips { display: inline-flex; flex-wrap: wrap; gap: 5px; }
+.compose-services .ctr-chips { display: flex; min-width: 0; }
 .ctr-chip {
   display: inline-flex;
   align-items: center;
@@ -498,8 +499,10 @@ button.card:hover {
 
 /* ---------- Build history ---------- */
 .builds-table td { white-space: nowrap; }
-.builds-table td .ellipsis { display: block; max-width: 420px; font-size: 12px; }
-.build-state { width: 44px; }
+.builds-table td .ellipsis { display: block; font-size: 12px; }
+.build-name { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.build-name > div { min-width: 0; flex: 1; }
+.build-state { flex: none; display: inline-flex; }
 .build-state .op-big { width: 24px; height: 24px; }
 .builds-table tr.open td { background: var(--hover); border-bottom-color: transparent; }
 .builds-table tr.detail-row td { padding: 0 14px 14px; background: var(--hover); white-space: normal; }

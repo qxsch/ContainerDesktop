@@ -424,25 +424,38 @@ fn down_state(store: Store, p: ComposeProject, busy: Signal<bool>) -> impl IntoV
 
 fn services_tab(store: Store, project: String, members: Memo<Vec<ContainerSummary>>, files: Signal<bool>, busy: Signal<bool>) -> impl IntoView {
     let project = StoredValue::new(project);
-    move || {
-        let mut groups: BTreeMap<String, Vec<ContainerSummary>> = BTreeMap::new();
-        for c in members.get() {
-            groups.entry(c.compose_service.clone().unwrap_or_else(|| c.name.clone())).or_default().push(c);
-        }
-        if groups.is_empty() {
-            return view! { <div class="card">{empty_state("box", "No containers", "This application has no containers right now.")}</div> }.into_any();
-        }
-        view! {
-            <div class="table-wrap">
-                <table class="table compose-services">
-                    <thead><tr><th>"Service"</th><th>"Containers"</th><th>"Image"</th><th>"Ports"</th><th>"CPU · memory"</th><th class="right">"Actions"</th></tr></thead>
-                    <tbody>
-                        {groups.into_iter().map(|(service, list)| service_row(store, project.get_value(), service, list, files, busy)).collect_view()}
-                    </tbody>
-                </table>
-            </div>
-        }
-        .into_any()
+    // Preferred and minimum widths: service (also takes any spare room), containers, image, ports, usage, actions.
+    let cols = ColumnSizes::new(&[(200.0, 120.0), (220.0, 120.0), (240.0, 120.0), (160.0, 90.0), (150.0, 110.0), (250.0, 250.0)]);
+    let table_class = move || format!("{} compose-services", (cols.table_class())());
+    view! {
+        <div class="table-wrap" node_ref=cols.wrap()>
+            {move || {
+                let mut groups: BTreeMap<String, Vec<ContainerSummary>> = BTreeMap::new();
+                for c in members.get() {
+                    groups.entry(c.compose_service.clone().unwrap_or_else(|| c.name.clone())).or_default().push(c);
+                }
+                if groups.is_empty() {
+                    return empty_state("box", "No containers", "This application has no containers right now.").into_any();
+                }
+                view! {
+                    <table class=table_class style=cols.table_style()>
+                        {cols.colgroup()}
+                        <thead><tr>
+                            <th>"Service"{cols.handle(0)}</th>
+                            <th>"Containers"{cols.handle(1)}</th>
+                            <th>"Image"{cols.handle(2)}</th>
+                            <th>"Ports"{cols.handle(3)}</th>
+                            <th>"CPU · memory"{cols.handle(4)}</th>
+                            <th class="right">"Actions"</th>
+                        </tr></thead>
+                        <tbody>
+                            {groups.into_iter().map(|(service, list)| service_row(store, project.get_value(), service, list, files, busy)).collect_view()}
+                        </tbody>
+                    </table>
+                }
+                .into_any()
+            }}
+        </div>
     }
 }
 

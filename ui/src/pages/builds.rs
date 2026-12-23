@@ -66,6 +66,8 @@ fn builder_card(store: Store, b: BuilderInfo) -> AnyView {
 #[component]
 pub fn Builds() -> impl IntoView {
     let store = expect_context::<Store>();
+    // Preferred and minimum widths: description (also takes any spare room), type, size, last used, state.
+    let cache_cols = ColumnSizes::new(&[(420.0, 200.0), (130.0, 90.0), (100.0, 80.0), (130.0, 100.0), (110.0, 90.0)]);
 
     let prune = move |all: bool| {
         let (title, text) = if all {
@@ -147,19 +149,26 @@ pub fn Builds() -> impl IntoView {
                                 </span>
                             </div>
                         </div>
-                        <div class="table-wrap">
+                        <div class="table-wrap" node_ref=cache_cols.wrap()>
                             {if entries.is_empty() {
                                 empty_state("hammer", "Build cache is empty", "Layers from docker build and buildx appear here.").into_any()
                             } else {
                                 let mut entries = entries;
                                 entries.sort_by(|a, b| b.size.cmp(&a.size));
                                 view! {
-                                    <table class="table">
-                                        <thead><tr><th style="width:52%">"Description"</th><th>"Type"</th><th>"Size"</th><th>"Last used"</th><th>"State"</th></tr></thead>
+                                    <table class=cache_cols.table_class() style=cache_cols.table_style()>
+                                        {cache_cols.colgroup()}
+                                        <thead><tr>
+                                            <th>"Description"{cache_cols.handle(0)}</th>
+                                            <th>"Type"{cache_cols.handle(1)}</th>
+                                            <th>"Size"{cache_cols.handle(2)}</th>
+                                            <th>"Last used"{cache_cols.handle(3)}</th>
+                                            <th>"State"</th>
+                                        </tr></thead>
                                         <tbody>
                                             {entries.into_iter().take(60).map(|e| view! {
                                                 <tr class="row">
-                                                    <td><span class="mono" style="font-size:12px">{if e.description.is_empty() { short_id(&e.id) } else { e.description.clone() }}</span></td>
+                                                    <td><span class="mono" style="font-size:12px" title=e.description.clone()>{if e.description.is_empty() { short_id(&e.id) } else { e.description.clone() }}</span></td>
                                                     <td class="muted">{e.kind.clone()}</td>
                                                     <td class="num">{fmt::bytes_si(e.size as f64)}</td>
                                                     <td class="muted">{e.last_used.as_deref().map(fmt::ago_iso).unwrap_or_else(|| "—".to_string())}</td>

@@ -96,28 +96,36 @@ impl ColumnSizes {
     pub fn new(cols: &'static [(f64, f64)]) -> Self {
         use wasm_bindgen::{closure::Closure, JsCast};
         let sizes = Self { cols, avail: RwSignal::new(0.0), set: RwSignal::new(None), drag: RwSignal::new(None), wrap: NodeRef::new() };
-        let observer = StoredValue::new_local(None::<(web_sys::ResizeObserver, Closure<dyn FnMut()>)>);
+        let observer = StoredValue::new_local(None::<(leptos::web_sys::HtmlDivElement, web_sys::ResizeObserver, Closure<dyn FnMut()>)>);
         Effect::new(move |_| {
             let Some(el) = sizes.wrap.get() else {
                 return;
             };
-            if observer.with_value(Option::is_some) {
+            // A table that is rendered again inside a reactive block gets a new box; follow that one.
+            if observer.with_value(|o| o.as_ref().is_some_and(|(seen, _, _)| *seen == el)) {
                 return;
             }
+            observer.update_value(|o| {
+                if let Some((_, ro, _)) = o.take() {
+                    ro.disconnect();
+                }
+            });
             let avail = sizes.avail;
             let target = el.clone();
             let on_resize = Closure::<dyn FnMut()>::new(move || {
-                avail.try_set(target.client_width() as f64);
+                if target.is_connected() {
+                    avail.try_set(target.client_width() as f64);
+                }
             });
             if let Ok(ro) = web_sys::ResizeObserver::new(on_resize.as_ref().unchecked_ref()) {
                 ro.observe(&el);
-                observer.set_value(Some((ro, on_resize)));
+                observer.set_value(Some((el.clone(), ro, on_resize)));
             }
             avail.set(el.client_width() as f64);
         });
         on_cleanup(move || {
             observer.update_value(|o| {
-                if let Some((ro, _)) = o.take() {
+                if let Some((_, ro, _)) = o.take() {
                     ro.disconnect();
                 }
             });
@@ -441,6 +449,36 @@ fn nav_item(store: Store, page: Page, icon: &'static str, label: &'static str, b
     }
 }
 
+/// A titled group of sidebar links that folds away when its title is clicked. Every group starts open
+/// when the app starts and folding is not remembered; moving to one of its pages opens it again. The
+/// icon-only sidebar has no titles, so it always shows every link.
+fn nav_section(store: Store, label: &'static str, pages: &'static [Page], items: impl IntoView + 'static) -> impl IntoView {
+    let open = RwSignal::new(true);
+    Effect::new(move |_| {
+        if pages.contains(&store.page.get()) {
+            open.set(true);
+        }
+    });
+    let holds_page = move || pages.contains(&store.page.get());
+    view! {
+        <div class=move || if open.get() { "nav-group" } else { "nav-group closed" }>
+            <button
+                class="nav-label"
+                aria-expanded=move || open.get().to_string()
+                title=move || if open.get() { format!("Collapse {label}") } else { format!("Expand {label}") }
+                on:click=move |_| open.update(|o| *o = !*o)
+            >
+                <span class="nav-label-text">{label}</span>
+                {move || (!open.get() && holds_page()).then(|| view! { <span class="nav-label-dot" title="The page you are on is in this section"></span> })}
+                <Icon name="chevron-down" size=12/>
+            </button>
+            <div class="nav-group-items">
+                <div inert=move || !open.get() && !store.collapsed.get()>{items}</div>
+            </div>
+        </div>
+    }
+}
+
 #[component]
 pub fn Sidebar() -> impl IntoView {
     let store = expect_context::<Store>();
@@ -484,27 +522,31 @@ pub fn Sidebar() -> impl IntoView {
                 <div class="brand-text"><strong>"Container Desktop"</strong><span>"Local container workspace"</span></div>
             </div>
             <nav class="nav">
-                <div class="nav-label">"Workspace"</div>
-                {nav_item(store, Page::Overview, "dashboard", "Overview", None)}
-                {nav_item(store, Page::Containers, "box", "Containers", Some(running))}
-                {nav_item(store, Page::Compose, "stack", "Compose", Some(projects))}
-                {nav_item(store, Page::Images, "layers", "Images", Some(images))}
-                {nav_item(store, Page::Volumes, "database", "Volumes", None)}
-                {nav_item(store, Page::Networks, "network", "Networks", None)}
-                <div class="nav-label">"Build"</div>
-                {nav_item(store, Page::Builds, "hammer", "Builds & cache", None)}
-                {nav_item(store, Page::Kubernetes, "kube", "Kubernetes", Some(kube_badge))}
-                <div class="nav-label">"Sandboxes"</div>
-                {nav_item(store, Page::Sandboxes, "box", "Instances", None)}
-                {nav_item(store, Page::Profiles, "sliders", "Profiles", None)}
-                <div class="nav-label">"System"</div>
-                {nav_item(store, Page::Diagnostics, "activity", "Diagnostics", None)}
-                {nav_item(store, Page::Mcp, "plug", "MCP", Some(Signal::derive(move || match store.mcp_pending.get() {
-                    0 => String::new(),
-                    n => n.to_string(),
-                })))}
-                {nav_item(store, Page::Resources, "gauge", "Resources", None)}
-                {nav_item(store, Page::Settings, "sliders", "Settings", None)}
+                {nav_section(store, "Workspace", &[Page::Overview, Page::Containers, Page::Compose, Page::Images, Page::Volumes, Page::Networks], view! {
+                    {nav_item(store, Page::Overview, "dashboard", "Overview", None)}
+                    {nav_item(store, Page::Containers, "box", "Containers", Some(running))}
+                    {nav_item(store, Page::Compose, "stack", "Compose", Some(projects))}
+                    {nav_item(store, Page::Images, "layers", "Images", Some(images))}
+                    {nav_item(store, Page::Volumes, "database", "Volumes", None)}
+                    {nav_item(store, Page::Networks, "network", "Networks", None)}
+                })}
+                {nav_section(store, "Build", &[Page::Builds, Page::Kubernetes], view! {
+                    {nav_item(store, Page::Builds, "hammer", "Builds & cache", None)}
+                    {nav_item(store, Page::Kubernetes, "kube", "Kubernetes", Some(kube_badge))}
+                })}
+                {nav_section(store, "Sandboxes", &[Page::Sandboxes, Page::Profiles], view! {
+                    {nav_item(store, Page::Sandboxes, "box", "Instances", None)}
+                    {nav_item(store, Page::Profiles, "sliders", "Profiles", None)}
+                })}
+                {nav_section(store, "System", &[Page::Diagnostics, Page::Mcp, Page::Resources, Page::Settings], view! {
+                    {nav_item(store, Page::Diagnostics, "activity", "Diagnostics", None)}
+                    {nav_item(store, Page::Mcp, "plug", "MCP", Some(Signal::derive(move || match store.mcp_pending.get() {
+                        0 => String::new(),
+                        n => n.to_string(),
+                    })))}
+                    {nav_item(store, Page::Resources, "gauge", "Resources", None)}
+                    {nav_item(store, Page::Settings, "sliders", "Settings", None)}
+                })}
             </nav>
             <div class="sidebar-foot">
                 <button class="engine-pill" title="Engine settings" on:click=move |_| store.go(Page::Settings)>
