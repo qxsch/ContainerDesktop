@@ -59,7 +59,7 @@ fn sample() -> Dashboard {
     Dashboard {
         adapter: r"C:\Program Files\Container Desktop\cd-mcp.exe".into(),
         enabled: true,
-        full: true,
+        full: crate::demo_extra::demo_full(),
         clients,
         projects,
         jobs,
