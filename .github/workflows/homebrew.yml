@@ -8,8 +8,9 @@ name: homebrew
 #
 # Run it after release.yml and cdsbx-macos.yml have attached the macOS assets; a package whose assets are missing
 # is skipped. The tap is the repository variable HOMEBREW_TAP, by default qxsch/homebrew-tap (Homebrew finds
-# OWNER/homebrew-NAME as OWNER/NAME). Pushing needs the secret HOMEBREW_TAP_TOKEN, a fine-grained token with
-# Contents read and write on that repository only.
+# OWNER/homebrew-NAME as OWNER/NAME). Pushing needs the secret HOMEBREW_TAP_DEPLOY_KEY, the private half
+# of an SSH key whose public half is a deploy key with write access on that repository. The tap needs a first commit
+# (a README, for example), or it cannot be checked out.
 #
 # The casks pass Gatekeeper only when the disk images are signed and notarized (see release.yml); Homebrew quarantines
 # what a cask installs. The cdsbx formula also works with ad hoc signatures.
@@ -65,7 +66,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: ${{ env.TAP }}
-          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          ssh-key: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
           path: tap
 
       - name: Write the tap files
