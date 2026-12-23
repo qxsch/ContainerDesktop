@@ -131,6 +131,7 @@ pub fn App() -> impl IntoView {
                     Page::Networks => view! { <Networks/> }.into_any(),
                     Page::Builds => view! { <Builds/> }.into_any(),
                     Page::Kubernetes => view! { <Kubernetes/> }.into_any(),
+                    Page::Diagnostics => view! { <crate::pages::diagnostics::Diagnostics/> }.into_any(),
                     Page::Resources => view! { <Resources/> }.into_any(),
                     Page::Settings => view! { <Settings/> }.into_any(),
                 }}

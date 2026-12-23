@@ -490,6 +490,7 @@ pub fn Sidebar() -> impl IntoView {
                 {nav_item(store, Page::Builds, "hammer", "Builds & cache", None)}
                 {nav_item(store, Page::Kubernetes, "kube", "Kubernetes", Some(kube_badge))}
                 <div class="nav-label">"System"</div>
+                {nav_item(store, Page::Diagnostics, "activity", "Diagnostics", None)}
                 {nav_item(store, Page::Resources, "gauge", "Resources", None)}
                 {nav_item(store, Page::Settings, "sliders", "Settings", None)}
             </nav>

@@ -225,6 +225,12 @@ async fn refresh(store: Store, page: Page, force: bool) {
             store.wsl.set(Some(res));
         }
     }
+    if matches!(page, Page::Networks | Page::Kubernetes) {
+        store.topology.set(None);
+    }
+    if page == Page::Diagnostics {
+        return;
+    }
     if !store.connected() {
         return;
     }
@@ -267,6 +273,10 @@ async fn refresh(store: Store, page: Page, force: bool) {
                     store.s2s.set(s);
                 }
             }
+            match api::network_topology().await {
+                Ok(graph) => store.topology.set(Some(graph)),
+                Err(message) => store.toast(ToastKind::Bad, format!("Could not load network topology: {message}")),
+            }
             store.networks_loaded.set(true);
         }
         Page::Builds | Page::Settings => {
@@ -282,6 +292,10 @@ async fn refresh(store: Store, page: Page, force: bool) {
                     match api::kube_overview().await {
                         Ok(o) => store.kube_overview.set(Some(o)),
                         Err(_) => store.kube_overview.set(None),
+                    }
+                    match api::kube_graph().await {
+                        Ok(graph) => store.topology.set(Some(graph)),
+                        Err(message) => store.toast(ToastKind::Bad, format!("Could not load Kubernetes graph: {message}")),
                     }
                 } else {
                     store.kube_overview.set(None);

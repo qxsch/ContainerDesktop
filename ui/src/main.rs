@@ -8,6 +8,7 @@ mod demo_azure;
 mod demo_create;
 mod demo_extra;
 mod fmt;
+mod graph;
 mod icons;
 mod markdown;
 mod pages;

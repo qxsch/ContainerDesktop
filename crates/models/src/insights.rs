@@ -1,0 +1,186 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GraphNodeKind {
+    Container,
+    Network,
+    Port,
+    AzureGateway,
+    Namespace,
+    HelmRelease,
+    Ingress,
+    Service,
+    Workload,
+    Pod,
+    Storage,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct GraphNode {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub detail: String,
+    pub state: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct GraphEdge {
+    pub source: String,
+    pub target: String,
+    pub label: String,
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct ResourceGraph {
+    pub nodes: Vec<GraphNode>,
+    pub edges: Vec<GraphEdge>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct DiagnosticStep {
+    pub name: String,
+    pub status: String,
+    pub duration_ms: u64,
+    pub summary: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct NetworkDiagnostic {
+    pub source: String,
+    pub destination: String,
+    pub steps: Vec<DiagnosticStep>,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct HelmRelease {
+    pub name: String,
+    pub namespace: String,
+    pub revision: u32,
+    pub updated: String,
+    pub status: String,
+    pub chart: String,
+    pub app_version: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct HelmReleaseRevision {
+    pub revision: u32,
+    pub updated: String,
+    pub status: String,
+    pub chart: String,
+    pub app_version: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct HelmToolStatus {
+    pub installed: bool,
+    pub version: String,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct SbomPackage {
+    pub name: String,
+    pub version: String,
+    pub package_type: String,
+    pub purl: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct ImageSbom {
+    pub image_id: String,
+    pub image_name: String,
+    pub format: String,
+    pub generated: String,
+    pub packages: Vec<SbomPackage>,
+    pub document: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct VulnerabilityFinding {
+    pub id: String,
+    pub severity: String,
+    pub package: String,
+    pub installed_version: String,
+    pub fixed_version: String,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct VulnerabilityReport {
+    pub source: String,
+    pub image_name: String,
+    pub image_id: String,
+    pub generated: String,
+    pub findings: Vec<VulnerabilityFinding>,
+    pub critical: u32,
+    pub high: u32,
+    pub medium: u32,
+    pub low: u32,
+    pub identity_verified: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct SupportBundleOptions {
+    pub include_networks: bool,
+    pub include_kubernetes: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct DiagnosticEvent {
+    pub timestamp: String,
+    pub operation: String,
+    pub status: String,
+    pub duration_ms: u64,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct DiagnosticsOverview {
+    pub app_version: String,
+    pub engine_connected: bool,
+    pub engine_version: String,
+    pub backend_status: String,
+    pub events: Vec<DiagnosticEvent>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct SupportBundleResult {
+    pub path: String,
+    pub files: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct TelemetryConfig {
+    pub enabled: bool,
+    pub endpoint: String,
+    pub export_traces: bool,
+    pub export_metrics: bool,
+    pub export_logs: bool,
+    pub sample_percent: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct TelemetryStatus {
+    pub config: TelemetryConfig,
+    pub exported: u64,
+    pub dropped: u64,
+    pub last_error: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct LocalToolStatus {
+    pub name: String,
+    pub installed: bool,
+    pub version: String,
+    pub install_help: String,
+}

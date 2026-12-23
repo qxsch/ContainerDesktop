@@ -7,6 +7,7 @@ pub mod create;
 pub mod events;
 pub mod exec;
 pub mod fs;
+pub mod insights;
 pub mod kube;
 pub mod kube_releases;
 pub mod logs;
