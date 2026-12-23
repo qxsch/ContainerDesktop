@@ -2,7 +2,7 @@ use cd_models::{GraphNode, ResourceGraph};
 use leptos::prelude::*;
 use std::collections::HashMap;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Position {
     x: i32,
     y: i32,
@@ -137,9 +137,9 @@ mod tests {
             }],
             ..Default::default()
         };
-        let positions = positions(&graph);
-        assert!(positions["port:p"].x < positions["container:c"].x);
-        assert!(positions["container:c"].x < positions["network:n"].x);
-        assert_eq!(positions, positions(&graph));
+        let layout = positions(&graph);
+        assert!(layout["port:p"].x < layout["container:c"].x);
+        assert!(layout["container:c"].x < layout["network:n"].x);
+        assert_eq!(layout, positions(&graph));
     }
 }
