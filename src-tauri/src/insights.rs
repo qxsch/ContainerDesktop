@@ -79,11 +79,15 @@ pub async fn helm_history(
         .map_err(|e| e.to_string())
 }
 
-fn tool_command(name: &str) -> Result<tokio::process::Command, String> {
+/// The copy Container Desktop installed comes first, then whatever is on PATH.
+fn tool_command(app: &AppHandle, name: &str) -> Result<tokio::process::Command, String> {
     if !matches!(name, "helm" | "syft" | "trivy" | "grype") {
         return Err("Unsupported local tool.".into());
     }
-    Ok(tokio::process::Command::new(name))
+    Ok(match crate::tools::managed(app, name) {
+        Some((_, path)) => tokio::process::Command::new(path),
+        None => tokio::process::Command::new(name),
+    })
 }
 
 async fn run_bounded(
@@ -150,7 +154,7 @@ async fn run_bounded(
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn local_tool_status(name: String) -> Result<LocalToolStatus, String> {
+pub async fn local_tool_status(app: AppHandle, name: String) -> Result<LocalToolStatus, String> {
     let help = match name.as_str() {
         "helm" => "https://helm.sh/docs/intro/install/",
         "syft" => "https://github.com/anchore/syft#installation",
@@ -158,7 +162,10 @@ pub async fn local_tool_status(name: String) -> Result<LocalToolStatus, String> 
         "grype" => "https://github.com/anchore/grype#installation",
         _ => return Err("Unsupported local tool.".into()),
     };
-    let mut command = tool_command(&name)?;
+    let managed = crate::tools::managed(&app, &name);
+    let pinned = crate::tools::pin(&name).map(|p| p.version).unwrap_or_default();
+    let managed_version = managed.as_ref().map(|(v, _)| v.clone()).filter(|v| *v != pinned).unwrap_or_default();
+    let mut command = tool_command(&app, &name)?;
     if name == "helm" {
         command.args(["version", "--short"]);
     } else {
@@ -174,12 +181,18 @@ pub async fn local_tool_status(name: String) -> Result<LocalToolStatus, String> 
                 .take(1024)
                 .collect(),
             install_help: help.into(),
+            managed: managed.is_some(),
+            pinned,
+            managed_version,
         }),
         Err(error) if error.contains("not installed") => Ok(LocalToolStatus {
             name,
             installed: false,
             version: String::new(),
             install_help: help.into(),
+            managed: false,
+            pinned,
+            managed_version,
         }),
         Err(error) => Err(error),
     }
@@ -195,6 +208,7 @@ fn report_time() -> String {
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn image_sbom_generate(
+    app: AppHandle,
     state: State<'_, AppState>,
     image_id: String,
 ) -> Result<ImageSbom, String> {
@@ -214,7 +228,7 @@ pub async fn image_sbom_generate(
             .cloned()
             .unwrap_or_else(|| image_id.clone());
         let image_ref = format!("docker:{image_id}");
-        let mut command = tool_command("syft")?;
+        let mut command = tool_command(&app, "syft")?;
         command
             .args([&image_ref, "--output", "spdx-json"])
             .env("DOCKER_HOST", endpoint);
@@ -265,6 +279,7 @@ pub async fn image_sbom_generate(
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn image_scan(
+    app: AppHandle,
     state: State<'_, AppState>,
     scanner: String,
     image_id: String,
@@ -287,7 +302,7 @@ pub async fn image_scan(
             .cloned()
             .unwrap_or_else(|| image_id.clone());
         let image_ref = format!("docker:{image_id}");
-        let mut command = tool_command(&scanner)?;
+        let mut command = tool_command(&app, &scanner)?;
         if scanner == "trivy" {
             command.args(["image", "--format", "json", "--quiet", &image_id]);
         } else {

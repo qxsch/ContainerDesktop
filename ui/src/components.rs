@@ -449,6 +449,10 @@ pub fn Sidebar() -> impl IntoView {
         format!("{}/{}", store.running_count(), total)
     });
     let images = Signal::derive(move || store.status.with(|s| s.info.as_ref().map(|i| i.images).unwrap_or(0)).to_string());
+    let projects = Signal::derive(move || {
+        let names: std::collections::HashSet<String> = store.containers.with(|c| c.iter().filter(|c| !c.is_s2s).filter_map(|c| c.compose_project.clone()).collect());
+        if names.is_empty() { String::new() } else { names.len().to_string() }
+    });
     let kube_badge = Signal::derive(move || {
         store.kube.with(|k| match k.state {
             KubeState::Running => "on".to_string(),
@@ -483,6 +487,7 @@ pub fn Sidebar() -> impl IntoView {
                 <div class="nav-label">"Workspace"</div>
                 {nav_item(store, Page::Overview, "dashboard", "Overview", None)}
                 {nav_item(store, Page::Containers, "box", "Containers", Some(running))}
+                {nav_item(store, Page::Compose, "stack", "Compose", Some(projects))}
                 {nav_item(store, Page::Images, "layers", "Images", Some(images))}
                 {nav_item(store, Page::Volumes, "database", "Volumes", None)}
                 {nav_item(store, Page::Networks, "network", "Networks", None)}

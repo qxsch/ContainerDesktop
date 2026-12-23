@@ -25,6 +25,7 @@ pub fn job(f: impl Future<Output = Result<(), String>> + 'static) -> Job {
 pub enum Page {
     Overview,
     Containers,
+    Compose,
     Images,
     Volumes,
     Networks,
@@ -36,6 +37,36 @@ pub enum Page {
     Profiles,
     Resources,
     Settings,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OpKind {
+    /// An action on a running Compose project.
+    Compose,
+    /// docker compose up of a file.
+    Deploy,
+    Build,
+}
+
+/// A CLI operation the app started: its output arrives while it runs, so pages can show it live and pick it up again
+/// after navigating away.
+#[derive(Clone)]
+pub struct Operation {
+    pub id: String,
+    pub kind: OpKind,
+    /// The Compose project, or what the build produces.
+    pub subject: String,
+    pub title: String,
+    pub started: f64,
+    pub lines: ArcRwSignal<Vec<String>>,
+    pub done: ArcRwSignal<Option<OperationResult>>,
+    pub dismissed: ArcRwSignal<bool>,
+}
+
+impl Operation {
+    pub fn running(&self) -> bool {
+        self.done.with(|d| d.is_none())
+    }
 }
 
 /// What the file browser dialog is showing (containers use the container drawer instead).
@@ -243,6 +274,15 @@ pub struct Store {
     pub volume_create: RwSignal<Option<VolumeTarget>>,
     /// How far the image pull of the container being created has come.
     pub pull: RwSignal<Option<PullProgress>>,
+    /// Scanners being downloaded, by name.
+    pub tool_installs: RwSignal<std::collections::HashMap<String, ToolInstallProgress>>,
+    pub compose: RwSignal<Option<Vec<ComposeProject>>>,
+    pub compose_selected: RwSignal<Option<String>>,
+    pub compose_deploy: RwSignal<bool>,
+    pub ops: RwSignal<Vec<Operation>>,
+    pub builds: RwSignal<Option<Vec<BuildRecord>>>,
+    /// The New build dialog, filled in for a rebuild.
+    pub build_dialog: RwSignal<Option<BuildSpec>>,
     /// Azure site-to-site connections of Docker networks.
     pub s2s: RwSignal<S2sStatus>,
     /// The network whose Azure dialog (connect, or manage when connected) is open.
@@ -294,6 +334,7 @@ impl Store {
         let collapsed = load_pref("cd.collapsed").map(|v| v == "1").unwrap_or(false);
         let page = match load_pref("cd.page").as_deref() {
             Some("containers") => Page::Containers,
+            Some("compose") => Page::Compose,
             Some("images") => Page::Images,
             Some("volumes") => Page::Volumes,
             Some("networks") => Page::Networks,
@@ -338,6 +379,13 @@ impl Store {
             container_create: RwSignal::new(None),
             volume_create: RwSignal::new(None),
             pull: RwSignal::new(None),
+            tool_installs: RwSignal::new(Default::default()),
+            compose: RwSignal::new(None),
+            compose_selected: RwSignal::new(load_pref("cd.compose").filter(|p| !p.is_empty())),
+            compose_deploy: RwSignal::new(false),
+            ops: RwSignal::new(Vec::new()),
+            builds: RwSignal::new(None),
+            build_dialog: RwSignal::new(None),
             s2s: RwSignal::new(S2sStatus::default()),
             azure_network: RwSignal::new(None),
             rd: RwSignal::new(RdStatus::default()),
@@ -366,6 +414,7 @@ impl Store {
         let key = match page {
             Page::Overview => "overview",
             Page::Containers => "containers",
+            Page::Compose => "compose",
             Page::Images => "images",
             Page::Volumes => "volumes",
             Page::Networks => "networks",

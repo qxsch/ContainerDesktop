@@ -1,7 +1,7 @@
 use crate::components::*;
 use crate::data;
 use crate::pages::{
-    builds::Builds, containers::Containers, create_dialogs::CreateDialogs, dialogs::FilesDialog, drawer::ContainerDrawer, images::Images, kubernetes::Kubernetes,
+    build_run::BuildDialog, builds::Builds, compose::{Compose, DeployDialog}, containers::Containers, create_dialogs::CreateDialogs, dialogs::FilesDialog, drawer::ContainerDrawer, images::Images, kubernetes::Kubernetes,
     net_dialogs::NetworkDialogs, networks::Networks, overview::Overview, resources::{DataDiskBanner, GrowDiskDialog, Resources}, settings::Settings, update::{UpdateBanner, UpdateDialog}, volumes::Volumes,
 };
 use crate::store::*;
@@ -97,6 +97,10 @@ pub fn App() -> impl IntoView {
             if !store.update.with_untracked(|s| s.installing()) {
                 store.update_open.set(false);
             }
+        } else if store.build_dialog.get_untracked().is_some() {
+            store.build_dialog.set(None);
+        } else if store.compose_deploy.get_untracked() {
+            store.compose_deploy.set(false);
         } else if store.disk_grow.get_untracked() {
             store.disk_grow.set(false);
         } else if store.volume_create.get_untracked().is_some() {
@@ -128,6 +132,7 @@ pub fn App() -> impl IntoView {
                 {move || match store.page.get() {
                     Page::Overview => view! { <Overview/> }.into_any(),
                     Page::Containers => view! { <Containers/> }.into_any(),
+                    Page::Compose => view! { <Compose/> }.into_any(),
                     Page::Images => view! { <Images/> }.into_any(),
                     Page::Volumes => view! { <Volumes/> }.into_any(),
                     Page::Networks => view! { <Networks/> }.into_any(),
@@ -146,6 +151,8 @@ pub fn App() -> impl IntoView {
             <FilesDialog/>
             <NetworkDialogs/>
             <CreateDialogs/>
+            <DeployDialog/>
+            <BuildDialog/>
             <UpdateDialog/>
             <GrowDiskDialog/>
             <ConfirmModal/>

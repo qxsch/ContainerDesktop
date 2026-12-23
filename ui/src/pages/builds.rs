@@ -92,8 +92,13 @@ pub fn Builds() -> impl IntoView {
             {page_head(
                 "Builds & cache",
                 engine_line,
-                view! { <button class="btn" on:click=move |_| store.reload()><Icon name="refresh" size=16/>"Refresh"</button> },
+                view! {
+                    <button class="btn" on:click=move |_| store.reload()><Icon name="refresh" size=16/>"Refresh"</button>
+                    <button class="btn primary" on:click=move |_| store.build_dialog.set(Some(BuildSpec::default()))><Icon name="hammer" size=16/>"New build"</button>
+                },
             )}
+
+            {crate::pages::build_run::builds_section(store)}
 
             {move || match store.builders.get() {
                 None => view! { <div class="card">{skeleton_rows(3)}</div> }.into_any(),
@@ -106,7 +111,7 @@ pub fn Builds() -> impl IntoView {
                 Some(report) => {
                     let multiarch = report.builders.iter().any(|b| b.nodes.iter().any(|n| n.platforms.iter().any(|p| p.starts_with("linux/arm64"))));
                     view! {
-                        <div class="section-title">{format!("Builders · {}", report.builders.len())}</div>
+                        <div class="section-title" style="margin-top:26px">{format!("Builders · {}", report.builders.len())}</div>
                         <div class="grid cols-2">{report.builders.into_iter().map(|b| builder_card(store, b)).collect_view()}</div>
                         {(!multiarch).then(|| view! {
                             <div class="card" style="margin-top:16px">

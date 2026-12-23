@@ -41,7 +41,7 @@ winget only installs: the app updates itself from then on, so `winget upgrade --
 </tr>
 <tr>
 <td width="50%" valign="top"><b>New container</b><br>Image, ports, volumes and Windows folders, environment, network, restart policy and limits. A missing image is pulled with progress.<br><br><a href="docs/img/new-container.png"><img src="docs/img/new-container.png" alt="New container dialog"></a></td>
-<td width="50%" valign="top"><b>Logs</b><br>Streaming logs with filter, follow, wrap and timestamps.<br><br><a href="docs/img/drawer-logs.png"><img src="docs/img/drawer-logs.png" alt="Container logs"></a></td>
+<td width="50%" valign="top"><b>Logs</b><br>Streaming logs that recognise JSON, logfmt, stack traces and severities, with level counts, <code>key=value</code> filters, follow, wrap and timestamps.<br><br><a href="docs/img/drawer-logs.png"><img src="docs/img/drawer-logs.png" alt="Container logs"></a></td>
 </tr>
 <tr>
 <td width="50%" valign="top"><b>Terminal</b><br>A real shell in the container (xterm.js over <code>docker exec</code>): bash if the image has it, otherwise sh.<br><br><a href="docs/img/drawer-terminal.png"><img src="docs/img/drawer-terminal.png" alt="Container terminal"></a></td>
@@ -56,7 +56,7 @@ winget only installs: the app updates itself from then on, so `winget upgrade --
 <td width="50%" valign="top"><b>Azure site-to-site (experimental)</b><br>Connect a Docker network to an Azure virtual network over a VPN tunnel, with traffic, DNS and snippets ready to paste.<br><br><a href="docs/img/azure.png"><img src="docs/img/azure.png" alt="Azure site-to-site connection"></a></td>
 </tr>
 <tr>
-<td width="50%" valign="top"><b>Builds and cache</b><br>Every buildx builder with its platforms, and the build cache with what it holds and how much you can prune.<br><br><a href="docs/img/builds.png"><img src="docs/img/builds.png" alt="Builds and cache"></a></td>
+<td width="50%" valign="top"><b>Builds and cache</b><br>Build a folder with the stages and build arguments of its Dockerfile, every step live with cache hits and timings, and a history to rebuild from. Every buildx builder with its platforms, and the build cache with what it holds and how much you can prune.<br><br><a href="docs/img/builds.png"><img src="docs/img/builds.png" alt="Builds and cache"></a></td>
 <td width="50%" valign="top"><b>Kubernetes</b><br>An opt-in single-node k3s cluster: pods, deployments, services and nodes, logs, scale, apply YAML and kubeconfig merge.<br><br><a href="docs/img/kubernetes.png"><img src="docs/img/kubernetes.png" alt="Kubernetes"></a></td>
 </tr>
 <tr>
@@ -77,6 +77,8 @@ And a few more things:
 
 - **Lives in the tray.** The icon shows whether the engine runs, closing the window keeps the app running, and live statistics pause while the window is hidden (both can be turned off in Settings).
 - **[MCP integration](docs/mcp.md).** Use the optional local stdio server with GitHub Copilot, Claude Code or another client. Read the bundled Markdown guides offline, or pair a client for selected Compose projects, diagnostics and filtered logs. The full edition can run approved checks in private microVMs and compare results. No assistant or model is built into the app.
+- **Compose applications.** Deploy a compose file, or YAML written in the app, after a validated preview of its services, ports and volumes. Each application shows its services with scaling, merged logs, its compose file and live progress of up, pull, build, recreate and down. An application that is down stays listed while its compose file is on this machine, ready to bring up again.
+- **Image scans.** SBOMs with Syft, vulnerability scans with Trivy or Grype. The pinned releases download on first use with SHA-256 checks; a copy on `PATH` works too.
 - **[Sandboxes](docs/cdsbx.md) (full edition).** Manage profiles and private Linux microVMs in separate searchable tables. Review the resolved permissions before creating a sandbox, pause or resume it, and change resources while stopped without losing the private disk.
 - **Images and volumes.** Usage, size and attachment counts, prune and remove with confirmation, run a container from an image in one click, load an image into the Kubernetes cluster, create volumes.
 - **Tables that fit.** Columns shrink before a table scrolls sideways; drag a header edge to resize a column, double-click it to fit the window again.
@@ -197,7 +199,7 @@ Nothing is installed until you choose Update now. Each edition updates to the in
 
 ## CI and releases
 
-Three workflows run on Windows runners, sharing the toolchain setup in `.github\actions\setup-windows`; the full edition's system disk is built on Linux runners:
+Three workflows run on Windows runners, sharing the toolchain setup in `.github\actions\setup-windows`; the full edition's system disk is built on Linux runners, and so is a fourth check:
 
 - `ci.yml` runs on pull requests and on pushes to `main`: the tests, a check that the UI crate compiles for WebAssembly, and a build of the backend's system disk with its notices (the Dockerfile checks the root file system's contents, the workflow the manifest, the disk, the notices and the source links). It builds nothing to ship.
 - `release.yml` ships a version, and only when you publish a GitHub release. Create a release for a semantic version tag (GitHub creates the tag if it does not exist) and the workflow builds both MSIs and attaches them, each with a SHA-256 checksum, to that release (`ContainerDesktop-1.0.0-x64-ui.msi`, `ContainerDesktop-1.0.0-x64-full.msi`), together with the links to the source code of everything the full edition bundles (`ContainerDesktop-1.0.0-sources.txt`):
@@ -208,6 +210,7 @@ Three workflows run on Windows runners, sharing the toolchain setup in `.github\
 
   Pushing a tag on its own does nothing. `scripts\set-version.ps1` accepts only stable `vMAJOR.MINOR` or `vMAJOR.MINOR.PATCH` tags and fills in a missing patch with zero. To test a release before production, publish the version you'll eventually promote, such as `v1.0.0`, with GitHub's pre-release flag (`gh release create v1.0.0 --prerelease`); GitHub's pre-release flag is separate from the tag. Promoting it later keeps the same version for the app and MSI. The release script limits major and minor to 255 and patch to 65535. Run the workflow manually with a version for a dry run that uploads the MSIs as workflow artifacts and touches no release. It does not touch winget.
 
+- `pins.yml` runs `scripts\check-pins.ps1` on pull requests: it compares the WSL, Trivy, Grype and Syft releases pinned in `backend\versions.json` with their latest stable releases and warns, with the new asset and SHA-256, when a pin is behind. It never fails the check.
 - `winget.yml` submits the Latest release to [winget](#install-with-winget), and only when you run it by hand (Actions, winget, Run workflow, or `gh workflow run winget.yml`). It takes the release GitHub marks as Latest, the same one the in-app updater offers, so never a draft, a pre-release or a stable release published with `--latest=false`. It checks that the release carries both MSIs with their `.sha256` files and that each MSI matches its checksum file, the digest GitHub recorded for the asset and the tag's version. `scripts\winget\manifests.ps1` then writes the manifests of `qxsch.ContainerDesktop` and `qxsch.ContainerDesktop.UI` and validates them against winget's manifest schema, and `scripts\winget\submit.ps1` opens a pull request in [microsoft/winget-pkgs](https://github.com/microsoft/winget-pkgs) for each with a pinned `wingetcreate`. It skips any version winget-pkgs already has, has an open pull request for or has a newer version than, so a second run submits nothing twice. The winget-pkgs moderators review each pull request, a package's first one more closely. Select `dry_run` to check everything and upload the manifests as an artifact without submitting.
 
   The pull requests come from the account of the classic personal access token in the `WINGET_TOKEN` repository secret, which needs only the `public_repo` scope (wingetcreate does not support fine-grained tokens). The Microsoft Open Source enterprise, which owns winget-pkgs, rejects classic tokens of its members that live longer than 8 days, so a member creates a 7-day token at https://github.com/settings/tokens/new?scopes=public_repo right before running the workflow and stores it with `gh secret set WINGET_TOKEN --repo qxsch/ContainerDesktop`; an expired or rejected token fails the run with that reason before anything is submitted. To submit by hand instead, download the run's `winget-manifests-<version>` artifact, set `WINGET_CREATE_GITHUB_TOKEN` and run `pwsh -File scripts\winget\submit.ps1 -Manifests <folder>`.

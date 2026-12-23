@@ -1,5 +1,6 @@
 use crate::api;
 use crate::components::Icon;
+use crate::pages::scanners::ToolRow;
 use crate::store::{Store, ToastKind};
 use cd_models::*;
 use leptos::prelude::*;
@@ -202,13 +203,15 @@ pub fn Diagnostics() -> impl IntoView {
             </section>
 
             <section class="card">
-                <div class="card-head"><h3>"Optional local tools"</h3><span class="hint">"Tools run locally; install them separately."</span></div>
+                <div class="card-head"><h3>"Local tools"</h3><span class="hint">"Syft, Trivy and Grype download on first use, checked against pinned SHA-256 checksums. Helm comes from PATH."</span></div>
                 <div class="diagnostic-tools">
-                    {move || tools.get().into_iter().map(|tool| view! {
-                        <div class="diagnostic-tool">
-                            <span class="names"><strong>{tool.name.clone()}</strong><span>{if tool.installed { tool.version.clone() } else { "Not installed".to_string() }}</span></span>
-                            {(!tool.installed).then(|| view! { <a class="btn sm" href=tool.install_help target="_blank" rel="noreferrer">"Install guide"</a> })}
-                        </div>
+                    {move || tools.get().into_iter().map(|tool| {
+                        let on_change = Callback::new(move |status: LocalToolStatus| tools.update(|list| {
+                            if let Some(t) = list.iter_mut().find(|t| t.name == status.name) {
+                                *t = status;
+                            }
+                        }));
+                        view! { <ToolRow status=tool on_change=on_change/> }
                     }).collect_view()}
                 </div>
             </section>

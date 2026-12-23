@@ -1,4 +1,5 @@
 use crate::api;
+use crate::pages::scanners;
 use crate::components::*;
 use crate::fmt;
 use crate::store::*;
@@ -85,12 +86,49 @@ pub fn Images() -> impl IntoView {
     let insight_result: RwSignal<Option<ImageInsight>> = RwSignal::new(None);
     let insight_busy = RwSignal::new(false);
     let insight_error = RwSignal::new(String::new());
+    let insight_phase = RwSignal::new(String::new());
+    let insight_tool = RwSignal::new(String::new());
+    let tool_status: RwSignal<Vec<LocalToolStatus>> = RwSignal::new(Vec::new());
+    let load_tools = move || {
+        leptos::task::spawn_local(async move {
+            let mut found = Vec::new();
+            for name in ["syft", "trivy", "grype"] {
+                if let Ok(status) = api::local_tool_status(name).await {
+                    found.push(status);
+                }
+            }
+            tool_status.set(found);
+        });
+    };
+    Effect::new(move |_| {
+        if insight_target.with(Option::is_some) {
+            load_tools();
+        }
+    });
     let run_insight = move |kind: &'static str, tool: &'static str| {
         let Some((image_id, _)) = insight_target.get_untracked() else { return };
         insight_busy.set(true);
         insight_error.set(String::new());
         insight_result.set(None);
+        insight_tool.set(tool.to_string());
+        insight_phase.set(format!("Getting {} ready…", scanners::title(tool)));
         leptos::task::spawn_local(async move {
+            match scanners::ensure(tool).await {
+                Ok(status) => tool_status.update(|list| {
+                    if let Some(t) = list.iter_mut().find(|t| t.name == status.name) {
+                        *t = status;
+                    }
+                }),
+                Err(message) => {
+                    insight_error.set(message);
+                    insight_busy.set(false);
+                    return;
+                }
+            }
+            insight_phase.set(match tool {
+                "syft" => "Cataloguing the packages in the image with Syft…".to_string(),
+                name => format!("Scanning with {}. The first scan also downloads its vulnerability database, which can take a minute.", scanners::title(name)),
+            });
             if kind == "sbom" {
                 match api::image_sbom_generate(&image_id).await {
                     Ok(report) => insight_result.set(Some(ImageInsight::Sbom(report))),
@@ -266,13 +304,35 @@ pub fn Images() -> impl IntoView {
                             insight_result.set(None);
                         }><Icon name="x" size=15/></button>
                     </div>
-                    <p class="muted">"Scanners run locally against this immutable image ID. Syft, Trivy and Grype are optional PATH tools."</p>
-                    <div class="diagnostic-controls">
-                        <button class="btn" disabled=move || insight_busy.get() on:click=move |_| run_insight("sbom", "")>"Generate SBOM (Syft)"</button>
-                        <button class="btn" disabled=move || insight_busy.get() on:click=move |_| run_insight("scan", "trivy")>"Scan with Trivy"</button>
-                        <button class="btn" disabled=move || insight_busy.get() on:click=move |_| run_insight("scan", "grype")>"Scan with Grype"</button>
-                        {move || insight_busy.get().then(|| view! { <span class="muted">"Analysis running…"</span> })}
+                    <p class="muted">"Scans run on this machine against this exact image ID. Container Desktop downloads the pinned Syft, Trivy and Grype releases the first time they are needed and checks every download's SHA-256; a copy on PATH works too."</p>
+                    <div class="scanner-tiles">
+                        {[("sbom", "syft", "Generate SBOM", "list"), ("scan", "trivy", "Scan with Trivy", "shield"), ("scan", "grype", "Scan with Grype", "shield")].into_iter().map(|(kind, tool, label, icon)| view! {
+                            <button class=move || if insight_busy.get() && insight_tool.get() == tool { "scanner-tile running" } else { "scanner-tile" } disabled=move || insight_busy.get() on:click=move |_| run_insight(kind, tool)>
+                                <span class="scanner-icon"><Icon name=icon size=18/></span>
+                                <span class="names">
+                                    <strong>{label}</strong>
+                                    <span>{move || tool_status.with(|list| list.iter().find(|s| s.name == tool).map(scanners::status_line)).unwrap_or_else(|| "Checking…".into())}</span>
+                                </span>
+                            </button>
+                        }).collect_view()}
                     </div>
+                    {move || insight_busy.get().then(|| {
+                        let tool = insight_tool.get();
+                        view! {
+                            <div class="scanner-phase">
+                                {move || {
+                                    let installing = store.tool_installs.with(|m| m.contains_key(&insight_tool.get()));
+                                    (!installing).then(|| view! {
+                                        <div class="tool-progress">
+                                            <span class="pull-title">{move || insight_phase.get()}</span>
+                                            <div class="bar wait"><i></i></div>
+                                        </div>
+                                    })
+                                }}
+                                {scanners::install_progress(store, tool)}
+                            </div>
+                        }
+                    })}
                     {move || (!insight_error.get().is_empty()).then(|| view! { <div class="diagnostic-error">{insight_error.get()}</div> })}
                     {move || insight_result.get().map(|report| match report {
                         ImageInsight::Sbom(sbom) => view! {
@@ -309,7 +369,7 @@ pub fn Images() -> impl IntoView {
                                 } else {
                                     view! { <div class="table-wrap"><table class="table"><thead><tr><th>"Severity"</th><th>"ID"</th><th>"Package"</th><th>"Installed"</th><th>"Fixed"</th><th>"Details"</th></tr></thead>
                                     <tbody>{report.findings.into_iter().take(200).map(|finding| view! {
-                                        <tr class="row"><td>{finding.severity}</td><td class="mono">{finding.id}</td><td>{finding.package}</td><td class="mono">{finding.installed_version}</td><td class="mono">{finding.fixed_version}</td><td>{finding.title}</td></tr>
+                                        <tr class="row"><td><span class=severity_class(&finding.severity)>{finding.severity.clone()}</span></td><td class="mono">{finding.id}</td><td>{finding.package}</td><td class="mono">{finding.installed_version}</td><td class="mono">{finding.fixed_version}</td><td>{finding.title}</td></tr>
                                     }).collect_view()}</tbody></table></div> }.into_any()
                                 }}
                             </div>
@@ -319,5 +379,14 @@ pub fn Images() -> impl IntoView {
             })}
             {bulk_bar(selection, "image", delete_selected)}
         </div>
+    }
+}
+
+fn severity_class(severity: &str) -> &'static str {
+    match severity.to_ascii_uppercase().as_str() {
+        "CRITICAL" => "badge bad",
+        "HIGH" => "badge warn",
+        "MEDIUM" => "badge info",
+        _ => "badge",
     }
 }

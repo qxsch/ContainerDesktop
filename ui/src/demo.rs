@@ -4,10 +4,8 @@ use cd_models::*;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
-use leptos::prelude::{set_interval_with_handle, IntervalHandle};
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
 use std::time::Duration;
 
 type Listener = Box<dyn FnMut(&str)>;
@@ -197,7 +195,7 @@ fn start_ticker() {
     leptos::prelude::set_interval(tick, Duration::from_secs(1));
 }
 
-fn rnd() -> f64 {
+pub(crate) fn rnd() -> f64 {
     js_sys::Math::random()
 }
 
@@ -324,7 +322,7 @@ fn find_index(id: &str) -> Option<usize> {
     with(|d| d.containers.iter().position(|c| c.id == id))
 }
 
-fn action(id: &str, act: ContainerAction) -> Result<(), String> {
+pub(crate) fn action(id: &str, act: ContainerAction) -> Result<(), String> {
     let idx = find_index(id).ok_or("No such container")?;
     with(|d| {
         let cid = d.containers[idx].id.clone();
@@ -359,67 +357,18 @@ fn action(id: &str, act: ContainerAction) -> Result<(), String> {
     Ok(())
 }
 
-const LOG_LINES: [&str; 10] = [
-    "\u{1b}[32mINFO\u{1b}[0m  server listening on :3000",
-    "\u{1b}[36mGET\u{1b}[0m /api/products?limit=24 200 14ms",
-    "\u{1b}[36mGET\u{1b}[0m /api/cart 200 6ms",
-    "\u{1b}[33mWARN\u{1b}[0m slow query detected (212ms): SELECT * FROM orders WHERE status = $1",
-    "\u{1b}[36mPOST\u{1b}[0m /api/cart/items 201 22ms",
-    "\u{1b}[32mINFO\u{1b}[0m cache hit ratio 0.94",
-    "\u{1b}[36mGET\u{1b}[0m /healthz 200 1ms",
-    "\u{1b}[31mERROR\u{1b}[0m upstream timeout contacting payments (retrying 1/3)",
-    "\u{1b}[36mGET\u{1b}[0m /static/app.8c1f.js 304 2ms",
-    "\u{1b}[90mDEBUG\u{1b}[0m pool: 4 idle, 2 active",
-];
-
-fn start_logs(timestamps: bool) -> String {
-    let stream_id = with(|d| {
+/// Opens a demo stream; it stays open until `stop_logs` closes it.
+pub(crate) fn open_stream() -> String {
+    with(|d| {
         let id = format!("demo-log-{}", d.stream_seq);
         d.stream_seq += 1;
         d.streams.insert(id.clone());
         id
-    });
-    let step = Rc::new(Cell::new(0usize));
-    let emit_lines = {
-        let stream_id = stream_id.clone();
-        let step = step.clone();
-        move |count: usize| {
-            let lines = (0..count)
-                .map(|_| {
-                    step.set(step.get() + 1);
-                    let ts = timestamps.then(|| js_sys::Date::new_0().to_iso_string().as_string().unwrap_or_default());
-                    let text = LOG_LINES[(step.get() * 7 + (rnd() * 3.0) as usize) % LOG_LINES.len()].to_string();
-                    LogLine { ts, stderr: text.contains("ERROR"), text }
-                })
-                .collect();
-            emit(events::LOGS, &LogBatch { stream_id: stream_id.clone(), lines, ended: false });
-        }
-    };
-    // The backlog is sent slightly later so the UI has subscribed to the stream by then.
-    let sid = stream_id.clone();
-    leptos::prelude::set_timeout(
-        move || {
-            if !with(|d| d.streams.contains(&sid)) {
-                return;
-            }
-            emit_lines(60);
-            let handle: Rc<Cell<Option<IntervalHandle>>> = Rc::new(Cell::new(None));
-            let handle_inner = handle.clone();
-            let started = set_interval_with_handle(
-                move || {
-                    if with(|d| d.streams.contains(&sid)) {
-                        emit_lines(1 + (rnd() * 2.0) as usize);
-                    } else if let Some(h) = handle_inner.take() {
-                        h.clear();
-                    }
-                },
-                Duration::from_millis(900),
-            );
-            handle.set(started.ok());
-        },
-        Duration::from_millis(120),
-    );
-    stream_id
+    })
+}
+
+pub(crate) fn stream_open(id: &str) -> bool {
+    with(|d| d.streams.contains(id))
 }
 
 pub(crate) fn ok<T: Serialize>(v: T) -> Result<String, String> {
@@ -436,6 +385,17 @@ pub async fn handle_async(cmd: &str, args_json: &str) -> Result<String, String> 
         let args: Value = serde_json::from_str(args_json).unwrap_or(Value::Null);
         return crate::demo_create::create_container(&args).await;
     }
+    if cmd == "tool_install" {
+        let args: Value = serde_json::from_str(args_json).unwrap_or(Value::Null);
+        return crate::demo_tools::install(&args).await;
+    }
+    // Scans take a moment, so their progress can be seen.
+    if matches!(cmd, "image_scan" | "image_sbom_generate") {
+        crate::demo_create::sleep(1600).await;
+    }
+    if cmd == "compose_preview" {
+        crate::demo_create::sleep(700).await;
+    }
     handle(cmd, args_json)
 }
 
@@ -445,6 +405,9 @@ pub fn handle(cmd: &str, args_json: &str) -> Result<String, String> {
     match cmd {
         "mcp_dashboard" | "mcp_admin" | "mcp_recipes" => crate::demo_mcp::handle(cmd, args),
         "sandbox_inventory" | "sandbox_manage" | "sandbox_agent" => crate::demo_sandboxes::handle(cmd, args),
+        "local_tool_status" | "tool_remove" => crate::demo_tools::handle(cmd, &args),
+        "compose_projects" | "compose_files" | "compose_action" | "compose_forget" | "compose_preview" | "compose_deploy" | "operation_cancel" | "dockerfile_info" | "build_start"
+        | "build_history" | "build_history_remove" | "pick_path" => crate::demo_ops::handle(cmd, &args),
         "engine_status" => ok(status()),
         "engine_info" => ok(info()),
         "list_contexts" => ok(vec![
@@ -528,7 +491,11 @@ pub fn handle(cmd: &str, args_json: &str) -> Result<String, String> {
                 },
             ],
         }),
-        "start_logs" => ok(start_logs(args.get("timestamps").and_then(|v| v.as_bool()).unwrap_or(false))),
+        "start_logs" => ok(crate::demo_logs::start(vec![LogTarget { id: arg_str(&args, "id"), label: String::new() }], args.get("timestamps").and_then(|v| v.as_bool()).unwrap_or(false))),
+        "start_merged_logs" => {
+            let targets: Vec<LogTarget> = args.get("targets").cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
+            ok(crate::demo_logs::start(targets, args.get("timestamps").and_then(|v| v.as_bool()).unwrap_or(false)))
+        }
         "stop_logs" => {
             let id = arg_str(&args, "stream_id");
             with(|d| d.streams.remove(&id));

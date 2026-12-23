@@ -1336,17 +1336,6 @@ pub fn handle(cmd: &str, args: &Value) -> Result<String, String> {
             revision: 2, updated: "5 minutes ago".into(), status: "deployed".into(), chart: "hello-1.2.0".into(),
             app_version: "2.4.1".into(), description: "Upgrade complete".into(),
         }]),
-        "local_tool_status" => {
-            let name = arg_str(args, "name");
-            let (installed, version, help) = match name.as_str() {
-                "helm" => (true, "v3.17.1", "https://helm.sh/docs/intro/install/"),
-                "syft" => (true, "syft 1.20.0", "https://github.com/anchore/syft#installation"),
-                "trivy" => (false, "", "https://trivy.dev/latest/getting-started/installation/"),
-                "grype" => (false, "", "https://github.com/anchore/grype#installation"),
-                _ => return Err("Unsupported local tool.".into()),
-            };
-            ok(LocalToolStatus { name, installed, version: version.into(), install_help: help.into() })
-        }
         "diagnostics_overview" => ok(DiagnosticsOverview {
             app_version: env!("CARGO_PKG_VERSION").into(), engine_connected: true,
             engine_version: "29.1.0".into(), backend_status: "Demo engine".into(),

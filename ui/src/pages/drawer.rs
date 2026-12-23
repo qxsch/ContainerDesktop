@@ -1,17 +1,14 @@
 use crate::api;
 use crate::charts::{self, Series};
 use crate::components::*;
-use crate::data;
 use crate::fmt;
 use crate::pages::files::FileBrowser;
+use crate::pages::logs::{LogSource, LogViewer};
 use crate::pages::terminal::TerminalView;
 use crate::store::*;
 use cd_models::*;
 use leptos::prelude::*;
-use std::rc::Rc;
 
-const MAX_LOG_LINES: usize = 5000;
-const VISIBLE_LOG_LINES: usize = 1500;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -169,7 +166,7 @@ fn DrawerBody(id: String) -> impl IntoView {
             }>
                 {move || match tab.get() {
                     Tab::Overview => view! { <OverviewTab id=id_overview.clone() summary=summary detail=detail/> }.into_any(),
-                    Tab::Logs => view! { <LogsView id=id_logs.clone()/> }.into_any(),
+                    Tab::Logs => view! { <LogViewer source=LogSource::Container(id_logs.clone())/> }.into_any(),
                     Tab::Terminal => view! { <TerminalView id=id_term.clone() running=running/> }.into_any(),
                     Tab::Files => view! { <FileBrowser base=FsTarget::Container { id: id_files.clone() }/> }.into_any(),
                     Tab::Stats => view! { <StatsTab id=id_stats.clone()/> }.into_any(),
@@ -372,181 +369,4 @@ fn StatsTab(id: String) -> impl IntoView {
             }.into_any()
         }}
     }
-}
-
-struct LogState {
-    stream: Option<String>,
-    disposed: bool,
-    seq: u64,
-}
-
-#[component]
-fn LogsView(id: String) -> impl IntoView {
-    let store = expect_context::<Store>();
-    let lines: RwSignal<Vec<(u64, LogLine)>> = RwSignal::new(Vec::new());
-    let filter = RwSignal::new(String::new());
-    let follow = RwSignal::new(true);
-    let wrap = RwSignal::new(false);
-    let timestamps = RwSignal::new(false);
-    let ended = RwSignal::new(false);
-    let state = StoredValue::new_local(LogState { stream: None, disposed: false, seq: 0 });
-    let view_ref = NodeRef::<leptos::html::Div>::new();
-
-    let stop_stream = move || {
-        if let Some(stream_id) = state.try_update_value(|s| s.stream.take()).flatten() {
-            data::unsubscribe_logs(&stream_id);
-            leptos::task::spawn_local(async move {
-                let _ = api::stop_logs(&stream_id).await;
-            });
-        }
-    };
-
-    Effect::new(move |_| {
-        let with_ts = timestamps.get();
-        stop_stream();
-        lines.set(Vec::new());
-        ended.set(false);
-        let id = id.clone();
-        leptos::task::spawn_local(async move {
-            match api::start_logs(&id, Some(400), with_ts).await {
-                Ok(stream_id) => {
-                    if state.with_value(|s| s.disposed) {
-                        let _ = api::stop_logs(&stream_id).await;
-                        return;
-                    }
-                    let sink: Rc<dyn Fn(LogBatch)> = Rc::new(move |batch: LogBatch| {
-                        if batch.ended {
-                            ended.set(true);
-                        }
-                        if batch.lines.is_empty() {
-                            return;
-                        }
-                        let mut seq = state.with_value(|s| s.seq);
-                        let numbered: Vec<(u64, LogLine)> = batch
-                            .lines
-                            .into_iter()
-                            .map(|l| {
-                                seq += 1;
-                                (seq, l)
-                            })
-                            .collect();
-                        state.update_value(|s| s.seq = seq);
-                        lines.update(|v| {
-                            v.extend(numbered);
-                            if v.len() > MAX_LOG_LINES {
-                                let excess = v.len() - MAX_LOG_LINES;
-                                v.drain(..excess);
-                            }
-                        });
-                    });
-                    data::subscribe_logs(&stream_id, sink);
-                    state.update_value(|s| s.stream = Some(stream_id));
-                }
-                Err(e) => store.toast(ToastKind::Bad, format!("Could not open logs: {e}")),
-            }
-        });
-    });
-
-    on_cleanup(move || {
-        state.update_value(|s| s.disposed = true);
-        stop_stream();
-    });
-
-    let visible = move || {
-        let needle = filter.get().to_lowercase();
-        lines.with(|v| {
-            let mut out: Vec<(u64, LogLine)> = v
-                .iter()
-                .rev()
-                .filter(|(_, l)| needle.is_empty() || l.text.to_lowercase().contains(&needle))
-                .take(VISIBLE_LOG_LINES)
-                .cloned()
-                .collect();
-            out.reverse();
-            out
-        })
-    };
-
-    Effect::new(move |_| {
-        lines.track();
-        if follow.get_untracked() {
-            request_animation_frame(move || {
-                if let Some(el) = view_ref.get_untracked() {
-                    el.set_scroll_top(el.scroll_height());
-                }
-            });
-        }
-    });
-
-    let copy_all = move |_| {
-        let text = lines.with(|v| v.iter().map(|(_, l)| strip_ansi(&l.text)).collect::<Vec<_>>().join("\n"));
-        api::copy_text(&text);
-        store.toast(ToastKind::Info, "Logs copied");
-    };
-
-    view! {
-        <div class="log-toolbar">
-            <div class="input-wrap">
-                <Icon name="search" size=15/>
-                <input class="input" style="height:30px" placeholder="Filter lines" prop:value=move || filter.get() on:input=move |ev| filter.set(event_target_value(&ev))/>
-            </div>
-            <button class=move || if follow.get() { "btn sm primary" } else { "btn sm" } on:click=move |_| {
-                let next = !follow.get_untracked();
-                follow.set(next);
-                if next {
-                    if let Some(el) = view_ref.get_untracked() {
-                        el.set_scroll_top(el.scroll_height());
-                    }
-                }
-            }><Icon name="arrow-down" size=14/>"Follow"</button>
-            <button class=move || if wrap.get() { "btn sm primary" } else { "btn sm" } on:click=move |_| wrap.update(|w| *w = !*w)>"Wrap"</button>
-            <button class=move || if timestamps.get() { "btn sm primary" } else { "btn sm" } on:click=move |_| timestamps.update(|t| *t = !*t)><Icon name="clock" size=14/>"Time"</button>
-            <span style="flex:1"></span>
-            <span class="faint num" style="font-size:12px">{move || format!("{} lines", lines.with(|v| v.len()))}</span>
-            <button class="btn sm ghost icon-only" title="Copy" on:click=copy_all><Icon name="copy" size=14/></button>
-            <button class="btn sm ghost icon-only" title="Clear" on:click=move |_| lines.set(Vec::new())><Icon name="trash" size=14/></button>
-        </div>
-        <div
-            class=move || if wrap.get() { "log-view wrap" } else { "log-view" }
-            node_ref=view_ref
-            on:scroll=move |_| {
-                if let Some(el) = view_ref.get_untracked() {
-                    let at_bottom = el.scroll_height() - el.scroll_top() - el.client_height() < 36;
-                    if follow.get_untracked() != at_bottom {
-                        follow.set(at_bottom);
-                    }
-                }
-            }
-        >
-            <For each=visible key=|(seq, _)| *seq let:item>
-                {
-                    let (_, line) = item;
-                    view! {
-                        <div class=if line.stderr { "log-line err" } else { "log-line" }>
-                            {line.ts.clone().map(|ts| view! { <span class="ts">{ts.replace('T', " ").chars().take(23).collect::<String>()}</span> })}
-                            <span class="msg" inner_html=fmt::ansi_to_html(&line.text)></span>
-                        </div>
-                    }
-                }
-            </For>
-            {move || (lines.with(|v| v.is_empty())).then(|| view! { <div class="faint" style="padding:18px 16px">{if ended.get() { "No log output." } else { "Waiting for log output…" }}</div> })}
-        </div>
-    }
-}
-
-fn strip_ansi(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\u{1b}' && chars.peek() == Some(&'[') {
-            for n in chars.by_ref() {
-                if n.is_ascii_alphabetic() {
-                    break;
-                }
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
 }

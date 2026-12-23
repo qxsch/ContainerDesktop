@@ -182,6 +182,9 @@ pub async fn stop_logs(stream_id: &str) -> Result<(), String> {
     }
     call("stop_logs", &A { stream_id }).await
 }
+pub async fn start_merged_logs(targets: &[LogTarget], tail: Option<u32>, timestamps: bool) -> Result<String, String> {
+    call("start_merged_logs", &serde_json::json!({ "targets": targets, "tail": tail, "timestamps": timestamps })).await
+}
 pub async fn open_url(url: &str) -> Result<(), String> {
     #[derive(Serialize)]
     struct A<'a> {
@@ -423,6 +426,12 @@ pub async fn set_prefs(prefs: &AppPrefs) -> Result<(), String> {
 pub async fn local_tool_status(name: &str) -> Result<LocalToolStatus, String> {
     call("local_tool_status", &serde_json::json!({ "name": name })).await
 }
+pub async fn tool_install(name: &str) -> Result<LocalToolStatus, String> {
+    call("tool_install", &serde_json::json!({ "name": name })).await
+}
+pub async fn tool_remove(name: &str) -> Result<LocalToolStatus, String> {
+    call("tool_remove", &serde_json::json!({ "name": name })).await
+}
 pub async fn image_sbom_generate(image_id: &str) -> Result<ImageSbom, String> {
     call("image_sbom_generate", &serde_json::json!({ "image_id": image_id })).await
 }
@@ -464,4 +473,45 @@ pub async fn update_install() -> Result<(), String> {
 }
 pub async fn update_cancel() -> Result<(), String> {
     call("update_cancel", &NoArgs {}).await
+}
+
+// ---------- Compose and builds ----------
+
+pub async fn operation_cancel(op_id: &str) -> Result<(), String> {
+    call("operation_cancel", &serde_json::json!({ "op_id": op_id })).await
+}
+pub async fn compose_projects() -> Result<Vec<ComposeProject>, String> {
+    call("compose_projects", &NoArgs {}).await
+}
+pub async fn compose_files(project: &str) -> Result<Vec<ComposeFile>, String> {
+    call("compose_files", &serde_json::json!({ "project": project })).await
+}
+pub async fn compose_action(project: &str, action: &str, services: &[String], replicas: Option<u32>) -> Result<String, String> {
+    call("compose_action", &serde_json::json!({ "project": project, "action": action, "services": services, "replicas": replicas })).await
+}
+pub async fn compose_forget(project: &str) -> Result<(), String> {
+    call("compose_forget", &serde_json::json!({ "project": project })).await
+}
+pub async fn compose_preview(spec: &ComposeDeploy) -> Result<ComposePreview, String> {
+    call("compose_preview", &serde_json::json!({ "spec": spec })).await
+}
+pub async fn compose_deploy(spec: &ComposeDeploy) -> Result<String, String> {
+    call("compose_deploy", &serde_json::json!({ "spec": spec })).await
+}
+pub async fn dockerfile_info(spec: &BuildSpec) -> Result<DockerfileInfo, String> {
+    call("dockerfile_info", &serde_json::json!({ "spec": spec })).await
+}
+pub async fn build_start(spec: &BuildSpec) -> Result<String, String> {
+    call("build_start", &serde_json::json!({ "spec": spec })).await
+}
+pub async fn build_history() -> Result<Vec<BuildRecord>, String> {
+    call("build_history", &NoArgs {}).await
+}
+pub async fn build_history_remove(id: Option<&str>) -> Result<(), String> {
+    call("build_history_remove", &serde_json::json!({ "id": id })).await
+}
+/// The system's open dialog; `filters` pairs a label with patterns such as `*.yaml;*.yml`.
+pub async fn pick_path(folder: bool, title: &str, start: Option<&str>, filters: &[(&str, &str)]) -> Result<Option<String>, String> {
+    let filters: Vec<KeyValue> = filters.iter().map(|(k, v)| KeyValue { key: k.to_string(), value: v.to_string() }).collect();
+    call("pick_path", &serde_json::json!({ "folder": folder, "title": title, "start": start, "filters": filters })).await
 }

@@ -24,6 +24,20 @@
     "version": "v0.9.14",
     "windowsSha256": "9c775ddb9178d1b13c209faad9b851ce414d0099745f7dd557300ae54d50829f"
   },
+  "scanners": {
+    "trivy": {
+      "version": "0.77.0",
+      "windowsZipSha256": "a9edb7f1fa8cc1617368dc9012a949448f37e0649f3995028bf15d0915115ceb"
+    },
+    "syft": {
+      "version": "1.58.0",
+      "windowsZipSha256": "ded1dc54ffa38b527ec49d075ae3725ed1b772582c0388a848cfdaebbae73d5f"
+    },
+    "grype": {
+      "version": "0.124.0",
+      "windowsZipSha256": "e9d699622f579ee1b0d59b2bac2a1acdde839a47f7fe38226310c694c278bcbb"
+    }
+  },
   "binfmt": {
     "image": "tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0",
     "platforms": "arm64,arm,riscv64,ppc64le,s390x"

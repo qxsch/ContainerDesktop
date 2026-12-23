@@ -7,15 +7,17 @@ mod create;
 mod files;
 mod host;
 mod insights;
+mod ops;
 mod telemetry;
 mod toast;
+mod tools;
 mod update;
 
 use cd_engine::exec::Terminal;
 use cd_engine::{backend, builders, contexts, logs, Engine, EngineManager};
 use cd_models::{
     events, AppPrefs, BuildersReport, ContainerAction, ContainerDetail, ContainerSummary, ContextInfo,
-    DiskUsage, EngineEvent, EngineInfo, EngineStatus, ImageSummary, LogBatch, NetworkSummary,
+    DiskUsage, EngineEvent, EngineInfo, EngineStatus, ImageSummary, LogBatch, LogTarget, NetworkSummary,
     PruneResult, StatsSnapshot,
 };
 use std::collections::HashMap;
@@ -197,6 +199,24 @@ fn stop_logs(state: State<'_, AppState>, stream_id: String) {
     }
 }
 
+/// One stream for several containers, such as the services of a Compose project; stopped like any log stream.
+#[tauri::command(rename_all = "snake_case")]
+async fn start_merged_logs(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    targets: Vec<LogTarget>,
+    tail: Option<u32>,
+    timestamps: bool,
+) -> Result<String, String> {
+    let engine = state.engine()?;
+    let stream_id = format!("log-{}", state.next_stream.fetch_add(1, Ordering::Relaxed));
+    let handle = logs::spawn_merged(engine, targets, stream_id.clone(), tail, timestamps, move |batch: LogBatch| {
+        let _ = app.emit(events::LOGS, batch);
+    });
+    state.log_streams.lock().unwrap().insert(stream_id.clone(), handle);
+    Ok(stream_id)
+}
+
 #[tauri::command(rename_all = "snake_case")]
 fn open_url(app: AppHandle, url: String) -> Result<(), String> {
     if !(url.starts_with("http://") || url.starts_with("https://")) {
@@ -317,7 +337,20 @@ pub fn run() {
             list_builders,
             start_logs,
             stop_logs,
+            start_merged_logs,
             open_url,
+            ops::operation_cancel,
+            ops::compose_projects,
+            ops::compose_files,
+            ops::compose_action,
+            ops::compose_forget,
+            ops::compose_preview,
+            ops::compose_deploy,
+            ops::dockerfile_info,
+            ops::build_start,
+            ops::build_history,
+            ops::build_history_remove,
+            ops::pick_path,
             files::image_layers,
             files::fs_list,
             files::fs_read,
@@ -374,6 +407,8 @@ pub fn run() {
             cluster::kube_load_image,
             cluster::kube_kubeconfig,
             insights::local_tool_status,
+            tools::tool_install,
+            tools::tool_remove,
             insights::image_sbom_generate,
             insights::image_sbom_export,
             insights::image_scan,
