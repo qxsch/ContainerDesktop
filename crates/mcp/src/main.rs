@@ -52,9 +52,46 @@ fn connect() -> Result<Pipe> {
     Ok(Box::new(pipe))
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 fn connect() -> Result<Pipe> {
-    anyhow::bail!("Desktop tools require Windows")
+    use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
+    let socket = std::os::unix::net::UnixStream::connect(cd_models::mcp::pipe_name())
+        .context("Open Container Desktop and enable MCP")?;
+    // Never give a pairing token to an unrelated process that took over the socket.
+    let mut pid: libc::pid_t = 0;
+    let mut len = std::mem::size_of_val(&pid) as libc::socklen_t;
+    let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    let n = unsafe {
+        ensure!(
+            libc::getsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_LOCAL,
+                libc::LOCAL_PEERPID,
+                (&raw mut pid).cast(),
+                &mut len,
+            ) == 0
+                && pid > 0,
+            "Cannot identify MCP broker"
+        );
+        libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32)
+    };
+    ensure!(n > 0, "Cannot verify MCP broker");
+    let image = std::path::Path::new(std::ffi::OsStr::from_bytes(&buf[..n as usize]));
+    ensure!(
+        image.canonicalize()?
+            == std::env::current_exe()?
+                .canonicalize()?
+                .with_file_name("containerdesktop")
+                .canonicalize()?,
+        "Unexpected MCP broker executable"
+    );
+    socket.set_nonblocking(true)?;
+    Ok(Box::new(tokio::net::UnixStream::from_std(socket)?))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn connect() -> Result<Pipe> {
+    anyhow::bail!("Desktop tools require Windows or macOS")
 }
 
 struct Adapter {
@@ -71,7 +108,7 @@ impl Adapter {
         let sandbox = match args.as_slice() {
             [] => None,
             [flag, name] if flag == "--sandbox" && !name.is_empty() => Some(name.clone()),
-            _ => anyhow::bail!("Usage: cd-mcp.exe [--sandbox NAME]"),
+            _ => anyhow::bail!("Usage: {} [--sandbox NAME]", cd_models::mcp::ADAPTER),
         };
         if let Some(token) = std::env::var_os("CD_MCP_TOKEN") {
             let token = token

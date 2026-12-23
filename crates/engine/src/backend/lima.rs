@@ -189,8 +189,8 @@ pub(super) fn forget_probe() {}
 
 // ----- the docker CLI -----
 
-/// Registers the engine's Docker context and the CLI plugins, and links the bundled `docker` CLI into
-/// `~/.container-desktop/bin` (and `/usr/local/bin`, when that is writable and has no `docker` yet). `adopt` also
+/// Registers the engine's Docker context and the CLI plugins, and links the bundled `docker` and
+/// `cdsbx` CLIs into `~/.container-desktop/bin` (and `/usr/local/bin`, when that is writable and has none yet). `adopt` also
 /// makes the engine the CLI's current context.
 pub fn prepare_cli(adopt: bool) -> std::io::Result<()> {
     integration::apply(&endpoint(), "Container Desktop backend (Lima VM)", plugins_dir().as_deref(), adopt)?;
@@ -206,7 +206,7 @@ fn link_cli(cli: &Path) -> std::io::Result<()> {
     for entry in std::fs::read_dir(cli)?.flatten() {
         let path = entry.path();
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
-        if !path.is_file() || !(name == "docker" || name.starts_with("docker-credential-")) {
+        if !path.is_file() || !(name == "docker" || name == "cdsbx" || name.starts_with("docker-credential-")) {
             continue;
         }
         let link = bin.join(name);

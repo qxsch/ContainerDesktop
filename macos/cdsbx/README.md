@@ -6,6 +6,52 @@ On macOS it runs on Apple's Virtualization framework. The CLI, profiles and netw
 
 Apple silicon only for now.
 
+## How the microVMs work
+
+A microVM is a real virtual machine with its own Linux kernel, cut down to what one sandbox needs: no BIOS, no graphics,
+no emulated legacy hardware. That is why it starts in about 0.3 seconds and still isolates like a VM, while a container
+shares its kernel with every other container.
+
+Three layers make one. Only the lower two differ between the systems:
+
+| Layer | Windows | macOS |
+|---|---|---|
+| Sandbox tool: profiles, policies, workspaces, broker | `cdsbx` | `cdsbx`, the same code |
+| Virtual machine monitor (VMM): one process per VM that gives it memory, disks and connections | OpenVMM, through Microsoft NVX | `cdsbx-vmm`, a small Swift program on Apple's Virtualization framework |
+| Hypervisor: the part of the system that runs guest code directly on the processor | Windows Hypervisor Platform | Apple's hypervisor, built into macOS |
+
+OpenVMM's place is taken by Apple's own framework, so macOS needs no extra hypervisor, driver or administrator rights.
+NVX has no macOS or arm64 backend, which is why OpenVMM is not used here.
+
+```mermaid
+flowchart TB
+    U["cdsbx or the app's Sandboxes page"] --> V["cdsbx-vmm<br/>one process per sandbox"]
+    V --> F["Apple Virtualization framework"] --> H["macOS hypervisor"]
+    H --> G
+    subgraph G["microVM"]
+        K["own Linux kernel"] --> I["cdsbx-init"] --> W["your command, shell or private Docker"]
+    end
+    G -- "vsock: commands, output, network" --> V
+    V -- "only what the policy allows" --> N["Internet"]
+```
+
+What happens on `cdsbx run -- COMMAND`:
+
+1. `cdsbx` checks the profile and policy and starts `cdsbx-vmm`.
+2. `cdsbx-vmm` creates the VM with a read-only system disk (shared by all sandboxes), an empty private disk for changes
+   and the folders you share, if any.
+3. The kernel boots straight into `cdsbx-init`, which runs the command and streams its output over vsock, a direct
+   channel between the VM and the Mac that is not a network.
+4. The command ends, the VM powers off and its private disk is deleted. A named sandbox (`cdsbx create`) keeps it.
+
+The VM has no network card. Its traffic goes over vsock to `cdsbx-vmm`, which checks every connection against the policy
+([Network enforcement](#network-enforcement)). If the process that owns a sandbox ends, `cdsbx-vmm` stops the VM.
+
+`cdsbx pool serve` keeps one VM booted and waiting, so the next command only has to be handed over (about 34 ms).
+
+The full edition's Docker engine is separate: one long-running Linux VM, managed by Lima on the same Apple framework, in
+which all your containers run. A microVM is made for a single sandbox and usually lives briefly.
+
 ## Separation from the Windows code
 
 Everything for macOS lives in this directory. The repository's own sources are not modified:

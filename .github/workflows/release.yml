@@ -239,8 +239,16 @@ jobs:
   #   variable APPLE_SIGNING_IDENTITY  optional, when the certificate holds more than one Developer ID identity
   #
   # Without them the apps are signed ad hoc and not notarized, like the MSIs are not code-signed.
+  # The Linux side of cdsbx for macOS, which the full edition for Apple silicon bundles.
+  cdsbx-macos:
+    name: cdsbx for macOS
+    uses: ./.github/workflows/cdsbx-macos-parts.yml
+
   macos:
     name: macOS DMG (${{ matrix.arch }}, ${{ matrix.edition }})
+    needs: cdsbx-macos
+    # Without the cdsbx parts only the full edition for Apple silicon fails.
+    if: ${{ !cancelled() }}
     runs-on: macos-latest
     strategy:
       fail-fast: false
@@ -283,19 +291,40 @@ jobs:
           IDENTITY: ${{ steps.signing.outputs.identity }}
         run: macos/release/sign-tools.sh backend/dist-macos "$IDENTITY"
 
+      # The full edition for Apple silicon has the Sandboxes pages: cdsbx with its runtime, built for macOS.
+      - name: Download the Linux parts of cdsbx
+        if: matrix.edition == 'full' && matrix.arch == 'arm64'
+        uses: actions/download-artifact@v4
+        with:
+          name: cdsbx-macos-linux-parts
+          path: target/cdsbx-macos
+
+      - name: Build cdsbx for macOS
+        if: matrix.edition == 'full' && matrix.arch == 'arm64'
+        env:
+          CDSBX_SIGN_IDENTITY: ${{ steps.signing.outputs.identity }}
+        run: macos/cdsbx/scripts/build.sh
+
       # With a Developer ID, Tauri signs the app and, given the APPLE_API_* variables, notarizes and staples it.
       - name: Build the disk image
         env:
           IDENTITY: ${{ steps.signing.outputs.identity }}
+          CD_SIGN_IDENTITY: ${{ steps.signing.outputs.identity }}
         run: |
           set -euo pipefail
           configs=()
-          if [ "${{ matrix.edition }}" = full ]; then configs+=(--config src-tauri/tauri.macos.full.conf.json); fi
           if [ "$IDENTITY" != - ]; then
             python3 -c 'import json,sys; print(json.dumps({"bundle": {"macOS": {"signingIdentity": sys.argv[1]}}}))' "$IDENTITY" > "$RUNNER_TEMP/signing.json"
             configs+=(--config "$RUNNER_TEMP/signing.json")
           fi
-          cargo tauri build --ci --target "$TARGET" ${configs[@]+"${configs[@]}"}
+          if [ "${{ matrix.edition }}-${{ matrix.arch }}" = full-arm64 ]; then
+            macos/release/build-full.sh ${configs[@]+"${configs[@]}"}
+            echo "DMG_DIR=target/macos-app/cargo/$TARGET/release/bundle/dmg" >> "$GITHUB_ENV"
+          else
+            if [ "${{ matrix.edition }}" = full ]; then configs+=(--config src-tauri/tauri.macos.full.conf.json); fi
+            cargo tauri build --ci --target "$TARGET" ${configs[@]+"${configs[@]}"}
+            echo "DMG_DIR=target/$TARGET/release/bundle/dmg" >> "$GITHUB_ENV"
+          fi
 
       # The disk image too, so that it opens without a network check; the app inside is already notarized.
       - name: Sign and notarize the disk image
@@ -304,7 +333,7 @@ jobs:
           IDENTITY: ${{ steps.signing.outputs.identity }}
         run: |
           set -euo pipefail
-          built=(target/"$TARGET"/release/bundle/dmg/*.dmg)
+          built=("$DMG_DIR"/*.dmg)
           codesign --force --timestamp --sign "$IDENTITY" "${built[0]}"
           if [ -n "${APPLE_API_KEY_PATH:-}" ]; then macos/release/notarize.sh "${built[0]}"; fi
 
@@ -314,7 +343,7 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
-          built=(target/"$TARGET"/release/bundle/dmg/*.dmg)
+          built=("$DMG_DIR"/*.dmg)
           [ ${#built[@]} -eq 1 ] || { echo "Expected one disk image, found: ${built[*]}"; exit 1; }
           mkdir -p dist-release
           name="ContainerDesktop-$VERSION-macos-${{ matrix.arch }}-${{ matrix.edition }}.dmg"

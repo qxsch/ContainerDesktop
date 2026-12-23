@@ -1,0 +1,36 @@
+name: cdsbx Linux parts for macOS
+
+# The kernels, guest images and notices of cdsbx for macOS, as the artifact cdsbx-macos-linux-parts. GitHub's macOS
+# runners cannot run VMs, so an arm64 Linux runner builds them. cdsbx-macos.yml (the cdsbx package) and release.yml (the
+# full edition for Apple silicon) call this and build the rest on macOS.
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Kernels, images and notices (arm64 Linux)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build the kernels, images and notices
+        run: macos/cdsbx/scripts/build.sh -LinuxParts -Licenses
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cdsbx-macos-linux-parts
+          path: |
+            target/cdsbx-macos/vmlinux
+            target/cdsbx-macos/vmlinux-docker
+            target/cdsbx-macos/vmlinux.config
+            target/cdsbx-macos/vmlinux-docker.config
+            target/cdsbx-macos/*.erofs
+            target/cdsbx-macos/*.apk-installed
+            target/cdsbx-macos/kernel.stamp
+            target/cdsbx-macos/images.stamp
+            target/cdsbx-macos/licenses/
+          if-no-files-found: error
+          retention-days: 7

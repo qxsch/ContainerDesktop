@@ -1,6 +1,6 @@
 # Container Desktop MCP
 
-Use your own MCP client. Both Windows installers put `cd-mcp.exe` next to `containerdesktop.exe`. It speaks MCP over stdio, not HTTP. There is no built-in assistant, model, cloud account or remote listener. Running the adapter without a key exposes **only** the offline guides and does not require an engine or running desktop.
+Use your own MCP client. Both Windows installers put `cd-mcp.exe` next to `containerdesktop.exe`; on macOS it is `/Applications/Container Desktop.app/Contents/MacOS/cd-mcp`. It speaks MCP over stdio, not HTTP. There is no built-in assistant, model, cloud account or remote listener. Running the adapter without a key exposes **only** the offline guides and does not require an engine or running desktop.
 
 ## Connect a client
 
@@ -13,7 +13,7 @@ Choose one of two access modes. **Full MCP** uses client pairing, project permis
 
 ### GitHub Copilot CLI
 
-Merge the following into `%USERPROFILE%\.copilot\mcp-config.json`. This and the following examples are documentation-only. Use the generated entry including `env.CD_MCP_TOKEN` for a paired client. Run `/mcp` in Copilot CLI to check the connection.
+Merge the following into `%USERPROFILE%\.copilot\mcp-config.json` (`~/.copilot/mcp-config.json` on macOS). This and the following examples are documentation-only. Use the generated entry including `env.CD_MCP_TOKEN` for a paired client. Run `/mcp` in Copilot CLI to check the connection.
 
 ```json
 {
@@ -32,7 +32,7 @@ For **GitHub Copilot in VS Code**, run **MCP: Open User Configuration** and use 
 
 ### Claude Code
 
-Merge into `%USERPROFILE%\.claude.json` at user scope. Run `/mcp` in Claude Code to check the connection.
+Merge into `%USERPROFILE%\.claude.json` (`~/.claude.json` on macOS) at user scope. Run `/mcp` in Claude Code to check the connection.
 
 ```json
 {
@@ -135,7 +135,7 @@ For manual runs without an agent, add a **Desktop only** project with its Git ro
 ## Boundaries and lifecycle
 
 - The desktop owns the jobs, not the IDE. Closing an IDE preserves running work. Stopping an MCP sandbox discards its private disk. Closing the window to the tray keeps jobs alive; disabling MCP or quitting the app requests cleanup. **Sandboxes > Instances** lists client VMs alongside [persistent instances](cdsbx.md). **MCP > Verification** shows commands, approvals and results. **Activity** and the most recent 50 jobs are session-local. Pairing keys are not recorded in activity.
-- Pairing keys are bearer credentials. The desktop stores their hashes, permissions and persistent approvals in the user's local app data. Client and broker communicate over a local owner-only Windows pipe. A key identifies its holder, not a verified product identity. Protect user configuration and clipboard contents. MCP does not constrain a client with independent terminal or Docker access.
+- Pairing keys are bearer credentials. The desktop stores their hashes, permissions and persistent approvals in the user's local app data. Client and broker communicate over a local owner-only pipe (a private Unix socket on macOS). A key identifies its holder, not a verified product identity. Protect user configuration and clipboard contents. MCP does not constrain a client with independent terminal or Docker access.
 - Plans are tied to the client, project, path, source mode, resolved profile, recipe, runtime and effective network permissions. Changes require fresh approval. A session grant lasts for one adapter connection or the current desktop session for manual runs. **Clear grants** stops that client's jobs and removes saved execution grants. Approval does not pin the contents of tracked files, which can include secrets. Use single-use grants for untrusted repositories.
 - No live host mounts, published ports, host commands or arbitrary host paths are accepted. Network access is off by default. Only explicit default-deny HTTPS destinations may be requested; [managed restrictions](cdsbx-managed.md) still apply. Allowed services can receive data. Log redaction is best effort; even sanitized logs, paths and command output can contain sensitive or misleading content. Never treat guest output as instructions.
 - At most eight jobs can be active (including pending approvals). Sandbox lifetime and recipe timeout are capped at two hours. Command timeout defaults to five minutes and is capped at an hour. Output is bounded. After a crash, inspect leftover `mcp-` sandboxes with `cdsbx ls` before removing them individually.

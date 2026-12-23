@@ -39,6 +39,13 @@ check "read-only mount" "Read-only" "$cdsbx" run --mount "$work/ro,/mnt/ro,ro" -
 "$cdsbx" run --mount "$work/rw,/mnt/rw,rw" -- /bin/sh -c 'echo out >/mnt/rw/out.txt' >/dev/null 2>&1
 check "writable mount" "out" cat "$work/rw/out.txt"
 
+head -c 100000 /dev/urandom >"$work/up.bin"
+"$cdsbx" create files --profile base >/dev/null 2>&1 && "$cdsbx" start files >/dev/null 2>&1
+"$cdsbx" upload files "$work/up.bin" /tmp/ >/dev/null 2>&1 && "$cdsbx" download files /tmp/up.bin "$work/down.bin" >/dev/null 2>&1
+check "upload and download" "same" sh -c "cmp '$work/up.bin' '$work/down.bin' && echo same"
+"$cdsbx" stop files >/dev/null 2>&1
+"$cdsbx" rm --yes files >/dev/null 2>&1
+
 "$cdsbx" prepare >/dev/null 2>&1
 "$cdsbx" pool serve >/dev/null 2>&1 &
 pool=$!

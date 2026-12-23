@@ -454,7 +454,7 @@ fn editor(p: Page, initial: Draft) -> impl IntoView {
                                     }/>
                             </label>
                             <label class="field span-2"><span class="field-label">"Git workspace (optional)"</span>
-                                <input class="input" disabled=editing placeholder=r"C:\src\project" prop:value=move ||draft.with(|d|d.workspace.clone())
+                                <input class="input" disabled=editing placeholder=crate::platform::example_folder() prop:value=move ||draft.with(|d|d.workspace.clone())
                                     on:input=move |ev|draft.update(|d|d.workspace=event_target_value(&ev))/>
                                 <p class="field-hint">{if editing {"Edits preserve the disk, profile and workspace. Stop the sandbox before editing."} else {"Only tracked files are copied, including any tracked secrets. No live mount. Start the sandbox after creation."}}</p>
                             </label>

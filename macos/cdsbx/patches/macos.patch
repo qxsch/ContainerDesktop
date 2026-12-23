@@ -15,27 +15,19 @@ diff --git a/crates/cdsbx/Cargo.toml b/crates/cdsbx/Cargo.toml
 diff --git a/crates/cdsbx/src/lib.rs b/crates/cdsbx/src/lib.rs
 --- a/crates/cdsbx/src/lib.rs
 +++ b/crates/cdsbx/src/lib.rs
-@@ -1,5 +1,6 @@
- //! Native microVM control. UI consumers can depend on this library with default-features = false.
- mod builder;
-+mod host;
- mod machine;
- pub mod policy;
- mod ports;
-@@ -8,9 +9,11 @@
- mod store;
- mod supervisor;
+@@ -11,7 +11,10 @@
  mod workspace;
-+#[cfg(target_os = "macos")]
-+mod vz;
  
  use anyhow::{ensure, Context, Result};
 -use nvx::host::vm;
++mod host;
++#[cfg(target_os = "macos")]
++mod vz;
 +use host::vm;
  use serde::{Deserialize, Serialize};
  use sha2::{Digest, Sha256};
  use std::{
-@@ -207,6 +210,9 @@
+@@ -208,6 +211,9 @@
      }
  
      pub fn local() -> Result<Self> {
@@ -45,6 +37,17 @@ diff --git a/crates/cdsbx/src/lib.rs b/crates/cdsbx/src/lib.rs
          let root = match std::env::var_os("CDSBX_HOME") {
              Some(path) => PathBuf::from(path),
              None => PathBuf::from(std::env::var_os("LOCALAPPDATA").context("set CDSBX_HOME")?)
+@@ -215,6 +221,10 @@
+         };
+         let pack = match std::env::var_os("CDSBX_RUNTIME") {
+             Some(path) => PathBuf::from(path),
++            // The app links cdsbx into ~/.container-desktop/bin; its runtime is next to the executable itself.
++            None if cfg!(target_os = "macos") => std::env::current_exe()?
++                .canonicalize()?
++                .with_file_name("cdsbx-runtime"),
+             None => std::env::current_exe()?.with_file_name("cdsbx-runtime"),
+         };
+         Self::open(&root, &pack)
 diff --git a/crates/cdsbx/src/machine.rs b/crates/cdsbx/src/machine.rs
 --- a/crates/cdsbx/src/machine.rs
 +++ b/crates/cdsbx/src/machine.rs
@@ -210,7 +213,7 @@ diff --git a/crates/cdsbx/src/store.rs b/crates/cdsbx/src/store.rs
      process::{Opened, Process, ProcessRef},
      runtime::RuntimeIdentity,
      vm::{self, SavedVm, VmDir, VmOutputs},
-@@ -165,9 +165,15 @@
+@@ -167,9 +167,15 @@
      }
  }
  
@@ -227,7 +230,7 @@ diff --git a/crates/cdsbx/src/store.rs b/crates/cdsbx/src/store.rs
  }
  
  pub(crate) fn disk(path: &Path, bytes: u64) -> Result<()> {
-@@ -1078,6 +1084,9 @@
+@@ -1194,6 +1200,9 @@
              machine::remove_run(&active.dir)?;
              return Ok(None);
          }

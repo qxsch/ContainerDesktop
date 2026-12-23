@@ -1,4 +1,4 @@
-//! Trivy, Grype and Syft on demand. The pinned Windows release is downloaded from the publisher's GitHub releases,
+//! Trivy, Grype and Syft on demand. The pinned release for this system is downloaded from the publisher's GitHub releases,
 //! checked against the SHA-256 in backend/versions.json and kept in the app's local data folder, where scans find it
 //! before anything on PATH.
 
@@ -29,26 +29,46 @@ fn versions() -> &'static Value {
     PINS.get_or_init(|| serde_json::from_str(include_str!("../../backend/versions.json")).unwrap_or(Value::Null))
 }
 
-fn pin_from(pins: &Value, name: &str) -> Option<Pin> {
+/// The release archives of a system: its checksum in versions.json and what the publishers call it.
+struct Platform {
+    sha256: &'static str,
+    trivy: &'static str,
+    anchore: &'static str,
+}
+
+const WINDOWS: Platform = Platform { sha256: "windowsZipSha256", trivy: "windows-64bit.zip", anchore: "windows_amd64.zip" };
+const MAC_ARM64: Platform = Platform { sha256: "macArm64TarSha256", trivy: "macOS-ARM64.tar.gz", anchore: "darwin_arm64.tar.gz" };
+const MAC_X64: Platform = Platform { sha256: "macX64TarSha256", trivy: "macOS-64bit.tar.gz", anchore: "darwin_amd64.tar.gz" };
+
+const PLATFORM: Platform = if !cfg!(target_os = "macos") {
+    WINDOWS
+} else if cfg!(target_arch = "aarch64") {
+    MAC_ARM64
+} else {
+    MAC_X64
+};
+
+fn pin_from(pins: &Value, name: &str, platform: &Platform) -> Option<Pin> {
     let entry = &pins["scanners"][name];
     let version = entry["version"].as_str()?.trim_start_matches('v').to_string();
-    let sha256 = entry["windowsZipSha256"].as_str()?.to_ascii_lowercase();
+    let sha256 = entry[platform.sha256].as_str()?.to_ascii_lowercase();
     (sha256.len() == 64 && sha256.bytes().all(|b| b.is_ascii_hexdigit())).then_some(Pin { version, sha256 })
 }
 
 /// The release Container Desktop installs, for the tools it can install.
 pub(crate) fn pin(name: &str) -> Option<Pin> {
-    if !cfg!(windows) {
+    if !cfg!(any(windows, target_os = "macos")) {
         return None;
     }
-    pin_from(versions(), name)
+    pin_from(versions(), name, &PLATFORM)
 }
 
-fn download_url(name: &str, version: &str) -> Option<String> {
+fn download_url(name: &str, version: &str, platform: &Platform) -> Option<String> {
+    let Platform { trivy, anchore, .. } = platform;
     Some(match name {
-        "trivy" => format!("https://github.com/aquasecurity/trivy/releases/download/v{version}/trivy_{version}_windows-64bit.zip"),
-        "syft" => format!("https://github.com/anchore/syft/releases/download/v{version}/syft_{version}_windows_amd64.zip"),
-        "grype" => format!("https://github.com/anchore/grype/releases/download/v{version}/grype_{version}_windows_amd64.zip"),
+        "trivy" => format!("https://github.com/aquasecurity/trivy/releases/download/v{version}/trivy_{version}_{trivy}"),
+        "syft" => format!("https://github.com/anchore/syft/releases/download/v{version}/syft_{version}_{anchore}"),
+        "grype" => format!("https://github.com/anchore/grype/releases/download/v{version}/grype_{version}_{anchore}"),
         _ => return None,
     })
 }
@@ -115,7 +135,7 @@ impl Drop for Installing {
 /// Downloads, verifies and unpacks the pinned release, then removes older copies.
 pub(crate) async fn install(app: &AppHandle, name: &str) -> Result<PathBuf, String> {
     let pin = pin(name).ok_or_else(|| format!("Container Desktop cannot install {name} on this system."))?;
-    let url = download_url(name, &pin.version).ok_or("Unsupported tool.")?;
+    let url = download_url(name, &pin.version, &PLATFORM).ok_or("Unsupported tool.")?;
     let root = root(app).ok_or("The app data folder is not available.")?;
     let _busy = Installing::start(name)?;
     let report = |phase: &str, received: u64, total: u64, error: &str| {
@@ -127,7 +147,7 @@ pub(crate) async fn install(app: &AppHandle, name: &str) -> Result<PathBuf, Stri
     let result = async {
         let tool_dir = root.join(name);
         std::fs::create_dir_all(&tool_dir).map_err(|e| format!("Could not create {}: {e}", tool_dir.display()))?;
-        let archive = tool_dir.join(format!(".{}.zip.part", pin.version));
+        let archive = tool_dir.join(format!(".{}.archive.part", pin.version));
         let downloaded = download(&url, &archive, &pin.sha256, |received, total| report("download", received, total, "")).await;
         let size = match downloaded {
             Ok(size) => size,
@@ -198,8 +218,33 @@ async fn download(url: &str, part: &Path, expected: &str, mut progress: impl FnM
     Ok(received)
 }
 
-/// Unpacks only the tool's executable, wherever the archive keeps it.
+/// Unpacks only the tool's executable, wherever the archive keeps it: a zip on Windows, a gzipped tar on macOS.
 fn extract(archive: &Path, target: &Path, exe: &str) -> Result<PathBuf, String> {
+    if cfg!(target_os = "macos") { extract_tar(archive, target, exe) } else { extract_zip(archive, target, exe) }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn extract_tar(_: &Path, _: &Path, exe: &str) -> Result<PathBuf, String> {
+    Err(format!("The release archive has no {exe}."))
+}
+
+#[cfg(target_os = "macos")]
+fn extract_tar(archive: &Path, target: &Path, exe: &str) -> Result<PathBuf, String> {
+    let unreadable = |e: std::io::Error| format!("The release archive cannot be read: {e}");
+    let file = std::fs::File::open(archive).map_err(|e| e.to_string())?;
+    let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(file));
+    for entry in tar.entries().map_err(unreadable)? {
+        let mut entry = entry.map_err(unreadable)?;
+        let found = entry.header().entry_type().is_file() && entry.path().is_ok_and(|p| p.file_name().is_some_and(|n| n == exe));
+        if found {
+            let size = entry.size();
+            return save(&mut entry, size, target, exe);
+        }
+    }
+    Err(format!("The release archive has no {exe}."))
+}
+
+fn extract_zip(archive: &Path, target: &Path, exe: &str) -> Result<PathBuf, String> {
     let file = std::fs::File::open(archive).map_err(|e| e.to_string())?;
     let mut zip = zip::ZipArchive::new(file).map_err(|e| format!("The release archive cannot be read: {e}"))?;
     let index = (0..zip.len())
@@ -210,15 +255,23 @@ fn extract(archive: &Path, target: &Path, exe: &str) -> Result<PathBuf, String> 
         })
         .ok_or_else(|| format!("The release archive has no {exe}."))?;
     let mut entry = zip.by_index(index).map_err(|e| e.to_string())?;
-    if entry.size() > MAX_TOOL_BYTES {
+    let size = entry.size();
+    save(&mut entry, size, target, exe)
+}
+
+/// Writes the executable under a temporary name first, so an interrupted copy is never run.
+fn save(entry: &mut impl Read, size: u64, target: &Path, exe: &str) -> Result<PathBuf, String> {
+    if size > MAX_TOOL_BYTES {
         return Err(format!("{exe} is much larger than expected."));
     }
     std::fs::create_dir_all(target).map_err(|e| format!("Could not create {}: {e}", target.display()))?;
     let part = target.join(format!("{exe}.part"));
     let written = (|| {
         let mut out = std::fs::File::create(&part)?;
-        let copied = std::io::copy(&mut (&mut entry).take(MAX_TOOL_BYTES + 1), &mut out)?;
+        let copied = std::io::copy(&mut entry.take(MAX_TOOL_BYTES + 1), &mut out)?;
         out.flush()?;
+        #[cfg(unix)]
+        std::fs::set_permissions(&part, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
         Ok::<_, std::io::Error>(copied)
     })();
     match written {
@@ -272,12 +325,14 @@ mod tests {
     fn every_scanner_is_pinned_with_a_checksum_and_a_release_url() {
         let pins = serde_json::from_str::<Value>(include_str!("../../backend/versions.json")).unwrap();
         for name in ["trivy", "syft", "grype"] {
-            let pin = pin_from(&pins, name).unwrap_or_else(|| panic!("{name} is not pinned"));
-            assert!(pin.version.split('.').all(|p| p.parse::<u32>().is_ok()), "{name} {}", pin.version);
-            let url = download_url(name, &pin.version).unwrap();
-            assert!(url.starts_with("https://github.com/") && url.ends_with(".zip") && url.contains(&pin.version), "{url}");
+            for (platform, extension) in [(WINDOWS, ".zip"), (MAC_ARM64, ".tar.gz"), (MAC_X64, ".tar.gz")] {
+                let pin = pin_from(&pins, name, &platform).unwrap_or_else(|| panic!("{name} is not pinned"));
+                assert!(pin.version.split('.').all(|p| p.parse::<u32>().is_ok()), "{name} {}", pin.version);
+                let url = download_url(name, &pin.version, &platform).unwrap();
+                assert!(url.starts_with("https://github.com/") && url.ends_with(extension) && url.contains(&pin.version), "{url}");
+            }
         }
-        assert_eq!(pin_from(&pins, "helm"), None);
+        assert_eq!(pin_from(&pins, "helm", &WINDOWS), None);
     }
 
     #[test]
@@ -301,10 +356,31 @@ mod tests {
             zip.finish().unwrap();
         }
         let target = dir.join("0.77.0");
-        let path = extract(&archive, &target, "trivy.exe").unwrap();
+        let path = extract_zip(&archive, &target, "trivy.exe").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"MZ binary");
         assert!(!target.join("LICENSE").exists());
-        assert!(extract(&archive, &target, "grype.exe").unwrap_err().contains("no grype.exe"));
+        assert!(extract_zip(&archive, &target, "grype.exe").unwrap_err().contains("no grype.exe"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The real thing: downloads each pinned release for this system, checks it and runs the unpacked tool.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    #[ignore = "downloads about 100 MB from GitHub"]
+    async fn the_pinned_scanners_download_and_run() {
+        let dir = std::env::var_os("CD_TOOLS_DIR").map(PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("cd-tools-real"));
+        for name in ["trivy", "syft", "grype"] {
+            let pin = pin(name).unwrap();
+            let tool = dir.join(name);
+            std::fs::create_dir_all(&tool).unwrap();
+            let archive = tool.join("archive.part");
+            let url = download_url(name, &pin.version, &PLATFORM).unwrap();
+            assert!(download(&url, &archive, &"0".repeat(64), |_, _| {}).await.unwrap_err().contains("checksum"));
+            download(&url, &archive, &pin.sha256, |_, _| {}).await.unwrap();
+            let path = extract(&archive, &tool.join(&pin.version), name).unwrap();
+            std::fs::remove_file(&archive).unwrap();
+            let out = std::process::Command::new(&path).arg("--version").output().unwrap();
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(&pin.version), "{name}: {out:?}");
+        }
     }
 }

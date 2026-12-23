@@ -134,7 +134,7 @@ For unattended deployment, run the full MSI elevated (for example, as SYSTEM wit
 
 ## macOS
 
-The same app, built for macOS 13 or newer on Apple silicon and Intel Macs. Except for the MCP integration and the Sandboxes pages, which need Windows so far and are hidden, and for the scanner downloads (install Syft, Trivy or Grype yourself, for example with Homebrew), everything in [What it does](#what-it-does) works the same; the other differences are where the engine runs and how the app is installed and updated.
+The same app, built for macOS 13 or newer on Apple silicon and Intel Macs. Everything in [What it does](#what-it-does) works the same, except that the Sandboxes pages need Apple silicon and macOS 14; the other differences are where the engine runs and how the app is installed and updated.
 
 | | UI edition | Full edition |
 | --- | --- | --- |
@@ -142,7 +142,7 @@ The same app, built for macOS 13 or newer on Apple silicon and Intel Macs. Excep
 | Engine | One you run yourself: Docker Desktop, Rancher Desktop with dockerd (moby), Colima, OrbStack | Built in: Docker Engine in a Lima VM (Apple Virtualization framework) |
 | `docker` CLI, Compose, buildx | From your engine | Included, linked into `~/.container-desktop/bin` |
 | Memory and CPU limits | Rancher Desktop's, through `rdctl`; other engines keep theirs in their own settings | The VM's, on the Resources page |
-| `cdsbx` | A separate download for Apple silicon: [cdsbx for macOS](macos/cdsbx/README.md) | The same separate download |
+| `cdsbx` and the Sandboxes pages | A separate download of the CLI for Apple silicon: [cdsbx for macOS](macos/cdsbx/README.md) | Included on Apple silicon ([how it works](macos/cdsbx/README.md#how-the-microvms-work)), linked into `~/.container-desktop/bin` |
 
 Download the disk image from the [releases](https://github.com/qxsch/ContainerDesktop/releases) and drag the app to Applications.
 
@@ -174,6 +174,8 @@ scripts/fetch-macos-tools.sh                 # Lima, docker CLI, Compose, buildx
 scripts/fetch-macos-tools.sh --bundle-image  # the same, with the VM's system image in the app (about 340 MB more)
 cargo tauri build --config src-tauri/tauri.macos.full.conf.json
 ```
+
+That build has no Sandboxes pages. On Apple silicon, build the full edition with them through `macos/cdsbx/scripts/build.sh -Licenses` and then `macos/release/build-full.sh`, which puts the macOS version of `cdsbx` in a copy of the workspace.
 
 For a development build of the full edition without bundling, set `CD_BACKEND_DIR=backend/dist-macos/backend`, `CD_LIMA_DIR=backend/dist-macos/lima` and `CD_CLI_DIR=backend/dist-macos/bin` before `cargo tauri dev`; `CD_HOME` moves `~/.container-desktop` elsewhere. `cargo run -p cd-engine --example backendprobe -- start` drives the same backend without the UI.
 
@@ -268,6 +270,7 @@ Three workflows run on Windows runners, sharing the toolchain setup in `.github\
   | `APPLE_API_ISSUER` | The issuer ID shown above the keys table |
 
   The repository variable `APPLE_SIGNING_IDENTITY` picks one identity when the certificate holds several. The full edition's bundled tools (Lima, the docker CLI, Compose, buildx) are signed by `macos/release/sign-tools.sh`, keeping their entitlements, and each disk image is notarized and stapled by `macos/release/notarize.sh`.
+- `retry-macos.yml` restarts jobs that GitHub cancelled because it had no free Mac: about 10 minutes later, only those jobs, up to 12 attempts. Until they succeed, a release can lack its macOS downloads. Real failures and cancelled or replaced runs are left alone.
 - `homebrew.yml` updates the Homebrew tap (the repository variable `HOMEBREW_TAP`, by default `qxsch/homebrew-tap`) to the Latest release, and only when you run it by hand, after the macOS assets are attached. It writes the casks and the formula from `macos/homebrew/templates`, checks them with `brew style` and `brew audit`, and pushes them with the `HOMEBREW_TAP_DEPLOY_KEY` secret, the private half of an SSH key whose public half is a deploy key with write access on the tap. A dry run writes them as a workflow artifact. The casks pass Gatekeeper only when the disk images are notarized, and Homebrew's own cask list (`brew install --cask container-desktop`, without the tap) accepts only notarized apps.
 - `pins.yml` runs `scripts\check-pins.ps1` on pull requests: it compares the WSL, Trivy, Grype and Syft releases pinned in `backend\versions.json` with their latest stable releases and warns, with the new asset and SHA-256, when a pin is behind. It never fails the check.
 - `winget.yml` submits the Latest release to [winget](#install-with-winget), and only when you run it by hand (Actions, winget, Run workflow, or `gh workflow run winget.yml`). It takes the release GitHub marks as Latest, the same one the in-app updater offers, so never a draft, a pre-release or a stable release published with `--latest=false`. It checks that the release carries both MSIs with their `.sha256` files and that each MSI matches its checksum file, the digest GitHub recorded for the asset and the tag's version. `scripts\winget\manifests.ps1` then writes the manifests of `qxsch.ContainerDesktop` and `qxsch.ContainerDesktop.UI` and validates them against winget's manifest schema, and `scripts\winget\submit.ps1` opens a pull request in [microsoft/winget-pkgs](https://github.com/microsoft/winget-pkgs) for each with a pinned `wingetcreate`. It skips any version winget-pkgs already has, has an open pull request for or has a newer version than, so a second run submits nothing twice. The winget-pkgs moderators review each pull request, a package's first one more closely. Select `dry_run` to check everything and upload the manifests as an artifact without submitting.

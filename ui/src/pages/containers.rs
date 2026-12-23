@@ -201,7 +201,7 @@ fn render_row(store: Store, row: Row, collapsed: RwSignal<HashSet<String>>, sele
                                 <span class="faint">{format!("{running} of {total} running")}</span>
                             </span>
                             <span class="row-actions pinned">
-                                <button class="btn ghost sm" style:display=if networking || !crate::platform::has_automation() { "none" } else { "" } title="Share with MCP, run isolated verification or review activity" on:click=move |ev| {
+                                <button class="btn ghost sm" style:display=if networking { "none" } else { "" } title="Share with MCP, run isolated verification or review activity" on:click=move |ev| {
                                     ev.stop_propagation();
                                     store.mcp_project.set(mcp_project.clone());
                                     store.go(Page::Mcp);

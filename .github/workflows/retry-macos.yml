@@ -1,0 +1,72 @@
+name: Retry macOS jobs
+
+# GitHub cancels a job that gets no hosted runner within about 15 minutes, which happens to macOS jobs when its Macs are
+# busy. A release then lacks its macOS downloads and a check turns red, although nothing is wrong. This waits a while
+# and reruns only the unfinished jobs, up to 12 attempts in all.
+#
+# It acts only when every job that did not succeed was cancelled without ever getting a runner. A real failure, a run
+# that someone cancelled and one that a newer push replaced stay as they are. Jobs that already succeeded are not repeated.
+on:
+  workflow_run:
+    workflows: [CI, Release, cdsbx for macOS]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+
+concurrency:
+  group: retry-macos-${{ github.event.workflow_run.id }}
+
+jobs:
+  retry:
+    name: Rerun jobs that got no runner
+    if: >-
+      contains(fromJSON('["failure", "cancelled"]'), github.event.workflow_run.conclusion)
+      && github.event.workflow_run.run_attempt < 12
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN: ${{ github.event.workflow_run.id }}
+      ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+    steps:
+      - name: Check why the jobs did not finish
+        id: check
+        run: |
+          set -euo pipefail
+          jobs=$(gh api "repos/$GH_REPO/actions/runs/$RUN/attempts/$ATTEMPT/jobs?per_page=100" --paginate \
+            --jq '.jobs[] | select(.conclusion != "success" and .conclusion != "skipped") | "\(.id) \(.conclusion) \(.runner_id // 0)"')
+          retry=false
+          while read -r id conclusion runner; do
+            [ -n "$id" ] || continue
+            if [ "$conclusion" != cancelled ] || [ "$runner" != 0 ]; then
+              echo "Job $id: $conclusion on a runner, so this is not a shortage"
+              retry=false
+              break
+            fi
+            notes=$(gh api "repos/$GH_REPO/check-runs/$id/annotations" --jq '.[].message')
+            if ! grep -q 'not acquired by Runner' <<<"$notes"; then
+              echo "Job $id was cancelled for another reason"
+              retry=false
+              break
+            fi
+            echo "Job $id got no runner"
+            retry=true
+          done <<<"$jobs"
+          echo "retry=$retry" >> "$GITHUB_OUTPUT"
+
+      - name: Wait, then rerun them
+        if: steps.check.outputs.retry == 'true'
+        run: |
+          set -euo pipefail
+          sleep 600
+          # Someone may have rerun it by hand in the meantime.
+          now=$(gh api "repos/$GH_REPO/actions/runs/$RUN" --jq '"\(.status) \(.run_attempt)"')
+          if [ "$now" != "completed $ATTEMPT" ]; then
+            echo "The run moved on ($now)"
+            exit 0
+          fi
+          gh run rerun "$RUN" --failed
+          echo "Started attempt $((ATTEMPT + 1))"

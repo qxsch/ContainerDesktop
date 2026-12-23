@@ -27,15 +27,21 @@
   "scanners": {
     "trivy": {
       "version": "0.77.0",
-      "windowsZipSha256": "a9edb7f1fa8cc1617368dc9012a949448f37e0649f3995028bf15d0915115ceb"
+      "windowsZipSha256": "a9edb7f1fa8cc1617368dc9012a949448f37e0649f3995028bf15d0915115ceb",
+      "macArm64TarSha256": "83a0ed9b360e31c07b9bdfed3dadea01136f83fbe3b7f6f57112b2aa033783c5",
+      "macX64TarSha256": "80418b41b3371b2013a28d438f6051e0d430ba6619a71efb4bcb423b367fdfd7"
     },
     "syft": {
       "version": "1.58.0",
-      "windowsZipSha256": "ded1dc54ffa38b527ec49d075ae3725ed1b772582c0388a848cfdaebbae73d5f"
+      "windowsZipSha256": "ded1dc54ffa38b527ec49d075ae3725ed1b772582c0388a848cfdaebbae73d5f",
+      "macArm64TarSha256": "24818be31c9473ad791e80802412e0942da8a2747facb53432b0c3053a699053",
+      "macX64TarSha256": "2c9a9b71cc4437e3cf32a4f1ff05867cb4afc8a8f7fa93ee1dc4dcd6de632cc4"
     },
     "grype": {
       "version": "0.124.0",
-      "windowsZipSha256": "e9d699622f579ee1b0d59b2bac2a1acdde839a47f7fe38226310c694c278bcbb"
+      "windowsZipSha256": "e9d699622f579ee1b0d59b2bac2a1acdde839a47f7fe38226310c694c278bcbb",
+      "macArm64TarSha256": "0b7a3ebc5060c8b5d45c3f888c8d51c7d07b722326618c4bd3b1cfcffc5ed2e8",
+      "macX64TarSha256": "99d9e657523dd7299c7ec382ce1ee42749bbd8a1dce9f04dc4fcd4d35b83422e"
     }
   },
   "binfmt": {
