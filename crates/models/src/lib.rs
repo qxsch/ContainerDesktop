@@ -6,6 +6,9 @@ use std::collections::BTreeMap;
 mod insights;
 pub use insights::*;
 
+pub mod mcp;
+pub mod sandbox;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct ContextInfo {
     pub name: String,
@@ -269,6 +272,7 @@ pub struct PruneResult {
 
 /// Names of the backend → UI events.
 pub mod events {
+    pub const MCP_PENDING: &str = "cd://mcp-pending";
     pub const STATS: &str = "cd://stats";
     pub const STATUS: &str = "cd://status";
     pub const ENGINE_EVENT: &str = "cd://engine-event";

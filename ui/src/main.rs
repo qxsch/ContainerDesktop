@@ -7,6 +7,8 @@ mod demo;
 mod demo_azure;
 mod demo_create;
 mod demo_extra;
+mod demo_mcp;
+mod demo_sandboxes;
 mod fmt;
 mod graph;
 mod icons;

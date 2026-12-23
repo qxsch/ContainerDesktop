@@ -31,6 +31,9 @@ pub enum Page {
     Builds,
     Kubernetes,
     Diagnostics,
+    Mcp,
+    Sandboxes,
+    Profiles,
     Resources,
     Settings,
 }
@@ -207,6 +210,8 @@ pub struct VolumeTarget {
 #[derive(Clone, Copy)]
 pub struct Store {
     pub page: RwSignal<Page>,
+    pub mcp_project: RwSignal<String>,
+    pub mcp_pending: RwSignal<usize>,
     pub prompt: RwSignal<Option<Prompt>>,
     pub status: RwSignal<EngineStatus>,
     pub containers: RwSignal<Vec<ContainerSummary>>,
@@ -293,12 +298,17 @@ impl Store {
             Some("builds") => Page::Builds,
             Some("kubernetes") => Page::Kubernetes,
             Some("diagnostics") => Page::Diagnostics,
+            Some("mcp") => Page::Mcp,
+            Some("sandboxes") => Page::Sandboxes,
+            Some("profiles") => Page::Profiles,
             Some("resources") => Page::Resources,
             Some("settings") => Page::Settings,
             _ => Page::Overview,
         };
         Store {
             page: RwSignal::new(page),
+            mcp_project: RwSignal::new(String::new()),
+            mcp_pending: RwSignal::new(0),
             prompt: RwSignal::new(None),
             status: RwSignal::new(EngineStatus::default()),
             containers: RwSignal::new(Vec::new()),
@@ -359,6 +369,9 @@ impl Store {
             Page::Builds => "builds",
             Page::Kubernetes => "kubernetes",
             Page::Diagnostics => "diagnostics",
+            Page::Mcp => "mcp",
+            Page::Sandboxes => "sandboxes",
+            Page::Profiles => "profiles",
             Page::Resources => "resources",
             Page::Settings => "settings",
         };

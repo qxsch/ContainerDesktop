@@ -76,6 +76,8 @@ winget only installs: the app updates itself from then on, so `winget upgrade --
 And a few more things:
 
 - **Lives in the tray.** The icon shows whether the engine runs, closing the window keeps the app running, and live statistics pause while the window is hidden (both can be turned off in Settings).
+- **[MCP integration](docs/mcp.md).** Use the optional local stdio server with GitHub Copilot, Claude Code or another client. Read the bundled Markdown guides offline, or pair a client for selected Compose projects, diagnostics and filtered logs. The full edition can run approved checks in private microVMs and compare results. No assistant or model is built into the app.
+- **[Sandboxes](docs/cdsbx.md) (full edition).** Manage profiles and private Linux microVMs in separate searchable tables. Review the resolved permissions before creating a sandbox, pause or resume it, and change resources while stopped without losing the private disk.
 - **Images and volumes.** Usage, size and attachment counts, prune and remove with confirmation, run a container from an image in one click, load an image into the Kubernetes cluster, create volumes.
 - **Tables that fit.** Columns shrink before a table scrolls sideways; drag a header edge to resize a column, double-click it to fit the window again.
 - **No Docker Desktop needed.** The UI also runs against mock data (see Demo mode), which is where these screenshots come from.
@@ -97,6 +99,7 @@ flowchart LR
 
 - `crates/models` holds the serde types shared by the backend and the UI, so the wire format is checked by the compiler on both ends.
 - `crates/engine` wraps the Docker API: connection discovery, container and image operations, a stats sampler that fans out to the UI, log streaming, the engine event stream and buildx builder discovery.
+- `crates/mcp` builds the `cd-mcp.exe` stdio adapter for both installers. `crates/automation` owns the desktop broker, permissions, diagnostics and, with the `sandbox` feature, isolated jobs.
 - `src-tauri` exposes the engine as Tauri commands and pushes `cd://stats`, `cd://status`, `cd://engine-event`, `cd://changed`, `cd://logs`, `cd://exec` (terminal output), `cd://kube`, `cd://rd` (Rancher Desktop) and `cd://update` events. It also owns the tray icon, the updater and the Windows notifications.
 - `ui` is the Leptos client-side-rendered app, built with Trunk. `ui/src/api.rs` is the only place that touches Tauri, and falls back to `ui/src/demo.rs` when it runs in a plain browser.
 
@@ -129,7 +132,7 @@ For unattended deployment, run the full MSI elevated (for example, as SYSTEM wit
 
 [cdsbx.exe](docs/cdsbx.md) runs a separate Linux kernel per sandbox on Windows Hypervisor Platform. It supports disposable or persistent guests, fast restores, pause/resume, explicit filesystem sharing, [host-enforced firewall policies](docs/cdsbx-firewall.md) and an optional private 8 GiB Docker guest. Networking is off by default. [Build your own YAML profiles](docs/cdsbx-profiles.md) on top of any installed profile, including Docker. No agent software or vendor allowlists are preinstalled. It is experimental: commands, options and on-disk state may change between releases.
 
-`cdsbx.exe` comes bundled with the full edition only. The full MSI installs it in `<install>\bin`, on the system `PATH`, with its runtime in `<install>\bin\cdsbx-runtime`; the UI-only MSI never includes it. It uses the `HypervisorPlatform` feature enabled by the full installer, not WSL or the app at run time. The Rust library in `crates/cdsbx` lets the app embed the same code later instead of forking the CLI.
+`cdsbx.exe` comes bundled with the full edition only. The full MSI installs it in `<install>\bin`, on the system `PATH`, with its runtime in `<install>\bin\cdsbx-runtime`; the UI-only MSI never includes it. It uses the `HypervisorPlatform` feature enabled by the full installer, not WSL or the app at run time. The full edition embeds the same Rust library for sandbox and verification jobs instead of forking the CLI.
 
 ## Run it
 

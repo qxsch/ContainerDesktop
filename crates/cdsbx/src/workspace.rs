@@ -3,9 +3,9 @@ use anyhow::{ensure, Context, Result};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
-    io::{self, Seek, Write},
+    io::{self, BufRead, Read, Seek, Write},
     path::Path,
-    process::Command,
+    process::{Command, Stdio},
 };
 
 const LIMIT: u64 = 1024 * 1024 * 1024;
@@ -90,6 +90,7 @@ pub(crate) fn stage(config: &Config, dir: &Path) -> Result<()> {
         total = bundle.metadata()?.len();
         ensure!(total <= LIMIT, "Git history exceeds 1 GiB");
     }
+
     for path in listing.stdout.split(|&b| b == 0).filter(|p| !p.is_empty()) {
         let name = relative(std::str::from_utf8(path)?)?;
         let from = source.join(name);
@@ -114,6 +115,74 @@ pub(crate) fn stage(config: &Config, dir: &Path) -> Result<()> {
         baseline.insert(name.to_owned(), hash(&mut File::open(to)?)?);
     }
     fs::write(dir.join("baseline.json"), serde_json::to_vec(&baseline)?)?;
+    Ok(())
+}
+
+pub(crate) fn stage_head(config: &Config, dir: &Path) -> Result<()> {
+    let root = config.workspace.as_ref().context("missing workspace")?;
+    let git = || {
+        let mut cmd = Command::new("git");
+        cmd.current_dir(root)
+            .args(["-c", "core.fsmonitor=false"])
+            .env("GIT_NO_LAZY_FETCH", "1");
+        cmd
+    };
+    let listing = git().args(["ls-tree", "-rz", "HEAD"]).output()?;
+    ensure!(listing.status.success(), "cannot read Git HEAD");
+    let import = dir.join("import");
+    fs::create_dir(&import)?;
+    let mut batch = git()
+        .args(["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let result = (|| -> Result<()> {
+        let mut stdin = batch.stdin.take().unwrap();
+        let mut stdout = io::BufReader::new(batch.stdout.take().unwrap());
+        let mut baseline = Index::new();
+        let mut total = 0;
+        for record in listing.stdout.split(|&b| b == 0).filter(|r| !r.is_empty()) {
+            let (meta, name) = std::str::from_utf8(record)?
+                .split_once('\t')
+                .context("invalid Git entry")?;
+            let name = relative(name)?;
+            let mut fields = meta.split_whitespace();
+            ensure!(
+                matches!(fields.next(), Some("100644" | "100755")) && fields.next() == Some("blob"),
+                "HEAD contains a link or submodule: {name}"
+            );
+            let oid = fields.next().context("missing Git object")?;
+            writeln!(stdin, "{oid}")?;
+            let mut header = String::new();
+            stdout.read_line(&mut header)?;
+            let size = header
+                .trim()
+                .strip_prefix(&format!("{oid} blob "))
+                .context("missing Git blob")?
+                .parse::<u64>()?;
+            ensure!(
+                size <= LIMIT - total && baseline.len() < FILES,
+                "workspace exceeds 1 GiB or 50000 files"
+            );
+            let to = import.join(name);
+            fs::create_dir_all(to.parent().unwrap())?;
+            let mut file = File::create_new(&to)?;
+            ensure!(
+                io::copy(&mut stdout.by_ref().take(size), &mut file)? == size,
+                "short Git blob"
+            );
+            let mut lf = [0];
+            stdout.read_exact(&mut lf)?;
+            ensure!(lf == [b'\n'], "invalid Git blob framing");
+            total += size;
+            baseline.insert(name.into(), hash(&mut File::open(to)?)?);
+        }
+        fs::write(dir.join("baseline.json"), serde_json::to_vec(&baseline)?)?;
+        Ok(())
+    })();
+    let status = batch.wait()?;
+    result?;
+    ensure!(status.success(), "Git object read failed");
     Ok(())
 }
 
@@ -184,7 +253,10 @@ impl Host {
         output.persist_noclobber(path)?;
         Ok(())
     }
-    fn collect(&self, name: &str, to: Option<&Path>) -> Result<Index> {
+    pub fn workspace_fingerprint(&self, name: &str) -> Result<String> {
+        hash(File::open(self.resolve(name)?.join("baseline.json"))?)
+    }
+    fn collect(&self, name: &str, to: Option<&Path>, paths: &[String]) -> Result<Index> {
         let config = self.inspect(name)?.config;
         ensure!(
             !config.mounts.iter().any(|m| m.guest == "/workspace"),
@@ -199,12 +271,15 @@ impl Host {
         if config.git_clone {
             args.extend(["--exclude", "./.git"]);
         }
-        args.push(".");
-        let status = self.exec(
-            name,
-            &args.into_iter().map(String::from).collect::<Vec<_>>(),
-            &mut archive,
-        )?;
+        let mut args = args.into_iter().map(String::from).collect::<Vec<_>>();
+        if paths.is_empty() {
+            args.push(".".into());
+        } else {
+            for path in paths {
+                args.push(format!("./{}", relative(path.trim_end_matches('/'))?));
+            }
+        }
+        let status = self.exec(name, &args, &mut archive)?;
         ensure!(
             status == 0,
             "workspace archive: {}",
@@ -222,6 +297,13 @@ impl Host {
                 continue;
             }
             let name = relative(name.trim_end_matches('/'))?;
+            ensure!(
+                paths.is_empty()
+                    || paths
+                        .iter()
+                        .any(|p| Path::new(name).starts_with(p.trim_end_matches('/'))),
+                "unexpected artifact path"
+            );
             ensure!(
                 seen.len() < FILES && seen.insert(name.to_uppercase()),
                 "too many entries or a Windows path collision"
@@ -254,7 +336,7 @@ impl Host {
             Index::new()
         };
         let mut changes = vec![];
-        for (file, after) in self.collect(name, None)? {
+        for (file, after) in self.collect(name, None, &[])? {
             match before.remove(&file) {
                 None => changes.push(format!("A {file}")),
                 Some(old) if old != after => changes.push(format!("M {file}")),
@@ -265,11 +347,14 @@ impl Host {
         Ok(changes)
     }
     pub fn export(&self, name: &str, to: &Path) -> Result<()> {
+        self.export_paths(name, to, &[])
+    }
+    pub fn export_paths(&self, name: &str, to: &Path, paths: &[String]) -> Result<()> {
         let to = std::path::absolute(to)?;
         ensure!(!to.try_exists()?, "export requires a new directory");
         let parent = to.parent().context("missing export parent")?;
         let tmp = tempfile::tempdir_in(parent)?;
-        self.collect(name, Some(tmp.path()))?;
+        self.collect(name, Some(tmp.path()), paths)?;
         fs::rename(tmp.path(), to)?;
         Ok(())
     }

@@ -14,7 +14,11 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
+[features]
+sandbox = ["cd-automation/sandbox"]
+
 [dependencies]
+cd-automation = { path = "../crates/automation" }
 cd-models = { path = "../crates/models" }
 cd-engine = { path = "../crates/engine" }
 tauri = { version = "2", features = ["tray-icon"] }

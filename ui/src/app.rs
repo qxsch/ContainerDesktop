@@ -132,6 +132,9 @@ pub fn App() -> impl IntoView {
                     Page::Builds => view! { <Builds/> }.into_any(),
                     Page::Kubernetes => view! { <Kubernetes/> }.into_any(),
                     Page::Diagnostics => view! { <crate::pages::diagnostics::Diagnostics/> }.into_any(),
+                    Page::Mcp => view! { <crate::pages::mcp::Mcp/> }.into_any(),
+                    Page::Sandboxes => view! { <crate::pages::sandboxes::Sandboxes profiles=false/> }.into_any(),
+                    Page::Profiles => view! { <crate::pages::sandboxes::Sandboxes profiles=true/> }.into_any(),
                     Page::Resources => view! { <Resources/> }.into_any(),
                     Page::Settings => view! { <Settings/> }.into_any(),
                 }}
