@@ -1044,6 +1044,53 @@ fn network_detail(id: &str) -> Result<NetworkDetail, String> {
     Ok(NetworkDetail { summary, attachable: meta.attachable, ipv6: meta.ipv6, ingress: false, ipam_driver: "default".into(), pools, options, labels, endpoints })
 }
 
+/// Built like the engine's: every network with the containers attached to it, then the ports running containers publish.
+fn demo_topology() -> Result<ResourceGraph, String> {
+    let networks = with(|d| d.networks.clone());
+    let containers = with(|d| d.containers.clone());
+    let mut graph = ResourceGraph::default();
+    for network in &networks {
+        let network_node = format!("network:{}", network.id);
+        graph.nodes.push(GraphNode {
+            id: network_node.clone(),
+            kind: "network".into(),
+            title: network.name.clone(),
+            detail: format!("{} · {}", network.driver, network.subnet),
+            state: if network.internal { "internal" } else { "ready" }.into(),
+        });
+        for endpoint in network_detail(&network.id)?.endpoints {
+            let container = containers.iter().find(|c| c.id == endpoint.container_id);
+            let container_node = format!("container:{}", endpoint.container_id);
+            if !graph.nodes.iter().any(|n| n.id == container_node) {
+                graph.nodes.push(GraphNode {
+                    id: container_node.clone(),
+                    kind: "container".into(),
+                    title: container.map(|c| c.name.clone()).unwrap_or(endpoint.container_name),
+                    detail: container.map(|c| c.image.clone()).unwrap_or_default(),
+                    state: container.map(|c| c.state.clone()).unwrap_or_else(|| "unknown".into()),
+                });
+            }
+            graph.edges.push(GraphEdge { source: container_node, target: network_node.clone(), label: endpoint.ipv4, kind: "attachment".into() });
+        }
+    }
+    for container in containers.iter().filter(|c| c.is_running()) {
+        for port in &container.ports {
+            let Some(host_port) = port.public_port else { continue };
+            let port_node = format!("port:{}:{}:{}", container.id, host_port, port.private_port);
+            graph.nodes.push(GraphNode {
+                id: port_node.clone(),
+                kind: "port".into(),
+                title: format!("{}:{host_port}", port.ip),
+                detail: format!("{}/{}", port.private_port, port.proto),
+                state: "published".into(),
+            });
+            graph.edges.push(GraphEdge { source: port_node, target: format!("container:{}", container.id), label: "publishes".into(), kind: "port".into() });
+        }
+    }
+    graph.nodes.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(graph)
+}
+
 fn network_command(cmd: &str, args: &Value) -> Result<String, String> {
     match cmd {
         "create_network" => {
@@ -1254,18 +1301,7 @@ fn update_command(cmd: &str, args: &Value) -> Result<String, String> {
 
 pub fn handle(cmd: &str, args: &Value) -> Result<String, String> {
     match cmd {
-        "network_topology" => ok(ResourceGraph {
-            nodes: vec![
-                GraphNode { id: "port:8080".into(), kind: "port".into(), title: "localhost:8080".into(), detail: "tcp".into(), state: "published".into() },
-                GraphNode { id: "container:web".into(), kind: "container".into(), title: "shop-web-1".into(), detail: "172.18.0.2".into(), state: "running".into() },
-                GraphNode { id: "network:shop".into(), kind: "network".into(), title: "shop_default".into(), detail: "bridge".into(), state: "ready".into() },
-            ],
-            edges: vec![
-                GraphEdge { source: "port:8080".into(), target: "container:web".into(), label: "3000/tcp".into(), kind: "published".into() },
-                GraphEdge { source: "container:web".into(), target: "network:shop".into(), label: "attached".into(), kind: "attachment".into() },
-            ],
-            warnings: vec![],
-        }),
+        "network_topology" => demo_topology().and_then(ok),
         "network_diagnose" => ok(NetworkDiagnostic {
             source: "shop-web-1".into(),
             destination: arg_str(args, "destination"),
@@ -1300,17 +1336,6 @@ pub fn handle(cmd: &str, args: &Value) -> Result<String, String> {
             revision: 2, updated: "5 minutes ago".into(), status: "deployed".into(), chart: "hello-1.2.0".into(),
             app_version: "2.4.1".into(), description: "Upgrade complete".into(),
         }]),
-        "local_tool_status" => {
-            let name = arg_str(args, "name");
-            let (installed, version, help) = match name.as_str() {
-                "helm" => (true, "v3.17.1", "https://helm.sh/docs/intro/install/"),
-                "syft" => (true, "syft 1.20.0", "https://github.com/anchore/syft#installation"),
-                "trivy" => (false, "", "https://trivy.dev/latest/getting-started/installation/"),
-                "grype" => (false, "", "https://github.com/anchore/grype#installation"),
-                _ => return Err("Unsupported local tool.".into()),
-            };
-            ok(LocalToolStatus { name, installed, version: version.into(), install_help: help.into() })
-        }
         "diagnostics_overview" => ok(DiagnosticsOverview {
             app_version: env!("CARGO_PKG_VERSION").into(), engine_connected: true,
             engine_version: "29.1.0".into(), backend_status: "Demo engine".into(),
@@ -1330,29 +1355,7 @@ pub fn handle(cmd: &str, args: &Value) -> Result<String, String> {
             ..Default::default()
         }),
         "telemetry_test" => ok(()),
-        "image_sbom_generate" => {
-            let image_id = arg_str(args, "image_id");
-            let image_name = with(|demo| demo.images.iter().find(|image| image.id == image_id)
-                .and_then(|image| image.repo_tags.first().cloned()).unwrap_or_else(|| image_id.clone()));
-            let document = serde_json::json!({"spdxVersion":"SPDX-2.3","packages":[
-                {"name":"express","versionInfo":"5.1.0","type":"npm","purl":"pkg:npm/express@5.1.0"}
-            ]}).to_string();
-            ok(ImageSbom {
-                image_id, image_name, format: "SPDX JSON".into(), generated: now_s().to_string(),
-                packages: vec![SbomPackage { name: "express".into(), version: "5.1.0".into(), package_type: "npm".into(), purl: "pkg:npm/express@5.1.0".into() }],
-                document,
-            })
-        }
         "image_sbom_export" => ok("Demo mode · export is available in the desktop app"),
-        "image_scan" => ok(VulnerabilityReport {
-            source: arg_str(args, "scanner"), image_name: "ghcr.io/acme/shop-api:2.4.1".into(),
-            image_id: arg_str(args, "image_id"), generated: now_s().to_string(),
-            findings: vec![VulnerabilityFinding {
-                id: "CVE-2025-0001".into(), severity: "HIGH".into(), package: "libexample".into(),
-                installed_version: "1.2.0".into(), fixed_version: "1.2.1".into(), title: "Example package update available".into(),
-            }],
-            critical: 0, high: 1, medium: 0, low: 0, identity_verified: true,
-        }),
         c if c.starts_with("fs_") => fs_command(c, args),
         c if c.starts_with("az_") || c.starts_with("s2s_") => crate::demo_azure::handle(c, args),
         c if c.starts_with("update_") => update_command(c, args),

@@ -182,6 +182,7 @@ fn render_row(store: Store, row: Row, collapsed: RwSignal<HashSet<String>>, sele
             let remove_ids = ids.clone();
             let remove_name = project.clone();
             let mcp_project = project.clone();
+            let compose_project = project.clone();
             let (tick_ids, toggle_ids) = (ids.clone(), ids.clone());
             view! {
                 <tr class="group row clickable" on:click=move |_| collapsed.update(|s| {
@@ -205,6 +206,10 @@ fn render_row(store: Store, row: Row, collapsed: RwSignal<HashSet<String>>, sele
                                     store.mcp_project.set(mcp_project.clone());
                                     store.go(Page::Mcp);
                                 }><Icon name="plug" size=14/>"MCP"</button>
+                                <button class="btn ghost sm" style:display=if networking { "none" } else { "" } title="Services, merged logs, compose file and updates" on:click=move |ev| {
+                                    ev.stop_propagation();
+                                    crate::pages::compose::open_project(store, &compose_project);
+                                }><Icon name="stack" size=14/>"Compose"</button>
                                 <button class="btn ghost icon-only sm" title="Start all" on:click=bulk(ContainerAction::Start, ids.clone())><Icon name="play" size=15/></button>
                                 <button class="btn ghost icon-only sm" title="Stop all" on:click=bulk(ContainerAction::Stop, ids.clone())><Icon name="stop" size=15/></button>
                                 <button class="btn ghost icon-only sm" title="Restart all" on:click=bulk(ContainerAction::Restart, ids.clone())><Icon name="restart" size=15/></button>

@@ -334,6 +334,41 @@ impl Engine {
         Ok(out)
     }
 
+    pub async fn inspect_image(&self, id: &str) -> Result<m::ImageDetail> {
+        let i = self.docker.inspect_image(id).await.map_err(|e| anyhow!("{e}"))?;
+        let config = i.config.unwrap_or_default();
+        let sorted = |map: Option<HashMap<String, HashMap<(), ()>>>| {
+            let mut keys: Vec<String> = map.unwrap_or_default().into_keys().collect();
+            keys.sort();
+            keys
+        };
+        let exposed_ports = sorted(config.exposed_ports);
+        let volumes = sorted(config.volumes);
+        let healthcheck = config.healthcheck.and_then(|h| h.test).unwrap_or_default();
+        Ok(m::ImageDetail {
+            id: i.id.unwrap_or_else(|| id.to_string()),
+            repo_tags: i.repo_tags.unwrap_or_default().into_iter().filter(|t| t != "<none>:<none>").collect(),
+            repo_digests: i.repo_digests.unwrap_or_default().into_iter().filter(|d| !d.starts_with("<none>")).collect(),
+            created: i.created.unwrap_or_default(),
+            size: nonneg(i.size.unwrap_or_default()),
+            os: i.os.unwrap_or_default(),
+            architecture: i.architecture.unwrap_or_default(),
+            variant: i.variant.unwrap_or_default(),
+            author: i.author.unwrap_or_default(),
+            entrypoint: config.entrypoint.unwrap_or_default(),
+            cmd: config.cmd.unwrap_or_default(),
+            working_dir: config.working_dir.unwrap_or_default(),
+            user: config.user.unwrap_or_default(),
+            env: config.env.unwrap_or_default(),
+            exposed_ports,
+            volumes,
+            labels: config.labels.unwrap_or_default().into_iter().collect::<BTreeMap<_, _>>(),
+            healthcheck: if healthcheck.first().map(String::as_str) == Some("NONE") { Vec::new() } else { healthcheck },
+            stop_signal: config.stop_signal.unwrap_or_default(),
+            layers: i.root_fs.and_then(|r| r.layers).map(|l| l.len() as u32).unwrap_or_default(),
+        })
+    }
+
     pub async fn remove_image(&self, id: &str, force: bool) -> Result<()> {
         let o = qp::RemoveImageOptionsBuilder::default().force(force).build();
         self.docker.remove_image(id, Some(o), None).await.map_err(|e| anyhow!("{e}"))?;

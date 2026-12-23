@@ -3,7 +3,7 @@
 use crate::client::Engine;
 use bollard::container::LogOutput;
 use bollard::query_parameters as qp;
-use cd_models::{LogBatch, LogLine};
+use cd_models::{LogBatch, LogLine, LogTarget};
 use futures_util::StreamExt;
 use std::time::Duration;
 use tokio::task::JoinHandle;
@@ -34,11 +34,11 @@ fn make_line(raw: &str, stderr: bool, timestamps: bool) -> LogLine {
     if timestamps {
         if let Some((ts, rest)) = raw.split_once(' ') {
             if ts.len() >= 20 && ts.as_bytes()[0].is_ascii_digit() && ts.contains('T') {
-                return LogLine { ts: Some(ts.to_string()), text: rest.to_string(), stderr };
+                return LogLine { ts: Some(ts.to_string()), text: rest.to_string(), stderr, source: None };
             }
         }
     }
-    LogLine { ts: None, text: raw.to_string(), stderr }
+    LogLine { ts: None, text: raw.to_string(), stderr, source: None }
 }
 
 /// A finite snapshot, independent of the UI's long-lived follow streams.
@@ -108,6 +108,7 @@ where
                             ts: None,
                             text: format!("[log stream error: {e}]"),
                             stderr: true,
+                            source: None,
                         });
                         break;
                     }
@@ -128,5 +129,76 @@ where
         out_split.finish(false, timestamps, &mut pending);
         err_split.finish(true, timestamps, &mut pending);
         emit(LogBatch { stream_id, lines: pending, ended: true });
+    })
+}
+
+struct AbortOnDrop(Vec<JoinHandle<()>>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        for handle in &self.0 {
+            handle.abort();
+        }
+    }
+}
+
+/// Follows several containers as one stream, each line tagged with its target's label. The backlog is merged
+/// in timestamp order, so a Compose project's history reads as one timeline. Aborting the returned task stops
+/// every container's stream.
+pub fn spawn_merged<F>(engine: Engine, targets: Vec<LogTarget>, stream_id: String, tail: Option<u32>, timestamps: bool, emit: F) -> JoinHandle<()>
+where
+    F: Fn(LogBatch) + Send + Sync + 'static,
+{
+    tokio::spawn(async move {
+        let total = targets.len();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(usize, LogBatch)>();
+        // Timestamps are always fetched so the backlog can be ordered; they are dropped again if not wanted.
+        let children = targets
+            .iter()
+            .enumerate()
+            .map(|(i, target)| {
+                let tx = tx.clone();
+                spawn(engine.clone(), target.id.clone(), String::new(), tail, true, move |batch| {
+                    let _ = tx.send((i, batch));
+                })
+            })
+            .collect();
+        drop(tx);
+        let _children = AbortOnDrop(children);
+        let tag = |i: usize, lines: Vec<LogLine>| -> Vec<LogLine> {
+            lines
+                .into_iter()
+                .map(|mut line| {
+                    line.source = Some(targets[i].label.clone());
+                    line
+                })
+                .collect()
+        };
+        let strip = |mut lines: Vec<LogLine>| {
+            if !timestamps {
+                lines.iter_mut().for_each(|l| l.ts = None);
+            }
+            lines
+        };
+
+        let mut ended = 0;
+        let mut backlog = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(400);
+        while ended < total {
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Ok(Some((i, batch))) => {
+                    ended += usize::from(batch.ended);
+                    backlog.extend(tag(i, batch.lines));
+                }
+                Ok(None) | Err(_) => break,
+            }
+        }
+        backlog.sort_by(|a: &LogLine, b: &LogLine| a.ts.cmp(&b.ts));
+        emit(LogBatch { stream_id: stream_id.clone(), lines: strip(backlog), ended: ended >= total });
+        while ended < total {
+            let Some((i, batch)) = rx.recv().await else { break };
+            ended += usize::from(batch.ended);
+            emit(LogBatch { stream_id: stream_id.clone(), lines: strip(tag(i, batch.lines)), ended: ended >= total });
+        }
     })
 }

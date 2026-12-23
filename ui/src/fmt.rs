@@ -51,6 +51,17 @@ pub fn percent(p: f64) -> String {
     }
 }
 
+/// "850 ms", "3.2 s", "2 min 05 s".
+pub fn duration_ms(ms: u64) -> String {
+    if ms < 1000 {
+        format!("{ms} ms")
+    } else if ms < 60_000 {
+        format!("{:.1} s", ms as f64 / 1000.0)
+    } else {
+        format!("{} min {:02} s", ms / 60_000, (ms % 60_000) / 1000)
+    }
+}
+
 pub fn now_ms() -> f64 {
     js_sys::Date::now()
 }

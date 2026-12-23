@@ -183,4 +183,26 @@ pub struct LocalToolStatus {
     pub installed: bool,
     pub version: String,
     pub install_help: String,
+    /// Installed by Container Desktop from its pinned release rather than found on PATH.
+    #[serde(default)]
+    pub managed: bool,
+    /// The release Container Desktop installs; empty when it cannot install the tool itself.
+    #[serde(default)]
+    pub pinned: String,
+    /// The installed release when it is not the pinned one, so an update is available.
+    #[serde(default)]
+    pub managed_version: String,
+}
+
+/// Sent on `events::TOOL_INSTALL` while Container Desktop downloads and unpacks a tool.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct ToolInstallProgress {
+    pub name: String,
+    pub version: String,
+    /// `download`, `verify`, `extract`, `done` or `failed`.
+    pub phase: String,
+    pub received: u64,
+    pub total: u64,
+    #[serde(default)]
+    pub error: String,
 }

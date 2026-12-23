@@ -1,19 +1,23 @@
 use crate::{telemetry, AppState};
 use cd_models::{
-    DiagnosticsOverview, HelmRelease, HelmReleaseRevision, HelmToolStatus, ImageSbom,
-    LocalToolStatus, NetworkDiagnostic, ResourceGraph, SbomPackage, SupportBundleOptions,
-    SupportBundleResult, TelemetryConfig, TelemetryStatus, VulnerabilityFinding,
-    VulnerabilityReport,
+    security_overview, DiagnosticsOverview, HelmRelease, HelmReleaseRevision, HelmToolStatus,
+    ImageReports, ImageSbom, ImageSecurity, LocalToolStatus, NetworkDiagnostic, ResourceGraph,
+    SbomPackage, SecurityOverview, SupportBundleOptions, SupportBundleResult, TelemetryConfig,
+    TelemetryStatus, VulnerabilityFinding, VulnerabilityReport,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Manager, State};
 use tokio::io::AsyncReadExt;
 
 const REPORT_LIMIT: u64 = 32 * 1024 * 1024;
+/// Images whose reports are kept; the ones scanned longest ago go first.
+const KEEP_IMAGES: usize = 200;
+static REPORTS: Mutex<()> = Mutex::new(());
 const STDERR_LIMIT: u64 = 1024 * 1024;
 static TEMP_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -79,11 +83,15 @@ pub async fn helm_history(
         .map_err(|e| e.to_string())
 }
 
-fn tool_command(name: &str) -> Result<tokio::process::Command, String> {
+/// The copy Container Desktop installed comes first, then whatever is on PATH.
+fn tool_command(app: &AppHandle, name: &str) -> Result<tokio::process::Command, String> {
     if !matches!(name, "helm" | "syft" | "trivy" | "grype") {
         return Err("Unsupported local tool.".into());
     }
-    Ok(tokio::process::Command::new(name))
+    Ok(match crate::tools::managed(app, name) {
+        Some((_, path)) => tokio::process::Command::new(path),
+        None => tokio::process::Command::new(name),
+    })
 }
 
 async fn run_bounded(
@@ -150,7 +158,7 @@ async fn run_bounded(
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn local_tool_status(name: String) -> Result<LocalToolStatus, String> {
+pub async fn local_tool_status(app: AppHandle, name: String) -> Result<LocalToolStatus, String> {
     let help = match name.as_str() {
         "helm" => "https://helm.sh/docs/intro/install/",
         "syft" => "https://github.com/anchore/syft#installation",
@@ -158,7 +166,10 @@ pub async fn local_tool_status(name: String) -> Result<LocalToolStatus, String> 
         "grype" => "https://github.com/anchore/grype#installation",
         _ => return Err("Unsupported local tool.".into()),
     };
-    let mut command = tool_command(&name)?;
+    let managed = crate::tools::managed(&app, &name);
+    let pinned = crate::tools::pin(&name).map(|p| p.version).unwrap_or_default();
+    let managed_version = managed.as_ref().map(|(v, _)| v.clone()).filter(|v| *v != pinned).unwrap_or_default();
+    let mut command = tool_command(&app, &name)?;
     if name == "helm" {
         command.args(["version", "--short"]);
     } else {
@@ -174,15 +185,122 @@ pub async fn local_tool_status(name: String) -> Result<LocalToolStatus, String> 
                 .take(1024)
                 .collect(),
             install_help: help.into(),
+            managed: managed.is_some(),
+            pinned,
+            managed_version,
         }),
         Err(error) if error.contains("not installed") => Ok(LocalToolStatus {
             name,
             installed: false,
             version: String::new(),
             install_help: help.into(),
+            managed: false,
+            pinned,
+            managed_version,
         }),
         Err(error) => Err(error),
     }
+}
+
+// ---------- Kept reports ----------
+//
+// Every image has a folder under the app's data with its last SBOM (the packages in sbom.json, the SPDX document in
+// sbom.spdx.json), the last scan of each scanner (trivy.json, grype.json) and summary.json for lists.
+
+fn reports_root(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(app.path().app_local_data_dir().map_err(|e| e.to_string())?.join("insights"))
+}
+
+fn image_folder(app: &AppHandle, image_id: &str) -> Result<PathBuf, String> {
+    let safe: String = image_id.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).take(96).collect();
+    if safe.trim_matches('-').is_empty() {
+        return Err("Unknown image.".into());
+    }
+    Ok(reports_root(app)?.join(safe))
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+fn load_reports(dir: &Path, image_id: &str, with_document: bool) -> ImageReports {
+    let mut sbom: Option<ImageSbom> = read_json(&dir.join("sbom.json"));
+    if with_document {
+        if let Some(sbom) = sbom.as_mut() {
+            sbom.document = std::fs::read_to_string(dir.join("sbom.spdx.json")).unwrap_or_default();
+        }
+    }
+    let scans = ["trivy", "grype"].iter().filter_map(|s| read_json::<VulnerabilityReport>(&dir.join(format!("{s}.json")))).collect();
+    ImageReports { image_id: image_id.to_string(), sbom, scans }
+}
+
+/// Keeps a new SBOM or scan of an image, and forgets the images scanned longest ago beyond [KEEP_IMAGES].
+fn keep(app: &AppHandle, image_id: &str, store: impl FnOnce(&Path) -> std::io::Result<()>) -> Result<(), String> {
+    let _guard = REPORTS.lock().unwrap();
+    let dir = image_folder(app, image_id)?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    store(&dir).map_err(|e| e.to_string())?;
+    let summary = load_reports(&dir, image_id, false).summary();
+    std::fs::write(dir.join("summary.json"), serde_json::to_vec(&summary).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let mut folders: Vec<(SystemTime, PathBuf)> = std::fs::read_dir(reports_root(app)?)
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .map(|e| (e.metadata().and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH), e.path()))
+        .collect();
+    if folders.len() > KEEP_IMAGES {
+        folders.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, old) in folders.drain(KEEP_IMAGES..) {
+            let _ = std::fs::remove_dir_all(old);
+        }
+    }
+    Ok(())
+}
+
+fn keep_sbom(app: &AppHandle, sbom: &ImageSbom) -> Result<(), String> {
+    keep(app, &sbom.image_id, |dir| {
+        std::fs::write(dir.join("sbom.spdx.json"), &sbom.document)?;
+        let listed = ImageSbom { document: String::new(), ..sbom.clone() };
+        std::fs::write(dir.join("sbom.json"), serde_json::to_vec(&listed)?)
+    })
+}
+
+fn keep_scan(app: &AppHandle, report: &VulnerabilityReport) -> Result<(), String> {
+    keep(app, &report.image_id, |dir| std::fs::write(dir.join(format!("{}.json", report.source)), serde_json::to_vec(report)?))
+}
+
+fn kept(app: &AppHandle) -> Vec<(PathBuf, ImageSecurity)> {
+    let Ok(root) = reports_root(app) else { return Vec::new() };
+    let Ok(entries) = std::fs::read_dir(root) else { return Vec::new() };
+    entries.flatten().filter_map(|e| Some((e.path(), read_json::<ImageSecurity>(&e.path().join("summary.json"))?))).collect()
+}
+
+/// The last SBOM and scans of an image, with the SPDX document.
+#[tauri::command(rename_all = "snake_case")]
+pub fn image_reports(app: AppHandle, image_id: String) -> Result<ImageReports, String> {
+    let dir = image_folder(&app, &image_id)?;
+    Ok(load_reports(&dir, &image_id, true))
+}
+
+/// What is known about the security of every image that was scanned or catalogued.
+#[tauri::command(rename_all = "snake_case")]
+pub fn image_security(app: AppHandle) -> Vec<ImageSecurity> {
+    kept(&app).into_iter().map(|(_, s)| s).collect()
+}
+
+/// The reports of the images on the engine, rolled up for the Security page.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn image_security_overview(app: AppHandle, state: State<'_, AppState>) -> Result<SecurityOverview, String> {
+    let present: Option<Vec<String>> = match state.engine() {
+        Ok(engine) => engine.images().await.ok().map(|list| list.into_iter().map(|i| i.id).collect()),
+        Err(_) => None,
+    };
+    let reports: Vec<ImageReports> = kept(&app)
+        .into_iter()
+        .filter(|(_, s)| present.as_ref().is_none_or(|ids| ids.contains(&s.image_id)))
+        .map(|(dir, s)| load_reports(&dir, &s.image_id, false))
+        .collect();
+    Ok(security_overview(&reports))
 }
 
 fn report_time() -> String {
@@ -195,6 +313,7 @@ fn report_time() -> String {
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn image_sbom_generate(
+    app: AppHandle,
     state: State<'_, AppState>,
     image_id: String,
 ) -> Result<ImageSbom, String> {
@@ -214,7 +333,7 @@ pub async fn image_sbom_generate(
             .cloned()
             .unwrap_or_else(|| image_id.clone());
         let image_ref = format!("docker:{image_id}");
-        let mut command = tool_command("syft")?;
+        let mut command = tool_command(&app, "syft")?;
         command
             .args([&image_ref, "--output", "spdx-json"])
             .env("DOCKER_HOST", endpoint);
@@ -255,6 +374,9 @@ pub async fn image_sbom_generate(
         })
     }
     .await;
+    if let Ok(sbom) = &result {
+        let _ = keep_sbom(&app, sbom);
+    }
     telemetry::record(
         "image.sbom.generate",
         if result.is_ok() { "ok" } else { "error" },
@@ -265,6 +387,7 @@ pub async fn image_sbom_generate(
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn image_scan(
+    app: AppHandle,
     state: State<'_, AppState>,
     scanner: String,
     image_id: String,
@@ -287,7 +410,7 @@ pub async fn image_scan(
             .cloned()
             .unwrap_or_else(|| image_id.clone());
         let image_ref = format!("docker:{image_id}");
-        let mut command = tool_command(&scanner)?;
+        let mut command = tool_command(&app, &scanner)?;
         if scanner == "trivy" {
             command.args(["image", "--format", "json", "--quiet", &image_id]);
         } else {
@@ -298,6 +421,9 @@ pub async fn image_scan(
         parse_vulnerability_report(&scanner, &image_name, &image_id, &bytes)
     }
     .await;
+    if let Ok(report) = &result {
+        let _ = keep_scan(&app, report);
+    }
     telemetry::record(
         "image.vulnerability.scan",
         if result.is_ok() { "ok" } else { "error" },

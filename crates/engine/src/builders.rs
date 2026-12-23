@@ -47,7 +47,7 @@ fn find_docker() -> PathBuf {
     PathBuf::from(exe)
 }
 
-fn docker_cmd(context: &str) -> Command {
+pub fn docker_cmd(context: &str) -> Command {
     let mut cmd = Command::new(find_docker());
     cmd.env("DOCKER_CONTEXT", context).kill_on_drop(true);
     #[cfg(windows)]
