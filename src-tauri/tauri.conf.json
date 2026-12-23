@@ -3,9 +3,10 @@
   "productName": "Container Desktop",
   "identifier": "dev.qxsch.containerdesktop",
   "build": {
-    "beforeDevCommand": { "script": "trunk serve", "cwd": "../ui" },
+    "beforeDevCommand": { "script": "cargo build -p cd-mcp && trunk serve", "cwd": "../ui" },
     "devUrl": "http://localhost:1420",
     "beforeBuildCommand": { "script": "trunk build --release", "cwd": "../ui" },
+    "beforeBundleCommand": { "script": "cargo build --release -p cd-mcp --target-dir target", "cwd": ".." },
     "frontendDist": "../ui/dist"
   },
   "app": {

@@ -1,6 +1,6 @@
 //! Engine host control (Rancher Desktop, or the bundled backend of the full edition), WSL resources, app preferences and the tray icon.
 
-use crate::{err, AppState};
+use crate::{err, toast, AppState};
 use cd_engine::{backend, rancher, wsl};
 use cd_models::{events, AppPrefs, EngineStatus, RdStatus, StatsSnapshot, WindowTheme, WslResources, WslSettings};
 use std::path::PathBuf;
@@ -26,7 +26,11 @@ fn publish_rd(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let connected = app.state::<AppState>().manager.status().connected;
-        let _ = app.emit(events::RD, host_status(connected).await);
+        let status = host_status(connected).await;
+        if backend::is_bundled() && status.busy.is_none() {
+            toast::sync_disk(&app, status.data_disk.as_ref());
+        }
+        let _ = app.emit(events::RD, status);
     });
 }
 

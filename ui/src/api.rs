@@ -271,6 +271,14 @@ pub async fn disconnect_network(network: &str, container: &str, force: bool) -> 
 pub async fn prune_networks() -> Result<PruneResult, String> {
     call("prune_networks", &NoArgs {}).await
 }
+pub async fn network_topology() -> Result<ResourceGraph, String> {
+    call("network_topology", &NoArgs {}).await
+}
+pub async fn network_diagnose(source_id: &str, destination: &str, port: u16, probe_http: bool) -> Result<NetworkDiagnostic, String> {
+    call("network_diagnose", &serde_json::json!({
+        "source_id": source_id, "destination": destination, "port": port, "probe_http": probe_http
+    })).await
+}
 
 // ----- Azure site-to-site -----
 
@@ -337,6 +345,18 @@ pub async fn kube_disable(remove_images: bool) -> Result<(), String> {
 pub async fn kube_overview() -> Result<KubeOverview, String> {
     call("kube_overview", &NoArgs {}).await
 }
+pub async fn kube_graph() -> Result<ResourceGraph, String> {
+    call("kube_graph", &NoArgs {}).await
+}
+pub async fn helm_tool_status() -> Result<HelmToolStatus, String> {
+    call("helm_tool_status", &NoArgs {}).await
+}
+pub async fn helm_list(namespace: Option<&str>) -> Result<Vec<HelmRelease>, String> {
+    call("helm_list", &serde_json::json!({ "namespace": namespace })).await
+}
+pub async fn helm_history(name: &str, namespace: &str) -> Result<Vec<HelmReleaseRevision>, String> {
+    call("helm_history", &serde_json::json!({ "name": name, "namespace": namespace })).await
+}
 pub async fn kube_delete(kind: &str, namespace: &str, name: &str) -> Result<(), String> {
     call("kube_delete", &serde_json::json!({ "kind": kind, "namespace": namespace, "name": name })).await
 }
@@ -398,6 +418,36 @@ pub async fn set_prefs(prefs: &AppPrefs) -> Result<(), String> {
     call("set_prefs", &serde_json::json!({ "prefs": prefs })).await
 }
 
+// ----- diagnostics and image insights -----
+
+pub async fn local_tool_status(name: &str) -> Result<LocalToolStatus, String> {
+    call("local_tool_status", &serde_json::json!({ "name": name })).await
+}
+pub async fn image_sbom_generate(image_id: &str) -> Result<ImageSbom, String> {
+    call("image_sbom_generate", &serde_json::json!({ "image_id": image_id })).await
+}
+pub async fn image_sbom_export(document: &str, name: &str) -> Result<String, String> {
+    call("image_sbom_export", &serde_json::json!({ "document": document, "name": name })).await
+}
+pub async fn image_scan(scanner: &str, image_id: &str) -> Result<VulnerabilityReport, String> {
+    call("image_scan", &serde_json::json!({ "scanner": scanner, "image_id": image_id })).await
+}
+pub async fn diagnostics_overview() -> Result<DiagnosticsOverview, String> {
+    call("diagnostics_overview", &NoArgs {}).await
+}
+pub async fn diagnostics_export(options: &SupportBundleOptions) -> Result<SupportBundleResult, String> {
+    call("diagnostics_export", &serde_json::json!({ "options": options })).await
+}
+pub async fn telemetry_status() -> Result<TelemetryStatus, String> {
+    call("telemetry_status", &NoArgs {}).await
+}
+pub async fn telemetry_configure(config: &TelemetryConfig) -> Result<TelemetryStatus, String> {
+    call("telemetry_configure", &serde_json::json!({ "config": config })).await
+}
+pub async fn telemetry_test(config: &TelemetryConfig) -> Result<(), String> {
+    call("telemetry_test", &serde_json::json!({ "config": config })).await
+}
+
 // ----- updates -----
 
 pub async fn update_status() -> Result<UpdateStatus, String> {
@@ -405,6 +455,9 @@ pub async fn update_status() -> Result<UpdateStatus, String> {
 }
 pub async fn update_check() -> Result<UpdateStatus, String> {
     call("update_check", &NoArgs {}).await
+}
+pub async fn update_set_automatic(enabled: bool) -> Result<(), String> {
+    call("update_set_automatic", &serde_json::json!({ "enabled": enabled })).await
 }
 pub async fn update_install() -> Result<(), String> {
     call("update_install", &NoArgs {}).await

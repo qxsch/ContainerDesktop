@@ -7,7 +7,7 @@
 
   <String Id="WelcomeDlgTitle">{\WixUI_Font_Bigger}Welcome to Container Desktop</String>
   <!-- WelcomeDlg's text box holds about 7 lines, ExitDialog's about 5, InstallDirDlg's 1. -->
-  <String Id="WelcomeDlgDescription">Setup installs Container Desktop [ProductVersion], a fast, open-source desktop for containers, images, volumes and Kubernetes, together with its own Docker engine.&#13;&#10;&#13;&#10;The engine runs in WSL 2. Click Next to continue.</String>
+  <String Id="WelcomeDlgDescription">Setup installs Container Desktop [ProductVersion] and its Docker engine. If needed, it enables Virtual Machine Platform and Windows Hypervisor Platform and downloads WSL 2 from Microsoft.&#13;&#10;&#13;&#10;You may need to restart Windows.</String>
 
   <String Id="InstallDirDlgDescription">Click Next to install to this folder, or Change to pick another.</String>
 
@@ -15,12 +15,13 @@
   <String Id="VerifyReadyDlgInstallText">Click Install to begin. If Container Desktop is running, it is closed first, and you can start it again when setup finishes. The docker command is added to the PATH for new console windows.&#13;&#10;&#13;&#10;Click Back to review the install folder, or Cancel to exit.</String>
 
   <String Id="ProgressDlgTextInstalling">Please wait while Container Desktop and its engine are installed.</String>
+  <String Id="CdEnableFeaturesProgress">Checking Windows features for WSL 2 and cdsbx...</String>
 
   <String Id="ExitDialogTitle">{\WixUI_Font_Bigger}[CDEXITTITLE]</String>
   <String Id="ExitDialogDescription">[CDEXITTEXT]</String>
   <String Id="CdExitTitleInstalled">Container Desktop is ready</String>
   <String Id="CdExitTitleMaintenance">Container Desktop setup is complete</String>
-  <String Id="CdExitInstalled">Container Desktop [ProductVersion] is installed. Its first start sets up the engine, which takes about a minute; if WSL is missing, the app offers to install it. docker, compose and buildx work in new console windows.</String>
+  <String Id="CdExitInstalled">Container Desktop [ProductVersion] is installed. If prompted, restart Windows before starting the app. The first start sets up the engine for your account. docker, compose and buildx work in new console windows.</String>
   <String Id="CdExitMaintenance">Setup has finished. Click Finish to close it.</String>
 
   <String Id="CdArpComments">Fast, open-source desktop for containers, images, volumes, networks and Kubernetes, with its own Docker engine in WSL 2.</String>

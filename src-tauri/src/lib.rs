@@ -1,10 +1,13 @@
 //! Tauri shell: wires the engine layer to the UI through commands and events.
 
+mod automation;
 mod azure;
 mod cluster;
 mod create;
 mod files;
 mod host;
+mod insights;
+mod telemetry;
 mod toast;
 mod update;
 
@@ -60,6 +63,9 @@ impl cd_engine::Emitter for TauriEmitter {
         host::tray_for_stats(&self.0, snapshot);
     }
     fn event(&self, event: &EngineEvent) {
+        if let Ok(broker) = &self.0.state::<automation::Automation>().0 {
+            broker.event(event);
+        }
         let _ = self.0.emit(events::ENGINE_EVENT, event);
     }
     fn changed(&self) {
@@ -200,6 +206,9 @@ fn open_url(app: AppHandle, url: String) -> Result<(), String> {
 }
 
 fn cleanup(app: &AppHandle) {
+    if let Ok(broker) = &app.state::<automation::Automation>().0 {
+        broker.shutdown();
+    }
     let state = app.state::<AppState>();
     state.terminals.lock().unwrap().clear();
     cd_engine::fs::clear_image_cache();
@@ -232,6 +241,7 @@ pub fn run() {
             }
         })
         .setup(|app| {
+            telemetry::init(app.handle());
             // The full edition has its own engine: the CLI context is registered up front, so the app finds the
             // pipe as soon as the backend is up.
             let initial_context = if backend::is_bundled() {
@@ -241,6 +251,7 @@ pub fn run() {
                 contexts::AUTO.to_string()
             };
             let manager = EngineManager::new(initial_context);
+            automation::setup(app.handle(), manager.clone());
             let prefs = host::load_prefs(app.handle());
             app.manage(AppState {
                 manager: manager.clone(),
@@ -285,6 +296,12 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            automation::mcp_dashboard,
+            automation::mcp_admin,
+            automation::mcp_recipes,
+            automation::sandbox_inventory,
+            automation::sandbox_manage,
+            automation::sandbox_agent,
             engine_status,
             list_contexts,
             selected_context,
@@ -329,6 +346,8 @@ pub fn run() {
             cluster::connect_network,
             cluster::disconnect_network,
             cluster::prune_networks,
+            insights::network_topology,
+            insights::network_diagnose,
             azure::az_contexts,
             azure::az_open_shell,
             azure::az_subscriptions,
@@ -348,6 +367,10 @@ pub fn run() {
             cluster::kube_stop,
             cluster::kube_disable,
             cluster::kube_overview,
+            insights::kube_graph,
+            insights::helm_tool_status,
+            insights::helm_list,
+            insights::helm_history,
             cluster::kube_delete,
             cluster::kube_restart,
             cluster::kube_scale,
@@ -355,6 +378,15 @@ pub fn run() {
             cluster::kube_apply,
             cluster::kube_load_image,
             cluster::kube_kubeconfig,
+            insights::local_tool_status,
+            insights::image_sbom_generate,
+            insights::image_sbom_export,
+            insights::image_scan,
+            insights::diagnostics_overview,
+            insights::diagnostics_export,
+            insights::telemetry_status,
+            insights::telemetry_configure,
+            insights::telemetry_test,
             host::rd_status,
             host::rd_start,
             host::rd_stop,
@@ -369,6 +401,7 @@ pub fn run() {
             host::window_theme,
             update::update_status,
             update::update_check,
+            update::update_set_automatic,
             update::update_install,
             update::update_cancel,
         ])

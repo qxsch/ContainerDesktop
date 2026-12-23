@@ -1,5 +1,9 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
+  "build": {
+    "beforeDevCommand": { "script": "trunk serve", "cwd": "../ui" },
+    "beforeBundleCommand": null
+  },
   "bundle": {
     "targets": ["app", "dmg"],
     "shortDescription": "Fast, open-source desktop for containers on Docker Desktop, Rancher Desktop, Colima or OrbStack",

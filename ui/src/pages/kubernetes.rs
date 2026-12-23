@@ -47,6 +47,8 @@ enum KTab {
     Deployments,
     Services,
     Nodes,
+    Graph,
+    Helm,
 }
 
 /// Runs a cluster operation, toasts its outcome and refreshes.
@@ -479,12 +481,29 @@ fn RunningView(busy: RwSignal<bool>, apply_open: RwSignal<bool>) -> impl IntoVie
     let tab = RwSignal::new(KTab::Pods);
     let namespace = RwSignal::new(String::new());
     let logs: RwSignal<Option<(String, Result<String, String>)>> = RwSignal::new(None);
+    let helm_status: RwSignal<Option<HelmToolStatus>> = RwSignal::new(None);
+    let helm_releases: RwSignal<Vec<HelmRelease>> = RwSignal::new(Vec::new());
+    let helm_error = RwSignal::new(String::new());
+    let helm_history: RwSignal<Option<(String, Vec<HelmReleaseRevision>)>> = RwSignal::new(None);
 
     let overview = move || store.kube_overview.get().unwrap_or_default();
 
     let pods_total = move || store.kube_overview.with(|o| o.as_ref().map(|o| o.pods.len()).unwrap_or(0));
     let pods_running = move || store.kube_overview.with(|o| o.as_ref().map(|o| o.pods.iter().filter(|p| p.phase == "Running").count()).unwrap_or(0));
     let matches_ns = move |ns: &str| namespace.with(|f| f.is_empty() || f == ns);
+    Effect::new(move |_| {
+        leptos::task::spawn_local(async move {
+            if let Ok(status) = api::helm_tool_status().await {
+                helm_status.set(Some(status.clone()));
+                if status.installed {
+                    match api::helm_list(None).await {
+                        Ok(releases) => helm_releases.set(releases),
+                        Err(message) => helm_error.set(message),
+                    }
+                }
+            }
+        });
+    });
 
     view! {
         <LastError/>
@@ -499,7 +518,7 @@ fn RunningView(busy: RwSignal<bool>, apply_open: RwSignal<bool>) -> impl IntoVie
         <div class="card" style="padding:0">
             <div class="kube-toolbar">
                 <div class="seg">
-                    {[(KTab::Pods, "Pods", "box"), (KTab::Deployments, "Deployments", "layers"), (KTab::Services, "Services", "globe"), (KTab::Nodes, "Nodes", "cpu")].into_iter().map(|(t, label, icon)| view! {
+                    {[(KTab::Pods, "Pods", "box"), (KTab::Deployments, "Deployments", "layers"), (KTab::Services, "Services", "globe"), (KTab::Nodes, "Nodes", "cpu"), (KTab::Graph, "Graph", "network"), (KTab::Helm, "Helm", "layers")].into_iter().map(|(t, label, icon)| view! {
                         <button class=move || if tab.get() == t { "on" } else { "" } on:click=move |_| tab.set(t)><Icon name=icon size=14/>{label}</button>
                     }).collect_view()}
                 </div>
@@ -679,6 +698,75 @@ fn RunningView(busy: RwSignal<bool>, apply_open: RwSignal<bool>) -> impl IntoVie
                                     }).collect_view()}
                                 </tbody>
                             </table>
+                        }.into_any()
+                    }
+                    KTab::Graph => {
+                        let graph = store.topology.get();
+                        graph.map(|graph| view! {
+                            <div class="kube-graph-panel">
+                                {graph.warnings.iter().map(|warning| view! { <div class="diagnostic-error">{warning.clone()}</div> }).collect_view()}
+                                <crate::graph::ResourceGraphView graph=graph height=520/>
+                            </div>
+                        }.into_any()).unwrap_or_else(|| empty_state("network", "Graph unavailable", "Start the Kubernetes cluster and refresh the page to inspect its resources.").into_any())
+                    }
+                    KTab::Helm => {
+                        let releases = helm_releases.with(|items| items.iter().filter(|release| matches_ns(&release.namespace)).cloned().collect::<Vec<_>>());
+                        let status = helm_status.get();
+                        if status.as_ref().is_some_and(|tool| !tool.installed) {
+                            let help = status.map(|tool| tool.error).unwrap_or_else(|| "Install Helm locally to browse releases.".into());
+                            return view! {
+                                <div class="diagnostic-empty">
+                                    <p>{help}</p>
+                                    <a class="btn sm" href="https://helm.sh/docs/intro/install/" target="_blank" rel="noreferrer">"Helm install guide"</a>
+                                </div>
+                            }.into_any();
+                        }
+                        if !helm_error.get().is_empty() {
+                            return view! { <div class="diagnostic-error">{helm_error.get()}</div> }.into_any();
+                        }
+                        if releases.is_empty() {
+                            return empty_state("layers", "No Helm releases", "No releases were found in the selected namespace.").into_any();
+                        }
+                        view! {
+                            <div class="helm-view">
+                                <table class="table">
+                                    <thead><tr><th>"Release"</th><th>"Namespace"</th><th>"Revision"</th><th>"Status"</th><th>"Chart"</th><th>"App version"</th><th>"Updated"</th><th></th></tr></thead>
+                                    <tbody>{releases.into_iter().map(|release| {
+                                        let name = release.name.clone();
+                                        let ns = release.namespace.clone();
+                                        view! {
+                                            <tr class="row">
+                                                <td><strong>{release.name.clone()}</strong></td>
+                                                <td>{release.namespace.clone()}</td>
+                                                <td class="num">{release.revision}</td>
+                                                <td><span class=if release.status == "deployed" { "badge ok" } else { "badge warn" }>{release.status.clone()}</span></td>
+                                                <td class="mono">{release.chart.clone()}</td>
+                                                <td class="mono">{release.app_version.clone()}</td>
+                                                <td class="muted">{release.updated.clone()}</td>
+                                                <td><button class="btn sm" on:click=move |_| {
+                                                    let name = name.clone();
+                                                    let ns = ns.clone();
+                                                    leptos::task::spawn_local(async move {
+                                                        match api::helm_history(&name, &ns).await {
+                                                            Ok(history) => helm_history.set(Some((format!("{ns}/{name}"), history))),
+                                                            Err(message) => helm_error.set(message),
+                                                        }
+                                                    });
+                                                }>"History"</button></td>
+                                            </tr>
+                                        }
+                                    }).collect_view()}</tbody>
+                                </table>
+                                {move || helm_history.get().map(|(release, history)| view! {
+                                    <div class="helm-history">
+                                        <div class="card-head"><h4>{format!("History · {release}")}</h4></div>
+                                        <table class="table"><thead><tr><th>"Revision"</th><th>"Status"</th><th>"Chart"</th><th>"App version"</th><th>"Updated"</th><th>"Description"</th></tr></thead>
+                                        <tbody>{history.into_iter().map(|item| view! {
+                                            <tr class="row"><td class="num">{item.revision}</td><td>{item.status}</td><td>{item.chart}</td><td>{item.app_version}</td><td>{item.updated}</td><td>{item.description}</td></tr>
+                                        }).collect_view()}</tbody></table>
+                                    </div>
+                                })}
+                            </div>
                         }.into_any()
                     }
                 }}

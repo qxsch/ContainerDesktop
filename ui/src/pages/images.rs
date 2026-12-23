@@ -36,6 +36,12 @@ fn image_label(i: &ImageSummary) -> String {
     }
 }
 
+#[derive(Clone)]
+enum ImageInsight {
+    Sbom(ImageSbom),
+    Scan(VulnerabilityReport),
+}
+
 /// Asks once, then deletes the images one after another, newest first so an image goes before the
 /// one it was built from, and reports once.
 fn delete_images(store: Store, picked: Vec<ImageSummary>) {
@@ -75,6 +81,30 @@ pub fn Images() -> impl IntoView {
     let store = expect_context::<Store>();
     let filter = RwSignal::new(Filter::All);
     let query = RwSignal::new(String::new());
+    let insight_target: RwSignal<Option<(String, String)>> = RwSignal::new(None);
+    let insight_result: RwSignal<Option<ImageInsight>> = RwSignal::new(None);
+    let insight_busy = RwSignal::new(false);
+    let insight_error = RwSignal::new(String::new());
+    let run_insight = move |kind: &'static str, tool: &'static str| {
+        let Some((image_id, _)) = insight_target.get_untracked() else { return };
+        insight_busy.set(true);
+        insight_error.set(String::new());
+        insight_result.set(None);
+        leptos::task::spawn_local(async move {
+            if kind == "sbom" {
+                match api::image_sbom_generate(&image_id).await {
+                    Ok(report) => insight_result.set(Some(ImageInsight::Sbom(report))),
+                    Err(message) => insight_error.set(message),
+                }
+            } else {
+                match api::image_scan(tool, &image_id).await {
+                    Ok(report) => insight_result.set(Some(ImageInsight::Scan(report))),
+                    Err(message) => insight_error.set(message),
+                }
+            }
+            insight_busy.set(false);
+        });
+    };
 
     let rows = Memo::new(move |_| {
         let q = query.get().to_lowercase();
@@ -177,6 +207,8 @@ pub fn Images() -> impl IntoView {
                                             }
                                         };
                                         let delete_one = image.clone();
+                                        let insight_id = image.id.clone();
+                                        let insight_name = image_label(&image);
                                         view! {
                                             <tr class=row_class>
                                                 <td>
@@ -209,6 +241,11 @@ pub fn Images() -> impl IntoView {
                                                         }><Icon name="kube" size=15/></button>
                                                     })}
                                                     <button class="btn ghost icon-only sm" title="Browse files and layers" on:click=move |_| store.files.set(Some(FilesSubject::Image { id: browse_id.clone(), name: browse_name.clone() }))><Icon name="folder" size=15/></button>
+                                                    <button class="btn ghost icon-only sm" title="Generate SBOM or scan vulnerabilities" disabled=move || insight_busy.get() on:click=move |_| {
+                                                        insight_result.set(None);
+                                                        insight_error.set(String::new());
+                                                        insight_target.set(Some((insight_id.clone(), insight_name.clone())));
+                                                    }><Icon name="activity" size=15/></button>
                                                     <button class="btn ghost icon-only sm" title="Delete" on:click=move |_| delete_images(store, vec![delete_one.clone()])><Icon name="trash" size=15/></button>
                                                 </span></td>
                                             </tr>
@@ -220,6 +257,66 @@ pub fn Images() -> impl IntoView {
                     }.into_any()
                 }}
             </div>
+            {move || insight_target.get().map(|(_image_id, image_name)| view! {
+                <section class="card image-insights">
+                    <div class="card-head">
+                        <h3>{format!("Image insights · {image_name}")}</h3>
+                        <button class="btn ghost icon-only sm" title="Close image insights" on:click=move |_| {
+                            insight_target.set(None);
+                            insight_result.set(None);
+                        }><Icon name="x" size=15/></button>
+                    </div>
+                    <p class="muted">"Scanners run locally against this immutable image ID. Syft, Trivy and Grype are optional PATH tools."</p>
+                    <div class="diagnostic-controls">
+                        <button class="btn" disabled=move || insight_busy.get() on:click=move |_| run_insight("sbom", "")>"Generate SBOM (Syft)"</button>
+                        <button class="btn" disabled=move || insight_busy.get() on:click=move |_| run_insight("scan", "trivy")>"Scan with Trivy"</button>
+                        <button class="btn" disabled=move || insight_busy.get() on:click=move |_| run_insight("scan", "grype")>"Scan with Grype"</button>
+                        {move || insight_busy.get().then(|| view! { <span class="muted">"Analysis running…"</span> })}
+                    </div>
+                    {move || (!insight_error.get().is_empty()).then(|| view! { <div class="diagnostic-error">{insight_error.get()}</div> })}
+                    {move || insight_result.get().map(|report| match report {
+                        ImageInsight::Sbom(sbom) => view! {
+                            <div class="image-insight-result">
+                                <div class="row-between"><strong>{format!("{} packages · {}", sbom.packages.len(), sbom.format)}</strong>
+                                    <button class="btn sm" on:click=move |_| {
+                                        let document = sbom.document.clone();
+                                        let name = sbom.image_name.clone();
+                                        leptos::task::spawn_local(async move {
+                                            match api::image_sbom_export(&document, &name).await {
+                                                Ok(path) => { if let Err(message) = api::reveal_path(&path).await { store.toast(ToastKind::Bad, message); } }
+                                                Err(message) => store.toast(ToastKind::Bad, message),
+                                            }
+                                        });
+                                    }>"Export SPDX JSON"</button>
+                                </div>
+                                <div class="table-wrap"><table class="table"><thead><tr><th>"Package"</th><th>"Version"</th><th>"Type"</th><th>"PURL"</th></tr></thead>
+                                <tbody>{sbom.packages.into_iter().take(200).map(|package| view! {
+                                    <tr class="row"><td>{package.name}</td><td class="mono">{package.version}</td><td>{package.package_type}</td><td class="mono">{package.purl}</td></tr>
+                                }).collect_view()}</tbody></table></div>
+                            </div>
+                        }.into_any(),
+                        ImageInsight::Scan(report) => view! {
+                            <div class="image-insight-result">
+                                <div class="diagnostic-controls">
+                                    <span class="badge bad">{format!("{} critical", report.critical)}</span>
+                                    <span class="badge warn">{format!("{} high", report.high)}</span>
+                                    <span class="badge">{format!("{} medium", report.medium)}</span>
+                                    <span class="badge">{format!("{} low", report.low)}</span>
+                                    <span class="muted">{format!("{} · identity verified: {}", report.source, report.identity_verified)}</span>
+                                </div>
+                                {if report.findings.is_empty() {
+                                    view! { <p class="muted diagnostic-empty">"No vulnerability findings reported."</p> }.into_any()
+                                } else {
+                                    view! { <div class="table-wrap"><table class="table"><thead><tr><th>"Severity"</th><th>"ID"</th><th>"Package"</th><th>"Installed"</th><th>"Fixed"</th><th>"Details"</th></tr></thead>
+                                    <tbody>{report.findings.into_iter().take(200).map(|finding| view! {
+                                        <tr class="row"><td>{finding.severity}</td><td class="mono">{finding.id}</td><td>{finding.package}</td><td class="mono">{finding.installed_version}</td><td class="mono">{finding.fixed_version}</td><td>{finding.title}</td></tr>
+                                    }).collect_view()}</tbody></table></div> }.into_any()
+                                }}
+                            </div>
+                        }.into_any(),
+                    })}
+                </section>
+            })}
             {bulk_bar(selection, "image", delete_selected)}
         </div>
     }

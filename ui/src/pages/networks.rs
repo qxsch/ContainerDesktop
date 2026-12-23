@@ -3,7 +3,7 @@ use crate::components::*;
 use crate::fmt;
 use crate::pages::azure::{tunnel_look, tunnel_state};
 use crate::store::*;
-use cd_models::{s2s_applicable, S2sHub};
+use cd_models::{s2s_applicable, NetworkDiagnostic, ResourceGraph, S2sHub};
 use leptos::prelude::*;
 
 /// One card per Azure connection: its state, its networks and the traffic.
@@ -46,6 +46,15 @@ fn hub_card(store: Store, hub: S2sHub) -> impl IntoView {
 pub fn Networks() -> impl IntoView {
     let store = expect_context::<Store>();
     let query = RwSignal::new(String::new());
+    let topology_open = RwSignal::new(false);
+    let trace_open = RwSignal::new(false);
+    let trace_source = RwSignal::new(String::new());
+    let trace_destination = RwSignal::new(String::new());
+    let trace_port = RwSignal::new("80".to_string());
+    let trace_http = RwSignal::new(true);
+    let trace_busy = RwSignal::new(false);
+    let trace_error = RwSignal::new(String::new());
+    let trace_result: RwSignal<Option<NetworkDiagnostic>> = RwSignal::new(None);
 
     let rows = Memo::new(move |_| {
         let q = query.get().to_lowercase();
@@ -97,11 +106,83 @@ pub fn Networks() -> impl IntoView {
                         <Icon name="search" size=16/>
                         <input class="input" placeholder="Search networks…" prop:value=move || query.get() on:input=move |ev| query.set(event_target_value(&ev))/>
                     </div>
+                    <button class="btn" class:primary=move || topology_open.get() on:click=move |_| topology_open.update(|open| *open = !*open)><Icon name="network" size=15/>"Topology"</button>
+                    <button class="btn" class:primary=move || trace_open.get() on:click=move |_| trace_open.update(|open| *open = !*open)><Icon name="activity" size=15/>"Trace request"</button>
                     <button class="btn" on:click=prune><Icon name="trash" size=15/>"Prune unused"</button>
                     <button class="btn primary" on:click=move |_| store.network_create.set(true)><Icon name="plus" size=15/>"Create network"</button>
                 },
             )}
             {strip}
+            {move || topology_open.get().then(|| {
+                let graph: Option<ResourceGraph> = store.topology.get();
+                view! {
+                    <section class="card topology-card">
+                        <div class="card-head"><h3>"Network topology"</h3><span class="hint">"Relationships from engine network inspection"</span></div>
+                        {graph.map(|graph| view! {
+                            <crate::graph::ResourceGraphView graph=graph height=420/>
+                        }.into_any()).unwrap_or_else(|| view! { <p class="muted diagnostic-empty">"Topology is unavailable. Refresh the page after connecting an engine."</p> }.into_any())}
+                    </section>
+                }
+            })}
+            {move || trace_open.get().then(|| view! {
+                <section class="card network-trace">
+                    <div class="card-head"><h3>"Network request trace"</h3><span class="hint">"DNS, TCP, routing and optional HTTP probes run from the selected container."</span></div>
+                    <div class="diagnostic-controls">
+                        <label class="field"><span class="field-label">"Source container"</span>
+                            <select class="input" prop:value=move || trace_source.get() on:change=move |ev| trace_source.set(event_target_value(&ev))>
+                                <option value="">"Select a running container"</option>
+                                {move || store.containers.with(|items| items.iter().filter(|container| container.state.eq_ignore_ascii_case("running")).map(|container| view! {
+                                    <option value=container.id.clone()>{format!("{} ({})", container.name, container.id.chars().take(12).collect::<String>())}</option>
+                                }).collect_view())}
+                            </select>
+                        </label>
+                        <label class="field"><span class="field-label">"Destination host or IP"</span><input class="input" placeholder="service.namespace or example.com" prop:value=move || trace_destination.get() on:input=move |ev| trace_destination.set(event_target_value(&ev))/></label>
+                        <label class="field trace-port"><span class="field-label">"Port"</span><input class="input" type="number" min="1" max="65535" prop:value=move || trace_port.get() on:input=move |ev| trace_port.set(event_target_value(&ev))/></label>
+                        <label class="check trace-http"><input type="checkbox" prop:checked=move || trace_http.get() on:change=move |ev| trace_http.set(event_target_checked(&ev))/><span>"Probe HTTP"</span></label>
+                        <button class="btn primary" disabled=move || trace_busy.get() on:click=move |_| {
+                            let source = trace_source.get_untracked();
+                            let destination = trace_destination.get_untracked().trim().to_string();
+                            let port = trace_port.get_untracked().parse::<u16>();
+                            if source.is_empty() || destination.is_empty() {
+                                trace_error.set("Select a source container and enter a destination.".into());
+                                return;
+                            }
+                            let Ok(port) = port else {
+                                trace_error.set("Enter a port from 1 to 65535.".into());
+                                return;
+                            };
+                            trace_busy.set(true);
+                            trace_error.set(String::new());
+                            trace_result.set(None);
+                            let http = trace_http.get_untracked();
+                            leptos::task::spawn_local(async move {
+                                match api::network_diagnose(&source, &destination, port, http).await {
+                                    Ok(result) => trace_result.set(Some(result)),
+                                    Err(message) => trace_error.set(message),
+                                }
+                                trace_busy.set(false);
+                            });
+                        }>{move || if trace_busy.get() { "Tracing…" } else { "Run trace" }}</button>
+                    </div>
+                    {move || (!trace_error.get().is_empty()).then(|| view! { <div class="diagnostic-error">{trace_error.get()}</div> })}
+                    {move || trace_result.get().map(|result| view! {
+                        <div class="trace-result">
+                            <p><strong>{result.summary.clone()}</strong><span class="muted">{format!(" · {} → {}", result.source, result.destination)}</span></p>
+                            <div class="trace-steps">{result.steps.into_iter().map(|step| view! {
+                                <div class="trace-step">
+                                    <span class=if step.status == "ok" || step.status == "passed" { "badge ok" } else { "badge warn" }>{step.status.clone()}</span>
+                                    <strong>{step.name.clone()}</strong>
+                                    <span class="muted">{step.summary.clone()}</span>
+                                    <span class="mono">{format!("{} ms", step.duration_ms)}</span>
+                                    {(!step.detail.is_empty()).then(|| view! {
+                                        <details class="trace-detail"><summary>"Output"</summary><pre>{step.detail.clone()}</pre></details>
+                                    })}
+                                </div>
+                            }).collect_view()}</div>
+                        </div>
+                    })}
+                </section>
+            })}
             <div class="table-wrap" node_ref=cols.wrap()>
                 {move || {
                     if loading.get() {

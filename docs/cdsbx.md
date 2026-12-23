@@ -8,11 +8,13 @@ Use an ordinary container when a shared Linux kernel, shared engine and the norm
 
 ## Installed with the full edition
 
-The full MSI installs `cdsbx.exe` in `<install>\bin` (usually `C:\Program Files\Container Desktop\bin`), which it adds to the system `PATH`, and its runtime in `<install>\bin\cdsbx-runtime`. The runtime's third-party notices are in `<install>\licenses\cdsbx`, and its source links are in `<install>\licenses\sources.txt`. The installer does not enable WHP. Enable it once in an elevated PowerShell session and restart Windows when asked:
+The desktop UI and CLI use the same per-user inventory. In **Sandboxes > Profiles**, extend `base`, `dev` or `docker`, choose resource limits and optionally add [profile YAML](cdsbx-profiles.md) for packages, commands and networking. Review the resolved runtime and builder permissions before saving. Built-ins are read-only. Editing a custom profile saves a local recipe without rewriting an external YAML file or changing existing instances. Deleting the registration does not erase disks or prune cached images.
 
-```powershell
-Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform -All
-```
+Use **Sandboxes > Instances** to search and filter VMs, create a private disk from a profile, copy an optional Git workspace, inspect permissions, start, pause, resume, stop or delete. Stop an instance before changing its CPUs, RAM or idle-stop timer. These edits preserve the disk and workspace; create a new instance to change the disk size or base profile. VMs started here run under the desktop supervisor until stopped or the app quits. Deleting a stopped VM permanently discards its private changes. An active [MCP job](mcp.md) owns its temporary VM; stopping the job discards that VM instead of saving it for later.
+
+Select a persistent instance and choose **Hand over to agent** in its details to [export a private MCP file](mcp.md#hand-over-one-sandbox-to-an-agent-full-edition). That file allows start, stop and repeated execution in that VM only. Revoke it from the same view.
+
+The full MSI installs `cdsbx.exe` in `<install>\bin` (usually `C:\Program Files\Container Desktop\bin`), which it adds to the system `PATH`, and its runtime in `<install>\bin\cdsbx-runtime`. The runtime's third-party notices are in `<install>\licenses\cdsbx`, and its source links are in `<install>\licenses\sources.txt`. The full MSI enables Windows Hypervisor Platform (`HypervisorPlatform`) if needed, even when WSL 2 is already installed. Restart Windows before using `cdsbx` if setup requests it.
 
 Then, in a new console:
 

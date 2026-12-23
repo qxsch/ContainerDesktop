@@ -1,5 +1,65 @@
 /* Page-specific styles. */
 
+:root {
+  --graph-card: #111b2a;
+  --graph-node: #475569;
+  --graph-edge: #64748b;
+  --graph-ok: #34d399;
+  --graph-warn: #fbbf24;
+  --graph-bad: #f87171;
+}
+
+:root[data-theme="light"] {
+  --graph-card: #f8fafc;
+  --graph-node: #64748b;
+  --graph-edge: #94a3b8;
+}
+
+.resource-graph {
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-2);
+  padding: 10px;
+}
+.resource-graph svg { display: block; min-width: 100%; }
+.graph-title { fill: var(--text); font-size: 13px; font-weight: 600; }
+.graph-detail, .graph-edge-label { fill: var(--text-2); font-size: 11px; }
+.graph-edge-label { text-anchor: middle; paint-order: stroke; stroke: var(--bg-2); stroke-width: 5px; stroke-linejoin: round; }
+.topology-card, .network-trace, .image-insights { margin-top: 14px; }
+.diagnostics-page > section { margin-top: 14px; }
+.diagnostics-summary { margin: 0 0 14px; }
+.diagnostic-stat { display: grid; gap: 7px; min-width: 0; }
+.diagnostic-stat strong { font-size: 18px; }
+.diagnostic-stat > span:last-child { color: var(--text-2); overflow-wrap: anywhere; }
+.diagnostic-empty { padding: 20px; color: var(--text-2); }
+.diagnostic-error { display: flex; align-items: center; gap: 8px; margin-top: 12px; padding: 10px 12px; border: 1px solid rgba(248, 113, 113, .28); border-radius: var(--radius-sm); color: var(--bad); background: rgba(248, 113, 113, .07); }
+.diagnostic-table { max-height: 320px; }
+.diagnostic-tools { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; }
+.diagnostic-tool { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-width: 0; padding: 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.diagnostic-controls { display: flex; align-items: end; flex-wrap: wrap; gap: 12px; margin-top: 12px; }
+.diagnostic-controls .field { flex: 1 1 220px; margin: 0; }
+.diagnostic-controls .check { margin: 0 0 8px; }
+.diagnostic-telemetry { display: grid; gap: 12px; }
+.diagnostic-telemetry > .field { margin: 0; }
+.diagnostic-telemetry .sample-field { flex: 0 1 130px; }
+.bundle-result { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 12px; margin-top: 14px; padding: 12px; background: var(--panel-2); border-radius: var(--radius-sm); }
+.bundle-result code { overflow-wrap: anywhere; }
+.bundle-result > span:last-child { grid-column: 1 / -1; }
+.trace-result { margin-top: 14px; }
+.trace-steps { display: grid; gap: 7px; }
+.trace-step { display: grid; grid-template-columns: 90px minmax(110px, .5fr) minmax(0, 1fr) 70px; align-items: center; gap: 10px; padding: 9px; border-bottom: 1px solid var(--border); }
+.trace-step > span:nth-child(3) { overflow-wrap: anywhere; }
+.trace-detail { grid-column: 1 / -1; min-width: 0; }
+.trace-detail pre { max-height: 160px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text-2); }
+.trace-port { flex: 0 1 110px !important; }
+.trace-http { flex: 0 0 auto; }
+.helm-view { min-width: 0; }
+.helm-history { margin: 16px; padding-top: 14px; border-top: 1px solid var(--border); }
+.kube-graph-panel { padding: 12px; }
+.image-insight-result { display: grid; gap: 10px; margin-top: 14px; }
+.image-insight-result .table-wrap { max-height: 360px; }
+
 .feed {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -57,6 +117,12 @@ button.card {
 }
 button.card:hover {
   background: var(--panel-2);
+}
+
+@media (max-width: 760px) {
+  .trace-step { grid-template-columns: 1fr 1fr; }
+  .bundle-result { grid-template-columns: minmax(0, 1fr) auto; }
+  .bundle-result > span:first-child { grid-column: 1 / -1; }
 }
 
 .page > .grid + .grid,

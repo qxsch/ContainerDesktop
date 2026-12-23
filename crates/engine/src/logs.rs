@@ -41,6 +41,33 @@ fn make_line(raw: &str, stderr: bool, timestamps: bool) -> LogLine {
     LogLine { ts: None, text: raw.to_string(), stderr }
 }
 
+/// A finite snapshot, independent of the UI's long-lived follow streams.
+pub async fn recent(engine: &Engine, id: &str, tail: u32) -> anyhow::Result<Vec<LogLine>> {
+    let options = qp::LogsOptionsBuilder::default()
+        .stdout(true)
+        .stderr(true)
+        .timestamps(true)
+        .follow(false)
+        .tail(&tail.to_string())
+        .build();
+    let mut stream = engine.docker().logs(id, Some(options));
+    let mut stdout = Splitter::default();
+    let mut stderr = Splitter::default();
+    let mut lines = Vec::new();
+    let mut bytes = 0;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        bytes += chunk.as_ref().len();
+        anyhow::ensure!(bytes <= 256 * 1024, "Log snapshot too large; reduce tail");
+        let err = matches!(chunk, LogOutput::StdErr { .. });
+        let split = if err { &mut stderr } else { &mut stdout };
+        split.push(chunk.as_ref(), err, true, &mut lines);
+    }
+    stdout.finish(false, true, &mut lines);
+    stderr.finish(true, true, &mut lines);
+    Ok(lines)
+}
+
 pub fn spawn<F>(
     engine: Engine,
     id: String,

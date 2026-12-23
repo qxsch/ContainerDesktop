@@ -230,34 +230,46 @@ pub fn UpdateSettings() -> impl IntoView {
     let checking = RwSignal::new(false);
     let open = move |_| store.update_open.set(true);
     let check = move |_| check_now(store, checking);
-    let check_button = move || {
-        if checking.get() {
-            view! { <button class="btn spinning" disabled=true><Icon name="refresh" size=15/>"Checking…"</button> }.into_any()
-        } else {
-            view! { <button class="btn" on:click=check><Icon name="refresh" size=15/>"Check for updates"</button> }.into_any()
-        }
+    let toggle = move |_| {
+        let enabled = store.update.with_untracked(|s| !s.automatic);
+        leptos::task::spawn_local(async move {
+            if let Err(e) = api::update_set_automatic(enabled).await {
+                store.toast(ToastKind::Bad, e);
+            }
+        });
     };
     move || {
         let s = store.update.get();
         let checked = s.checked.map(|at| format!("checked {}", fmt::ago_unix(at)));
-        let (title, detail, action) = if s.installing() {
+        let (title, detail) = if s.installing() {
             let version = s.available.as_ref().map(|r| r.version.clone()).unwrap_or_default();
-            (format!("Updating to {version}"), progress_line(&s), view! { <button class="btn" on:click=open>"Show progress"</button> }.into_any())
+            (format!("Updating to {version}"), progress_line(&s))
         } else if let Some(r) = &s.available {
             let released = (!r.published.is_empty()).then(|| format!("Released {}", fmt::ago_iso(&r.published)));
             (
                 format!("Version {} is available", r.version),
                 [released, checked].into_iter().flatten().collect::<Vec<_>>().join(" · "),
-                view! {
-                    {check_button}
-                    <button class="btn primary" on:click=open><Icon name="download" size=15/>"Update…"</button>
-                }
-                .into_any(),
             )
         } else if let Some(at) = s.checked {
-            ("Up to date".to_string(), format!("Checked {}", fmt::ago_unix(at)), check_button.into_any())
+            ("Up to date".to_string(), format!("Checked {}", fmt::ago_unix(at)))
         } else {
-            ("Updates".to_string(), "Checked at startup and about once a day".to_string(), check_button.into_any())
+            let detail = if s.automatic { "Checked at startup and about once a day" } else { "Automatic checks are off" };
+            ("Updates".to_string(), detail.to_string())
+        };
+        let action = if s.installing() {
+            view! { <button class="btn" on:click=open>"Show progress"</button> }.into_any()
+        } else {
+            view! {
+                <button class="btn" class:spinning=move || checking.get() disabled=move || checking.get() on:click=check>
+                    <Icon name="refresh" size=15/>{move || if checking.get() { "Checking…" } else { "Check for updates" }}
+                </button>
+                <button class="btn" class:danger=s.automatic class:success=!s.automatic on:click=toggle>
+                    {if s.automatic { "Disable update check" } else { "Enable update check" }}
+                </button>
+                {s.available.is_some().then(|| view! {
+                    <button class="btn primary" on:click=open><Icon name="download" size=15/>"Update…"</button>
+                })}
+            }.into_any()
         };
         let tip = detail.clone();
         view! {

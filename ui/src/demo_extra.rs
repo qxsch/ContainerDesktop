@@ -1187,6 +1187,7 @@ fn demo_update() -> UpdateStatus {
          **Full changelog**: https://github.com/qxsch/ContainerDesktop/releases"
     );
     UpdateStatus {
+        automatic: true,
         available: Some(UpdateRelease {
             title: format!("Container Desktop {version}"),
             notes,
@@ -1246,9 +1247,14 @@ fn update_step() {
     );
 }
 
-fn update_command(cmd: &str) -> Result<String, String> {
+fn update_command(cmd: &str, args: &Value) -> Result<String, String> {
     match cmd {
         "update_status" => ok(update_with(|s| s.clone())),
+        "update_set_automatic" => {
+            let enabled = args["enabled"].as_bool().ok_or("Missing automatic update check setting")?;
+            update_publish(|s| s.automatic = enabled);
+            ok(())
+        }
         "update_check" => {
             update_publish(|s| s.checked = Some(now_s()));
             ok(update_with(|s| s.clone()))
@@ -1283,9 +1289,108 @@ fn update_command(cmd: &str) -> Result<String, String> {
 
 pub fn handle(cmd: &str, args: &Value) -> Result<String, String> {
     match cmd {
+        "network_topology" => ok(ResourceGraph {
+            nodes: vec![
+                GraphNode { id: "port:8080".into(), kind: "port".into(), title: "localhost:8080".into(), detail: "tcp".into(), state: "published".into() },
+                GraphNode { id: "container:web".into(), kind: "container".into(), title: "shop-web-1".into(), detail: "172.18.0.2".into(), state: "running".into() },
+                GraphNode { id: "network:shop".into(), kind: "network".into(), title: "shop_default".into(), detail: "bridge".into(), state: "ready".into() },
+            ],
+            edges: vec![
+                GraphEdge { source: "port:8080".into(), target: "container:web".into(), label: "3000/tcp".into(), kind: "published".into() },
+                GraphEdge { source: "container:web".into(), target: "network:shop".into(), label: "attached".into(), kind: "attachment".into() },
+            ],
+            warnings: vec![],
+        }),
+        "network_diagnose" => ok(NetworkDiagnostic {
+            source: "shop-web-1".into(),
+            destination: arg_str(args, "destination"),
+            steps: vec![
+                DiagnosticStep { name: "DNS".into(), status: "passed".into(), duration_ms: 4, summary: "Resolved to 172.18.0.3".into(), detail: String::new() },
+                DiagnosticStep { name: "TCP".into(), status: "passed".into(), duration_ms: 11, summary: format!("Connected to port {}", args["port"]), detail: String::new() },
+                DiagnosticStep { name: "Routing".into(), status: "passed".into(), duration_ms: 21, summary: "Routing trace completed (up to 8 hops).".into(), detail: "1 172.18.0.1".into() },
+                DiagnosticStep { name: "HTTP".into(), status: "passed".into(), duration_ms: 18, summary: "HTTP 200".into(), detail: String::new() },
+            ],
+            summary: "DNS, TCP and HTTP probes succeeded.".into(),
+        }),
+        "kube_graph" => ok(ResourceGraph {
+            nodes: vec![
+                GraphNode { id: "namespace:default".into(), kind: "namespace".into(), title: "default".into(), detail: "Namespace".into(), state: "ready".into() },
+                GraphNode { id: "service:default/hello".into(), kind: "service".into(), title: "hello".into(), detail: "NodePort".into(), state: "published".into() },
+                GraphNode { id: "workload:default/hello".into(), kind: "workload".into(), title: "hello".into(), detail: "2 replicas".into(), state: "running".into() },
+                GraphNode { id: "pod:default/hello-1".into(), kind: "pod".into(), title: "hello-1".into(), detail: "nginx:alpine".into(), state: "running".into() },
+            ],
+            edges: vec![
+                GraphEdge { source: "namespace:default".into(), target: "service:default/hello".into(), label: "contains".into(), kind: "namespace".into() },
+                GraphEdge { source: "service:default/hello".into(), target: "workload:default/hello".into(), label: "selects".into(), kind: "selector".into() },
+                GraphEdge { source: "workload:default/hello".into(), target: "pod:default/hello-1".into(), label: "owns".into(), kind: "owner".into() },
+            ],
+            warnings: vec![],
+        }),
+        "helm_tool_status" => ok(HelmToolStatus { installed: true, version: "v3.17.1".into(), error: String::new() }),
+        "helm_list" => ok(vec![HelmRelease {
+            name: "hello".into(), namespace: "default".into(), revision: 2, updated: "5 minutes ago".into(),
+            status: "deployed".into(), chart: "hello-1.2.0".into(), app_version: "2.4.1".into(),
+        }]),
+        "helm_history" => ok(vec![HelmReleaseRevision {
+            revision: 2, updated: "5 minutes ago".into(), status: "deployed".into(), chart: "hello-1.2.0".into(),
+            app_version: "2.4.1".into(), description: "Upgrade complete".into(),
+        }]),
+        "local_tool_status" => {
+            let name = arg_str(args, "name");
+            let (installed, version, help) = match name.as_str() {
+                "helm" => (true, "v3.17.1", "https://helm.sh/docs/intro/install/"),
+                "syft" => (true, "syft 1.20.0", "https://github.com/anchore/syft#installation"),
+                "trivy" => (false, "", "https://trivy.dev/latest/getting-started/installation/"),
+                "grype" => (false, "", "https://github.com/anchore/grype#installation"),
+                _ => return Err("Unsupported local tool.".into()),
+            };
+            ok(LocalToolStatus { name, installed, version: version.into(), install_help: help.into() })
+        }
+        "diagnostics_overview" => ok(DiagnosticsOverview {
+            app_version: env!("CARGO_PKG_VERSION").into(), engine_connected: true,
+            engine_version: "29.1.0".into(), backend_status: "Demo engine".into(),
+            events: vec![DiagnosticEvent {
+                timestamp: now_s().to_string(), operation: "network.diagnose".into(), status: "ok".into(),
+                duration_ms: 33, detail: String::new(),
+            }],
+        }),
+        "diagnostics_export" => ok(SupportBundleResult {
+            path: "Demo mode · bundle export is available in the desktop app".into(),
+            files: vec!["application.json".into(), "engine.json".into(), "activity.json".into()],
+            warnings: vec![],
+        }),
+        "telemetry_status" => ok(TelemetryStatus::default()),
+        "telemetry_configure" => ok(TelemetryStatus {
+            config: serde_json::from_value(args["config"].clone()).unwrap_or_default(),
+            ..Default::default()
+        }),
+        "telemetry_test" => ok(()),
+        "image_sbom_generate" => {
+            let image_id = arg_str(args, "image_id");
+            let image_name = with(|demo| demo.images.iter().find(|image| image.id == image_id)
+                .and_then(|image| image.repo_tags.first().cloned()).unwrap_or_else(|| image_id.clone()));
+            let document = serde_json::json!({"spdxVersion":"SPDX-2.3","packages":[
+                {"name":"express","versionInfo":"5.1.0","type":"npm","purl":"pkg:npm/express@5.1.0"}
+            ]}).to_string();
+            ok(ImageSbom {
+                image_id, image_name, format: "SPDX JSON".into(), generated: now_s().to_string(),
+                packages: vec![SbomPackage { name: "express".into(), version: "5.1.0".into(), package_type: "npm".into(), purl: "pkg:npm/express@5.1.0".into() }],
+                document,
+            })
+        }
+        "image_sbom_export" => ok("Demo mode · export is available in the desktop app"),
+        "image_scan" => ok(VulnerabilityReport {
+            source: arg_str(args, "scanner"), image_name: "ghcr.io/acme/shop-api:2.4.1".into(),
+            image_id: arg_str(args, "image_id"), generated: now_s().to_string(),
+            findings: vec![VulnerabilityFinding {
+                id: "CVE-2025-0001".into(), severity: "HIGH".into(), package: "libexample".into(),
+                installed_version: "1.2.0".into(), fixed_version: "1.2.1".into(), title: "Example package update available".into(),
+            }],
+            critical: 0, high: 1, medium: 0, low: 0, identity_verified: true,
+        }),
         c if c.starts_with("fs_") => fs_command(c, args),
         c if c.starts_with("az_") || c.starts_with("s2s_") => crate::demo_azure::handle(c, args),
-        c if c.starts_with("update_") => update_command(c),
+        c if c.starts_with("update_") => update_command(c, args),
         "image_layers" => ok(image_layers(&arg_str(args, "id"))),
         "reveal_path" | "window_theme" => ok(()),
         "exec_start" => {

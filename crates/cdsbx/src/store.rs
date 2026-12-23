@@ -50,6 +50,8 @@ pub(crate) struct Active {
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Record {
     pub info: Info,
+    #[serde(default)]
+    generation: Option<[u8; 16]>,
     formatted: bool,
     pub active: Option<Active>,
     #[serde(default)]
@@ -497,7 +499,18 @@ impl Host {
         all.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(all)
     }
-    pub fn create(&self, name: &str, mut config: Config) -> Result<()> {
+    pub fn create(&self, name: &str, config: Config) -> Result<()> {
+        self.create_snapshot(name, config, false)
+    }
+    /// Stage committed blobs without changing the user's index or checking out files on Windows.
+    pub fn create_from_head(&self, name: &str, config: Config) -> Result<()> {
+        ensure!(
+            config.workspace.is_some() && !config.git_clone,
+            "HEAD requires a workspace copy"
+        );
+        self.create_snapshot(name, config, true)
+    }
+    fn create_snapshot(&self, name: &str, mut config: Config, head: bool) -> Result<()> {
         let dir = self.resolve(name)?;
         let _lock = self.lock(&format!("vm-{name}"))?;
         let _images = config
@@ -515,7 +528,11 @@ impl Host {
         self.root_image(&config)?;
         ensure!(!dir.try_exists()?, "sandbox already exists");
         let stage = tempfile::tempdir_in(self.root.join("sessions"))?;
-        crate::workspace::stage(&config, stage.path())?;
+        if head {
+            crate::workspace::stage_head(&config, stage.path())?;
+        } else {
+            crate::workspace::stage(&config, stage.path())?;
+        }
         disk(&stage.path().join("data.ext4"), config.disk_bytes())?;
         let info = Info {
             name: name.into(),
@@ -525,10 +542,13 @@ impl Host {
             launch: None,
             pid: None,
         };
+        let mut generation = [0; 16];
+        getrandom::fill(&mut generation).map_err(|e| anyhow::anyhow!("instance identity: {e}"))?;
         save(
             stage.path(),
             &Record {
                 info,
+                generation: Some(generation),
                 active: None,
                 supervisor: None,
                 formatted: false,
@@ -540,17 +560,28 @@ impl Host {
     /// Retain the returned guard for networked, published or idle-managed VMs.
     /// Plain offline guests detach without a supervisor for backwards compatibility.
     pub fn start(&self, name: &str, mode: Launch) -> Result<Option<Guard>> {
-        self.start_inner(name, mode, false)
+        self.start_inner(name, mode, false, None)
     }
     /// Always supervise, including plain offline VMs, for parallel execs and live publishing.
     pub fn start_supervised(&self, name: &str, mode: Launch) -> Result<Guard> {
-        self.start_inner(name, mode, true)?
+        self.start_inner(name, mode, true, None)?
             .context("missing sandbox supervisor")
     }
-    fn start_inner(&self, name: &str, mode: Launch, supervised: bool) -> Result<Option<Guard>> {
+    pub fn start_checked(&self, name: &str, expected: &str) -> Result<Guard> {
+        self.start_inner(name, Launch::Auto, true, Some(expected))?
+            .context("missing sandbox supervisor")
+    }
+    fn start_inner(
+        &self,
+        name: &str,
+        mode: Launch,
+        supervised: bool,
+        expected: Option<&str>,
+    ) -> Result<Option<Guard>> {
         let dir = self.resolve(name)?;
         let lock = self.lock(&format!("vm-{name}"))?;
         let mut record = self.read(name)?;
+        self.check_execution(&record, expected)?;
         ensure!(record.info.state == State::Stopped, "already running");
         if let Some(old) = record.active.take() {
             if old.dir.try_exists()? {
@@ -613,8 +644,54 @@ impl Host {
         Ok(None)
     }
     pub fn exec(&self, name: &str, argv: &[String], io: &mut dyn Streams) -> Result<i32> {
+        self.exec_checked(name, argv, io, None)
+    }
+    /// Bind a grant to the persistent instance and its permissions, not a PID or reusable name.
+    pub fn execution_id(&self, name: &str) -> Result<String> {
+        self.instance_id(&self.read(name)?)
+    }
+    fn instance_id(&self, record: &Record) -> Result<String> {
+        ensure!(
+            record.info.config.mounts.is_empty(),
+            "agent access requires a sandbox without live host mounts"
+        );
+        let created = if record.generation.is_none() {
+            Some(
+                self.resolve(&record.info.name)?
+                    .join("data.ext4")
+                    .metadata()?
+                    .created()?,
+            )
+        } else {
+            None
+        };
+        crate::plan_id(&(
+            record.generation,
+            created,
+            &record.info.name,
+            &record.info.config,
+        ))
+    }
+    fn check_execution(&self, record: &Record, expected: Option<&str>) -> Result<()> {
+        if let Some(expected) = expected {
+            ensure!(
+                self.instance_id(record)? == expected,
+                "sandbox changed; request a new agent file"
+            );
+        }
+        Ok(())
+    }
+    pub fn exec_checked(
+        &self,
+        name: &str,
+        argv: &[String],
+        io: &mut dyn Streams,
+        expected: Option<&str>,
+    ) -> Result<i32> {
         ensure!(!argv.is_empty(), "missing guest command");
-        if let Some(endpoint) = self.read(name)?.supervisor {
+        let current = self.read(name)?;
+        if let Some(endpoint) = &current.supervisor {
+            self.check_execution(&current, expected)?;
             return endpoint.request(
                 Request::Exec(Exec::Start {
                     argv: argv.to_vec(),
@@ -626,6 +703,7 @@ impl Host {
         let dir = self.resolve(name)?;
         let _lock = self.lock(&format!("vm-{name}"))?;
         let mut record = self.read(name)?;
+        self.check_execution(&record, expected)?;
         ensure!(
             record.info.state == State::Running,
             "sandbox is not running"
@@ -716,14 +794,52 @@ impl Host {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
+    /// Change runtime limits without reimporting a workspace or replacing the private disk.
+    pub fn update_limits(
+        &self,
+        name: &str,
+        cpus: u32,
+        memory_mib: u64,
+        idle_stop: Option<u64>,
+        expected: &str,
+    ) -> Result<()> {
+        let _lock = self.lock(&format!("vm-{name}"))?;
+        let mut record = self.read(name)?;
+        ensure!(
+            record.info.state == State::Stopped,
+            "stop the sandbox before editing"
+        );
+        ensure!(
+            crate::plan_id(&record.info.config)? == expected,
+            "sandbox changed; refresh and review again"
+        );
+        let config = &mut record.info.config;
+        ensure!(
+            idle_stop != Some(0)
+                && !matches!((config.idle_pause_secs, idle_stop), (Some(p), Some(s)) if p >= s),
+            "idle stop must follow idle pause"
+        );
+        config.resources.cpus = Some(cpus);
+        config.resources.memory_mib = Some(memory_mib);
+        config.idle_stop_secs = idle_stop;
+        config.check_grants()?;
+        record.info.memory_mib = memory_mib;
+        save(&self.resolve(name)?, &record)
+    }
     pub fn stop(&self, name: &str) -> Result<()> {
+        self.stop_checked(name, None)
+    }
+    pub fn stop_checked(&self, name: &str, expected: Option<&str>) -> Result<()> {
         let dir = self.resolve(name)?;
-        if let Some(endpoint) = self.read(name)?.supervisor {
+        let current = self.read(name)?;
+        if let Some(endpoint) = &current.supervisor {
+            self.check_execution(&current, expected)?;
             endpoint.request(Request::Stop, None)?;
             return Ok(());
         }
         let _lock = self.lock(&format!("vm-{name}"))?;
         let mut record = self.read(name)?;
+        self.check_execution(&record, expected)?;
         if let Some(active) = record.active.take() {
             active.stop(self, record.info.config.profile)?;
             if active.dir.try_exists()? {

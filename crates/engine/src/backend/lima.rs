@@ -20,7 +20,7 @@
 use super::*;
 use super::integration;
 use anyhow::{anyhow, Context as _};
-use cd_models::{BackendKind, DataDisk, DiskLevel, RdStatus, VmDisk, WslResources, WslSettings};
+use cd_models::{BackendKind, DataDisk, RdStatus, VmDisk, WslResources, WslSettings};
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -666,7 +666,7 @@ fn data_disk() -> Option<DataDisk> {
 fn spawn_monitor() {
     let run = RUN.fetch_add(1, Ordering::SeqCst) + 1;
     tokio::spawn(async move {
-        let mut level: Option<DiskLevel> = None;
+        let mut previous = None;
         let mut last_usage: Option<Instant> = None;
         while RUN.load(Ordering::SeqCst) == run {
             if !is_alive() {
@@ -681,9 +681,9 @@ fn spawn_monitor() {
                 if let Some((used, available)) = read_usage().await {
                     *DISK.lock().unwrap() = DiskFacts { used: Some(used), available: Some(available) };
                 }
-                let now = data_disk().map(|d| d.level);
-                if now != level {
-                    level = now;
+                let now = data_disk().map(|d| (d.level, d.cause, d.reason));
+                if now != previous {
+                    previous = now;
                     notify();
                 }
             }

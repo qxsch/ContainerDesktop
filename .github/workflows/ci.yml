@@ -25,11 +25,17 @@ jobs:
       - name: Tests
         run: cargo test --locked
 
+      - name: Full installer prerequisites
+        run: cargo test --locked -p cd-wsl-setup
+
       - name: Sandbox host and protocol
         run: cargo test --locked -p cdsbx -p cdsbx-protocol
 
       - name: Sandbox library without CLI dependencies
         run: cargo check --locked -p cdsbx --lib --no-default-features
+
+      - name: Full edition MCP verification
+        run: cargo test --locked -p cd-automation --features sandbox
 
       - name: Sandbox Linux guest
         run: |

@@ -1,6 +1,10 @@
 {
   "alpine": "3.25",
   "systemDiskGiB": 8,
+  "wsl": {
+    "version": "3.0.5",
+    "x64MsiSha256": "2313efc5873e3f8552f42e77f950fabd913c0289078fa89d2100f3421a525eaa"
+  },
   "docker": {
     "version": "29.10.2",
     "windowsZipSha256": "3438bfa948dbdc580c02d2f8679589a3ff18876192ee5ec999275b27a67b54bf",

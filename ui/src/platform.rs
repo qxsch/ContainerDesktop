@@ -12,6 +12,11 @@ pub fn is_mac() -> bool {
     })
 }
 
+/// Whether the app's MCP server and sandbox pages work here. They need the Windows builds of cd-mcp and cdsbx so far.
+pub fn has_automation() -> bool {
+    !is_mac()
+}
+
 /// The operating system's name.
 pub fn os() -> &'static str {
     if is_mac() { "macOS" } else { "Windows" }
