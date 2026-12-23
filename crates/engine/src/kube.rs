@@ -312,7 +312,7 @@ fn node_line_ready(line: &str, version: Option<K3sVersion>) -> bool {
 }
 
 impl Engine {
-    async fn kubectl(&self, args: &[&str], stdin: Option<Vec<u8>>) -> Result<String> {
+    pub(crate) async fn kubectl(&self, args: &[&str], stdin: Option<Vec<u8>>) -> Result<String> {
         let mut cmd = vec!["kubectl"];
         cmd.extend_from_slice(args);
         let out = self.exec_capture(CONTAINER, &cmd, stdin).await?.ok()?;

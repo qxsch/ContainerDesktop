@@ -2,6 +2,7 @@ pub mod azure;
 pub mod builds;
 pub mod containers;
 pub mod create_dialogs;
+pub mod diagnostics;
 pub mod dialogs;
 pub mod drawer;
 pub mod files;

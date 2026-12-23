@@ -3,6 +3,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+mod insights;
+pub use insights::*;
+
 pub mod mcp;
 pub mod sandbox;
 

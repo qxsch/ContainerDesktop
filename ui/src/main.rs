@@ -10,6 +10,7 @@ mod demo_extra;
 mod demo_mcp;
 mod demo_sandboxes;
 mod fmt;
+mod graph;
 mod icons;
 mod markdown;
 mod pages;

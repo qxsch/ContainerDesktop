@@ -493,6 +493,7 @@ pub fn Sidebar() -> impl IntoView {
                 {nav_item(store, Page::Sandboxes, "box", "Instances", None)}
                 {nav_item(store, Page::Profiles, "sliders", "Profiles", None)}
                 <div class="nav-label">"System"</div>
+                {nav_item(store, Page::Diagnostics, "activity", "Diagnostics", None)}
                 {nav_item(store, Page::Mcp, "plug", "MCP", Some(Signal::derive(move || match store.mcp_pending.get() {
                     0 => String::new(),
                     n => n.to_string(),

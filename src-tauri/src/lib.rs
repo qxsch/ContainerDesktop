@@ -6,6 +6,8 @@ mod cluster;
 mod create;
 mod files;
 mod host;
+mod insights;
+mod telemetry;
 mod toast;
 mod update;
 
@@ -234,6 +236,7 @@ pub fn run() {
             }
         })
         .setup(|app| {
+            telemetry::init(app.handle());
             // The full edition has its own engine: the CLI context is registered up front, so the app finds the
             // pipe as soon as the backend is up.
             let initial_context = if backend::is_bundled() {
@@ -338,6 +341,8 @@ pub fn run() {
             cluster::connect_network,
             cluster::disconnect_network,
             cluster::prune_networks,
+            insights::network_topology,
+            insights::network_diagnose,
             azure::az_contexts,
             azure::az_open_shell,
             azure::az_subscriptions,
@@ -357,6 +362,10 @@ pub fn run() {
             cluster::kube_stop,
             cluster::kube_disable,
             cluster::kube_overview,
+            insights::kube_graph,
+            insights::helm_tool_status,
+            insights::helm_list,
+            insights::helm_history,
             cluster::kube_delete,
             cluster::kube_restart,
             cluster::kube_scale,
@@ -364,6 +373,15 @@ pub fn run() {
             cluster::kube_apply,
             cluster::kube_load_image,
             cluster::kube_kubeconfig,
+            insights::local_tool_status,
+            insights::image_sbom_generate,
+            insights::image_sbom_export,
+            insights::image_scan,
+            insights::diagnostics_overview,
+            insights::diagnostics_export,
+            insights::telemetry_status,
+            insights::telemetry_configure,
+            insights::telemetry_test,
             host::rd_status,
             host::rd_start,
             host::rd_stop,
