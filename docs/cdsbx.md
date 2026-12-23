@@ -99,6 +99,8 @@ For the lowest first-command latency, run `& $sbx pool serve` in a separate term
 
 `start` launches an on-demand supervisor for the named sandbox, including its network gateway and [published ports](cdsbx-ports.md). It returns after startup; no permanent Windows service is installed. Use `exec`, `shell`, `pause`, `resume` or `stop` from another console. After abrupt termination, `inspect` checks the saved worker identity; `stop` or the next `start` reconciles an exited worker.
 
+`exec` allocates a guest terminal when both its stdin and stdout are consoles, so full-screen programs such as `top`, `htop` or `vi` work and follow window resizes. Redirect or pipe either stream to get plain pipes with separate stdout and stderr instead.
+
 `--workspace PATH` defaults to `copy`: import existing Git-tracked regular files from the selected directory, not `.git`, untracked files or the user's home. Tracked secrets are still included. The baseline is captured at `create`; changes persist privately across restarts. `diff` reports added, modified and deleted paths by content, not Git patches. `export` writes the complete workspace to a **new** directory. File transfer is limited to 1 GiB and 50,000 entries; links, devices, ambiguous Windows names and collisions are refused. It is not a metadata-preserving backup.
 
 ```powershell
