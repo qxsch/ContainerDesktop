@@ -79,6 +79,8 @@ jobs:
 
       # Downloads what the full edition bundles, with the checksums from versions.json, for both processors.
       - name: Download the full edition's tools
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           ./scripts/fetch-macos-tools.sh --arch arm64 --output "$RUNNER_TEMP/dist-arm64"
           ./scripts/fetch-macos-tools.sh --arch x64 --output "$RUNNER_TEMP/dist-x64"

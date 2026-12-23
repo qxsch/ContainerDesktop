@@ -51,10 +51,17 @@ image_sha512=$(v "macos.image.${arch}Sha512")
 work=$(mktemp -d "${TMPDIR:-/tmp}/cd-macos.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 
+# Retries for about four minutes: hosted runners share addresses, so a server may answer 429 for a while.
+get() { # url path [curl options]
+  local url=$1 path=$2
+  shift 2
+  curl -fsSL --retry 8 --retry-all-errors "$@" -o "$path" "$url"
+}
+
 fetch() { # url sha path [algorithm]
   local url=$1 sum=$2 path=$3 algo=${4:-256}
   echo "Downloading $url"
-  curl -fsSL --retry 3 -o "$path" "$url"
+  get "$url" "$path"
   local actual
   actual=$(shasum -a "$algo" "$path" | cut -d' ' -f1)
   if [ "$actual" != "$sum" ]; then
@@ -115,12 +122,27 @@ cp "$work/lima/share/lima/lima-guestagent.Linux-$linux.gz" "$output/lima/share/l
 
 # ---- licenses and sources ----
 cp "$root/LICENSE" "$root/backend/THIRD-PARTY.md" "$output/licenses/"
+# A file of a GitHub repository. raw.githubusercontent.com limits requests per address; with GITHUB_TOKEN set, as in the
+# workflows, the API delivers the same file under that token's own limit instead.
+github_file() { # raw url, path
+  local url=$1 path=$2 owner repo ref file
+  if [ -z "${GITHUB_TOKEN:-}" ]; then
+    get "$url" "$path"
+    return
+  fi
+  if curl -fsSL -o "$path" "$url" 2>/dev/null; then return; fi
+  IFS=/ read -r owner repo ref file <<<"${url#https://raw.githubusercontent.com/}"
+  echo "raw.githubusercontent.com refused it, asking the GitHub API"
+  get "https://api.github.com/repos/$owner/$repo/contents/$file?ref=$ref" "$path" \
+    -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/vnd.github.raw+json"
+}
+
 notice() { # name base files...
   local name=$1 base=$2; shift 2
   mkdir -p "$output/licenses/macos/$name"
   for file in "$@"; do
     echo "Downloading $base/$file"
-    curl -fsSL --retry 3 -o "$output/licenses/macos/$name/$file" "$base/$file"
+    github_file "$base/$file" "$output/licenses/macos/$name/$file"
   done
 }
 notice docker-cli "https://raw.githubusercontent.com/docker/cli/v$docker" LICENSE NOTICE

@@ -54,7 +54,7 @@ own() { pin "$mac/versions.json" "$1"; }
 fetch() { # url sha256 path
     if [ -f "$3" ] && [ "$(shasum -a 256 "$3" | cut -d' ' -f1)" = "$2" ]; then return; fi
     echo "Downloading $1"
-    curl -fsSL --retry 3 -o "$3.partial" "$1"
+    curl -fsSL --retry 8 --retry-all-errors -o "$3.partial" "$1"
     local actual
     actual=$(shasum -a 256 "$3.partial" | cut -d' ' -f1)
     [ "$actual" = "$2" ] || { rm -f "$3.partial"; echo "digest mismatch for $1: $actual" >&2; exit 1; }
