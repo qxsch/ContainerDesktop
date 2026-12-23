@@ -52,6 +52,12 @@ pub fn mcp_dashboard(state: State<'_, Automation>) -> Result<Dashboard, String> 
         .map_err(Clone::clone)
 }
 
+/// Whether this build runs sandboxes: only the full edition carries the microVM runtime.
+#[tauri::command]
+pub fn sandbox_supported() -> bool {
+    cfg!(feature = "sandbox")
+}
+
 #[tauri::command]
 pub async fn sandbox_inventory(state: State<'_, Automation>) -> Result<Inventory, String> {
     #[cfg(feature = "sandbox")]
