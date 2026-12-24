@@ -68,7 +68,7 @@ fn teardown(state: State) {
     state.try_update_value(|s| s.keep_alive.clear());
 }
 
-async fn connect(state: State, id: String, el: web_sys::Element, conn: RwSignal<Conn>) {
+async fn connect(state: State, id: String, sandbox_id: Option<String>, el: web_sys::Element, conn: RwSignal<Conn>) {
     if !term_available() {
         conn.set(Conn::Failed("The terminal component could not be loaded.".to_string()));
         return;
@@ -103,7 +103,7 @@ async fn connect(state: State, id: String, el: web_sys::Element, conn: RwSignal<
     let cols = size.get(0).as_f64().unwrap_or(80.0) as u32;
     let rows = size.get(1).as_f64().unwrap_or(24.0) as u32;
 
-    let result = api::exec_start(&id, cols, rows).await;
+    let result = api::exec_start(&id, sandbox_id, cols, rows).await;
     let stale = state.try_with_value(|s| s.generation != generation).unwrap_or(true);
     match result {
         Ok(session) if stale => {
@@ -112,6 +112,7 @@ async fn connect(state: State, id: String, el: web_sys::Element, conn: RwSignal<
         }
         Ok(session) => {
             *session_cell.borrow_mut() = Some(session.clone());
+            conn.set(Conn::Live);
             data::subscribe_exec(
                 &session,
                 Rc::new(move |out: ExecOutput| {
@@ -130,7 +131,6 @@ async fn connect(state: State, id: String, el: web_sys::Element, conn: RwSignal<
                 s.session = Some(session);
                 s.keep_alive = vec![Box::new(on_data), Box::new(on_resize)];
             });
-            conn.set(Conn::Live);
             term_focus(handle);
         }
         Err(e) => {
@@ -143,7 +143,8 @@ async fn connect(state: State, id: String, el: web_sys::Element, conn: RwSignal<
 }
 
 #[component]
-pub fn TerminalView(id: String, #[prop(into)] running: Signal<bool>) -> impl IntoView {
+pub fn TerminalView(id: String, #[prop(optional)] sandbox_id: Option<String>, #[prop(into)] running: Signal<bool>) -> impl IntoView {
+    let agent = sandbox_id.is_some();
     let host = NodeRef::<leptos::html::Div>::new();
     let state: State = StoredValue::new_local(TermState::default());
     let conn = RwSignal::new(Conn::Connecting);
@@ -160,9 +161,10 @@ pub fn TerminalView(id: String, #[prop(into)] running: Signal<bool>) -> impl Int
         conn.set(Conn::Connecting);
         let el: web_sys::Element = el.unchecked_into();
         let id = id.clone();
+        let sandbox_id = sandbox_id.clone();
         // wait one frame so the host has its final size before xterm measures it
         request_animation_frame(move || {
-            leptos::task::spawn_local(connect(state, id, el, conn));
+            leptos::task::spawn_local(connect(state, id, sandbox_id, el, conn));
         });
     });
 
@@ -182,14 +184,14 @@ pub fn TerminalView(id: String, #[prop(into)] running: Signal<bool>) -> impl Int
     view! {
         <div class="log-toolbar">
             {status}
-            <span class="faint" style="font-size:12px">"bash if available, otherwise sh"</span>
+            <span class="faint" style="font-size:12px">{if agent {"Profile command · Close to end this session"} else {"bash if available, otherwise sh"}}</span>
             <span style="flex:1"></span>
             <button class="btn sm" on:click=move |_| {
                 if let Some(handle) = state.with_value(|s| s.handle) {
                     term_clear(handle);
                 }
             }><Icon name="trash" size=14/>"Clear"</button>
-            <button class="btn sm" on:click=move |_| attempt.update(|a| *a += 1)><Icon name="refresh" size=14/>"New session"</button>
+            <button class="btn sm" disabled=move ||agent && matches!(conn.get(),Conn::Connecting|Conn::Live) on:click=move |_| attempt.update(|a| *a += 1)><Icon name="refresh" size=14/>"New session"</button>
         </div>
         {move || failure().map(|e| view! { <div class="term-error">{e}</div> })}
         {move || (!running.get()).then(|| empty_state("terminal", "Container is not running", "Start the container to open a terminal."))}

@@ -6,7 +6,13 @@ use cd_models::{
 };
 use regex::Regex;
 use serde_json::{json, Value};
-use std::{collections::BTreeSet, sync::LazyLock};
+use std::{collections::BTreeSet, path::Path, sync::LazyLock};
+
+mod builds;
+mod images;
+mod network;
+mod records;
+mod resources;
 
 pub(crate) fn redact(input: &str) -> String {
     static SECRET: LazyLock<Regex> = LazyLock::new(|| {
@@ -31,6 +37,18 @@ pub(crate) fn redact(input: &str) -> String {
         .join("\n")
 }
 
+fn log_text(line: &str) -> String {
+    static PATH: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)([a-z]:[\\/]|\\\\|(?:^|[\s=:("'`])(?:/|~/|\.\.?/)|file:|-----END)"#)
+            .unwrap()
+    });
+    if PATH.is_match(line) {
+        "[redacted]".into()
+    } else {
+        redact(line).chars().take(1024).collect()
+    }
+}
+
 pub async fn environment(manager: &EngineManager, full: bool) -> Result<Value> {
     let Some(engine) = manager.engine() else {
         return Ok(json!({"connected":false,"sandbox":full}));
@@ -52,6 +70,14 @@ fn service(c: &ContainerSummary) -> &str {
     c.compose_service.as_deref().unwrap_or(&c.name)
 }
 
+fn identifier(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 256
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+
 fn dependencies(detail: &ContainerDetail) -> Vec<&str> {
     detail
         .labels
@@ -59,12 +85,26 @@ fn dependencies(detail: &ContainerDetail) -> Vec<&str> {
         .into_iter()
         .flat_map(|s| s.split(','))
         .filter_map(|s| s.split(':').next())
-        .filter(|s| !s.is_empty())
+        .filter(|s| identifier(s))
+        .take(100)
         .collect()
 }
 
 fn unhealthy(c: &ContainerSummary) -> bool {
     c.state != "running" || c.status.contains("(unhealthy)")
+}
+
+fn finding(
+    c: &ContainerSummary,
+    code: &str,
+    severity: &str,
+    evidence: impl AsRef<str>,
+    remedy: &str,
+) -> Value {
+    json!({
+        "service":service(c), "container":c.name, "code":code, "severity":severity,
+        "evidence":evidence.as_ref(), "remedy":remedy
+    })
 }
 
 fn findings(
@@ -74,29 +114,40 @@ fn findings(
     events: &[EngineEvent],
 ) -> Vec<Value> {
     let mut out = Vec::new();
-    let mut add = |code: &str, evidence: String| {
-        out.push(json!({
-            "service":service(c), "container":c.name, "code":code, "evidence": evidence
-        }))
-    };
     if unhealthy(c) {
-        add("NOT_HEALTHY", c.status.clone());
+        out.push(finding(
+            c,
+            "NOT_HEALTHY",
+            "error",
+            &c.status,
+            "Check the service exit status, health check and startup dependencies.",
+        ));
     }
     if d.restart_count > 0 {
-        add("RESTARTS", format!("{} restarts", d.restart_count));
+        out.push(finding(
+            c,
+            "RESTARTS",
+            "warning",
+            format!("{} restarts", d.restart_count),
+            "Compare restart times with resource pressure and application errors.",
+        ));
     }
     for dep in dependencies(d) {
         if !all.iter().any(|s| service(s) == dep && !unhealthy(s)) {
-            add(
+            out.push(finding(
+                c,
                 "DEPENDENCY_UNAVAILABLE",
+                "error",
                 format!("No healthy running instance of {dep}"),
-            );
+                "Restore the dependency and verify its readiness before retrying.",
+            ));
         }
     }
     for event in events
         .iter()
         .filter(|e| {
-            e.id == c.id
+            e.kind == "container"
+                && e.id == c.id
                 && matches!(
                     e.action.as_str(),
                     "oom" | "die" | "health_status: unhealthy"
@@ -104,10 +155,30 @@ fn findings(
         })
         .take(5)
     {
-        add(
+        let (severity, remedy) = match event.action.as_str() {
+            "oom" => (
+                "error",
+                "Compare memory usage with the container limit and check for leaks.",
+            ),
+            "die" => (
+                "warning",
+                "Check whether the exit was expected and review startup errors.",
+            ),
+            _ => (
+                "warning",
+                "Review the health check timeout, retries and dependencies.",
+            ),
+        };
+        let exit = resources::exit_code(event)
+            .map(|n| format!(" (exit code {n})"))
+            .unwrap_or_default();
+        out.push(finding(
+            c,
             "RECENT_EVENT",
-            format!("{} {} {}", event.ts, event.action, event.detail),
-        );
+            severity,
+            format!("{} {}{exit}", event.ts, event.action),
+            remedy,
+        ));
     }
     out
 }
@@ -136,19 +207,13 @@ async fn log_snapshot(
             let text = if private {
                 "[redacted]".into()
             } else {
-                redact(&line.text)
+                log_text(&line.text)
             };
             private &= !line.text.contains("-----END");
             if filter.is_some_and(|q| !text.contains(q)) {
                 continue;
             }
-            lines.push((
-                line.ts,
-                service(c),
-                c.name.as_str(),
-                line.stderr,
-                text.chars().take(1024).collect::<String>(),
-            ));
+            lines.push((line.ts, service(c), c.name.as_str(), line.stderr, text));
         }
     }
     ensure!(matched, "Service not found in this project");
@@ -165,24 +230,84 @@ pub async fn project(
     share: &Share,
     call: Call,
     events: Vec<EngineEvent>,
+    app_dir: &Path,
 ) -> Result<Value> {
     ensure!(
         !share.endpoint.is_empty() && share.endpoint == engine.endpoint,
         "Project not shared on this engine"
     );
-    let containers: Vec<_> = engine
+    if let Call::ProjectBuilds { .. } | Call::BuildInspect { .. } = &call {
+        return builds::report(app_dir, share, call).await;
+    }
+    let mut published = network::Publications::default();
+    let mut containers = Vec::new();
+    for c in engine
         .containers()
         .await
         .context("Cannot list containers")?
-        .into_iter()
-        .filter(|c| !c.is_s2s && c.compose_project.as_deref() == Some(&share.project))
-        .collect();
+    {
+        let shared = !c.is_s2s && c.compose_project.as_deref() == Some(&share.project);
+        if matches!(call, Call::ProjectPreflight { .. }) && (c.is_running() || c.state == "paused")
+        {
+            published.record(&c, shared);
+        }
+        if shared {
+            containers.push(c);
+        }
+    }
     ensure!(
         !containers.is_empty(),
         "Compose project has no containers on this engine"
     );
     ensure!(containers.len() <= 100, "Project exceeds 100 containers");
+    ensure!(
+        containers
+            .iter()
+            .all(|c| !c.id.is_empty() && identifier(&c.name) && identifier(service(c))),
+        "Invalid project container identity"
+    );
     match call {
+        Call::ProjectStats { .. } => resources::stats(&engine, &containers, &share.project).await,
+        Call::ProjectEvents {
+            service,
+            limit,
+            since,
+            ..
+        } => resources::events(
+            &share.project,
+            &containers,
+            &events,
+            service.as_deref(),
+            limit.unwrap_or(50),
+            since,
+        ),
+        Call::ProjectStorage { .. } | Call::StorageReport { .. } => {
+            resources::storage(
+                &engine,
+                &containers,
+                &share.project,
+                matches!(call, Call::StorageReport { .. }),
+            )
+            .await
+        }
+        Call::ProjectPreflight { .. } => {
+            network::preflight(&engine, share, &containers, published).await
+        }
+        Call::ProjectTopology { .. } | Call::ProjectNetworkFindings { .. } => {
+            network::report(
+                &engine,
+                &share.project,
+                &containers,
+                matches!(call, Call::ProjectTopology { .. }),
+            )
+            .await
+        }
+        Call::ImagePackages { .. }
+        | Call::ImageSbom { .. }
+        | Call::ImageScanReport { .. }
+        | Call::ImageCompare { .. }
+        | Call::ImageEfficiency { .. }
+        | Call::ImageAnalyze { .. } => images::report(&engine, &containers, app_dir, call).await,
         Call::ProjectLogs {
             service,
             filter,
@@ -199,25 +324,8 @@ pub async fn project(
             )
             .await
         }
-        Call::ImageAnalyze { image, .. } => {
-            let c = containers
-                .iter()
-                .find(|c| c.image == image || c.image_id == image)
-                .context("Image not in shared project")?;
-            ensure!(!c.image_id.is_empty(), "Image ID unavailable");
-            let info = engine
-                .image_layers(&c.image_id)
-                .await
-                .context("Cannot read image layers")?;
-            let mut layers: Vec<_> = info.layers.iter().map(|l| json!({
-                "index":l.index,"digest":l.digest,"bytes":l.size,"files":l.files,"created":l.created
-            })).collect();
-            layers.sort_by_key(|l| std::cmp::Reverse(l["bytes"].as_u64()));
-            Ok(
-                json!({"id":info.id,"platform":info.platform,"totalBytes":info.total_size,"largestFirst":layers}),
-            )
-        }
         Call::ProjectDiagnose { .. } | Call::ProjectInspect { .. } => {
+            let inspect = matches!(call, Call::ProjectInspect { .. });
             let mut services = Vec::new();
             let mut issues = Vec::new();
             let mut affected = BTreeSet::new();
@@ -226,11 +334,19 @@ pub async fn project(
                     .inspect(&c.id)
                     .await
                     .context("Container inspection failed")?;
-                let found = findings(c, &d, &containers, &events);
-                if !found.is_empty() {
-                    affected.insert(service(c));
+                ensure!(d.id == c.id, "Container changed during inspection");
+                if !inspect {
+                    let found = findings(c, &d, &containers, &events);
+                    if !found.is_empty() {
+                        affected.insert(service(c));
+                    }
+                    issues.extend(found);
+                    continue;
                 }
-                issues.extend(found);
+                ensure!(
+                    d.ports.len() <= 256 && d.mounts.len() <= 256 && d.networks.len() <= 100,
+                    "Too many project bindings to inspect"
+                );
                 services.push(json!({
                     "name":service(c),"container":c.name,"image":c.image,"imageId":c.image_id,
                     "state":c.state,"status":c.status,"restarts":d.restart_count,"ports":d.ports,
@@ -238,10 +354,14 @@ pub async fn project(
                     "mounts":d.mounts.iter().map(|m| json!({"kind":m.kind,"destination":m.destination,"writable":m.read_write})).collect::<Vec<_>>()
                 }));
             }
-            if matches!(call, Call::ProjectInspect { .. }) {
+            if inspect {
                 return Ok(json!({"project":share.project,"services":services}));
             }
+            let total = issues.len();
+            issues.sort_by_key(|v| v["severity"] != "error");
+            issues.truncate(200);
             let mut result = json!({"project":share.project,"findings":issues,"affectedServices":affected,
+                "totalFindings":total,"truncated":issues.len() < total,
                 "status":if issues.is_empty() {"no_findings"} else {"review"}});
             if share.logs {
                 match log_snapshot(&engine, &containers, None, None, 40).await {
@@ -262,6 +382,28 @@ mod tests {
     fn redacts_entire_sensitive_lines() {
         let secret = "Authorization: Bearer xyz\n{\"api_key\":\"abc\"}\nhttps://db:p@host\nok";
         assert_eq!(redact(secret), "[redacted]\n[redacted]\n[redacted]\nok");
+    }
+
+    #[test]
+    fn failure_evidence_has_a_remedy_without_raw_event_details() {
+        let c = ContainerSummary {
+            id: "owned".into(),
+            name: "api".into(),
+            state: "running".into(),
+            ..Default::default()
+        };
+        let event = EngineEvent {
+            id: "owned".into(),
+            kind: "container".into(),
+            action: "oom".into(),
+            detail: "private".into(),
+            ..Default::default()
+        };
+        let issues = findings(&c, &ContainerDetail::default(), &[], &[event]);
+        assert_eq!(issues[0]["severity"], "error");
+        assert!(issues[0]["evidence"].as_str().unwrap().contains("oom"));
+        assert!(issues[0]["remedy"].as_str().unwrap().contains("memory"));
+        assert!(!issues[0].to_string().contains("private"));
     }
 
     #[test]

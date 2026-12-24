@@ -1,10 +1,35 @@
 use super::*;
-use cd_models::sandbox::{Draft, Inventory, Item, Manage, Review};
+use cd_models::sandbox::{
+    Check, Draft, Inventory, Item, LiveMounts, Manage, Review, Traits, Workflows,
+};
 use cdsbx::{plan_id, Config, Host, Launch, Policy, State as VmState};
 use std::io::{Read, Write};
 
 fn builtin(name: &str) -> bool {
     matches!(name, "base" | "dev" | "docker")
+}
+
+fn live_mounts(config: &Config) -> LiveMounts {
+    match config.live_mounts {
+        cdsbx::LiveMounts::Deny => LiveMounts::Deny,
+        cdsbx::LiveMounts::ReadOnly => LiveMounts::ReadOnly,
+        cdsbx::LiveMounts::ReadWrite => LiveMounts::ReadWrite,
+    }
+}
+
+pub(super) fn workflows(config: &Config, instance: bool, managed: bool) -> Workflows {
+    Workflows::evaluate(Traits {
+        agent: config.agent.is_some(),
+        command: !config.command.is_empty(),
+        mounts: !config.mounts.is_empty(),
+        writable_mounts: config.mounts.iter().any(|m| m.writable),
+        live_mounts: live_mounts(config),
+        ports: !config.publish.is_empty(),
+        workspace: config.workspace.is_some(),
+        git_clone: config.git_clone,
+        managed,
+        instance,
+    })
 }
 
 fn item(name: String, config: &Config) -> Item {
@@ -36,12 +61,40 @@ fn item(name: String, config: &Config) -> Item {
     for port in &config.publish {
         lines.push(format!("127.0.0.1:{} -> guest {}", port.host, port.guest));
     }
+    if let Some(agent) = &config.agent {
+        lines.push(format!("Agent: {agent}"));
+    }
     if !config.command.is_empty() {
         lines.push(format!("Command: {:?}", config.command));
+    }
+    match config.live_mounts {
+        cdsbx::LiveMounts::Deny => {}
+        cdsbx::LiveMounts::ReadOnly => lines.push("Agents may use read-only live mounts".into()),
+        cdsbx::LiveMounts::ReadWrite => lines.push("Agents may use writable live mounts".into()),
+    }
+    if !config.mcp_servers.is_empty() {
+        lines.push(format!(
+            "MCP servers: {}",
+            config
+                .mcp_servers
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
     }
     Item {
         name,
         profile: config.name().into(),
+        command: config.command.clone(),
+        agent: config.agent.clone(),
+        live_mounts: live_mounts(config),
+        mcp_servers: config.mcp_servers.keys().cloned().collect(),
+        workflows: workflows(config, false, false),
+        image: config
+            .image
+            .clone()
+            .unwrap_or_else(|| config.profile.name().into()),
         cpus: config.cpus(),
         memory_mib: config.memory_mib(),
         disk_mib: config.disk_bytes() >> 20,
@@ -80,7 +133,11 @@ fn review(text: String, id: String, approval: Option<String>) -> Result<Option<R
         );
         Ok(None)
     } else {
-        Ok(Some(Review { text, approval: id }))
+        Ok(Some(Review {
+            text,
+            approval: id,
+            check: None,
+        }))
     }
 }
 
@@ -96,21 +153,30 @@ impl Broker {
                 .into_owned(),
             ..Inventory::default()
         };
+        let runtime = self.runtime.join("runtime.json");
+        let runtime_id = if runtime.try_exists()? {
+            Some(hash(fs::read(runtime)?))
+        } else {
+            None
+        };
         for name in host.profile_names()? {
-            let row = if builtin(&name) {
-                let mut row = item(name.clone(), &host.profile(&name)?);
+            let config = host.profile(&name)?;
+            let mut row = item(name.clone(), &config);
+            if let Some(runtime_id) = &runtime_id {
+                if recipe::job_eligible(&config) {
+                    row.job_profile_id = Some(recipe::profile_id(&config, runtime_id)?);
+                }
+            }
+            if builtin(&name) {
                 row.state = "built-in".into();
-                row
             } else {
                 let plan = host.registered_plan(&name)?;
-                let mut row = item(name, &plan.config);
                 row.state = "custom".into();
                 row.profile = plan.parent;
                 if let Some(description) = plan.description {
                     row.details = format!("{description}\n{}", row.details);
                 }
-                row
-            };
+            }
             inventory.profiles.push(row);
         }
         let managed: BTreeSet<_> = self
@@ -131,13 +197,21 @@ impl Broker {
             }
             .into();
             row.managed = managed.contains(&row.name);
-            if !row.managed && vm.config.mounts.is_empty() {
+            row.workflows = workflows(&vm.config, true, row.managed);
+            if !row.managed && vm.config.check_agent_mounts().is_ok() {
                 let id = host.execution_id(&row.name)?;
                 let s = self.state.lock().unwrap();
-                row.handed_over = s
+                if let Some(access) = s
+                    .settings
                     .handovers
                     .values()
-                    .any(|a| a.name == row.name && a.execution_id == id);
+                    .find(|a| a.name == row.name && a.execution_id == id && a.active())
+                {
+                    row.handed_over = true;
+                    row.agent_client = Some(access.client);
+                    row.grant = Some(access.grant.clone());
+                    row.expires_at = access.expires_at;
+                }
                 row.execution_id = Some(id);
             }
             inventory.sandboxes.push(row);
@@ -148,6 +222,12 @@ impl Broker {
     pub fn manage(&self, cmd: Manage) -> Result<Review> {
         let host = self.host()?;
         let name = match &cmd {
+            Manage::Check { draft } => {
+                return Ok(Review {
+                    check: Some(self.check_profile(&host, draft)),
+                    ..Default::default()
+                })
+            }
             Manage::Save { draft, .. } => &draft.name,
             Manage::ProfileOptions { name }
             | Manage::Remove { name, .. }
@@ -167,6 +247,7 @@ impl Broker {
             "This VM belongs to an active job. Stop it from MCP > Verification"
         );
         match cmd {
+            Manage::Check { .. } => unreachable!(),
             Manage::ProfileOptions { name } => {
                 return Ok(Review {
                     text: options(&host, &name)?,
@@ -190,7 +271,7 @@ impl Broker {
                 let name = draft.name.clone();
                 let result = save_instance(&host, draft, approval)?;
                 if editing {
-                    self.revoke_instance(&name);
+                    self.revoke_instance(&name)?;
                 }
                 return Ok(result);
             }
@@ -222,18 +303,14 @@ impl Broker {
                 profile: false,
             } => {
                 host.remove(&name)?;
-                self.revoke_instance(&name);
+                self.revoke_instance(&name)?;
+                self.guest_forget(&name)?;
                 self.guards.lock().unwrap().remove(&name);
             }
         }
         Ok(Review::default())
     }
 
-    fn revoke_instance(&self, name: &str) {
-        let mut s = self.state.lock().unwrap();
-        s.revoke_agent(Some(name));
-        self.changed.send_replace(s.settings.enabled);
-    }
     fn remove_source(&self, name: &str, path: &Path) -> Result<()> {
         let dir = self.dir.join("profiles");
         if dir.exists()
@@ -246,6 +323,75 @@ impl Broker {
             fs::remove_file(path)?;
         }
         Ok(())
+    }
+
+    /// Parse a profile draft the same way as saving, without installing anything.
+    fn plan_draft(
+        &self,
+        host: &Host,
+        draft: &Draft,
+        name: &str,
+    ) -> Result<(cdsbx::BuildPlan, String, tempfile::NamedTempFile)> {
+        let mut body = draft.options.as_deref().unwrap_or_default().trim();
+        if body.is_empty() {
+            body = "{}";
+        }
+        ensure!(body.len() <= 1024 * 1024, "Profile exceeds 1 MiB");
+        let mut yaml: serde_yaml::Mapping = serde_yaml::from_str(body)?;
+        for (key, value) in [
+            ("version", json!(1)),
+            ("kind", json!("Profile")),
+            ("name", json!(name)),
+            ("extends", json!(draft.profile)),
+            (
+                "resources",
+                json!({"cpus":draft.cpus,"memory":draft.memory_mib,"disk":draft.disk_mib}),
+            ),
+        ] {
+            ensure!(
+                yaml.insert(key.into(), serde_yaml::to_value(value)?)
+                    .is_none(),
+                "Use the form for {key}"
+            );
+        }
+        let data = serde_yaml::to_string(&yaml)?;
+        let dir = self.dir.join("profiles");
+        fs::create_dir_all(&dir)?;
+        let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
+        temp.write_all(data.as_bytes())?;
+        temp.as_file().sync_all()?;
+        let plan = host.plan_profile(temp.path(), None, None)?;
+        Ok((plan, data, temp))
+    }
+
+    fn check_profile(&self, host: &Host, draft: &Draft) -> Check {
+        let name = if !draft.name.is_empty()
+            && draft.name.len() <= 48
+            && draft
+                .name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            && !builtin(&draft.name)
+            && draft.name != draft.profile
+        {
+            draft.name.as_str()
+        } else {
+            "profile-check"
+        };
+        match self.plan_draft(host, draft, name) {
+            Ok((plan, _, _)) => Check {
+                error: String::new(),
+                workflows: workflows(&plan.config, false, false),
+                agent: plan.config.agent.clone(),
+                live_mounts: live_mounts(&plan.config),
+                command: plan.config.command.clone(),
+                mcp_servers: plan.config.mcp_servers.keys().cloned().collect(),
+            },
+            Err(e) => Check {
+                error: format!("{e:#}"),
+                ..Check::default()
+            },
+        }
     }
 
     fn save_profile(&self, host: &Host, draft: Draft, approval: Option<String>) -> Result<Review> {
@@ -263,41 +409,36 @@ impl Broker {
             None
         };
         let old_id = previous.as_ref().map(plan_id).transpose()?;
-        let mut body = draft.options.as_deref().unwrap().trim();
-        if body.is_empty() {
-            body = "{}";
+        let (mut plan, data, temp) = self.plan_draft(host, &draft, &draft.name)?;
+        let path = self.dir.join("profiles").canonicalize()?.join(format!(
+            "profile-{}-{}.yaml",
+            draft.name,
+            hash(&data)
+        ));
+        plan.source = path.clone();
+        let mut extra = String::new();
+        if let Some(agent) = &plan.config.agent {
+            extra += &format!("\nAgent: {agent} · launch {:?}", plan.config.command);
         }
-        ensure!(body.len() <= 1024 * 1024, "Profile exceeds 1 MiB");
-        let mut yaml: serde_yaml::Mapping = serde_yaml::from_str(body)?;
-        for (key, value) in [
-            ("version", json!(1)),
-            ("kind", json!("Profile")),
-            ("name", json!(draft.name)),
-            ("extends", json!(draft.profile)),
-            (
-                "resources",
-                json!({"cpus":draft.cpus,"memory":draft.memory_mib,"disk":draft.disk_mib}),
-            ),
-        ] {
-            ensure!(
-                yaml.insert(key.into(), serde_yaml::to_value(value)?)
-                    .is_none(),
-                "Use the form for {key}"
+        match plan.config.live_mounts {
+            cdsbx::LiveMounts::Deny => {}
+            cdsbx::LiveMounts::ReadOnly => {
+                extra += "\nAgents may use sandboxes with read-only live host mounts"
+            }
+            cdsbx::LiveMounts::ReadWrite => {
+                extra += "\nAgents may read and change live host mounts, including files that run on Windows"
+            }
+        }
+        for (name, server) in &plan.config.mcp_servers {
+            extra += &format!(
+                "\nMCP server {name}: {:?}",
+                std::iter::once(&server.command)
+                    .chain(&server.args)
+                    .collect::<Vec<_>>()
             );
         }
-        let data = serde_yaml::to_string(&yaml)?;
-        let dir = self.dir.join("profiles");
-        fs::create_dir_all(&dir)?;
-        let path = dir
-            .canonicalize()?
-            .join(format!("profile-{}-{}.yaml", draft.name, hash(&data)));
-        let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
-        temp.write_all(data.as_bytes())?;
-        temp.as_file().sync_all()?;
-        let mut plan = host.plan_profile(temp.path(), None, None)?;
-        plan.source = path.clone();
         let text = format!(
-            "Install {} based on {}\nRuntime: {}\nBuilder: {}\nBuild commands: {:?}\n\n{}",
+            "Install {} based on {}\nRuntime: {}\nBuilder: {}\nBuild commands: {:?}{extra}\n\n{}",
             plan.name,
             plan.parent,
             plan.config.network.describe().join("\n"),

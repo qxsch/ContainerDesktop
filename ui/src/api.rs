@@ -234,8 +234,8 @@ pub async fn reveal_path(path: &str) -> Result<(), String> {
 
 // ----- terminal -----
 
-pub async fn exec_start(id: &str, cols: u32, rows: u32) -> Result<String, String> {
-    call("exec_start", &serde_json::json!({ "id": id, "cols": cols, "rows": rows })).await
+pub async fn exec_start(id: &str, sandbox_id: Option<String>, cols: u32, rows: u32) -> Result<String, String> {
+    call("exec_start", &serde_json::json!({ "id": id, "sandbox_id":sandbox_id, "cols": cols, "rows": rows })).await
 }
 pub async fn exec_write(session: &str, data: &str) -> Result<(), String> {
     call("exec_write", &serde_json::json!({ "session": session, "data": data })).await

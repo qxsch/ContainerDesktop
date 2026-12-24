@@ -1406,7 +1406,8 @@ pub fn handle(cmd: &str, args: &Value) -> Result<String, String> {
                 session
             });
             let banner = x(|e| e.terms.get(&session).map(prompt)).unwrap_or_default();
-            term_send(&session, &format!("\x1b[2mdemo shell · type help for commands\x1b[0m\r\n{banner}"), false);
+            let title=if args["sandbox_id"].is_string() {"Demo only · simulated agent terminal · type help"}else{"demo shell · type help for commands"};
+            term_send(&session, &format!("\x1b[2m{title}\x1b[0m\r\n{banner}"), false);
             ok(session)
         }
         "exec_write" => {

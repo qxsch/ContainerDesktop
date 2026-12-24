@@ -26,6 +26,7 @@ async fn access_is_scoped_and_revocable() -> Result<()> {
         root: String::new(),
         endpoint: "pipe".into(),
         logs: false,
+        access: ProjectAccess::default(),
     });
     let list = || Call::ProjectList {};
     assert_eq!(
@@ -62,7 +63,12 @@ async fn the_socket_is_private_serves_paired_clients_and_stops_with_mcp() -> Res
     let tmp = tempfile::tempdir()?;
     let b = setup(tmp.path(), tmp.path().into())?;
     let token = random::<32>()?;
-    b.state.lock().unwrap().settings.clients.insert(hash(&token), "real".into());
+    b.state
+        .lock()
+        .unwrap()
+        .settings
+        .clients
+        .insert(hash(&token), "real".into());
     let path = b.dir.join(SOCKET);
     // Left behind by an app that was killed.
     drop(std::os::unix::net::UnixListener::bind(&path)?);
@@ -112,9 +118,94 @@ fn adapter_calls_cannot_supply_desktop_authority_or_additional_grants() {
         json!({"tool":"decide","arguments":{"decision":"always","job":"x"}}),
         json!({"tool":"project_list","arguments":{"client":"other"}}),
         json!({"tool":"sandbox_create","arguments":{"profile":"dev","project":"x","mounts":["C:"]}}),
+        json!({"tool":"sandbox_create","arguments":{"profile":"dev","project":"x","domains":["example.org"]}}),
     ] {
         assert!(serde_json::from_value::<Call>(value).is_err());
     }
+}
+
+#[tokio::test]
+async fn desktop_consent_is_one_shot_and_revocable() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let b = setup(tmp.path(), tmp.path().into())?;
+    let mut pending = b.pending();
+    let ask = || {
+        let broker = b.clone();
+        tokio::spawn(async move {
+            broker
+                .ask_desktop(
+                    "one",
+                    "one",
+                    "shop",
+                    "image_pull",
+                    "pull pinned image",
+                    false,
+                )
+                .await
+        })
+    };
+    let decision = |job: &str, decision| {
+        b.admin(Admin::Decide {
+            job: job.into(),
+            decision,
+        })
+    };
+    let first = ask();
+    pending.wait_for(|n| *n == 1).await?;
+    let job = b.dashboard().jobs[0].id.clone();
+    assert!(decision(&job, Decision::Always).is_err());
+    assert!(decision(&job, Decision::Session).is_err());
+    decision(&job, Decision::Once)?;
+    assert_eq!(first.await??, Decision::Once);
+    assert!(decision(&job, Decision::Once).is_err());
+    let second = ask();
+    pending.wait_for(|n| *n == 1).await?;
+    b.admin(Admin::Forget {
+        client: "one".into(),
+    })?;
+    assert!(second.await?.is_err());
+    assert!(b.dashboard().jobs.is_empty());
+    Ok(())
+}
+
+#[test]
+fn existing_shares_cannot_silently_gain_permissions() -> Result<()> {
+    let share: Share = serde_json::from_value(
+        json!({"client":"one","project":"shop","logs":true,"root":"","endpoint":"pipe"}),
+    )?;
+    assert!(!share.access.run_recipes && share.access.job_profiles.is_empty());
+    assert!(consent::check_scope(
+        &share,
+        &Call::ContainerStart {
+            project: "shop".into(),
+            container: "api".into()
+        }
+    )
+    .is_err());
+    assert!(consent::check_scope(
+        &share,
+        &Call::ImagePackages {
+            project: "shop".into(),
+            image: "web".into()
+        }
+    )
+    .is_err());
+    assert!(consent::check_scope(
+        &share,
+        &Call::RegistryManifest {
+            project: "shop".into(),
+            image: "web".into()
+        }
+    )
+    .is_err());
+    assert!(consent::check_scope(
+        &share,
+        &Call::ProjectStats {
+            project: "shop".into()
+        }
+    )
+    .is_ok());
+    Ok(())
 }
 
 #[cfg(feature = "sandbox")]
@@ -172,6 +263,17 @@ verification:
                 project: "app".into(),
                 root: repo.to_string_lossy().into_owned(),
                 logs: false,
+                access: ProjectAccess {
+                    run_recipes: true,
+                    job_profiles: BTreeMap::from([(
+                        "base".into(),
+                        recipe::profile_id(
+                            &b.host()?.profile("base")?,
+                            &hash(fs::read(b.runtime.join("runtime.json"))?),
+                        )?,
+                    )]),
+                    ..Default::default()
+                },
             })?;
         }
         Ok(b)
@@ -311,8 +413,102 @@ verification:
     }
 
     #[tokio::test]
+    async fn handover_survives_restart_but_not_rotation_revocation_or_disable() -> Result<()> {
+        use cd_models::sandbox::{AgentGrant, Capability::*};
+        let tmp = tempfile::tempdir()?;
+        let b = setup(tmp.path(), tmp.path().into())?;
+        let host = b.host()?;
+        let name = "persist";
+        host.create(name, host.profile("base")?)?;
+        let reopen = || {
+            Broker::open(
+                tmp.path().join("state"),
+                EngineManager::new("test".into()),
+                tmp.path().into(),
+            )
+        };
+        let issue = |broker: &Broker, hours| -> Result<String> {
+            let file = broker
+                .sandbox_agent(
+                    AgentAction::Export {
+                        name: name.into(),
+                        execution_id: host.execution_id(name)?,
+                        client: AgentClient::VsCode,
+                        grant: AgentGrant {
+                            hours,
+                            tools: [SandboxExec, SandboxStatus].into(),
+                            ..Default::default()
+                        },
+                    },
+                    tmp.path(),
+                    &std::env::current_exe()?,
+                )?
+                .unwrap();
+            let config: Value = serde_json::from_slice(&fs::read(file)?)?;
+            let token = config["servers"]["agent-sandbox"]["env"]["CD_MCP_TOKEN"]
+                .as_str()
+                .unwrap();
+            assert!(!fs::read_to_string(broker.dir.join("permissions.json"))?.contains(token));
+            Ok(hash(token))
+        };
+        let first = issue(&b, None)?;
+        b.shutdown();
+        drop(b);
+        let b = reopen()?;
+        assert!(b.dashboard().enabled);
+        let row = &b.inventory()?.sandboxes[0];
+        assert!(row.handed_over);
+        assert_eq!(row.agent_client, Some(AgentClient::VsCode));
+        assert_eq!(row.expires_at, None);
+        {
+            let mut s = b.state.lock().unwrap();
+            assert_eq!(s.client_mode(&first), Some(3));
+            assert!(s.sessions.is_empty());
+            s.sessions.insert("fresh".into(), first.clone());
+        }
+        let status = || Call::SandboxStatus {
+            sandbox: name.into(),
+        };
+        assert_eq!(
+            b.dispatch(&first, "fresh", status()).await?["state"],
+            "stopped"
+        );
+        assert!(b
+            .dispatch(
+                &first,
+                "fresh",
+                Call::SandboxStart {
+                    sandbox: name.into()
+                }
+            )
+            .await
+            .is_err());
+        let timed = issue(&b, Some(8))?;
+        assert!(b.dispatch(&first, "fresh", status()).await.is_err());
+        let expires = b.inventory()?.sandboxes[0].expires_at.unwrap();
+        b.shutdown();
+        let b = reopen()?;
+        assert_eq!(b.state.lock().unwrap().client_mode(&first), None);
+        assert_eq!(b.inventory()?.sandboxes[0].expires_at, Some(expires));
+        b.sandbox_agent(
+            AgentAction::Revoke { name: name.into() },
+            tmp.path(),
+            &std::env::current_exe()?,
+        )?;
+        let b = reopen()?;
+        assert_eq!(b.state.lock().unwrap().client_mode(&timed), None);
+        let last = issue(&b, None)?;
+        b.admin(Admin::Enable { enabled: false })?;
+        let b = reopen()?;
+        b.admin(Admin::Enable { enabled: true })?;
+        assert_eq!(b.state.lock().unwrap().client_mode(&last), None);
+        Ok(())
+    }
+
+    #[tokio::test]
     #[ignore = "requires WHP and CDSBX_RUNTIME"]
     async fn agent_file_controls_one_persistent_instance_across_stops() -> Result<()> {
+        use cd_models::sandbox::{AgentGrant, Capability::*};
         let tmp = tempfile::tempdir()?;
         let b = setup(
             tmp.path(),
@@ -336,13 +532,28 @@ verification:
             .execution_id
             .clone()
             .context("missing execution id")?;
-        let issue = || -> Result<String> {
+        let incoming = tmp.path().join("incoming");
+        let results = tmp.path().join("results");
+        fs::create_dir(&incoming)?;
+        fs::create_dir(&results)?;
+        let payload: Vec<u8> = (0..=255).cycle().take(180_000).collect();
+        fs::write(incoming.join("input.bin"), &payload)?;
+        let issue = |b: &Broker| -> Result<String> {
+            let mut grant = AgentGrant {
+                upload_base_dir: incoming.display().to_string(),
+                download_base_dir: results.display().to_string(),
+                ..Default::default()
+            };
+            grant
+                .tools
+                .extend([SandboxUpload, SandboxDownload, SandboxStatus]);
             let path = b
                 .sandbox_agent(
                     AgentAction::Export {
                         name: name.clone(),
                         execution_id: execution_id.clone(),
                         client: AgentClient::Copilot,
+                        grant,
                     },
                     tmp.path(),
                     &std::env::current_exe()?,
@@ -368,7 +579,14 @@ verification:
             argv: vec!["/bin/sh".into(), "-ec".into(), arg.into()],
             timeout: Some(10),
         };
-        let key = issue()?;
+        let key = issue(&b)?;
+        b.shutdown();
+        let b = Broker::open(b.dir.clone(), b.manager.clone(), b.runtime.clone())?;
+        {
+            let mut state = b.state.lock().unwrap();
+            assert_eq!(state.client_mode(&key), Some(3));
+            state.sessions.insert("connection".into(), key.clone());
+        }
         let run = |call| b.dispatch(&key, "connection", call);
         assert!(run(Call::ProjectList {}).await.is_err());
         assert!(run(Call::SandboxDestroy {
@@ -393,6 +611,26 @@ verification:
             run(command(&name, "echo hello > marker")).await?["exitCode"],
             0
         );
+        assert!(run(Call::SandboxStatus {
+            sandbox: name.clone()
+        })
+        .await?["uptimeSeconds"]
+            .is_number());
+        let guest = "/tmp/transfer with spaces";
+        run(Call::SandboxUpload {
+            sandbox: name.clone(),
+            local: "input.bin".into(),
+            guest: guest.into(),
+        })
+        .await?;
+        let destination = results.join("output.bin");
+        run(Call::SandboxDownload {
+            sandbox: name.clone(),
+            guest: guest.into(),
+            local: destination.display().to_string(),
+        })
+        .await?;
+        assert_eq!(fs::read(destination)?, payload);
         assert_eq!(
             run(Call::SandboxStop {
                 sandbox: name.clone()
@@ -401,6 +639,21 @@ verification:
             "stopped"
         );
         assert!(run(command(&name, "true")).await.is_err());
+        let host = b.host()?;
+        host.recovery_checked(&name, &execution_id, false, || true)?;
+        run(Call::SandboxStart {
+            sandbox: name.clone(),
+        })
+        .await?;
+        assert_eq!(
+            run(command(&name, "echo later > marker")).await?["exitCode"],
+            0
+        );
+        run(Call::SandboxStop {
+            sandbox: name.clone(),
+        })
+        .await?;
+        host.recovery_checked(&name, &execution_id, true, || true)?;
         assert_eq!(
             run(Call::SandboxStart {
                 sandbox: name.clone()
@@ -416,8 +669,7 @@ verification:
             &std::env::current_exe()?,
         )?;
         assert!(run(command(&name, "true")).await.is_err());
-        let second = issue()?;
-        let host = cdsbx::Host::open(&b.sandbox_home, &b.runtime)?;
+        let second = issue(&b)?;
         host.stop(&name)?;
         b.guards.lock().unwrap().remove(&name).unwrap().wait()?;
         host.remove(&name)?;
@@ -436,11 +688,45 @@ verification:
             .dispatch(&second, "connection", command(&name, "true"))
             .await
             .is_err());
-        assert!(issue().is_err());
+        assert!(issue(&b).is_err());
         b.manage(Manage::Remove {
             name,
             profile: false,
         })?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires WHP and CDSBX_RUNTIME"]
+    fn launch_agent_starts_a_stopped_vm_with_an_interactive_profile() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let runtime = std::env::var_os("CDSBX_RUNTIME").context("set CDSBX_RUNTIME")?;
+        let b = setup(tmp.path(), runtime.into())?;
+        let host = b.host()?;
+        let mut config = host.profile("base")?;
+        config.agent = Some("Test agent".into());
+        config.command = [
+            "/bin/sh",
+            "-ec",
+            "test -t 0; read -t 10 line; echo reply-$line",
+        ]
+        .map(String::from)
+        .to_vec();
+        host.create("console", config)?;
+        let id = host.execution_id("console")?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(AgentInput::Keys(b"ping\r".to_vec()))?;
+        let mut output = vec![];
+        let code = b.launch_agent("console", &id, (80, 24), rx, |bytes| {
+            output.extend_from_slice(bytes);
+            Ok(())
+        })?;
+        assert_eq!(host.inspect("console")?.state, cdsbx::State::Running);
+        b.manage(Manage::Stop {
+            name: "console".into(),
+        })?;
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&output));
+        assert!(String::from_utf8_lossy(&output).contains("reply-ping"));
         Ok(())
     }
 
@@ -466,6 +752,102 @@ verification:
             b.request("one", "one", verify(Source::Head))?["status"],
             "pending"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_does_not_itself_grant_job_creation() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        fs::write(tmp.path().join("runtime.json"), "{}")?;
+        let b = prepare(tmp.path(), tmp.path().into())?;
+        b.state.lock().unwrap().settings.projects[0].access = ProjectAccess::default();
+        let create = || Call::SandboxCreate {
+            project: "app".into(),
+            profile: "base".into(),
+        };
+        assert!(b.request("one", "one", create()).is_err());
+        assert!(b.request("one", "one", verify(Source::Head)).is_err());
+        b.state.lock().unwrap().settings.projects[0]
+            .access
+            .job_profiles
+            .insert("base".into(), "older configuration".into());
+        let value = b.request("one", "one", create())?;
+        assert_eq!(value["status"], "pending");
+        assert_eq!(b.dashboard().jobs[0].report["idleMinutes"], 15);
+        assert!(b.request("one", "one", verify(Source::Head)).is_err());
+        b.cancel(Some("one"), value["job"].as_str().unwrap())?;
+        Ok(())
+    }
+
+    #[test]
+    fn jobs_only_grant_pins_profile_and_runtime_without_a_workspace() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let manifest = tmp.path().join("runtime.json");
+        fs::write(&manifest, "{}")?;
+        let b = setup(tmp.path(), tmp.path().into())?;
+        let mut online = Draft {
+            name: "online".into(),
+            profile: "dev".into(),
+            cpus: 2,
+            memory_mib: 1024,
+            disk_mib: 4096,
+            options: Some("network: {mode: allowlist, domains: [example.org]}".into()),
+            ..Draft::default()
+        };
+        save(&b, &online)?;
+        let mut access = ProjectAccess {
+            jobs_only: true,
+            ..Default::default()
+        };
+        assert!(access.validate("").is_err());
+        for profile in b.inventory()?.profiles {
+            if matches!(profile.name.as_str(), "dev" | "online") {
+                access
+                    .job_profiles
+                    .insert(profile.name, profile.job_profile_id.unwrap());
+            }
+        }
+        b.admin(Admin::Share {
+            client: "one".into(),
+            project: "jobs".into(),
+            root: String::new(),
+            logs: false,
+            access,
+        })?;
+        let share = b.state.lock().unwrap().share("one", "jobs")?;
+        assert!(share.endpoint.is_empty());
+        let host = b.host()?;
+        let resolve = |profile: &str| {
+            recipe::Plan::resolve(
+                &host,
+                tmp.path(),
+                &share,
+                &Call::SandboxCreate {
+                    project: "jobs".into(),
+                    profile: profile.into(),
+                },
+            )
+        };
+        let plan = resolve("dev")?;
+        assert!(
+            plan.preapproved && plan.config.workspace.is_none() && !plan.config.network.online()
+        );
+        assert!(resolve("docker").is_err());
+        let plan = resolve("online")?;
+        assert!(plan.preapproved && plan.config.network.online());
+        assert!(plan
+            .config
+            .network
+            .describe()
+            .join(" ")
+            .contains("example.org"));
+        online.editing = true;
+        online.options = Some("network: {mode: none}".into());
+        save(&b, &online)?;
+        let changed = resolve("online")?;
+        assert!(!changed.preapproved && !changed.config.network.online());
+        fs::write(manifest, "{\"version\":2}")?;
+        assert!(!resolve("dev")?.preapproved);
         Ok(())
     }
 
@@ -528,11 +910,10 @@ verification:
                 Call::SandboxCreate {
                     project: "app".into(),
                     profile: "base".into(),
-                    domains: None,
                 },
             )?;
             let vm = value["job"].as_str().unwrap();
-            b.decide(vm, Decision::Session)?;
+            assert_eq!(value["status"], "running");
             let job = wait(&b, vm)?;
             ensure!(job.status == "ready", "{:?}", job.report);
             b.request("one", "one", Call::SandboxInspect { sandbox: vm.into() })?;

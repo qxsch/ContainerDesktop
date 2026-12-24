@@ -178,6 +178,16 @@ impl Engine {
     }
 
     pub async fn inspect(&self, id: &str) -> Result<m::ContainerDetail> {
+        self.inspect_ports(id, false).await
+    }
+
+    /// For startup checks use requested host bindings, even on stopped containers
+    /// where NetworkSettings.Ports has no active mappings.
+    pub async fn inspect_configured(&self, id: &str) -> Result<m::ContainerDetail> {
+        self.inspect_ports(id, true).await
+    }
+
+    async fn inspect_ports(&self, id: &str, configured: bool) -> Result<m::ContainerDetail> {
         let r = self
             .docker
             .inspect_container(id, None::<qp::InspectContainerOptions>)
@@ -188,7 +198,8 @@ impl Engine {
         let net = r.network_settings.unwrap_or_default();
 
         let mut ports = Vec::new();
-        for (key, bindings) in net.ports.unwrap_or_default() {
+        let bindings = if configured { host.port_bindings } else { net.ports };
+        for (key, bindings) in bindings.unwrap_or_default() {
             let (port, proto) = key.split_once('/').unwrap_or((key.as_str(), "tcp"));
             let private_port: u16 = port.parse().unwrap_or_default();
             match bindings {
@@ -213,6 +224,7 @@ impl Engine {
         ports.sort_by_key(|p| (p.private_port, p.public_port));
         ports.dedup_by(|a, b| {
             a.private_port == b.private_port && a.public_port == b.public_port && a.proto == b.proto
+                && (!configured || a.ip == b.ip)
         });
 
         let mounts = r

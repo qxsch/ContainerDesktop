@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Container Desktop</title>
+<style>
+  :root { color-scheme: light dark; font: 14px/1.5 system-ui, sans-serif; }
+  body { margin: 0; overflow-wrap: anywhere; }
+  main { padding: 12px; max-height: 480px; overflow: auto; }
+  h2 { margin: 0 0 8px; font-size: 1.15rem; }
+  p { margin: 6px 0; }
+  button, select { font: inherit; cursor: pointer; max-width: 100%; padding: 3px 8px; border-radius: 6px; }
+  .bar { display: grid; grid-template-columns: 2fr 3fr auto; align-items: center; gap: 8px; margin-top: 10px; }
+  meter { width: 100%; min-width: 0; height: 1.3em; }
+  .graph { display: grid; grid-template-columns: 1fr auto 1fr auto 1fr; align-items: center; gap: 6px; margin-top: 14px; text-align: center; }
+  .graph button { display: block; width: 100%; margin: 5px 0; }
+  .node { background: Highlight; color: HighlightText; border-radius: 6px; padding: 8px; }
+  details { margin: 8px 0; border-top: 1px solid #8886; padding-top: 6px; }
+  summary { cursor: pointer; font-weight: 600; }
+  pre { overflow-wrap: anywhere; white-space: pre-wrap; margin: 6px 0; }
+</style>
+</head>
+<body data-view="{{view}}">
+<main aria-live="polite">Waiting for Container Desktop…</main>
+<script>
+"use strict";
+const root = document.querySelector("main");
+const mode = document.body.dataset.view;
+function el(tag, text, css) {
+    const node = document.createElement(tag);
+    if (text != null) node.textContent = String(text);
+    if (css) node.className = css;
+    return node;
+}
+function choice(label, values, change) {
+    const select = el("select");
+    select.setAttribute("aria-label", label);
+    for (const value of values) select.append(el("option", value));
+    select.onchange = () => change(select.value);
+    root.append(select);
+    return select;
+}
+function chart(data) {
+    const metrics = new Map([
+        ["CPU (%)", "cpuPercent"], ["Memory (MiB)", "memoryBytes"],
+        ["Network in (B/s)", "netRxBytesPerSec"], ["Network out (B/s)", "netTxBytesPerSec"],
+        ["Disk read (B/s)", "blockReadBytesPerSec"], ["Disk write (B/s)", "blockWriteBytesPerSec"],
+        ["Processes", "pids"]
+    ]);
+    const bars = el("div");
+    function render(metric) {
+        const key = metrics.get(metric);
+        const rows = (data.services || []).filter(s => Number.isFinite(s[key])).sort((a,b) => b[key] - a[key]);
+        const max = rows[0]?.[key] || 1;
+        bars.replaceChildren();
+        if (!rows.length) bars.append(el("p", "No samples available."));
+        for (const service of rows) {
+            const row = el("div", null, "bar");
+            const name = service.container || service.service;
+            const meter = el("meter");
+            meter.setAttribute("aria-label", name);
+            meter.max = max;
+            meter.value = service[key];
+            const value = service[key] / (key === "memoryBytes" ? 1048576 : 1);
+            row.append(el("span", name), meter, el("strong", value.toLocaleString(undefined, { maximumFractionDigits: 2 })));
+            bars.append(row);
+        }
+    }
+    const select = choice("Metric", metrics.keys(), render);
+    root.append(bars);
+    render(select.value);
+    for (const item of data.unavailable || []) root.append(el("p", `${item.container || item.service}: ${item.reason}`));
+}
+function graph(data) {
+    const edges = new Map();
+    const states = new Map();
+    for (const row of data.services || []) {
+        const name = row.service || row.name;
+        if (!edges.has(name)) edges.set(name, new Set());
+        for (const dependency of row.dependencies || []) edges.get(name).add(dependency);
+        if (!states.has(name)) states.set(name, new Set());
+        states.get(name).add(row.state);
+    }
+    if (!edges.size) return root.append(el("p", "No services found."));
+    const nodes = el("div", null, "graph");
+    function group(label, names) {
+        const column = el("div");
+        column.append(el("strong", label));
+        if (!names.length) column.append(el("p", "None"));
+        for (const name of names) {
+            const button = el("button", name);
+            button.disabled = !edges.has(name);
+            button.onclick = () => { select.value = name; render(name); };
+            column.append(button);
+        }
+        return column;
+    }
+    function render(name) {
+        const incoming = [...edges.keys()].filter(n => edges.get(n).has(name));
+        const current = el("div", name, "node");
+        current.append(el("p", [...states.get(name)].join(", ")));
+        nodes.replaceChildren(group("Used by", incoming), el("span", "→"), current,
+            el("span", "→"), group("Depends on", [...edges.get(name)]));
+    }
+    const select = choice("Focus service", edges.keys(), render);
+    root.append(nodes);
+    render(select.value);
+}
+function preview(data, pending) {
+    root.append(el("p", "Review only. Check the actual request and grant or deny consent in Container Desktop."));
+    root.append(el("strong", pending ? "Requested parameters" : "Tool result"));
+    for (const [key, value] of Object.entries(data)) {
+        const details = el("details");
+        details.open = pending || ["project", "plan", "services", "status", "changes"].includes(key);
+        details.append(el("summary", key), el("pre", typeof value === "string" ? value : JSON.stringify(value, null, 2)));
+        root.append(details);
+    }
+}
+const send = message => window.parent.postMessage({jsonrpc:"2.0", ...message}, "*");
+let ready = false;
+let observer;
+window.addEventListener("message", event => {
+    const msg = event.data;
+    if (event.source !== window.parent || msg?.jsonrpc !== "2.0") return;
+    if (!ready && msg.id === 1 && msg.result) {
+        ready = true;
+        send({method:"ui/notifications/initialized", params:{}});
+        observer = new ResizeObserver(() => send({method:"ui/notifications/size-changed", params:{height:root.offsetHeight}}));
+        observer.observe(root);
+        return;
+    }
+    if (!ready) return;
+    if (msg.method === "ui/resource-teardown") {
+        ready = false;
+        observer.disconnect();
+        send({id:msg.id, result:{}});
+        return;
+    }
+    const pending = msg.method === "ui/notifications/tool-input";
+    if (!(pending && mode === "preview") && msg.method !== "ui/notifications/tool-result") return;
+    const params = msg.params || {};
+    const data = pending ? params.arguments : params.structuredContent;
+    root.replaceChildren(el("h2", {stats:"Resource usage", graph:"Service dependencies", preview:"Desktop review"}[mode]));
+    if (!data || params.isError) return root.append(el("pre", params.content?.[0]?.text || "No result available."));
+    if (mode === "stats") chart(data);
+    if (mode === "graph") graph(data);
+    if (mode === "preview") preview(data, pending);
+});
+if (window.parent !== window) send({id:1, method:"ui/initialize", params:{
+    protocolVersion:"2026-01-26", appInfo:{name:"Container Desktop",version:"1.0.0"}, appCapabilities:{}
+}});
+</script>
+</body>
+</html>

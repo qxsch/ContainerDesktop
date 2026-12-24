@@ -33,9 +33,14 @@ fn sample() -> Dashboard {
             root: r"C:\src\shop".into(),
             endpoint: "default".into(),
             logs: client != LOCAL,
+            access: ProjectAccess { reports: client != LOCAL, registry:client != LOCAL,
+                run_recipes:client != LOCAL && crate::demo_extra::demo_full(),
+                job_profiles:if client != LOCAL && crate::demo_extra::demo_full() { [("dev".into(),"demo-dev".into())].into() }else{Default::default()}, ..Default::default() },
         })
         .to_vec();
-    let jobs = vec![
+    let mut jobs = vec![
+        Job {id:"review-demo".into(),project:"shop".into(),client:"copilot".into(),kind:"registry_manifest".into(),status:"pending".into(),
+            started:now()-12,plan:"Read manifest for docker.io/library/nginx:alpine from Docker Hub. No image will be pulled.".into(),report:json!({"review":true,"rememberable":false})},
         Job {id:"demo-3".into(),project:"shop".into(),client:"copilot".into(),kind:"verify".into(),status:"pending".into(),
             started:now()-22, plan:"Docker · 4 CPUs · 8192 MiB RAM · 32 GiB disk\nCopy working tree from C:\\src\\shop\nHTTPS: registry-1.docker.io, auth.docker.io\nRun: docker compose run --rm tests".into(),
             report:json!({"recipe":"integration","source":"working-tree"})},
@@ -44,6 +49,9 @@ fn sample() -> Dashboard {
         Job {id:"demo-1".into(),project:"shop".into(),client:LOCAL.into(),kind:"verify".into(),status:"passed".into(),
             started:now()-600, plan:"Private Docker · HEAD · offline".into(), report:json!({"recipe":"smoke","source":"head","durationMs":12044,"steps":[{"name":"Build","exitCode":0},{"name":"Test","exitCode":0}]})},
     ];
+    if !crate::demo_extra::demo_full() {
+        jobs.retain(|j|j.report["review"]==true);
+    }
     let activity = [
         (22, "verify_run · shop", "pending"),
         (110, "sandbox_create · shop", "ok"),
@@ -109,13 +117,18 @@ pub fn handle(cmd: &str, args: Value) -> Result<String, String> {
             Admin::Forget { client } => {
                 d.clients.retain(|c| c.id != client);
                 d.projects.retain(|s| s.client != client);
+                for job in d.jobs.iter_mut().filter(|j|j.client==client && j.active()) {
+                    job.status = "cancelled".into();
+                }
             }
             Admin::Share {
                 client,
                 project,
                 root,
                 logs,
+                access,
             } => {
+                access.validate(&root)?;
                 if d.projects.iter().any(|s| s.client == client && s.project == project) {
                     return Err("Already shared".into());
                 }
@@ -124,10 +137,16 @@ pub fn handle(cmd: &str, args: Value) -> Result<String, String> {
                     project,
                     root,
                     logs,
-                    endpoint: "default".into(),
+                    endpoint: if access.jobs_only { String::new() } else {"default".into()},
+                    access,
                 });
             }
-            Admin::Unshare { client, project } => d.projects.retain(|p| p.project != project || p.client != client),
+            Admin::Unshare { client, project } => {
+                d.projects.retain(|p| p.project != project || p.client != client);
+                for job in d.jobs.iter_mut().filter(|j|j.client==client && j.project==project && j.active()) {
+                    job.status = "cancelled".into();
+                }
+            }
             Admin::Decide { job, decision } => {
                 if let Some(j) = d.jobs.iter_mut().find(|j| j.id == job) {
                     j.status = if decision == Decision::Deny { "denied" } else { "passed" }.into();

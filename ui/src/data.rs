@@ -152,9 +152,20 @@ pub fn init(store: Store) {
         let supported = api::call::<_, bool>("sandbox_supported", &api::NoArgs {}).await.unwrap_or(false);
         store.sandbox_supported.set(supported);
         // The UI-only edition has no sandbox pages, even if the app last closed on one.
-        if !supported && matches!(store.page.get_untracked(), Page::Sandboxes | Page::Profiles) {
+        if !supported && matches!(store.page.get_untracked(), Page::Agents | Page::Sandboxes | Page::Profiles) {
             store.go(Page::Overview);
         }
+    });
+    api::listen::<String>(events::MCP_NAVIGATE, move |page| {
+        store.go(match page.as_str() {
+            "containers" => Page::Containers,
+            "images" => Page::Images,
+            "builds" => Page::Builds,
+            "networks" => Page::Networks,
+            "volumes" => Page::Volumes,
+            "mcp" => Page::Mcp,
+            _ => return,
+        });
     });
     api::listen::<usize>(events::MCP_PENDING, move |count| {
         if count > store.mcp_pending.get_untracked() && !matches!(store.page.get_untracked(), Page::Mcp | Page::Sandboxes) {

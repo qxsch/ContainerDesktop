@@ -23,8 +23,299 @@ pub struct Item {
     pub network: String,
     pub details: String,
     pub managed: bool,
+    #[serde(default)]
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub job_profile_id: Option<String>,
+    #[serde(default)]
+    pub image: String,
     pub execution_id: Option<String>,
     pub handed_over: bool,
+    #[serde(default)]
+    pub agent_client: Option<AgentClient>,
+    #[serde(default)]
+    pub grant: Option<AgentGrant>,
+    #[serde(default)]
+    pub expires_at: Option<u64>,
+    /// The `runtime.agent` name. Agent inside also needs `command`.
+    #[serde(default)]
+    pub agent: Option<String>,
+    /// The profile's `runtime.liveMounts` opt-in for agent access.
+    #[serde(default)]
+    pub live_mounts: LiveMounts,
+    /// Names of the MCP servers the profile declares.
+    #[serde(default)]
+    pub mcp_servers: Vec<String>,
+    #[serde(default)]
+    pub workflows: Workflows,
+}
+
+/// Whether agents may use a sandbox that has live host mounts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LiveMounts {
+    #[default]
+    Deny,
+    ReadOnly,
+    ReadWrite,
+}
+
+/// Whether a profile or sandbox fits a workflow, and why not.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Fit {
+    pub supported: bool,
+    #[serde(default)]
+    pub reason: String,
+}
+
+impl Fit {
+    fn check(problems: &[(bool, &str)]) -> Self {
+        match problems.iter().find(|(failed, _)| *failed) {
+            Some((_, reason)) => Self {
+                supported: false,
+                reason: (*reason).into(),
+            },
+            None => Self {
+                supported: true,
+                reason: String::new(),
+            },
+        }
+    }
+}
+
+/// ① Agent inside, ② Disposable jobs, ③ Tools inside.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Workflows {
+    pub agent_inside: Fit,
+    pub disposable_jobs: Fit,
+    pub tools_inside: Fit,
+}
+
+/// The facts that decide workflow support, shared by the desktop and the demo.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Traits {
+    pub agent: bool,
+    pub command: bool,
+    pub mounts: bool,
+    pub writable_mounts: bool,
+    pub live_mounts: LiveMounts,
+    pub ports: bool,
+    pub workspace: bool,
+    pub git_clone: bool,
+    /// A temporary job VM rather than a persistent sandbox.
+    pub managed: bool,
+    /// An instance rather than a profile. Jobs always start from profiles.
+    pub instance: bool,
+}
+
+impl Traits {
+    /// Live host mounts the profile has not opted in to, for agent workflows ① and ③.
+    fn mount_problem(&self) -> Option<&'static str> {
+        match self.live_mounts {
+            _ if !self.mounts => None,
+            LiveMounts::Deny => Some("Live host mounts need runtime.liveMounts in the profile"),
+            LiveMounts::ReadOnly if self.writable_mounts => {
+                Some("Writable host mounts need runtime.liveMounts: read-write")
+            }
+            _ => None,
+        }
+    }
+}
+
+impl Workflows {
+    pub fn evaluate(t: Traits) -> Self {
+        let mounts = t.mount_problem();
+        Self {
+            agent_inside: Fit::check(&[
+                (
+                    t.managed,
+                    "Temporary job VMs cannot run an interactive agent",
+                ),
+                (!t.agent, "Set runtime.agent in the profile recipe"),
+                (!t.command, "Set runtime.command to launch the agent"),
+                (mounts.is_some(), mounts.unwrap_or_default()),
+            ]),
+            // A temporary job VM is ② in use; other instances cannot start jobs.
+            disposable_jobs: if t.managed {
+                Fit::check(&[])
+            } else {
+                Fit::check(&[
+                    (
+                        t.instance,
+                        "Jobs start from profiles, not existing sandboxes",
+                    ),
+                    (t.mounts, "Live host mounts are not allowed"),
+                    (t.ports, "Published ports are not allowed"),
+                    (
+                        t.workspace || t.git_clone,
+                        "Profiles with a workspace are not allowed",
+                    ),
+                ])
+            },
+            tools_inside: Fit::check(&[
+                (t.managed, "Temporary job VMs cannot be handed over"),
+                (mounts.is_some(), mounts.unwrap_or_default()),
+            ]),
+        }
+    }
+}
+
+/// Where a guest MCP server definition was found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpSource {
+    /// Added in the desktop.
+    Manual,
+    /// The profile recipe's `mcpServers`.
+    Profile,
+    /// `/etc/cdsbx/mcp.d/*.json`
+    System,
+    /// `~/.config/cdsbx/mcp.d/*.json`
+    User,
+    /// `.mcp.json` in the working directory.
+    Project,
+    /// `.vscode/mcp.json` in the working directory.
+    VsCode,
+    /// An executable on PATH that looks like an MCP server. Never started automatically.
+    Path,
+}
+
+/// Launches one stdio MCP server inside the guest.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpServerSpec {
+    /// 1–24 lowercase letters, digits or `-`.
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+}
+
+impl McpServerSpec {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !valid_server_name(&self.name) {
+            return Err("Use 1–24 lowercase letters, digits or hyphens for the server name");
+        }
+        if self.command.trim().is_empty() || self.command.contains('\0') {
+            return Err("Enter the server command");
+        }
+        if self.args.len() > 64 || self.args.iter().any(|a| a.contains('\0')) {
+            return Err("Use at most 64 arguments without NUL characters");
+        }
+        if self.env.len() > 64
+            || self.env.iter().any(|(k, v)| {
+                k.is_empty()
+                    || !k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    || k.as_bytes()[0].is_ascii_digit()
+                    || v.contains('\0')
+            })
+        {
+            return Err("Use valid environment variable names");
+        }
+        if self
+            .cwd
+            .as_ref()
+            .is_some_and(|d| !d.starts_with('/') || d.contains('\0'))
+        {
+            return Err("Use an absolute Linux working directory");
+        }
+        Ok(())
+    }
+}
+
+pub fn valid_server_name(name: &str) -> bool {
+    (1..=24).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpState {
+    /// Found but not contacted yet, e.g. the sandbox is stopped.
+    #[default]
+    Discovered,
+    Connected,
+    Failed,
+    /// Opted out by the user.
+    Disabled,
+    /// A PATH match. Add it manually to use it.
+    Suggestion,
+    /// Not a stdio server, uses unresolved placeholders, or is shadowed by another definition.
+    Unsupported,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct McpTool {
+    /// The guest server's tool name.
+    pub name: String,
+    /// The forwarded name, `guest_<server>_<tool>`.
+    pub exposed: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    /// Tools are forwarded unless the user opts out.
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpServer {
+    pub spec: McpServerSpec,
+    pub source: McpSource,
+    /// File path, profile name or PATH entry.
+    #[serde(default)]
+    pub origin: String,
+    /// Servers are started unless the user opts out. Suggestions are never started.
+    pub enabled: bool,
+    pub state: McpState,
+    /// Failure, unsupported reason or the tail of its stderr.
+    #[serde(default)]
+    pub error: String,
+    #[serde(default)]
+    pub tools: Vec<McpTool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct McpInventory {
+    pub sandbox: String,
+    pub running: bool,
+    /// Unix seconds of the last scan of the guest, if any.
+    #[serde(default)]
+    pub discovered_at: Option<u64>,
+    pub servers: Vec<McpServer>,
+}
+
+/// Desktop-only management of forwarded guest MCP servers. Opt-outs persist per sandbox identity.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum McpAction {
+    /// The cached result, without contacting the guest.
+    Inspect { name: String },
+    /// Scan the running guest, start enabled servers and list their tools.
+    Discover { name: String, execution_id: String },
+    SetServer {
+        name: String,
+        server: String,
+        enabled: bool,
+    },
+    SetTool {
+        name: String,
+        server: String,
+        tool: String,
+        enabled: bool,
+    },
+    /// Add a server by hand, or adopt a PATH suggestion.
+    Add { name: String, spec: McpServerSpec },
+    /// Remove a manually added server.
+    Remove { name: String, server: String },
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
@@ -55,6 +346,70 @@ impl AgentClient {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum Capability {
+    SandboxStatus,
+    SandboxStart,
+    SandboxStop,
+    SandboxExec,
+    SandboxUpload,
+    SandboxDownload,
+    SandboxNetworkStatus,
+    SandboxNetworkEvents,
+    SandboxSnapshotCreate,
+    SandboxSnapshotRestore,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentGrant {
+    pub tools: std::collections::BTreeSet<Capability>,
+    pub upload_base_dir: String,
+    pub download_base_dir: String,
+    pub max_mib: u32,
+    pub hours: Option<u32>,
+}
+
+impl Default for AgentGrant {
+    fn default() -> Self {
+        use Capability::*;
+        Self {
+            tools: [SandboxStart, SandboxStop, SandboxExec].into(),
+            upload_base_dir: String::new(),
+            download_base_dir: String::new(),
+            max_mib: 100,
+            hours: None,
+        }
+    }
+}
+
+impl AgentGrant {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        use Capability::*;
+        if !self.tools.contains(&SandboxExec) {
+            return Err("Sandbox handover always includes command execution");
+        }
+        if self.hours.is_some_and(|h| !(1..=720).contains(&h)) {
+            return Err("Choose an expiration between 1 and 720 hours");
+        }
+        if !(1..=1024).contains(&self.max_mib) {
+            return Err("File limit must be between 1 and 1024 MiB");
+        }
+        for (tool, root) in [
+            (SandboxUpload, &self.upload_base_dir),
+            (SandboxDownload, &self.download_base_dir),
+        ] {
+            if self.tools.contains(&tool)
+                && (root.trim().is_empty() || root.chars().any(char::is_control))
+            {
+                return Err("Select a host base directory for each enabled transfer");
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AgentAction {
@@ -62,6 +417,8 @@ pub enum AgentAction {
         name: String,
         execution_id: String,
         client: AgentClient,
+        #[serde(default)]
+        grant: AgentGrant,
     },
     Revoke {
         name: String,
@@ -89,6 +446,10 @@ pub enum Manage {
     ProfileOptions {
         name: String,
     },
+    /// Validate a profile draft without saving it. Returns `Review::check`.
+    Check {
+        draft: Draft,
+    },
     Save {
         draft: Draft,
         approval: Option<String>,
@@ -115,4 +476,81 @@ pub enum Manage {
 pub struct Review {
     pub text: String,
     pub approval: String,
+    #[serde(default)]
+    pub check: Option<Check>,
+}
+
+/// Live editor feedback for a profile draft.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct Check {
+    /// Empty when the draft is valid.
+    pub error: String,
+    pub workflows: Workflows,
+    /// The `runtime.agent` name.
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub live_mounts: LiveMounts,
+    /// The effective launch command line.
+    #[serde(default)]
+    pub command: Vec<String>,
+    pub mcp_servers: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profiles_default_to_jobs_and_tools_and_live_mounts_need_an_opt_in() {
+        let plain = Workflows::evaluate(Traits::default());
+        assert!(
+            !plain.agent_inside.supported
+                && plain.disposable_jobs.supported
+                && plain.tools_inside.supported
+        );
+        let agent = Traits {
+            agent: true,
+            command: true,
+            ..Traits::default()
+        };
+        assert!(Workflows::evaluate(agent).agent_inside.supported);
+        let mounted = Traits {
+            instance: true,
+            mounts: true,
+            writable_mounts: true,
+            ..agent
+        };
+        let denied = Workflows::evaluate(mounted);
+        assert!(!denied.agent_inside.supported && !denied.tools_inside.supported);
+        assert!(denied.tools_inside.reason.contains("runtime.liveMounts"));
+        let read_only = Workflows::evaluate(Traits {
+            live_mounts: LiveMounts::ReadOnly,
+            ..mounted
+        });
+        assert!(read_only.tools_inside.reason.contains("read-write"));
+        let ro_mounts = Traits {
+            writable_mounts: false,
+            live_mounts: LiveMounts::ReadOnly,
+            ..mounted
+        };
+        assert!(Workflows::evaluate(ro_mounts).tools_inside.supported);
+        let rw = Workflows::evaluate(Traits {
+            live_mounts: LiveMounts::ReadWrite,
+            ..mounted
+        });
+        assert!(
+            rw.agent_inside.supported && rw.tools_inside.supported && !rw.disposable_jobs.supported
+        );
+        let job = Workflows::evaluate(Traits {
+            managed: true,
+            instance: true,
+            ..agent
+        });
+        assert!(!job.agent_inside.supported && !job.tools_inside.supported);
+        assert!(job.disposable_jobs.supported, "a job VM is ② in use");
+        assert_eq!(
+            serde_json::to_string(&LiveMounts::ReadOnly).unwrap(),
+            "\"read-only\""
+        );
+    }
 }

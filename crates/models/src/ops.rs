@@ -121,6 +121,9 @@ pub struct BuildSpec {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct BuildRecord {
     pub id: String,
+    /// Older records have no verifiable engine scope and are not shared via MCP.
+    #[serde(default)]
+    pub endpoint: String,
     /// Unix seconds.
     pub started: i64,
     pub duration_ms: u64,

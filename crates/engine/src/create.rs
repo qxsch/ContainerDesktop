@@ -196,7 +196,7 @@ impl Engine {
         Ok(self.docker().create_volume(body).await.map_err(said)?.name)
     }
 
-    async fn pull_image(&self, reference: &str, report: &(impl Fn(m::PullProgress) + Send + Sync)) -> Result<()> {
+    pub async fn pull_image(&self, reference: &str, report: &(impl Fn(m::PullProgress) + Send + Sync)) -> Result<()> {
         let (repository, tag) = m::split_image(reference);
         let options = qp::CreateImageOptionsBuilder::default().from_image(&repository).tag(&tag).build();
         let mut stream = self.docker().create_image(Some(options), None, None);

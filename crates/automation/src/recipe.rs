@@ -40,11 +40,13 @@ pub struct Step {
 }
 
 pub struct Plan {
+    pub preapproved: bool,
     pub config: Config,
     pub source: Source,
     pub steps: Vec<Step>,
     pub artifacts: Vec<String>,
     pub timeout: u64,
+    pub idle_timeout: Duration,
     pub fingerprint: String,
     pub preview: String,
     pub report: Value,
@@ -130,14 +132,26 @@ fn validate(r: &Recipe) -> Result<u64> {
     Ok(timeout)
 }
 
+pub(super) fn job_eligible(config: &Config) -> bool {
+    config.mounts.is_empty()
+        && config.publish.is_empty()
+        && config.workspace.is_none()
+        && !config.git_clone
+}
+
+pub(super) fn profile_id(config: &Config, runtime_id: &str) -> Result<String> {
+    cdsbx::plan_id(&(config, runtime_id))
+}
+
 impl Plan {
     pub fn resolve(host: &Host, runtime: &Path, share: &Share, call: &Call) -> Result<Self> {
         ensure!(
-            !share.root.is_empty(),
+            !share.root.is_empty() || matches!(call, Call::SandboxCreate { .. }),
             "Share a Git workspace before requesting execution"
         );
         ensure!(
-            Path::new(&share.root).canonicalize()? == Path::new(&share.root),
+            share.root.is_empty()
+                || Path::new(&share.root).canonicalize()? == Path::new(&share.root),
             "Workspace location changed"
         );
         let (r, name, source) = match call {
@@ -148,21 +162,17 @@ impl Plan {
                     .context("Unknown verification recipe")?;
                 (r, recipe.as_str(), source.unwrap_or_default())
             }
-            Call::SandboxCreate {
-                profile, domains, ..
-            } => {
-                let domains = domains.clone().unwrap_or_default();
-                let network = (!domains.is_empty()).then_some(Network {
-                    mode: "hybrid".into(),
-                    default: Some("deny".into()),
-                    domains,
-                });
+            Call::SandboxCreate { profile, .. } => {
+                ensure!(
+                    share.access.job_profiles.contains_key(profile),
+                    "Profile not granted for disposable jobs"
+                );
                 (
                     Recipe {
                         profile: profile.clone(),
                         workspace: "copy".into(),
                         timeout: "2h".into(),
-                        network,
+                        network: None,
                         steps: Vec::new(),
                         artifacts: Vec::new(),
                     },
@@ -183,15 +193,26 @@ impl Plan {
             config.mounts.is_empty() && config.publish.is_empty(),
             "Live mounts and port publishing are not supported"
         );
-        config.workspace_mode(PathBuf::from(&share.root), "copy")?;
-        let policy = match &r.network {
-            Some(net) => Policy::from_yaml(serde_yaml::to_value(net)?)?,
-            None => Policy::None,
-        };
-        config.restrict_network(policy)?;
-        config.check_grants()?;
         let runtime_id =
             hash(fs::read(runtime.join("runtime.json")).context("Missing cdsbx runtime")?);
+        let preapproved = if interactive {
+            ensure!(
+                job_eligible(&config),
+                "Disposable jobs require a profile without mounts, ports or a workspace"
+            );
+            share.access.job_profiles[&r.profile] == profile_id(&config, &runtime_id)?
+        } else {
+            let policy = match &r.network {
+                Some(net) => Policy::from_yaml(serde_yaml::to_value(net)?)?,
+                None => Policy::None,
+            };
+            config.restrict_network(policy)?;
+            false
+        };
+        if !share.root.is_empty() {
+            config.workspace_mode(PathBuf::from(&share.root), "copy")?;
+        }
+        config.check_grants()?;
         let recipe_id = hash(serde_json::to_vec(&r)?);
         let policy_id = hash(serde_json::to_vec(&config.network)?);
         let fingerprint = hash(serde_json::to_vec(&(
@@ -204,31 +225,44 @@ impl Plan {
         ))?);
         let network = config.network.describe();
         let preview = format!(
-            "{} · {} CPUs · {} MiB RAM · {} GiB disk · {}s\nCopy {:?} from {}\n{}\n{}",
+            "{} · {} CPUs · {} MiB RAM · {} GiB disk · {}s\n{}\n{}\n{}",
             r.profile,
             config.cpus(),
             config.memory_mib(),
             config.disk_bytes() >> 30,
             timeout,
-            source,
-            share.root,
+            if share.root.is_empty() {
+                "Empty workspace".into()
+            } else {
+                format!(
+                    "Copy {source:?} from {} (including tracked secrets)",
+                    share.root
+                )
+            },
             network.join("\n"),
             if interactive {
-                "Allow arbitrary commands inside this private VM until stopped. Tracked files (including tracked secrets) are copied.".into()
+                format!("{}Image: {} · Runtime: {runtime_id}\nAllow arbitrary commands inside this private VM. Dispose after {} idle minutes.",
+                    if preapproved {""} else {"Profile or runtime changed. Review before allowing access.\n"},
+                    config.image.as_deref().unwrap_or(config.profile.name()), share.access.idle_minutes)
             } else {
                 format!("Recipe: {name}\n{}", serde_json::to_string_pretty(&r)?)
             }
         );
-        let report = json!({
+        let mut report = json!({
             "source":source, "recipe":name,"recipeId":recipe_id,"profile":r.profile,"image":config.image,
             "runtime":runtime_id,"policy":policy_id,"network":network,"timeoutSeconds":timeout,
             "cpus":config.cpus(),"memoryMiB":config.memory_mib(),"diskBytes":config.disk_bytes(),
             "steps":[],"artifacts":r.artifacts,
         });
+        if interactive {
+            report["idleMinutes"] = json!(share.access.idle_minutes);
+        }
         Ok(Self {
+            preapproved,
             config,
             source,
             timeout,
+            idle_timeout: Duration::from_secs(u64::from(share.access.idle_minutes) * 60),
             steps: r.steps,
             artifacts: r.artifacts,
             fingerprint,

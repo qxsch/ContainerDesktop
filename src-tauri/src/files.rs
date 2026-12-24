@@ -91,9 +91,39 @@ pub async fn exec_start(
     app: AppHandle,
     state: State<'_, AppState>,
     id: String,
+    sandbox_id: Option<String>,
     cols: u16,
     rows: u16,
 ) -> Result<String, String> {
+    #[cfg(feature = "sandbox")]
+    if let Some(expected) = sandbox_id {
+        let broker = app.state::<crate::automation::Automation>().0.clone()?;
+        let session = format!("agent-{}",state.next_stream.fetch_add(1,Ordering::Relaxed));
+        let (tx,rx)=std::sync::mpsc::channel();
+        state.agent_terminals.lock().unwrap().insert(session.clone(),tx);
+        let key=session.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let emit = |bytes: &[u8], ended: bool, exit_code: Option<i64>| {
+                app.emit(events::EXEC, cd_models::ExecOutput {
+                    session:key.clone(),data:base64::engine::general_purpose::STANDARD.encode(bytes),ended,exit_code
+                })
+            };
+            let result=broker.launch_agent(&id,&expected,(cols,rows),rx,|bytes|Ok(emit(bytes,false,None)?));
+            let (message,code)=match result {
+                Ok(code)=>(String::new(),Some(i64::from(code))),
+                Err(e)=>(format!("\r\nUnable to run profile command: {e:#}\r\n"),None),
+            };
+            if let Err(e)=emit(message.as_bytes(),true,code) {
+                eprintln!("Agent terminal: {e}");
+            }
+            app.state::<AppState>().agent_terminals.lock().unwrap().remove(&key);
+        });
+        return Ok(session);
+    }
+    #[cfg(not(feature = "sandbox"))]
+    if sandbox_id.is_some() {
+        return Err("Agent terminals require the full edition".into());
+    }
     let engine = state.engine()?;
     let session = format!("term-{}", state.next_stream.fetch_add(1, Ordering::Relaxed));
     let emitter = app.clone();
@@ -108,6 +138,10 @@ pub async fn exec_start(
 
 #[tauri::command(rename_all = "snake_case")]
 pub fn exec_write(state: State<'_, AppState>, session: String, data: String) -> Result<(), String> {
+    #[cfg(feature = "sandbox")]
+    if let Some(tx) = state.agent_terminals.lock().unwrap().get(&session) {
+        return tx.send(cd_automation::AgentInput::Keys(data.into_bytes())).map_err(err);
+    }
     let terminal = state.terminals.lock().unwrap().get(&session).cloned();
     match terminal {
         Some(t) => {
@@ -120,6 +154,10 @@ pub fn exec_write(state: State<'_, AppState>, session: String, data: String) -> 
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn exec_resize(state: State<'_, AppState>, session: String, cols: u16, rows: u16) -> Result<(), String> {
+    #[cfg(feature = "sandbox")]
+    if let Some(tx) = state.agent_terminals.lock().unwrap().get(&session) {
+        return tx.send(cd_automation::AgentInput::Resize(cols,rows)).map_err(err);
+    }
     let terminal = state.terminals.lock().unwrap().get(&session).cloned();
     if let Some(t) = terminal {
         t.resize(cols, rows).await;
@@ -129,6 +167,8 @@ pub async fn exec_resize(state: State<'_, AppState>, session: String, cols: u16,
 
 #[tauri::command(rename_all = "snake_case")]
 pub fn exec_stop(state: State<'_, AppState>, session: String) {
+    #[cfg(feature = "sandbox")]
+    state.agent_terminals.lock().unwrap().remove(&session);
     if let Some(t) = state.terminals.lock().unwrap().remove(&session) {
         t.close();
     }
