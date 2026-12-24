@@ -1,5 +1,6 @@
 //! The policy editor of hybrid, brokered and firewall networks: options, ordered rules and tests.
 use super::*;
+use crate::platform::{host, is_mac};
 use rp::{Kind, Target};
 
 const ENFORCE: [Choice<&str>; 2] = [
@@ -11,6 +12,7 @@ const DNS: [Choice<&str>; 3] = [
     ("policy", "Policy", "Only names that broker grants cover resolve"),
     ("open", "Open", "Unfiltered Windows DNS"),
 ];
+const MAC_DNS: [Choice<&str>; 3] = [DNS[0], DNS[1], ("open", "Open", "The Mac's DNS, unfiltered")];
 const UPSTREAM: [Choice<&str>; 3] = [
     ("", "Direct", "The broker connects directly"),
     ("system", "System", "The Windows proxy settings"),
@@ -62,6 +64,7 @@ const TO: [Choice<To>; 4] = [
     (To::Host, "Windows host", "A TCP service on the Windows loopback"),
     (To::Peers, "Sandbox", "A published port of another sandbox"),
 ];
+const MAC_TO: [Choice<To>; 4] = [TO[0], TO[1], (To::Host, "Mac", "A TCP service on the Mac's loopback"), TO[3]];
 
 fn to_icon(to: To) -> Option<&'static str> {
     Some(match to {
@@ -174,6 +177,9 @@ fn hybrid_options(cx: Ctx) -> impl IntoView {
     let transparent = ed.memo(|r| r.policy.transparent);
     let roots = ed.memo(|r| r.policy.enterprise_roots);
     let audit_log = ed.memo(|r| r.policy.audit_log);
+    // cdsbx refuses both on macOS, so there they appear only when the YAML already asks for them.
+    let show_upstream = Memo::new(move |_| !is_mac() || !upstream.get().is_empty());
+    let show_roots = Memo::new(move |_| !is_mac() || roots.get());
     view! {
         <div class="vpolicy-opts">
             <div class="field"><span class="field-label">"Unmatched traffic"</span>
@@ -187,17 +193,17 @@ fn hybrid_options(cx: Ctx) -> impl IntoView {
             </div>
             <div class="field"><span class="field-label">"Guest DNS"</span>
                 <div class="vline">
-                    {seg("Guest DNS", &DNS, dns, off, move |v| ed.set(|r| {
+                    {seg("Guest DNS", if is_mac() { &MAC_DNS } else { &DNS }, dns, off, move |v| ed.set(|r| {
                         r.policy.dns = v.into();
                         if v != "policy" { r.policy.transparent = false }
                     }))}
                     {move || (dns.get() == "open").then(|| view! {
-                        <span class="chip tone-amber" title="Queries reach Windows DNS unfiltered and can carry data whatever the rules say">
+                        <span class="chip tone-amber" title=format!("Queries reach {} DNS unfiltered and can carry data whatever the rules say", host())>
                             <Icon name="alert" size=12/>"Unfiltered"</span>
                     })}
                 </div>
             </div>
-            <div class="field"><span class="field-label">"Upstream"</span>
+            {move || show_upstream.get().then(|| view! {<div class="field"><span class="field-label">"Upstream"</span>
                 <div class="vline">
                     {seg("Upstream", &UPSTREAM, upstream, off, move |v| ed.set(|r| {
                         r.policy.upstream = if v == "pac" { "pac:https://".into() } else { v.into() };
@@ -213,15 +219,15 @@ fn hybrid_options(cx: Ctx) -> impl IntoView {
                         aria-label="PAC file URL" prop:value=move || pac.get()
                         on:input=move |ev| { let v = event_target_value(&ev); ed.set(|r| r.policy.upstream = format!("pac:{}", v.trim())) }/>
                 })}
-            </div>
+            </div>})}
         </div>
         <div class="grant-grid three">
             {flag(ed, "zap", "Transparent", "Apps without proxy settings",
                 "Apps and Docker containers use ordinary DNS and TCP through the broker; selects Policy DNS",
                 transparent, |p, on| { p.transparent = on; if on { p.dns = "policy".into() } })}
-            {flag(ed, "shield", "Enterprise roots", "Trust the organization's CAs",
+            {move || show_roots.get().then(|| flag(ed, "shield", "Enterprise roots", "Trust the organization's CAs",
                 "Adds the Windows enterprise and group policy root certificates to the guest",
-                roots, |p, on| p.enterprise_roots = on)}
+                roots, |p, on| p.enterprise_roots = on))}
             {flag(ed, "file", "Audit log", "Chained journal of decisions",
                 "Records broker and firewall decisions for named sandboxes; does not relax enforcement",
                 audit_log, |p, on| p.audit_log = on)}
@@ -239,8 +245,8 @@ fn basic_options(cx: Ctx) -> impl IntoView {
         </div>
         {(cx.mode == rp::Mode::Firewall).then(|| view! {
             <div class="grant-grid one">
-                {flag(ed, "globe", "Windows DNS", "Unfiltered name resolution",
-                    "Opens the Windows resolver to the guest; queries are not filtered", dns, |p, on| p.firewall_dns = on)}
+                {flag(ed, "globe", if is_mac() { "Mac DNS" } else { "Windows DNS" }, "Unfiltered name resolution",
+                    if is_mac() { "Opens the Mac's resolver to the guest; queries are not filtered" } else { "Opens the Windows resolver to the guest; queries are not filtered" }, dns, |p, on| p.firewall_dns = on)}
             </div>
         })}
     }
@@ -472,7 +478,7 @@ fn card(cx: Ctx, i: usize) -> impl IntoView {
             <div class="vline">
                 {cx.hybrid().then(|| view! {
                     <span class="vrule-to" title=move || if locked.get() {"Remove the entries to connect to something else"} else {""}>
-                        {seg_with("Connects to", &TO, to, locked.into(), pick_to, Look { icon: to_icon, ..Look::PLAIN })}
+                        {seg_with("Connects to", if is_mac() { &MAC_TO } else { &TO }, to, locked.into(), pick_to, Look { icon: to_icon, ..Look::PLAIN })}
                     </span>
                 })}
                 {move || {

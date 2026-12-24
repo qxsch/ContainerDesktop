@@ -490,8 +490,8 @@ fn runtime(ed: Ed, line: RwSignal<String>) -> impl IntoView {
                     move |level| ed.set(|r| r.live_mounts = level),
                     Look { icon: |level| level.map(|l| access_mode(l).0), ..Look::PLAIN })}
                 {move || (live.get() == Some(LiveMounts::ReadWrite)).then(|| view! {
-                    <span class="chip tone-amber" title="Sandboxes with writable live mounts let agents change files on Windows, including scripts and programs the host runs.">
-                        <Icon name="alert" size=12/>"Agents can change Windows files"</span>
+                    <span class="chip tone-amber" title=format!("Sandboxes with writable live mounts let agents change files on {}, including scripts and programs the host runs.", crate::platform::os())>
+                        <Icon name="alert" size=12/>{format!("Agents can change {} files", crate::platform::host())}</span>
                 })}
                 {move || lockdown.get().then(|| view! {<span class="chip tone-slate"><Icon name="shield" size=12/>"Lockdown: deny"</span>})}
             </div>

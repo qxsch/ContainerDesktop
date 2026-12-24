@@ -74,7 +74,11 @@ pub(crate) fn access_mode(level: LiveMounts) -> (&'static str, &'static str, &'s
     match level {
         LiveMounts::Deny => ("eye-off", "tone-slate", "Live host mounts: None. Agents cannot use sandboxes with live host mounts"),
         LiveMounts::ReadOnly => ("eye", "tone-blue", "Live host mounts: Read-only. Agents can use sandboxes whose live host mounts are all read-only"),
-        LiveMounts::ReadWrite => ("edit", "tone-amber", "Live host mounts: Read-write. Agents can change mounted Windows folders"),
+        LiveMounts::ReadWrite => ("edit", "tone-amber", if crate::platform::is_mac() {
+            "Live host mounts: Read-write. Agents can change mounted Mac folders"
+        } else {
+            "Live host mounts: Read-write. Agents can change mounted Windows folders"
+        }),
     }
 }
 
