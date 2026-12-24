@@ -282,6 +282,8 @@ jobs:
       # the checksums from versions.json. The VM's system image is downloaded on the first start.
       - name: Download the full edition's tools
         if: matrix.edition == 'full'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: ./scripts/fetch-macos-tools.sh --arch ${{ matrix.arch }}
 
       # Tauri signs the app, not its resources: the bundled executables need the Developer ID before notarization.
