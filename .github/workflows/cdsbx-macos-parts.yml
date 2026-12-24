@@ -3,11 +3,18 @@ name: cdsbx Linux parts for macOS
 # The kernels, guest images and notices of cdsbx for macOS, as the artifact cdsbx-macos-linux-parts. GitHub's macOS
 # runners cannot run VMs, so an arm64 Linux runner builds them. cdsbx-macos.yml (the cdsbx package) and release.yml (the
 # full edition for Apple silicon) call this and build the rest on macOS.
+#
+# Compiling the kernels takes about 17 of 18 minutes, and they change only with their recipe or pinned sources. So a run
+# keeps them for 90 days as the artifact cdsbx-macos-kernels-KEY, and later runs with the same key reuse them, whatever
+# branch or tag they build. (The Actions cache is no place for them: it is per branch and usually full.) The images are
+# always built, with the current Alpine packages.
 on:
   workflow_call:
+  workflow_dispatch:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   build:
@@ -16,8 +23,47 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Only artifacts of this repository's own branches and tags count, never those of a fork's pull request, and
+      # build.sh compiles the kernels anyway when their stamp is not the key.
+      - name: Look for finished kernels
+        id: kernels
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          key=$(macos/cdsbx/scripts/build.sh -KernelKey)
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          soon=$(date -u -d '+21 days' +%Y-%m-%dT%H:%M:%SZ)
+          found=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=cdsbx-macos-kernels-$key&per_page=100" --jq "
+            [.artifacts[] | select((.expired | not) and .workflow_run.head_repository_id == .workflow_run.repository_id)]
+            | sort_by(.expires_at) | last // empty | \"\(.id) \(.expires_at > \"$soon\")\"")
+          read -r id fresh <<<"$found" || true
+          if [ -n "${id:-}" ] && gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$RUNNER_TEMP/kernels.zip" \
+            && unzip -o -q "$RUNNER_TEMP/kernels.zip" -d target/cdsbx-macos; then
+            echo "Reusing the kernels of artifact $id"
+          else
+            echo "No finished kernels for $key: compiling them"
+            fresh=false
+          fi
+          echo "fresh=$fresh" >> "$GITHUB_OUTPUT"
+
       - name: Build the kernels, images and notices
         run: macos/cdsbx/scripts/build.sh -LinuxParts -Licenses
+
+      # New kernels, or ones whose artifact expires within three weeks.
+      - name: Keep the kernels
+        if: steps.kernels.outputs.fresh != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: cdsbx-macos-kernels-${{ steps.kernels.outputs.key }}
+          path: |
+            target/cdsbx-macos/vmlinux
+            target/cdsbx-macos/vmlinux-docker
+            target/cdsbx-macos/vmlinux.config
+            target/cdsbx-macos/vmlinux-docker.config
+            target/cdsbx-macos/kernel.stamp
+          if-no-files-found: error
+          retention-days: 90
 
       - uses: actions/upload-artifact@v4
         with:

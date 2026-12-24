@@ -41,6 +41,10 @@ env:
 jobs:
   linux:
     name: Linux parts
+    # Reads the kernels that an earlier run kept.
+    permissions:
+      contents: read
+      actions: read
     uses: ./.github/workflows/cdsbx-macos-parts.yml
 
   macos:

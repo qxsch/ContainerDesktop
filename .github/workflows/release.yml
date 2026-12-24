@@ -242,6 +242,10 @@ jobs:
   # The Linux side of cdsbx for macOS, which the full edition for Apple silicon bundles.
   cdsbx-macos:
     name: cdsbx for macOS
+    # Reads the kernels that an earlier run kept.
+    permissions:
+      contents: read
+      actions: read
     uses: ./.github/workflows/cdsbx-macos-parts.yml
 
   macos:

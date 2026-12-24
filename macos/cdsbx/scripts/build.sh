@@ -11,12 +11,14 @@
 # Pins come from macos/cdsbx/versions.json and, for the Linux release and the Docker tools, from
 # backend/versions.json (read only); a download that does not match its checksum is rejected.
 #
-# Usage: macos/cdsbx/scripts/build.sh [-RebuildKernel] [-RebuildImages] [-Licenses] [-LinuxParts] [-Sources]
+# Usage: macos/cdsbx/scripts/build.sh [-RebuildKernel] [-RebuildImages] [-Licenses] [-LinuxParts] [-Sources] [-KernelKey]
 #
 #   -Licenses    also write the third-party notices to target/cdsbx-macos/licenses (scripts/notices.sh)
 #   -LinuxParts  only the downloads, kernels and images (and with -Licenses the notices), then stop. This part also runs
 #                on arm64 Linux with Docker, as the release workflow does; a later run on a Mac reuses its output.
 #   -Sources     only assemble the patched sources in target/cdsbx-macos/src, to check that the patch fits and test them.
+#   -KernelKey   only print the key of the kernels: it changes with their recipe and pinned sources. The workflows keep
+#                finished kernels under it, since compiling them takes most of the Linux parts' time.
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 repo=$PWD
@@ -25,7 +27,7 @@ cache="$repo/target/cdsbx-macos"
 release="$cache/release"
 runtime="$release/cdsbx-runtime"
 mkdir -p "$cache" "$runtime"
-rebuild_kernel=0 rebuild_images=0 licenses=0 linux_only=0 sources_only=0
+rebuild_kernel=0 rebuild_images=0 licenses=0 linux_only=0 sources_only=0 key_only=0
 for arg in "$@"; do
     case $arg in
         -RebuildKernel) rebuild_kernel=1 ;;
@@ -33,11 +35,12 @@ for arg in "$@"; do
         -Licenses) licenses=1 ;;
         -LinuxParts) linux_only=1 ;;
         -Sources) sources_only=1 ;;
+        -KernelKey) key_only=1 ;;
         *) echo "unknown option $arg" >&2; exit 2 ;;
     esac
 done
 host="$(uname -s)-$(uname -m)"
-if [ $linux_only = 1 ]; then
+if [ $linux_only = 1 ] || [ $key_only = 1 ]; then
     case $host in Darwin-arm64 | Linux-aarch64) ;; *) echo "build the Linux parts on an Apple silicon Mac or arm64 Linux" >&2; exit 1 ;; esac
 else
     [ "$host" = Darwin-arm64 ] || { echo "build cdsbx for macOS on an Apple silicon Mac" >&2; exit 1; }
@@ -126,7 +129,10 @@ download_inputs() {
 # ---- kernels and images, in an arm64 Linux container ----
 # A recipe change rebuilds what it makes; the stamps record which recipe made the cached files. They hash contents, not
 # paths, so a Mac can reuse what an arm64 Linux runner built.
-stamp() { cat "$@" "$mac/versions.json" | shasum -a 256 | cut -d' ' -f1; }
+stamp() { # recipe, then the names of the pins it uses
+    local recipe=$1; shift
+    { cat "$recipe"; for name in "$@"; do grep "^$name=" "$cache/pins.sh"; done; } | shasum -a 256 | cut -d' ' -f1
+}
 linux_step() { # script, then the packages the build container needs
     local script=$1; shift
     download_inputs
@@ -142,12 +148,16 @@ linux_step() { # script, then the packages the build container needs
     container run --rm --cpus "$(sysctl -n hw.ncpu)" --memory 8g --volume "$repo:/src" --workdir /src docker.io/library/debian:trixie \
         bash -ec "$setup && $script"
 }
-kernel_stamp=$(stamp "$mac/scripts/kernel.sh")
-if [ $rebuild_kernel = 1 ] || [ "$(cat "$cache/kernel.stamp" 2>/dev/null)" != "$kernel_stamp" ] || [ ! -f "$cache/vmlinux-docker" ]; then
+kernel_stamp=$(stamp "$mac/scripts/kernel.sh" LINUX_VERSION LINUX_SHA256 APPLE_KERNEL_CONFIG_SHA256)
+if [ $key_only = 1 ]; then
+    echo "$kernel_stamp"
+    exit 0
+fi
+if [ $rebuild_kernel = 1 ] || [ "$(cat "$cache/kernel.stamp" 2>/dev/null)" != "$kernel_stamp" ] || [ ! -f "$cache/vmlinux" ] || [ ! -f "$cache/vmlinux-docker" ]; then
     linux_step macos/cdsbx/scripts/kernel.sh build-essential bc bison flex libssl-dev libelf-dev xz-utils python3 cpio
     echo "$kernel_stamp" > "$cache/kernel.stamp"
 fi
-images_stamp=$(stamp "$mac/scripts/images.sh")
+images_stamp=$(stamp "$mac/scripts/images.sh" ALPINE_VERSION ALPINE_SHA256 DOCKER_VERSION COMPOSE_VERSION BUILDX_VERSION)
 if [ $rebuild_images = 1 ] || [ "$(cat "$cache/images.stamp" 2>/dev/null)" != "$images_stamp" ] || [ ! -f "$cache/docker.erofs" ]; then
     linux_step macos/cdsbx/scripts/images.sh erofs-utils ca-certificates
     echo "$images_stamp" > "$cache/images.stamp"
