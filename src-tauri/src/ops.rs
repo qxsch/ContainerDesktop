@@ -378,10 +378,12 @@ pub async fn build_start(app: AppHandle, state: State<'_, AppState>, spec: Build
     }
     let id = new_op("build");
     let metadata = std::env::temp_dir().join(format!("cd-{id}.json"));
-    let cmd = compose::build_command(&context(&state), &spec, &metadata);
+    let selected = context(&state);
+    let endpoint = state.manager.engine().filter(|e| e.context == selected).map(|e| e.endpoint).unwrap_or_default();
+    let cmd = compose::build_command(&selected, &spec, &metadata);
     let started = now_secs();
-    let record = BuildRecord { id: id.clone(), started, spec: spec.clone(), status: "running".into(), ..Default::default() };
-    record_build(&app, record);
+    let record = BuildRecord { id: id.clone(), endpoint: endpoint.clone(), started, spec: spec.clone(), status: "running".into(), ..Default::default() };
+    record_build(&app, record.clone());
     let record_id = id.clone();
     let on_done: OnDone = Box::new(move |app, result, lines| {
         let progress = cd_models::build_progress(lines);
@@ -403,6 +405,7 @@ pub async fn build_start(app: AppHandle, state: State<'_, AppState>, spec: Build
             app,
             BuildRecord {
                 id: record_id,
+                endpoint,
                 started,
                 duration_ms: result.duration_ms,
                 spec,
@@ -418,7 +421,7 @@ pub async fn build_start(app: AppHandle, state: State<'_, AppState>, spec: Build
     });
     let started_op = run(app.clone(), id.clone(), cmd, Some(on_done));
     if let Err(e) = &started_op {
-        record_build(&app, BuildRecord { id, started, status: "failed".into(), error: e.clone(), ..Default::default() });
+        record_build(&app, BuildRecord { status: "failed".into(), error: e.clone(), ..record });
     }
     started_op
 }

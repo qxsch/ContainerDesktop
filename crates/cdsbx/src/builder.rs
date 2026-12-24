@@ -183,6 +183,7 @@ impl Host {
                 Exec::Start {
                     argv: argv.clone(),
                     terminal: None,
+                    stdin: false,
                 },
             )
             .encode()?;

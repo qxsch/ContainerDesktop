@@ -1,8 +1,14 @@
+mod consent;
 mod diagnostics;
-#[cfg(feature = "sandbox")]
+mod guest;
 mod handover;
 #[cfg(feature = "sandbox")]
 mod inventory;
+mod operations;
+#[cfg(feature = "sandbox")]
+mod terminal;
+#[cfg(feature = "sandbox")]
+pub use cdsbx::Input as AgentInput;
 #[cfg(feature = "sandbox")]
 mod jobs;
 #[cfg(any(windows, target_os = "macos"))]
@@ -15,6 +21,7 @@ mod tests;
 use anyhow::{bail, ensure, Context, Result};
 use cd_engine::EngineManager;
 use cd_models::{mcp::*, EngineEvent};
+use consent::operations_call;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -33,6 +40,11 @@ struct Settings {
     clients: BTreeMap<String, String>,
     projects: Vec<Share>,
     approvals: BTreeMap<String, BTreeSet<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    handovers: BTreeMap<String, handover::Access>,
+    /// Guest MCP opt-outs, manual servers and tool caches, by sandbox name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    guest_mcp: BTreeMap<String, guest::GuestMcp>,
 }
 
 #[derive(Default)]
@@ -42,13 +54,12 @@ struct State {
     grants: BTreeMap<String, BTreeSet<String>>,
     activity: VecDeque<Activity>,
     events: VecDeque<EngineEvent>,
+    event_endpoint: String,
     error: Option<String>,
-    #[cfg(feature = "sandbox")]
+    reviews: BTreeMap<String, consent::Review>,
     pending: watch::Sender<usize>,
     #[cfg(feature = "sandbox")]
     jobs: VecDeque<jobs::Entry>,
-    #[cfg(feature = "sandbox")]
-    handovers: BTreeMap<String, handover::Access>,
 }
 
 pub struct Broker {
@@ -56,12 +67,15 @@ pub struct Broker {
     manager: Arc<EngineManager>,
     state: Mutex<State>,
     changed: watch::Sender<bool>,
+    navigation: tokio::sync::broadcast::Sender<String>,
     #[cfg(feature = "sandbox")]
     runtime: PathBuf,
     #[cfg(feature = "sandbox")]
     sandbox_home: PathBuf,
     #[cfg(feature = "sandbox")]
     guards: Mutex<BTreeMap<String, cdsbx::Guard>>,
+    #[cfg(feature = "sandbox")]
+    guests: Arc<guest::Guests>,
 }
 
 fn now() -> u64 {
@@ -119,7 +133,12 @@ impl State {
 
     fn client_mode(&self, client: &str) -> Option<u8> {
         #[cfg(feature = "sandbox")]
-        if self.handovers.contains_key(client) {
+        if self
+            .settings
+            .handovers
+            .get(client)
+            .is_some_and(handover::Access::active)
+        {
             return Some(3);
         }
         self.settings
@@ -129,10 +148,6 @@ impl State {
     }
 
     fn revoke(&mut self, client: Option<&str>, project: Option<&str>) {
-        #[cfg(feature = "sandbox")]
-        if client.is_none() {
-            self.revoke_agent(None);
-        }
         self.grants.retain(|session, _| {
             client.is_some_and(|c| {
                 if session == LOCAL {
@@ -150,9 +165,10 @@ impl State {
                 entry.stop();
             }
         }
-        #[cfg(not(feature = "sandbox"))]
-        let _ = (client, project);
-        #[cfg(feature = "sandbox")]
+        self.reviews.retain(|_, r| {
+            !(client.is_none_or(|c| c == r.job.client)
+                && project.is_none_or(|p| p == r.job.project))
+        });
         self.notify();
     }
 }
@@ -169,7 +185,10 @@ fn sandbox_home() -> Result<PathBuf> {
         Ok(PathBuf::from(home).join("Library/Application Support/cdsbx"))
     }
     #[cfg(not(target_os = "macos"))]
-    Ok(PathBuf::from(std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA missing")?).join("cdsbx"))
+    Ok(
+        PathBuf::from(std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA missing")?)
+            .join("cdsbx"),
+    )
 }
 
 impl Broker {
@@ -190,16 +209,22 @@ impl Broker {
             dir,
             manager,
             changed,
+            navigation: tokio::sync::broadcast::channel(16).0,
             state: Mutex::new(State {
                 settings,
                 ..State::default()
             }),
             #[cfg(feature = "sandbox")]
+            guards: Mutex::new(BTreeMap::new()),
+            #[cfg(feature = "sandbox")]
+            guests: guest::Guests::new(Arc::new(guest::HostTransport {
+                home: sandbox_home.clone(),
+                runtime: _runtime.clone(),
+            })),
+            #[cfg(feature = "sandbox")]
             runtime: _runtime,
             #[cfg(feature = "sandbox")]
             sandbox_home,
-            #[cfg(feature = "sandbox")]
-            guards: Mutex::new(BTreeMap::new()),
         }))
     }
 
@@ -212,13 +237,35 @@ impl Broker {
         if event.kind == "container"
             && matches!(
                 event.action.as_str(),
-                "oom" | "die" | "health_status: unhealthy"
+                "oom"
+                    | "die"
+                    | "health_status: unhealthy"
+                    | "health_status: healthy"
+                    | "start"
+                    | "stop"
+                    | "restart"
+                    | "kill"
+                    | "pause"
+                    | "unpause"
+                    | "create"
+                    | "destroy"
             )
         {
+            let Some(engine) = self.manager.engine() else {
+                return;
+            };
             let mut s = self.state.lock().unwrap();
+            if s.event_endpoint != engine.endpoint {
+                s.events.clear();
+                s.event_endpoint = engine.endpoint;
+            }
             s.events.push_front(event.clone());
-            s.events.truncate(200);
+            s.events.truncate(500);
         }
+    }
+
+    pub fn navigation(&self) -> tokio::sync::broadcast::Receiver<String> {
+        self.navigation.subscribe()
     }
 
     fn save(&self, s: &mut State, settings: Settings) -> Result<()> {
@@ -226,19 +273,21 @@ impl Broker {
         serde_json::to_writer(&mut tmp, &settings)?;
         tmp.as_file().sync_all()?;
         tmp.persist(self.dir.join("permissions.json"))?;
+        #[cfg(feature = "sandbox")]
+        s.retire_handovers(&settings.handovers);
         s.settings = settings;
         Ok(())
     }
 
     pub fn dashboard(&self) -> Dashboard {
         let s = self.state.lock().unwrap();
+        let mut jobs: Vec<_> = s.reviews.values().map(|r| r.job.clone()).collect();
+        jobs.sort_by_key(|j| j.started);
+        #[cfg(feature = "sandbox")]
+        jobs.extend(s.jobs.iter().map(|x| x.job.clone()));
         Dashboard {
             adapter: std::env::current_exe()
-                .map(|p| {
-                    p.with_file_name(ADAPTER)
-                        .to_string_lossy()
-                        .into_owned()
-                })
+                .map(|p| p.with_file_name(ADAPTER).to_string_lossy().into_owned())
                 .unwrap_or_default(),
             enabled: s.settings.enabled,
             full: cfg!(feature = "sandbox"),
@@ -255,10 +304,7 @@ impl Broker {
                 .collect(),
             projects: s.settings.projects.clone(),
             activity: s.activity.iter().cloned().collect(),
-            #[cfg(feature = "sandbox")]
-            jobs: s.jobs.iter().map(|x| x.job.clone()).collect(),
-            #[cfg(not(feature = "sandbox"))]
-            jobs: vec![],
+            jobs,
         }
     }
 
@@ -273,6 +319,11 @@ impl Broker {
     }
 
     pub fn admin(self: &Arc<Self>, cmd: Admin) -> Result<Option<String>> {
+        if let Admin::Decide { job, decision } = &cmd {
+            if job.starts_with("review-") {
+                return self.review_decision(job, *decision).map(|_| None);
+            }
+        }
         #[cfg(feature = "sandbox")]
         match cmd {
             Admin::Decide { job, decision } => return self.decide(&job, decision).map(|_| None),
@@ -303,6 +354,7 @@ impl Broker {
             Admin::Enable { enabled } => {
                 settings.enabled = enabled;
                 if !enabled {
+                    settings.handovers.clear();
                     revoke = Some((None, None));
                 }
                 if enabled {
@@ -344,12 +396,38 @@ impl Broker {
                 project,
                 root,
                 logs,
+                access,
             } => {
                 ensure!(
                     client == LOCAL || settings.clients.contains_key(&client),
                     "Unknown client"
                 );
                 ensure!(valid_name(&project), "Enter a project name");
+                access.validate(&root).map_err(anyhow::Error::msg)?;
+                if !access.job_profiles.is_empty() {
+                    ensure!(
+                        client != LOCAL && (!access.jobs_only || !logs),
+                        "Select a paired client for disposable jobs"
+                    );
+                    #[cfg(not(feature = "sandbox"))]
+                    bail!("Disposable jobs require the full edition");
+                    #[cfg(feature = "sandbox")]
+                    {
+                        let host = self.host()?;
+                        let runtime_id = hash(
+                            fs::read(self.runtime.join("runtime.json"))
+                                .context("Missing cdsbx runtime")?,
+                        );
+                        for (name, id) in &access.job_profiles {
+                            let config = host.profile(name)?;
+                            ensure!(
+                                recipe::job_eligible(&config)
+                                    && recipe::profile_id(&config, &runtime_id)? == *id,
+                                "Profile changed or unavailable. Refresh and review {name} again"
+                            );
+                        }
+                    }
+                }
                 ensure!(settings.projects.len() < 128, "Project limit reached");
                 ensure!(
                     !settings
@@ -361,6 +439,7 @@ impl Broker {
                 let endpoint = self
                     .manager
                     .engine()
+                    .filter(|_| !access.jobs_only)
                     .map(|e| e.endpoint)
                     .unwrap_or_default();
                 let root = if !root.trim().is_empty() {
@@ -382,7 +461,7 @@ impl Broker {
                     path.to_str().context("Invalid workspace path")?.to_string()
                 } else {
                     ensure!(
-                        !endpoint.is_empty() && client != LOCAL,
+                        access.jobs_only || (!endpoint.is_empty() && client != LOCAL),
                         "Connect an engine or specify a Git root"
                     );
                     String::new()
@@ -393,6 +472,7 @@ impl Broker {
                     root,
                     endpoint,
                     logs,
+                    access,
                 });
                 format!("Shared {project}")
             }
@@ -430,10 +510,10 @@ impl Broker {
             let access = {
                 let s = self.state.lock().unwrap();
                 ensure!(s.connected(client, session), "Client permission revoked");
-                s.handovers.get(client).cloned()
+                s.settings.handovers.get(client).cloned()
             };
             if let Some(access) = access {
-                return self.agent_call(access, call).await;
+                return self.agent_call(client, session, access, call).await;
             }
         }
         let (key, project) = {
@@ -447,17 +527,31 @@ impl Broker {
             self.state.lock().unwrap().connected(client, session),
             "Client permission revoked"
         );
-        let result = tokio::time::timeout(Duration::from_secs(60), async {
+        let call_timeout = if matches!(
+            &call,
+            Call::ImageBuild { .. } | Call::ImagePull { .. } | Call::ComposeApply { .. }
+        ) {
+            1800
+        } else if operations_call(&call) {
+            240
+        } else {
+            60
+        };
+        let result = tokio::time::timeout(Duration::from_secs(call_timeout), async {
             match &call {
                 Call::EnvironmentStatus {} => diagnostics::environment(&self.manager, cfg!(feature = "sandbox")).await,
                 Call::ProjectList {} => {
                     let shares: Vec<_> = self.state.lock().unwrap().settings.projects.iter()
                         .filter(|p| p.client == client).cloned().collect();
                     let projects = shares.iter().map(|p| {
-                        let info = json!({"project":p.project,"logs":p.logs,"workspace":!p.root.is_empty()});
+                        let info = json!({"project":p.project,"logs":p.logs,"access":{
+                            "reports":p.access.reports,"operations":p.access.operations,"registry":p.access.registry,
+                            "run_recipes":p.access.run_recipes,"jobs_only":p.access.jobs_only,
+                            "job_profiles":p.access.job_profiles.keys().collect::<Vec<_>>(),"idle_minutes":p.access.idle_minutes
+                        },"workspace":!p.root.is_empty()});
                         #[cfg(feature = "sandbox")]
                         let mut info = info;
-                        if !p.root.is_empty() {
+                        if !p.root.is_empty() && p.access.run_recipes {
                             #[cfg(feature = "sandbox")]
                             match recipe::names(&p.root) {
                                 Ok(names) => info["recipes"] = json!(names),
@@ -468,14 +562,50 @@ impl Broker {
                     }).collect::<Vec<_>>();
                     Ok(json!({"projects": projects}))
                 }
+                Call::SandboxCreateFromProfile { project, profile } => {
+                    #[cfg(feature = "sandbox")]
+                    {
+                        let (broker, owner, session) = (self.clone(), client.to_string(), session.to_string());
+                        let create = Call::SandboxCreate { project: project.clone(), profile: profile.clone() };
+                        tokio::task::spawn_blocking(move || broker.request(&owner, &session, create)).await?
+                    }
+                    #[cfg(not(feature = "sandbox"))]
+                    bail!("Creating {profile} for {project} requires the full edition")
+                }
                 Call::ProjectInspect { project } | Call::ProjectDiagnose { project } |
-                Call::ProjectLogs { project, .. } | Call::ImageAnalyze { project, .. } => {
+                Call::ProjectLogs { project, .. } | Call::ImageAnalyze { project, .. } |
+                Call::ProjectStats { project } | Call::ProjectEvents { project, .. } |
+                Call::ProjectPreflight { project } | Call::ProjectTopology { project } |
+                Call::ProjectNetworkFindings { project } | Call::ProjectStorage { project } |
+                Call::ProjectBuilds { project } | Call::BuildInspect { project, .. } |
+                Call::ShowInDesktop { project, .. } | Call::StorageReport { project } |
+                Call::ImagePackages { project, .. } | Call::ImageSbom { project, .. } |
+                Call::ImageScanReport { project, .. } | Call::ImageCompare { project, .. } |
+                Call::ImageEfficiency { project, .. } | Call::ContainerStart { project, .. } |
+                Call::ContainerStop { project, .. } | Call::ContainerRestart { project, .. } |
+                Call::ServiceRestart { project, .. } | Call::ComposePreview { project } |
+                Call::ComposeApply { project, .. } | Call::ImagePull { project, .. } |
+                Call::ImageBuild { project, .. } | Call::RegistryManifest { project, .. } => {
                     let (share, events) = {
                         let s = self.state.lock().unwrap();
-                        (s.share(client, project)?, s.events.iter().cloned().collect())
+                        let share = s.share(client, project)?;
+                        let events = if s.event_endpoint == share.endpoint {
+                            s.events.iter().cloned().collect()
+                        } else { vec![] };
+                        (share, events)
                     };
                     let engine = self.manager.engine().context("Engine disconnected")?;
-                    let output = diagnostics::project(engine, &share, call, events).await?;
+                    ensure!(!share.endpoint.is_empty() && share.endpoint == engine.endpoint, "Project not shared on this engine");
+                    consent::check_scope(&share, &call)?;
+                    let output = if let Call::ShowInDesktop { page, .. } = &call {
+                        ensure!(matches!(page.as_str(), "containers" | "images" | "builds" | "networks" | "volumes" | "mcp"), "Unknown desktop view");
+                        self.navigation.send(page.clone()).context("Desktop not available")?;
+                        json!({"page":page})
+                    } else if operations_call(&call) {
+                        operations::run(self, client, session, &share, engine, call).await?
+                    } else {
+                        diagnostics::project(engine, &share, call, events, self.dir.parent().context("Missing app directory")?).await?
+                    };
                     ensure!(self.state.lock().unwrap().share(client, &share.project)? == share, "Project permission changed");
                     Ok(output)
                 }
@@ -502,11 +632,14 @@ impl Broker {
     pub fn shutdown(&self) {
         let mut s = self.state.lock().unwrap();
         s.settings.enabled = false;
+        #[cfg(feature = "sandbox")]
+        s.retire_handovers(&BTreeMap::new());
         s.revoke(None, None);
         self.changed.send_replace(false);
         #[cfg(feature = "sandbox")]
         {
             drop(s);
+            self.guest_shutdown();
             self.wait_for_cleanup();
             self.guards.lock().unwrap().clear();
         }

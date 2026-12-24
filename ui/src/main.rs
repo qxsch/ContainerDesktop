@@ -20,6 +20,7 @@ mod logparse;
 mod markdown;
 mod pages;
 mod platform;
+mod recipe;
 mod store;
 
 use leptos::prelude::*;

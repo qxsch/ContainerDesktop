@@ -1,0 +1,1027 @@
+//! Profile options as the visual editor sees them. The YAML text stays the source of truth:
+//! parsing keeps the whole mapping, and writing only replaces the keys this model manages.
+
+use cd_models::sandbox::{valid_server_name, LiveMounts, McpServerSpec};
+use policy::{Hint, Policy, Rule};
+use serde_yaml::{Mapping, Value};
+use std::collections::BTreeMap;
+
+pub mod policy;
+
+/// Keys that the profile form sets; the backend rejects them in the options.
+pub const FORM_KEYS: [&str; 5] = ["version", "kind", "name", "extends", "resources"];
+const KEYS: [&str; 8] =
+    ["description", "runtime", "network", "requiredHttps", "lockdown", "build", "environment", "mcpServers"];
+const RUNTIME_KEYS: [&str; 5] = ["command", "agent", "user", "workdir", "liveMounts"];
+const BUILD_KEYS: [&str; 4] = ["packages", "npm", "network", "environment"];
+const SERVER_KEYS: [&str; 5] = ["description", "command", "args", "env", "cwd"];
+pub const MAX_SERVERS: usize = 16;
+
+/// A network block that the visual editor can show; anything else stays as written.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Net {
+    /// The key is omitted.
+    #[default]
+    Inherit,
+    Offline,
+    Allowlist,
+    Denylist,
+    /// A policy with rules, kept in [`Recipe::policy`]; only for the runtime network.
+    Policy(policy::Mode),
+    /// Another mode, or a policy the editor cannot keep losslessly. The text is the mode.
+    Advanced(String),
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Server {
+    pub name: String,
+    pub description: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub cwd: String,
+    /// The name in the parsed YAML, to keep keys that this model does not manage.
+    pub original: Option<String>,
+}
+
+impl Server {
+    pub fn spec(&self) -> McpServerSpec {
+        McpServerSpec {
+            name: self.name.trim().into(),
+            description: self.description.trim().into(),
+            command: self.command.trim().into(),
+            args: self.args.clone(),
+            env: self.env.iter().filter(|(k, _)| !k.trim().is_empty()).map(|(k, v)| (k.trim().into(), v.clone())).collect(),
+            cwd: Some(self.cwd.trim()).filter(|c| !c.is_empty()).map(Into::into),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Recipe {
+    pub description: String,
+    pub command: Vec<String>,
+    /// Whether `runtime.agent` is set; the name may still be empty while typing.
+    pub interactive: bool,
+    pub agent: String,
+    /// Empty, `user` or `root`.
+    pub user: String,
+    pub workdir: String,
+    /// `None` keeps the parent's level.
+    pub live_mounts: Option<LiveMounts>,
+    pub network: Net,
+    /// The listed names, or for hybrid and brokered the `domains` HTTPS shorthand.
+    pub domains: Vec<String>,
+    pub policy: Policy,
+    pub required_https: Vec<String>,
+    pub lockdown: bool,
+    pub packages: Vec<String>,
+    pub npm: Vec<String>,
+    /// `Inherit` is the builder's default: offline.
+    pub build_network: Net,
+    pub build_domains: Vec<String>,
+    pub build_env: Vec<(String, String)>,
+    pub environment: Vec<(String, String)>,
+    pub servers: Vec<Server>,
+    raw: Mapping,
+}
+
+fn text(value: Option<&Value>, path: &str) -> Result<String, String> {
+    match value {
+        None | Some(Value::Null) => Ok(String::new()),
+        Some(Value::String(s)) => Ok(s.clone()),
+        Some(Value::Number(n)) => Ok(n.to_string()),
+        Some(Value::Bool(b)) => Ok(b.to_string()),
+        Some(_) => Err(format!("{path} must be text")),
+    }
+}
+
+fn list(value: Option<&Value>, path: &str) -> Result<Vec<String>, String> {
+    match value {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Sequence(items)) => items.iter().map(|item| text(Some(item), path)).collect(),
+        Some(_) => Err(format!("{path} must be a list")),
+    }
+}
+
+fn pairs(value: Option<&Value>, path: &str) -> Result<Vec<(String, String)>, String> {
+    match value {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Mapping(map)) => map
+            .iter()
+            .map(|(k, v)| Ok((text(Some(k), path)?, text(Some(v), &format!("{path}.{}", k.as_str().unwrap_or("?")))?)))
+            .collect(),
+        Some(_) => Err(format!("{path} must map names to values")),
+    }
+}
+
+fn mapping<'a>(value: Option<&'a Value>, path: &str) -> Result<Option<&'a Mapping>, String> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Mapping(map)) => Ok(Some(map)),
+        Some(_) => Err(format!("{path} must be a mapping")),
+    }
+}
+
+fn net(value: Option<&Value>) -> (Net, Vec<String>) {
+    let Some(value) = value else { return (Net::Inherit, Vec::new()) };
+    let Value::Mapping(map) = value else { return (Net::Advanced("custom".into()), Vec::new()) };
+    let advanced = || (Net::Advanced(map.get("mode").and_then(Value::as_str).unwrap_or("custom").into()), Vec::new());
+    if map.keys().any(|k| !matches!(k.as_str(), Some("mode" | "domains"))) {
+        return advanced();
+    }
+    let domains = match map.get("domains") {
+        None => Some(Vec::new()),
+        Some(Value::Sequence(items)) => items.iter().map(|d| d.as_str().map(String::from)).collect(),
+        Some(_) => None,
+    };
+    match (map.get("mode").and_then(Value::as_str), domains) {
+        (Some("none"), Some(d)) if d.is_empty() => (Net::Offline, d),
+        (Some("allowlist"), Some(d)) => (Net::Allowlist, d),
+        (Some("denylist"), Some(d)) => (Net::Denylist, d),
+        _ => advanced(),
+    }
+}
+
+/// The runtime network, which may also be a policy with rules.
+fn runtime_net(value: Option<&Value>) -> (Net, Vec<String>, Policy) {
+    let rules = value.and_then(Value::as_mapping).and_then(|map| {
+        let mode = policy::Mode::parse(map.get("mode")?.as_str()?)?;
+        let (policy, domains) = Policy::parse(mode, map).ok()?;
+        Some((Net::Policy(mode), domains, policy))
+    });
+    rules.unwrap_or_else(|| {
+        let (net, domains) = net(value);
+        (net, domains, Policy::default())
+    })
+}
+
+fn net_value(net: &Net, domains: &[String], rules: &Policy) -> Option<Value> {
+    let mode = match net {
+        Net::Offline => "none",
+        Net::Allowlist => "allowlist",
+        Net::Denylist => "denylist",
+        Net::Policy(mode) => return Some(rules.to_value(*mode, domains)),
+        Net::Inherit | Net::Advanced(_) => return None,
+    };
+    let mut map = Mapping::new();
+    map.insert("mode".into(), mode.into());
+    if mode != "none" {
+        map.insert("domains".into(), seq(domains)?);
+    }
+    Some(Value::Mapping(map))
+}
+
+fn some_text(text: &str) -> Option<Value> {
+    Some(text.trim()).filter(|t| !t.is_empty()).map(Into::into)
+}
+
+fn seq(items: &[String]) -> Option<Value> {
+    let items: Vec<Value> = items.iter().filter_map(|i| some_text(i)).collect();
+    (!items.is_empty()).then_some(Value::Sequence(items))
+}
+
+fn env_value(rows: &[(String, String)]) -> Option<Value> {
+    let mut map = Mapping::new();
+    for (key, value) in rows {
+        if let Some(key) = some_text(key) {
+            map.insert(key, value.clone().into());
+        }
+    }
+    (!map.is_empty()).then_some(Value::Mapping(map))
+}
+
+fn put(map: &mut Mapping, key: &str, value: Option<Value>) {
+    match value {
+        Some(value) => {
+            map.insert(key.into(), value);
+        }
+        None => {
+            map.shift_remove(key);
+        }
+    }
+}
+
+fn child(map: &Mapping, key: &str) -> Mapping {
+    map.get(key).and_then(Value::as_mapping).cloned().unwrap_or_default()
+}
+
+fn filled(map: Mapping) -> Option<Value> {
+    (!map.is_empty()).then_some(Value::Mapping(map))
+}
+
+fn extra_keys(found: &mut Vec<String>, path: &str, value: &Value, known: &[&str]) {
+    for key in value.as_mapping().into_iter().flat_map(Mapping::keys) {
+        let key = key.as_str().map_or_else(|| format!("{key:?}"), String::from);
+        if !known.contains(&key.as_str()) {
+            found.push(format!("{path}.{key}"));
+        }
+    }
+}
+
+impl Recipe {
+    /// Reads profile options. Fails on invalid YAML or a managed key with the wrong type.
+    pub fn parse(source: &str) -> Result<Self, String> {
+        let raw = match serde_yaml::from_str::<Value>(source).map_err(|e| e.to_string())? {
+            Value::Null => Mapping::new(),
+            Value::Mapping(map) => map,
+            _ => return Err("Write the profile options as YAML keys and values".into()),
+        };
+        let mut r = Recipe { description: text(raw.get("description"), "description")?, ..Recipe::default() };
+        if let Some(runtime) = mapping(raw.get("runtime"), "runtime")? {
+            r.command = list(runtime.get("command"), "runtime.command")?;
+            r.interactive = runtime.get("agent").is_some_and(|a| !a.is_null());
+            r.agent = text(runtime.get("agent"), "runtime.agent")?;
+            r.user = text(runtime.get("user"), "runtime.user")?;
+            r.workdir = text(runtime.get("workdir"), "runtime.workdir")?;
+            r.live_mounts = match runtime.get("liveMounts") {
+                None | Some(Value::Null) => None,
+                Some(level) => Some(match level.as_str() {
+                    Some("deny") => LiveMounts::Deny,
+                    Some("read-only") => LiveMounts::ReadOnly,
+                    Some("read-write") => LiveMounts::ReadWrite,
+                    _ => return Err("runtime.liveMounts must be deny, read-only or read-write".into()),
+                }),
+            };
+        }
+        (r.network, r.domains, r.policy) = runtime_net(raw.get("network"));
+        r.required_https = list(raw.get("requiredHttps"), "requiredHttps")?;
+        r.lockdown = match raw.get("lockdown") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(on)) => *on,
+            Some(_) => return Err("lockdown must be true or false".into()),
+        };
+        if let Some(build) = mapping(raw.get("build"), "build")? {
+            r.packages = list(build.get("packages"), "build.packages")?;
+            r.npm = list(build.get("npm"), "build.npm")?;
+            (r.build_network, r.build_domains) = net(build.get("network"));
+            r.build_env = pairs(build.get("environment"), "build.environment")?;
+        }
+        r.environment = pairs(raw.get("environment"), "environment")?;
+        for (name, spec) in mapping(raw.get("mcpServers"), "mcpServers")?.into_iter().flatten() {
+            let name = text(Some(name), "mcpServers")?;
+            let path = format!("mcpServers.{name}");
+            let spec = mapping(Some(spec), &path)?.cloned().unwrap_or_default();
+            r.servers.push(Server {
+                description: text(spec.get("description"), &format!("{path}.description"))?,
+                command: text(spec.get("command"), &format!("{path}.command"))?,
+                args: list(spec.get("args"), &format!("{path}.args"))?,
+                env: pairs(spec.get("env"), &format!("{path}.env"))?,
+                cwd: text(spec.get("cwd"), &format!("{path}.cwd"))?,
+                original: Some(name.clone()),
+                name,
+            });
+        }
+        r.raw = raw;
+        Ok(r)
+    }
+
+    /// The options with the managed keys rewritten and every other key kept in place.
+    pub fn to_mapping(&self) -> Mapping {
+        let mut out = self.raw.clone();
+        put(&mut out, "description", some_text(&self.description));
+        let mut runtime = child(&self.raw, "runtime");
+        put(&mut runtime, "command", seq(&self.command));
+        put(&mut runtime, "agent", if self.interactive { some_text(&self.agent) } else { None });
+        put(&mut runtime, "user", some_text(&self.user));
+        put(&mut runtime, "workdir", some_text(&self.workdir));
+        put(&mut runtime, "liveMounts", self.live_mounts.map(|level| live_name(level).into()));
+        put(&mut out, "runtime", filled(runtime));
+        if !matches!(self.network, Net::Advanced(_)) {
+            put(&mut out, "network", net_value(&self.network, &self.domains, &self.policy));
+        }
+        put(&mut out, "requiredHttps", seq(&self.required_https));
+        put(&mut out, "lockdown", self.lockdown.then_some(Value::Bool(true)));
+        let mut build = child(&self.raw, "build");
+        put(&mut build, "packages", seq(&self.packages));
+        put(&mut build, "npm", seq(&self.npm));
+        if !matches!(self.build_network, Net::Advanced(_)) {
+            put(&mut build, "network", net_value(&self.build_network, &self.build_domains, &Policy::default()));
+        }
+        put(&mut build, "environment", env_value(&self.build_env));
+        put(&mut out, "build", filled(build));
+        put(&mut out, "environment", env_value(&self.environment));
+        let old = child(&self.raw, "mcpServers");
+        let mut servers = Mapping::new();
+        for server in &self.servers {
+            let Some(name) = some_text(&server.name) else { continue };
+            let mut spec = server.original.as_deref().map(|o| child(&old, o)).unwrap_or_default();
+            put(&mut spec, "description", some_text(&server.description));
+            put(&mut spec, "command", some_text(&server.command));
+            put(&mut spec, "args", (!server.args.is_empty()).then(|| server.args.iter().cloned().map(Value::from).collect()));
+            put(&mut spec, "env", env_value(&server.env));
+            put(&mut spec, "cwd", some_text(&server.cwd));
+            servers.insert(name, Value::Mapping(spec));
+        }
+        put(&mut out, "mcpServers", filled(servers));
+        out
+    }
+
+    pub fn to_yaml(&self) -> String {
+        let mut out = String::new();
+        write_map(&mut out, &self.to_mapping(), 0);
+        out.truncate(out.trim_end().len());
+        out
+    }
+
+    /// Keys that the visual editor keeps as written, e.g. `build.commands` or hybrid network rules.
+    pub fn preserved(&self) -> Vec<String> {
+        let mut found = Vec::new();
+        for (key, value) in &self.raw {
+            let key = key.as_str().map_or_else(|| format!("{key:?}"), String::from);
+            match key.as_str() {
+                "runtime" => extra_keys(&mut found, "runtime", value, &RUNTIME_KEYS),
+                "network" => match &self.network {
+                    Net::Advanced(mode) => found.push(format!("network ({mode})")),
+                    Net::Policy(mode) => found.extend(self.policy.preserved(*mode)),
+                    _ => {}
+                },
+                "build" => {
+                    extra_keys(&mut found, "build", value, &BUILD_KEYS);
+                    if let Net::Advanced(mode) = &self.build_network {
+                        found.push(format!("build.network ({mode})"));
+                    }
+                }
+                "mcpServers" => {
+                    for (name, spec) in value.as_mapping().into_iter().flatten() {
+                        extra_keys(&mut found, &format!("mcpServers.{}", name.as_str().unwrap_or("?")), spec, &SERVER_KEYS);
+                    }
+                }
+                known if KEYS.contains(&known) => {}
+                _ => found.push(key),
+            }
+        }
+        found
+    }
+
+    /// The first problem the backend would report, for the preview's live check.
+    pub fn check(&self) -> Result<(), String> {
+        for (key, _) in &self.raw {
+            let key = key.as_str().unwrap_or_default();
+            if FORM_KEYS.contains(&key) {
+                return Err(format!("Use the form for {key}"));
+            }
+            if !KEYS.contains(&key) {
+                return Err(format!("unknown field `{key}`"));
+            }
+        }
+        if let Some(key) = self.preserved().iter().find(|k| k.starts_with("runtime.") || k.starts_with("mcpServers.")) {
+            return Err(format!("unknown field `{key}`"));
+        }
+        if self.command.first().is_some_and(|c| c.trim().is_empty()) {
+            return Err("expected a non-empty command argument list".into());
+        }
+        if !self.user.is_empty() && !matches!(self.user.as_str(), "user" | "root") {
+            return Err("runtime.user must be user or root".into());
+        }
+        if !self.workdir.is_empty() && !self.workdir.starts_with('/') {
+            return Err("use an absolute Linux workdir".into());
+        }
+        let agent = self.agent.trim();
+        if self.interactive && (agent.is_empty() || agent.chars().count() > 64 || agent.contains(char::is_control)) {
+            return Err("runtime.agent must be a name of 1-64 printable characters".into());
+        }
+        if self.lockdown && matches!(self.live_mounts, Some(LiveMounts::ReadOnly | LiveMounts::ReadWrite)) {
+            return Err("lockdown forbids live mounts; set runtime.liveMounts: deny".into());
+        }
+        for (net, domains) in [(&self.network, &self.domains), (&self.build_network, &self.build_domains)] {
+            if matches!(net, Net::Allowlist | Net::Denylist) && domains.is_empty() {
+                return Err("network.domains needs at least one domain".into());
+            }
+            if let Net::Policy(mode) = net {
+                if let Some(issue) = self.policy.issues(*mode, domains).into_iter().find(|i| !i.warning) {
+                    return Err(issue.text);
+                }
+                continue;
+            }
+            if let Some(bad) = domains.iter().find(|d| domain(d, true).is_err()) {
+                return Err(format!("invalid domain: {bad}"));
+            }
+        }
+        if let Some(bad) = self.required_https.iter().find(|d| domain(d, false).is_err()) {
+            return Err(format!("requiredHttps needs exact DNS names: {bad}"));
+        }
+        if self.packages.iter().chain(&self.npm).any(|p| package(p).is_err()) {
+            return Err("invalid package name; use commands for advanced installs".into());
+        }
+        for (key, _) in self.environment.iter().chain(&self.build_env) {
+            if !env_name(key) {
+                return Err(format!("invalid environment variable name: {key}"));
+            }
+        }
+        if self.servers.len() > MAX_SERVERS {
+            return Err(format!("Declare at most {MAX_SERVERS} MCP servers"));
+        }
+        for server in &self.servers {
+            server.spec().validate().map_err(|e| format!("mcpServers.{}: {e}", server.name))?;
+        }
+        if let Some(problem) = server_names_valid(&self.servers) {
+            return Err(format!("mcpServers: {problem}"));
+        }
+        Ok(())
+    }
+
+    /// Whether switching the runtime network to `to` drops something the current one says.
+    pub fn switch_loses(&self, to: &Net) -> bool {
+        match (&self.network, to) {
+            (from, to) if from == to => false,
+            (Net::Advanced(_), _) => true,
+            (Net::Policy(from), Net::Policy(policy::Mode::Hybrid)) => !self.policy.hybrid_keeps(*from),
+            (Net::Policy(from), Net::Allowlist) => !self.policy.is_allowlist(*from, &self.domains),
+            (Net::Policy(from), Net::Denylist) => !self.policy.is_denylist(*from, &self.domains),
+            (Net::Policy(from), _) => !(self.policy.is_blank(*from) && self.domains.is_empty()),
+            _ => false,
+        }
+    }
+
+    /// Switches the runtime network, carrying names over: an allowlist becomes the hybrid
+    /// `domains` shorthand, a denylist a deny rule, and a policy its allowed or denied names.
+    pub fn switch_network(&mut self, to: Net) {
+        let from = std::mem::replace(&mut self.network, to.clone());
+        match (from, to) {
+            (Net::Policy(from), Net::Policy(policy::Mode::Hybrid)) => self.policy.make_hybrid(from),
+            (Net::Policy(from), to) => {
+                self.domains = match to {
+                    Net::Allowlist => self.policy.names(&self.domains, false),
+                    Net::Denylist => self.policy.names(&self.domains, true),
+                    _ if self.policy.is_blank(from) => std::mem::take(&mut self.domains),
+                    _ => Vec::new(),
+                };
+                self.policy = Policy::default();
+            }
+            (Net::Allowlist, Net::Policy(_)) => self.policy = Policy::deny_by_default(),
+            (Net::Denylist, Net::Policy(_)) => {
+                self.policy = Policy::deny_by_default();
+                let blocked = std::mem::take(&mut self.domains);
+                if !blocked.is_empty() {
+                    let mut rule = Rule::new(true, "", Hint::Broker);
+                    rule.name = "blocked".into();
+                    rule.domains = blocked;
+                    self.policy.rules.push(rule);
+                }
+            }
+            (_, Net::Policy(_)) => {
+                self.domains.clear();
+                self.policy = Policy::deny_by_default();
+            }
+            _ => {}
+        }
+    }
+
+    /// Fills in a ready-to-run agent. Lists are merged, so a preset never removes anything.
+    pub fn preset(&mut self, preset: Preset) {
+        fn merge(list: &mut Vec<String>, items: &[&str]) {
+            for item in items {
+                if !list.iter().any(|x| x == item) {
+                    list.push((*item).into());
+                }
+            }
+        }
+        self.interactive = true;
+        match preset {
+            Preset::Shell => {
+                self.command = vec!["/bin/sh".into(), "-i".into()];
+                self.agent = "Shell".into();
+            }
+            Preset::Copilot => {
+                self.command = vec!["copilot".into(), "--allow-all-tools".into()];
+                self.agent = "GitHub Copilot CLI".into();
+                merge(&mut self.packages, &["nodejs", "npm", "git"]);
+                merge(&mut self.npm, &["@github/copilot"]);
+                if !matches!(self.build_network, Net::Advanced(_)) {
+                    self.build_network = Net::Allowlist;
+                    merge(&mut self.build_domains, &[ALPINE_MIRROR, NPM_REGISTRY]);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Preset {
+    Shell,
+    Copilot,
+}
+
+pub const ALPINE_MIRROR: &str = "dl-cdn.alpinelinux.org";
+pub const NPM_REGISTRY: &str = "registry.npmjs.org";
+
+/// Build hosts that the chosen packages need but the build network does not allow yet.
+pub fn build_suggestions(r: &Recipe) -> Vec<&'static str> {
+    if matches!(r.build_network, Net::Advanced(_)) {
+        return Vec::new();
+    }
+    let allowed = |host: &str| r.build_network == Net::Allowlist && r.build_domains.iter().any(|d| d == host);
+    [(!r.packages.is_empty(), ALPINE_MIRROR), (!r.npm.is_empty(), NPM_REGISTRY)]
+        .into_iter()
+        .filter(|(needed, host)| *needed && !allowed(host))
+        .map(|(_, host)| host)
+        .collect()
+}
+
+pub fn live_name(level: LiveMounts) -> &'static str {
+    match level {
+        LiveMounts::Deny => "deny",
+        LiveMounts::ReadOnly => "read-only",
+        LiveMounts::ReadWrite => "read-write",
+    }
+}
+
+/// Whether rewriting `source` from the visual editor would drop comments.
+pub fn has_comments(source: &str) -> bool {
+    source.lines().any(|line| line.trim_start().starts_with('#') || line.contains(" #"))
+}
+
+/// A lowercase DNS name from what the user typed or pasted, e.g. a URL.
+pub fn domain(input: &str, wildcard: bool) -> Result<String, &'static str> {
+    let text = input.trim();
+    let text = text.split_once("://").map_or(text, |(_, rest)| rest);
+    let text = text.split(['/', '?', '#']).next().unwrap_or_default().trim_end_matches('.').to_ascii_lowercase();
+    let host = if wildcard { text.strip_prefix("*.").unwrap_or(&text) } else { &text };
+    let valid = (1..=253).contains(&host.len())
+        && host.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        });
+    match (valid, wildcard) {
+        (true, _) => Ok(text),
+        (false, true) => Err("Use a DNS name like example.org or *.example.org"),
+        (false, false) => Err("Use an exact DNS name like api.example.org"),
+    }
+}
+
+pub fn package(input: &str) -> Result<String, &'static str> {
+    let name = input.trim();
+    if name.is_empty() || name.starts_with('-') || name.contains(char::is_whitespace) {
+        return Err("Use a package name without spaces or a leading dash");
+    }
+    Ok(name.into())
+}
+
+pub fn env_name(name: &str) -> bool {
+    let name = name.trim();
+    !name.is_empty()
+        && !name.as_bytes()[0].is_ascii_digit()
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Names that usually hold credentials, which do not belong in a recipe.
+pub fn secret_like(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "KEY"].iter().any(|word| name.contains(word))
+}
+
+pub fn server_names_valid(servers: &[Server]) -> Option<String> {
+    let mut seen = BTreeMap::new();
+    for server in servers {
+        let name = server.name.trim();
+        if !valid_server_name(name) {
+            return Some(format!("{}: use 1–24 lowercase letters, digits or hyphens", if name.is_empty() { "Server" } else { name }));
+        }
+        if seen.insert(name, ()).is_some() {
+            return Some(format!("{name} is declared twice"));
+        }
+    }
+    None
+}
+
+// ---------- A small YAML writer with flow lists, e.g. `command: [copilot, --allow-all-tools]` ----------
+
+fn scalar(value: &Value) -> Option<String> {
+    if matches!(value, Value::Mapping(_) | Value::Sequence(_) | Value::Tagged(_)) {
+        return None;
+    }
+    let text = serde_yaml::to_string(value).ok()?;
+    let text = text.strip_suffix('\n').unwrap_or(&text);
+    (!text.contains('\n')).then(|| text.to_owned())
+}
+
+fn flow_item(value: &Value) -> Option<String> {
+    let text = scalar(value)?;
+    match value {
+        Value::String(s) if text == *s && s.contains([',', '[', ']', '{', '}', ':', '#']) => serde_json::to_string(s).ok(),
+        _ => Some(text),
+    }
+}
+
+fn flow_list(items: &[Value]) -> Option<String> {
+    let items = items.iter().map(flow_item).collect::<Option<Vec<_>>>()?;
+    Some(format!("[{}]", items.join(", ")))
+}
+
+/// A short mapping on one line, e.g. a test `{request: "https://x", expect: allow}`.
+fn flow_map(map: &Mapping) -> Option<String> {
+    if map.len() > 3 {
+        return None;
+    }
+    let parts = map
+        .iter()
+        .map(|(key, value)| {
+            let value = match value {
+                Value::Sequence(items) => flow_list(items)?,
+                Value::Mapping(_) => return None,
+                other => flow_item(other)?,
+            };
+            Some(format!("{}: {value}", flow_item(key)?))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(format!("{{{}}}", parts.join(", ")))
+}
+
+/// One `- item` of a block list at `indent`; false when only the fallback can write it.
+fn write_item(out: &mut String, item: &Value, indent: usize) -> bool {
+    let dash = format!("{}- ", " ".repeat(indent));
+    let line = match item {
+        Value::Sequence(inner) => flow_list(inner),
+        Value::Mapping(map) if !map.is_empty() => match flow_map(map).filter(|flow| dash.len() + flow.len() <= 96) {
+            Some(flow) => Some(flow),
+            None => {
+                let mut block = String::new();
+                write_map(&mut block, map, indent + 2);
+                out.push_str(&dash);
+                out.push_str(&block[indent + 2..]);
+                return true;
+            }
+        },
+        other => scalar(other),
+    };
+    let Some(line) = line else { return false };
+    out.push_str(&format!("{dash}{line}\n"));
+    true
+}
+
+fn write_entry_fallback(out: &mut String, key: &Value, value: &Value, pad: &str) {
+    let mut one = Mapping::new();
+    one.insert(key.clone(), value.clone());
+    for line in serde_yaml::to_string(&one).unwrap_or_default().lines() {
+        out.push_str(pad);
+        out.push_str(line);
+        out.push('\n');
+    }
+}
+
+fn write_map(out: &mut String, map: &Mapping, indent: usize) {
+    let pad = " ".repeat(indent);
+    for (key, value) in map {
+        let Some(name) = scalar(key) else {
+            write_entry_fallback(out, key, value, &pad);
+            continue;
+        };
+        match value {
+            Value::Mapping(inner) if !inner.is_empty() => {
+                out.push_str(&format!("{pad}{name}:\n"));
+                write_map(out, inner, indent + 2);
+            }
+            Value::Sequence(items) if !items.is_empty() => {
+                match flow_list(items).filter(|flow| pad.len() + name.len() + flow.len() <= 88) {
+                    Some(flow) => out.push_str(&format!("{pad}{name}: {flow}\n")),
+                    None => {
+                        let mut block = String::new();
+                        if items.iter().all(|item| write_item(&mut block, item, indent + 2)) {
+                            out.push_str(&format!("{pad}{name}:\n{block}"));
+                        } else {
+                            write_entry_fallback(out, key, value, &pad);
+                        }
+                    }
+                }
+            }
+            other => match scalar(other) {
+                Some(text) => out.push_str(&format!("{pad}{name}: {text}\n")),
+                None => write_entry_fallback(out, key, value, &pad),
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HYBRID: &str = "# Shop CI
+description: Shop builds
+network:
+  mode: hybrid
+  domains: [registry-1.docker.io]
+  rules:
+    - {host: auth.docker.io, methods: [GET]}
+build:
+  packages: [git]
+  commands:
+    - [/bin/sh, -c, 'echo ready > /etc/motd']
+custom: kept
+";
+
+    #[test]
+    fn managed_keys_round_trip_in_a_stable_order() {
+        let mut recipe = Recipe {
+            description: "  Agent box ".into(),
+            command: vec!["copilot".into(), "--allow-all-tools".into(), "two words".into()],
+            interactive: true,
+            agent: "GitHub Copilot CLI".into(),
+            user: "root".into(),
+            live_mounts: Some(LiveMounts::ReadOnly),
+            network: Net::Allowlist,
+            domains: vec!["api.github.com".into(), "*.githubusercontent.com".into()],
+            required_https: vec!["api.githubcopilot.com".into()],
+            packages: vec!["git".into(), "nodejs".into()],
+            npm: vec!["@github/copilot".into()],
+            build_network: Net::Allowlist,
+            build_domains: vec!["dl-cdn.alpinelinux.org".into()],
+            environment: vec![("LOG_LEVEL".into(), "warn".into()), ("PORT".into(), "8080".into())],
+            servers: vec![Server {
+                name: "repo".into(),
+                command: "/usr/local/bin/repo-mcp".into(),
+                args: vec!["--stdio".into(), "a,b".into()],
+                cwd: "/workspace".into(),
+                ..Server::default()
+            }],
+            ..Recipe::default()
+        };
+        let yaml = recipe.to_yaml();
+        assert!(yaml.starts_with("description: Agent box\nruntime:\n  command: [copilot, --allow-all-tools, two words]\n  agent: GitHub Copilot CLI\n"), "{yaml}");
+        assert!(yaml.contains("    args: [--stdio, \"a,b\"]\n"), "{yaml}");
+        assert!(yaml.contains("  PORT: '8080'"), "{yaml}");
+        for key in FORM_KEYS {
+            assert!(!yaml.contains(&format!("{key}:")), "{yaml}");
+        }
+        let parsed = Recipe::parse(&yaml).unwrap();
+        recipe.description = "Agent box".into();
+        recipe.servers[0].original = Some("repo".into());
+        assert_eq!(Recipe { raw: Mapping::new(), ..parsed }, recipe);
+    }
+
+    #[test]
+    fn unknown_keys_stay_where_they_were() {
+        let mut recipe = Recipe::parse(HYBRID).unwrap();
+        assert_eq!(recipe.network, Net::Advanced("hybrid".into()));
+        assert_eq!(recipe.preserved(), ["network (hybrid)", "build.commands", "custom"]);
+        recipe.packages.push("ripgrep".into());
+        recipe.lockdown = true;
+        let yaml = recipe.to_yaml();
+        assert!(yaml.starts_with("description: Shop builds\nnetwork:\n  mode: hybrid\n"), "{yaml}");
+        assert!(yaml.contains("    - {host: auth.docker.io, methods: [GET]}") || yaml.contains("host: auth.docker.io"), "{yaml}");
+        assert!(yaml.contains("  packages: [git, ripgrep]\n  commands:\n    - [/bin/sh, -c, echo ready > /etc/motd]\n"), "{yaml}");
+        assert!(yaml.contains("custom: kept\nlockdown: true"), "{yaml}");
+        let again = Recipe::parse(&yaml).unwrap();
+        assert_eq!(again.to_mapping(), recipe.to_mapping());
+        assert!(has_comments(HYBRID) && !has_comments(&yaml));
+    }
+
+    #[test]
+    fn empty_values_are_omitted() {
+        let mut recipe = Recipe::parse("runtime:\n  command: [sh]\n  extra: 1\nenvironment:\n  A: b").unwrap();
+        recipe.command.clear();
+        recipe.environment = vec![("".into(), "ignored".into())];
+        recipe.interactive = true;
+        recipe.servers.push(Server::default());
+        assert_eq!(recipe.to_yaml(), "runtime:\n  extra: 1");
+        recipe.raw = Mapping::new();
+        assert_eq!(recipe.to_yaml(), "");
+        assert_eq!(Recipe::parse("# only a comment\n").unwrap(), Recipe::default());
+    }
+
+    #[test]
+    fn invalid_yaml_and_wrong_types_are_reported() {
+        assert!(Recipe::parse("runtime: [").is_err());
+        assert!(Recipe::parse("- a list").unwrap_err().contains("keys and values"));
+        assert_eq!(Recipe::parse("runtime:\n  command: sh").unwrap_err(), "runtime.command must be a list");
+        assert!(Recipe::parse("runtime:\n  liveMounts: yes").unwrap_err().contains("read-only"));
+        assert_eq!(Recipe::parse("lockdown: maybe").unwrap_err(), "lockdown must be true or false");
+    }
+
+    #[test]
+    fn checks_follow_the_backend_rules() {
+        let check = |text: &str| Recipe::parse(text).unwrap().check();
+        assert!(check("runtime:\n  command: [copilot]\n  agent: Copilot\n  liveMounts: read-only").is_ok());
+        for (text, error) in [
+            ("extends: dev", "Use the form for extends"),
+            ("agnet: x", "unknown field `agnet`"),
+            ("runtime:\n  agent: ''", "runtime.agent"),
+            ("runtime:\n  workdir: work", "absolute"),
+            ("lockdown: true\nruntime:\n  liveMounts: read-write", "lockdown"),
+            ("network:\n  mode: allowlist", "at least one domain"),
+            ("requiredHttps: ['*.example.org']", "exact DNS"),
+            ("build:\n  packages: [-x]", "package"),
+            ("mcpServers:\n  Repo:\n    command: x", "mcpServers.Repo"),
+        ] {
+            assert!(check(text).unwrap_err().contains(error), "{text}");
+        }
+        let mut twice = Recipe::parse("mcpServers:\n  repo:\n    command: x").unwrap();
+        twice.servers.push(twice.servers[0].clone());
+        assert!(twice.check().unwrap_err().contains("repo is declared twice"));
+    }
+
+    #[test]
+    fn presets_merge_and_suggest_build_hosts() {
+        let mut recipe = Recipe::parse("build:\n  packages: [git, ripgrep]").unwrap();
+        assert_eq!(build_suggestions(&recipe), [ALPINE_MIRROR]);
+        recipe.preset(Preset::Copilot);
+        assert_eq!(recipe.packages, ["git", "ripgrep", "nodejs", "npm"]);
+        assert!(build_suggestions(&recipe).is_empty());
+        assert!(recipe.check().is_ok());
+        recipe.preset(Preset::Shell);
+        assert_eq!((recipe.agent.as_str(), recipe.command.len()), ("Shell", 2));
+        assert!(recipe.to_yaml().contains("  network:\n    mode: allowlist\n    domains: [dl-cdn.alpinelinux.org, registry.npmjs.org]"));
+    }
+
+    #[test]
+    fn typed_hosts_and_names_are_normalized() {
+        assert_eq!(domain(" https://API.Example.org/path ", false).unwrap(), "api.example.org");
+        assert_eq!(domain("*.example.org", true).unwrap(), "*.example.org");
+        assert!(domain("*.example.org", false).is_err());
+        assert!(domain("bad_host", true).is_err());
+        assert!(package("-rf").is_err() && package("nodejs").is_ok());
+        assert!(env_name("LOG_LEVEL") && !env_name("1A") && !env_name("A-B"));
+        assert!(secret_like("github_token") && !secret_like("LOG_LEVEL"));
+        let twice = [Server { name: "a".into(), ..Server::default() }, Server { name: "a".into(), ..Server::default() }];
+        assert!(server_names_valid(&twice).unwrap().contains("twice"));
+    }
+
+    /// The enterprise example from docs/cdsbx-firewall.md, without the form's `version`.
+    const ENTERPRISE: &str = r#"network:
+  mode: hybrid
+  default: deny
+  enforce: enforce
+  dns: policy
+  transparent: true
+  quic: block
+  upstream: system
+  sets:
+    github: {feed: github-meta, domains: true}
+    corp-db: {destinations: [10.20.40.15]}
+  rules:
+    - name: github
+      action: allow
+      protocol: https
+      domains: [$github]
+    - name: copilot-api
+      action: allow
+      protocol: https
+      domains: [api.githubcopilot.com]
+      inspect: true
+      methods: [POST]
+      paths: [/chat/completions]
+      inject: {header: Authorization, credential: "cdsbx:copilot"}
+      limits: {requestsPerMinute: 30, bytesPerSecond: 8388608, uploadBytes: 16777216}
+    - name: postgres
+      action: allow
+      protocol: tcp
+      destinations: [$corp-db]
+      ports: [5432]
+      private: true
+    - name: ntp
+      action: allow
+      protocol: udp
+      destinations: [10.20.40.20]
+      ports: [123]
+      private: true
+      expires: 2027-03-31
+    - name: no-home-lan
+      action: deny
+      destinations: [192.168.0.0/16]
+  tests:
+    - {request: "https://github.com/qxsch/ContainerDesktop", expect: allow}
+    - {request: "tcp://192.168.1.10:22", expect: deny}
+    - {request: "https://api.githubcopilot.com/chat/completions", method: POST, expect: allow}
+"#;
+
+    fn yaml(text: &str) -> Value {
+        serde_yaml::from_str(text).unwrap()
+    }
+
+    fn hybrid_rule(rule: &str) -> policy::Rule {
+        let recipe = Recipe::parse(&format!("network:\n  mode: hybrid\n  rules:\n    - {rule}")).unwrap();
+        assert_eq!(recipe.network, Net::Policy(policy::Mode::Hybrid), "{rule}");
+        recipe.policy.rules[0].clone()
+    }
+
+    #[test]
+    fn hybrid_policies_round_trip_and_keep_what_the_editor_does_not_model() {
+        let mut recipe = Recipe::parse(ENTERPRISE).unwrap();
+        assert_eq!(recipe.network, Net::Policy(policy::Mode::Hybrid));
+        assert_eq!(recipe.preserved(), ["network.quic", "network.sets", "network.rules[1].inject"]);
+        assert_eq!(recipe.check(), Ok(()));
+        let p = &recipe.policy;
+        assert_eq!((p.dns.as_str(), p.transparent, p.upstream.as_str(), p.rules.len(), p.tests.len()), ("policy", true, "system", 5, 3));
+        assert_eq!(p.sets, [("github".into(), Some(policy::SetKind::Domains)), ("corp-db".into(), Some(policy::SetKind::Destinations))]);
+        assert_eq!(p.rules[1].limits, [Some(30), Some(8388608), Some(16777216)]);
+        let warnings: Vec<_> = p.issues(policy::Mode::Hybrid, &recipe.domains).into_iter().map(|i| (i.rule, i.warning)).collect();
+        assert_eq!(warnings, [(Some(3), true)], "only the native expiry warns");
+        assert_eq!(yaml(&recipe.to_yaml()), yaml(ENTERPRISE));
+
+        recipe.policy.rules[1].limits[0] = Some(60);
+        recipe.policy.rules.swap(3, 4);
+        recipe.policy.tests.push(policy::Probe::default());
+        let edited = Recipe::parse(&recipe.to_yaml()).unwrap();
+        assert_eq!(edited.policy.rules[1].limits[0], Some(60));
+        assert_eq!((edited.policy.rules[3].name.as_str(), edited.policy.tests.len()), ("no-home-lan", 3));
+        assert_eq!(edited.preserved(), recipe.preserved());
+        assert_eq!(yaml(&edited.to_yaml())["network"]["rules"][1]["inject"], yaml(ENTERPRISE)["network"]["rules"][1]["inject"]);
+    }
+
+    #[test]
+    fn rule_kinds_follow_the_backend() {
+        use policy::{Kind, Mode, Target};
+        let https = hybrid_rule("{action: allow, protocol: https, domains: [a.example.org]}");
+        assert_eq!([Mode::Hybrid, Mode::Brokered, Mode::Firewall].map(|m| https.kind(m)), [Kind::Broker, Kind::Broker, Kind::Native]);
+        assert_eq!(https.summary(Mode::Hybrid), "Allow HTTPS to a.example.org via broker");
+        let db = hybrid_rule("{action: allow, protocol: tcp, destinations: [10.0.0.5], ports: [5432], private: true}");
+        assert_eq!((db.kind(Mode::Hybrid), db.fixed(Mode::Hybrid)), (Kind::Native, true));
+        let lan = hybrid_rule("{action: deny, destinations: [192.168.0.0/16]}");
+        assert_eq!(lan.summary(Mode::Hybrid), "Deny any to 192.168.0.0/16 natively");
+        let host = hybrid_rule("{action: allow, protocol: tcp, host: true, ports: [8080]}");
+        assert_eq!((host.kind(Mode::Hybrid), host.target()), (Kind::Broker, Target::Host));
+        let peer = hybrid_rule("{action: allow, protocol: tcp, peers: [webapp], ports: [80]}");
+        assert_eq!((peer.kind(Mode::Hybrid), peer.target()), (Kind::Broker, Target::Peers));
+        let resolved = hybrid_rule("{action: allow, protocol: https, domains: [db.corp.example], destinations: [10.20.0.0/16], private: true}");
+        assert_eq!(resolved.kind(Mode::Hybrid), Kind::Broker);
+
+        let mut udp = policy::Template::Udp.rule();
+        assert_eq!((udp.kind(Mode::Hybrid), udp.fixed(Mode::Hybrid)), (Kind::Native, false));
+        udp.domains.push("time.example.org".into());
+        udp.settle(Mode::Hybrid);
+        assert_eq!((udp.kind(Mode::Hybrid), udp.protocol.as_str()), (Kind::Broker, "https"));
+        let mut tcp = policy::Template::Https.rule();
+        tcp.destinations.push("10.1.0.0/16".into());
+        assert!(tcp.needs_private());
+        tcp.hint = Some(policy::Hint::Native);
+        tcp.settle(Mode::Hybrid);
+        assert_eq!((tcp.kind(Mode::Hybrid), tcp.protocol.as_str()), (Kind::Native, "tcp"));
+    }
+
+    #[test]
+    fn network_switches_keep_names_or_ask_first() {
+        let hybrid = Net::Policy(policy::Mode::Hybrid);
+        let mut recipe = Recipe::parse("network:\n  mode: allowlist\n  domains: [github.com, api.github.com]").unwrap();
+        assert!(!recipe.switch_loses(&hybrid));
+        recipe.switch_network(hybrid.clone());
+        assert_eq!((recipe.domains.len(), recipe.policy.default.as_str()), (2, "deny"));
+        assert_eq!(recipe.check(), Ok(()));
+        assert!(recipe.to_yaml().contains("  mode: hybrid\n  default: deny\n  domains: [github.com, api.github.com]"), "{}", recipe.to_yaml());
+
+        let mut objects = policy::Template::Https.rule();
+        objects.domains.push("objects.example.org".into());
+        recipe.policy.rules.push(objects);
+        assert!(!recipe.switch_loses(&Net::Allowlist));
+        let mut lossless = recipe.clone();
+        lossless.switch_network(Net::Allowlist);
+        assert_eq!(lossless.domains, ["github.com", "api.github.com", "objects.example.org"]);
+        assert_eq!(lossless.policy, policy::Policy::default());
+
+        let mut db = policy::Template::Tcp.rule();
+        db.destinations.push("10.0.0.5".into());
+        recipe.policy.rules.push(db);
+        assert!(recipe.switch_loses(&Net::Allowlist) && recipe.switch_loses(&Net::Offline));
+        assert!(recipe.switch_loses(&Net::Policy(policy::Mode::Firewall)));
+
+        let mut blocked = Recipe::parse("network:\n  mode: denylist\n  domains: [ads.example.org]").unwrap();
+        blocked.switch_network(hybrid.clone());
+        assert_eq!((blocked.domains.len(), blocked.policy.rules[0].deny), (0, true));
+        assert!(blocked.check().unwrap_err().contains("at least one allow rule"));
+
+        let brokered = "network:\n  mode: brokered\n  default: deny\n  rules:\n    - {action: allow, protocol: https, domains: [a.example.org]}";
+        let mut recipe = Recipe::parse(brokered).unwrap();
+        assert!(!recipe.switch_loses(&hybrid));
+        assert!(Recipe::parse(&format!("{brokered}\n  logging: true")).unwrap().switch_loses(&hybrid));
+        recipe.switch_network(hybrid.clone());
+        assert_eq!(recipe.check(), Ok(()));
+        let firewall = "network:\n  mode: firewall\n  dns: true\n  rules:\n    - {action: allow, protocol: udp, destinations: [10.0.0.9], ports: [123], private: true}";
+        let mut recipe = Recipe::parse(firewall).unwrap();
+        recipe.switch_network(hybrid);
+        assert_eq!((recipe.policy.dns.as_str(), recipe.policy.rules[0].kind(policy::Mode::Hybrid)), ("open", policy::Kind::Native));
+    }
+
+    #[test]
+    fn backend_errors_point_at_rules_and_tests() {
+        let recipe = Recipe::parse(ENTERPRISE).unwrap();
+        let (p, mode) = (&recipe.policy, policy::Mode::Hybrid);
+        assert_eq!(p.rule_at(mode, false, "network.rules[2].ports: bad"), Some(2));
+        assert_eq!(p.rule_at(mode, false, "network.broker.rules[1]: bad"), Some(1));
+        assert_eq!(p.rule_at(mode, true, "network.broker.rules[0]: bad"), None);
+        assert_eq!(p.rule_at(mode, true, "network.broker.rules[2]: bad"), Some(1));
+        assert_eq!(p.rule_at(mode, false, "network.broker.rules[2]: bad"), None);
+        assert_eq!(policy::test_at("network.tests[1] expected deny, got allow"), Some(1));
+    }
+
+    #[test]
+    fn rule_entries_are_validated_like_the_backend() {
+        use policy::{class, destination, expiry, method, path, port, rule_domain, Class};
+        assert_eq!(rule_domain("*.example.org").unwrap(), "*.example.org");
+        assert_eq!(rule_domain(" $github ").unwrap(), "$github");
+        assert!(rule_domain("bad_host").is_err());
+        assert!(destination("10.20.0.0/16").is_ok() && destination("10.20.0.0/33").is_err());
+        assert!(port("443").is_ok() && port("8000-8100").is_ok() && port("0").is_err() && port("9-1").is_err());
+        assert_eq!(method("post").unwrap(), "POST");
+        assert!(method("CONNECT").is_err());
+        assert!(path("/v1/*").is_ok() && path("v1").is_err() && path("/a/../b").is_err() && path("/a*b").is_err());
+        assert!(expiry("2027-03-31") && expiry("2027-03-31T12:00:00Z") && !expiry("2027-13-01") && !expiry("tomorrow"));
+        assert_eq!(["8.8.8.8", "10.1.0.0/16", "169.254.169.254", "0.0.0.0/0"].map(class), [
+            Some(Class::Public),
+            Some(Class::Private),
+            Some(Class::Reserved),
+            Some(Class::Mixed),
+        ]);
+    }
+}

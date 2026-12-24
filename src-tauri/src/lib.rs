@@ -35,6 +35,8 @@ struct AppState {
     log_streams: Mutex<HashMap<String, JoinHandle<()>>>,
     next_stream: AtomicU64,
     terminals: Mutex<HashMap<String, Arc<Terminal>>>,
+    #[cfg(feature = "sandbox")]
+    agent_terminals: Mutex<HashMap<String, std::sync::mpsc::Sender<cd_automation::AgentInput>>>,
     prefs: Mutex<AppPrefs>,
     tray_status: Mutex<Option<tauri::menu::MenuItem<tauri::Wry>>>,
     tray_menu: Mutex<Option<tauri::menu::Menu<tauri::Wry>>>,
@@ -236,6 +238,8 @@ fn cleanup(app: &AppHandle) {
     }
     let state = app.state::<AppState>();
     state.terminals.lock().unwrap().clear();
+    #[cfg(feature = "sandbox")]
+    state.agent_terminals.lock().unwrap().clear();
     cd_engine::fs::clear_image_cache();
     if let Some(engine) = state.manager.engine() {
         tauri::async_runtime::block_on(async {
@@ -283,6 +287,8 @@ pub fn run() {
                 log_streams: Mutex::new(HashMap::new()),
                 next_stream: AtomicU64::new(1),
                 terminals: Mutex::new(HashMap::new()),
+                #[cfg(feature = "sandbox")]
+                agent_terminals: Mutex::new(HashMap::new()),
                 prefs: Mutex::new(prefs),
                 tray_status: Mutex::new(None),
                 tray_menu: Mutex::new(None),
@@ -328,6 +334,7 @@ pub fn run() {
             automation::sandbox_supported,
             automation::sandbox_manage,
             automation::sandbox_agent,
+            automation::sandbox_mcp,
             engine_status,
             list_contexts,
             selected_context,

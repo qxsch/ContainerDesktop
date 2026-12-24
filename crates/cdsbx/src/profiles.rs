@@ -171,11 +171,15 @@ impl Config {
 }
 
 #[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields, default)]
+#[serde(deny_unknown_fields, default, rename_all = "camelCase")]
 struct Runtime {
     command: Option<Vec<String>>,
     user: Option<String>,
     workdir: Option<String>,
+    /// Display name of the interactive agent that `command` launches.
+    agent: Option<String>,
+    /// Profiles only: whether agents may use sandboxes with live host mounts.
+    live_mounts: Option<crate::LiveMounts>,
 }
 
 impl Runtime {
@@ -198,6 +202,23 @@ impl Runtime {
             );
             config.workdir = Some(dir);
         }
+        if let Some(agent) = self.agent {
+            let agent = agent.trim();
+            ensure!(
+                !agent.is_empty()
+                    && agent.chars().count() <= 64
+                    && !agent.contains(char::is_control),
+                "runtime.agent must be a name of 1-64 printable characters"
+            );
+            config.agent = Some(agent.into());
+        }
+        if let Some(level) = self.live_mounts {
+            config.live_mounts = level;
+        }
+        ensure!(
+            config.agent.is_none() || !config.command.is_empty(),
+            "runtime.agent needs runtime.command to launch the agent"
+        );
         Ok(())
     }
 }
@@ -265,6 +286,8 @@ struct Recipe {
     build: Build,
     #[serde(default)]
     runtime: Runtime,
+    #[serde(default)]
+    mcp_servers: BTreeMap<String, crate::McpServer>,
     #[serde(default)]
     environment: BTreeMap<String, String>,
     #[serde(default)]
@@ -613,7 +636,20 @@ impl Host {
         config.resources.overlay(recipe.resources);
         config.env.extend(recipe.environment);
         recipe.runtime.apply(&mut config)?;
+        for (name, server) in recipe.mcp_servers {
+            server.validate(&name)?;
+            config.mcp_servers.insert(name, server);
+        }
+        ensure!(
+            config.mcp_servers.len() <= crate::MAX_MCP_SERVERS,
+            "at most {} MCP servers",
+            crate::MAX_MCP_SERVERS
+        );
         config.lockdown |= recipe.lockdown;
+        ensure!(
+            !config.lockdown || config.live_mounts == crate::LiveMounts::Deny,
+            "lockdown forbids live mounts; set runtime.liveMounts: deny"
+        );
         config.required_https.extend(recipe.required_https);
         for host in &mut config.required_https {
             host.make_ascii_lowercase();
@@ -718,6 +754,10 @@ impl Host {
             "expected version: 1 and kind: Sandbox"
         );
         store::valid(&project.name)?;
+        ensure!(
+            project.runtime.live_mounts.is_none(),
+            "runtime.liveMounts can only be set in a profile"
+        );
         let mut config = self.profile(&project.profile)?;
         config.project = Some(path);
         config.resources.overlay(project.resources);

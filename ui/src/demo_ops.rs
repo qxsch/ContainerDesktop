@@ -658,6 +658,7 @@ fn record(spec: BuildSpec, started: i64, cached: bool, fail: bool) -> BuildRecor
     let progress = build_progress(&log);
     BuildRecord {
         id: next_id("build"),
+        endpoint: "default".into(),
         started,
         duration_ms: if fail { 7_420 } else if cached { 11_860 } else { 38_210 },
         status: if fail { "failed" } else { "succeeded" }.into(),
@@ -753,7 +754,11 @@ fn dockerfile_info(args: &Value) -> Result<String, String> {
 fn pick_path(args: &Value) -> Result<String, String> {
     let title = arg_str(args, "title").to_lowercase();
     let folder = args.get("folder").and_then(Value::as_bool).unwrap_or(false);
-    let path = if folder {
+    let path = if folder && title.contains("upload base") {
+        if crate::platform::is_mac() { "/Users/demo/Projects/shop/input".into() } else { r"C:\Users\demo\Projects\shop\input".into() }
+    } else if folder && title.contains("download base") {
+        if crate::platform::is_mac() { "/Users/demo/Downloads/shop".into() } else { r"C:\Users\demo\Downloads\shop".into() }
+    } else if folder {
         format!(r"{SHOP}\web")
     } else if title.contains("compose") {
         r"C:\Users\demo\src\todo\compose.yaml".to_string()

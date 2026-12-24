@@ -207,7 +207,7 @@ diff --git a/crates/cdsbx/src/store.rs b/crates/cdsbx/src/store.rs
 @@ -7,7 +7,7 @@
  };
  use anyhow::{ensure, Context, Result};
- use cdsbx_protocol::{Exec, Message};
+ use cdsbx_protocol::Message;
 -use nvx::host::{
 +use crate::host::{
      process::{Opened, Process, ProcessRef},

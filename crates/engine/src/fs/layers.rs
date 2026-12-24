@@ -411,6 +411,12 @@ impl ImageIndex {
         &self.layers[loc.0].entries[loc.1]
     }
 
+    /// Uncompressed file bytes still visible after overwrites and whiteouts.
+    pub fn visible_bytes(&self) -> u64 {
+        self.merged().values().map(|&loc| self.entry(loc))
+            .filter(|e| e.kind != FsKind::Dir).map(|e| e.size).sum()
+    }
+
     /// Follows symlinks in every component of `path` (merged view only).
     fn resolve(&self, path: &str) -> String {
         let merged = self.merged();
@@ -734,6 +740,8 @@ mod tests {
         assert_eq!(summary.layers.len(), 3);
         assert_eq!(summary.layers[2].index, None);
         assert_eq!(summary.platform, "linux/amd64");
+        assert_eq!(index.visible_bytes(), 9);
+        assert_eq!(summary.total_size - index.visible_bytes(), 6);
 
         let etc = index.list(None, "/etc").unwrap();
         let names: Vec<&str> = etc.entries.iter().map(|e| e.name.as_str()).collect();

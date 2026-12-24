@@ -312,6 +312,7 @@ pub struct PruneResult {
 /// Names of the backend → UI events.
 pub mod events {
     pub const MCP_PENDING: &str = "cd://mcp-pending";
+    pub const MCP_NAVIGATE: &str = "cd://mcp-navigate";
     pub const STATS: &str = "cd://stats";
     pub const STATUS: &str = "cd://status";
     pub const ENGINE_EVENT: &str = "cd://engine-event";

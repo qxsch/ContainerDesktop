@@ -130,6 +130,112 @@ pub struct Config {
     pub user: Option<String>,
     #[serde(default)]
     pub workdir: Option<String>,
+    /// Display name of the interactive agent that `command` launches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// Whether agents may use a sandbox from this profile that has live host mounts.
+    #[serde(default, skip_serializing_if = "LiveMounts::is_deny")]
+    pub live_mounts: LiveMounts,
+    /// Stdio MCP servers installed in the image, by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mcp_servers: BTreeMap<String, McpServer>,
+}
+
+/// Profile opt-in for agent access (desktop agent launch and MCP handover) to live host mounts.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LiveMounts {
+    #[default]
+    Deny,
+    ReadOnly,
+    ReadWrite,
+}
+
+impl LiveMounts {
+    fn is_deny(&self) -> bool {
+        *self == Self::Deny
+    }
+}
+
+impl Config {
+    /// Agents can read and change live host folders, so each sandbox's profile must opt in.
+    pub fn check_agent_mounts(&self) -> Result<()> {
+        if self.mounts.is_empty() {
+            return Ok(());
+        }
+        match self.live_mounts {
+            LiveMounts::Deny => anyhow::bail!(
+                "agent access to a sandbox with live host mounts requires runtime.liveMounts in its profile"
+            ),
+            LiveMounts::ReadOnly => ensure!(
+                self.mounts.iter().all(|m| !m.writable),
+                "writable host mounts require runtime.liveMounts: read-write"
+            ),
+            LiveMounts::ReadWrite => {}
+        }
+        Ok(())
+    }
+}
+
+/// One stdio MCP server inside the guest. Started on demand by an embedding application.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct McpServer {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    pub command: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+}
+
+pub const MAX_MCP_SERVERS: usize = 16;
+
+/// 1–24 lowercase letters, digits or `-`, so forwarded names stay unambiguous.
+pub fn valid_mcp_name(name: &str) -> bool {
+    (1..=24).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+impl McpServer {
+    pub fn validate(&self, name: &str) -> Result<()> {
+        ensure!(
+            valid_mcp_name(name),
+            "MCP server {name:?}: use 1-24 lowercase letters, digits or -"
+        );
+        ensure!(
+            !self.command.trim().is_empty() && !self.command.contains('\0'),
+            "MCP server {name}: missing command"
+        );
+        ensure!(
+            self.args.len() <= 64 && self.args.iter().all(|a| !a.contains('\0')),
+            "MCP server {name}: at most 64 arguments without NUL"
+        );
+        ensure!(
+            self.description.len() <= 512,
+            "MCP server {name}: description exceeds 512 bytes"
+        );
+        ensure!(
+            self.cwd
+                .as_ref()
+                .is_none_or(|d| d.starts_with('/') && !d.contains('\0')),
+            "MCP server {name}: cwd must be an absolute guest path"
+        );
+        ensure!(
+            self.env.len() <= 64
+                && self.env.iter().all(|(key, value)| !key.is_empty()
+                    && !key.as_bytes()[0].is_ascii_digit()
+                    && key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                    && !value.contains('\0')),
+            "MCP server {name}: invalid environment variable"
+        );
+        Ok(())
+    }
 }
 
 impl Config {
@@ -167,12 +273,22 @@ pub enum Input {
     Keys(Vec<u8>),
     Resize(u16, u16),
     Cancel,
+    /// Close the guest's stdin (end of file). Only meaningful with `Streams::stdin`.
+    Close,
 }
 
 /// The embedding application owns terminal mode, event polling, and output sinks.
 pub trait Streams {
     fn terminal(&self) -> Option<(u16, u16)> {
         None
+    }
+    /// Pipe `Input::Keys` to the guest's stdin without a terminal. Stdout and stderr stay separate.
+    fn stdin(&self) -> bool {
+        false
+    }
+    /// A long-lived helper, such as an MCP server, that must not keep an idle sandbox awake.
+    fn background(&self) -> bool {
+        false
     }
     fn poll(&mut self) -> Result<Option<Input>> {
         Ok(None)

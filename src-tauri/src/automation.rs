@@ -1,7 +1,7 @@
 use cd_automation::Broker;
 use cd_engine::EngineManager;
 use cd_models::mcp::{Admin, Dashboard};
-use cd_models::sandbox::{AgentAction, Inventory, Manage, Review};
+use cd_models::sandbox::{AgentAction, Inventory, Manage, McpAction, McpInventory, Review};
 use std::sync::Arc;
 use tauri::{AppHandle, Manager, State};
 
@@ -27,9 +27,24 @@ pub fn setup(app: &AppHandle, manager: Arc<EngineManager>) {
             Broker::open(dir.join("mcp"), manager, runtime).map_err(super::err)
         });
     if let Ok(service) = &broker {
-        #[cfg(feature = "sandbox")]
         {
             use tauri::Emitter;
+            let mut navigation = service.navigation();
+            let main = app.clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    match navigation.recv().await {
+                        Ok(page) => {
+                            super::host::show_main_window(&main);
+                            if let Err(e) = main.emit(cd_models::events::MCP_NAVIGATE, page) {
+                                eprintln!("MCP navigation: {e}");
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            });
             let mut pending = service.pending();
             let handle = app.clone();
             tauri::async_runtime::spawn(async move {
@@ -115,6 +130,26 @@ pub async fn sandbox_manage(
     {
         let broker = state.0.clone()?;
         tauri::async_runtime::spawn_blocking(move || broker.manage(command).map_err(super::err))
+            .await
+            .map_err(super::err)?
+    }
+    #[cfg(not(feature = "sandbox"))]
+    {
+        let _ = (state, command);
+        Err("Sandboxes require the full edition".into())
+    }
+}
+
+/// Lists and configures the MCP servers forwarded from inside a sandbox.
+#[tauri::command]
+pub async fn sandbox_mcp(
+    state: State<'_, Automation>,
+    command: McpAction,
+) -> Result<McpInventory, String> {
+    #[cfg(feature = "sandbox")]
+    {
+        let broker = state.0.clone()?;
+        tauri::async_runtime::spawn_blocking(move || broker.guest_mcp(command).map_err(super::err))
             .await
             .map_err(super::err)?
     }

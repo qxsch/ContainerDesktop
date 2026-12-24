@@ -445,10 +445,22 @@ struct Execution {
     terminal: bool,
     input: VecDeque<u8>,
     outstanding: usize,
+    // Piped stdin (non-terminal execs started with `stdin`): the write end of
+    // the pipe, the unwritten bytes left of each unacknowledged input chunk,
+    // and whether the host has ended the input.
+    piped: bool,
+    stdin: Option<File>,
+    chunks: VecDeque<usize>,
+    closing: bool,
 }
 
 impl Execution {
-    fn spawn(config: &Setup, argv: &[String], terminal: Option<(u16, u16)>) -> Result<Self> {
+    fn spawn(
+        config: &Setup,
+        argv: &[String],
+        terminal: Option<(u16, u16)>,
+        stdin: bool,
+    ) -> Result<Self> {
         let mut cmd = command(config, argv, terminal.is_some())?;
         if let Some((cols, rows)) = terminal {
             let (mut m, mut s) = (-1, -1);
@@ -484,10 +496,14 @@ impl Execution {
                 terminal: true,
                 input: VecDeque::new(),
                 outstanding: 0,
+                piped: false,
+                stdin: None,
+                chunks: VecDeque::new(),
+                closing: false,
             })
         } else {
             let mut child = cmd
-                .stdin(Stdio::null())
+                .stdin(if stdin { Stdio::piped() } else { Stdio::null() })
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()?;
@@ -499,15 +515,96 @@ impl Execution {
                 .stderr
                 .take()
                 .map(|x| File::from(std::os::fd::OwnedFd::from(x)));
-            Ok(Self {
+            let mut exec = Self {
                 child,
                 out,
                 err,
                 terminal: false,
                 input: VecDeque::new(),
                 outstanding: 0,
-            })
+                piped: stdin,
+                stdin: None,
+                chunks: VecDeque::new(),
+                closing: false,
+            };
+            if let Some(pipe) = exec.child.stdin.take() {
+                let pipe = File::from(std::os::fd::OwnedFd::from(pipe));
+                // The pipe is close-on-exec already, so later execs cannot hold it open.
+                if unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
+                    let err = io::Error::last_os_error();
+                    exec.cancel()?;
+                    return Err(err.into());
+                }
+                exec.stdin = Some(pipe);
+            }
+            Ok(exec)
         }
+    }
+
+    // Queue one piped input chunk. Its `Ack` is returned once it has been written,
+    // or immediately if the process has already closed its stdin.
+    fn pipe(&mut self, link: &mut Link, id: u64, bytes: Vec<u8>) -> Result<()> {
+        ensure!(!self.closing, "input after end of input");
+        ensure!(
+            bytes.len() <= CHUNK && self.chunks.len() < WINDOW,
+            "piped input window exceeded"
+        );
+        if self.stdin.is_none() {
+            return send(link, Message::Exec(id, Exec::Ack));
+        }
+        self.chunks.push_back(bytes.len());
+        self.input.extend(bytes);
+        self.credit(link, id, 0)
+    }
+
+    fn credit(&mut self, link: &mut Link, id: u64, mut written: usize) -> Result<()> {
+        while let Some(left) = self.chunks.front_mut() {
+            if *left > written {
+                *left -= written;
+                break;
+            }
+            written -= *left;
+            self.chunks.pop_front();
+            send(link, Message::Exec(id, Exec::Ack))?;
+        }
+        Ok(())
+    }
+
+    fn close_input(&mut self) {
+        self.closing = true;
+        if self.input.is_empty() {
+            self.stdin = None;
+        }
+    }
+
+    // A process that exits or closes its stdin must not stall or fail the host:
+    // discard what it will never read and release the host's credits.
+    fn discard_input(&mut self, link: &mut Link, id: u64) -> Result<()> {
+        self.stdin = None;
+        self.input.clear();
+        for _ in self.chunks.drain(..) {
+            send(link, Message::Exec(id, Exec::Ack))?;
+        }
+        Ok(())
+    }
+
+    fn write_input(&mut self, link: &mut Link, id: u64) -> Result<()> {
+        while let (Some(pipe), false) = (&mut self.stdin, self.input.is_empty()) {
+            match pipe.write(self.input.as_slices().0) {
+                Ok(0) => break,
+                Ok(n) => {
+                    self.input.drain(..n);
+                    self.credit(link, id, n)?;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => return self.discard_input(link, id),
+            }
+        }
+        if self.closing && self.input.is_empty() {
+            self.stdin = None;
+        }
+        Ok(())
     }
 
     fn cancel(&mut self) -> Result<()> {
@@ -517,7 +614,7 @@ impl Execution {
     }
 
     fn service(&mut self, link: &mut Link, id: u64, ready: &[libc::pollfd]) -> Result<bool> {
-        if ready[0].revents & libc::POLLOUT != 0 {
+        if ready[0].revents & libc::POLLOUT != 0 && self.terminal {
             if let Some(master) = &mut self.out {
                 match master.write(self.input.as_slices().0) {
                     Ok(n) => {
@@ -527,6 +624,9 @@ impl Execution {
                     Err(e) => return Err(e.into()),
                 }
             }
+        }
+        if ready[2].revents != 0 {
+            self.write_input(link, id)?;
         }
         for (file, fd, stderr) in [
             (&mut self.out, ready[0], false),
@@ -642,7 +742,12 @@ impl Session {
     }
 
     fn execution(&mut self, link: &mut Link, id: u64, msg: Exec) -> Result<()> {
-        if let Exec::Start { argv, terminal } = msg {
+        if let Exec::Start {
+            argv,
+            terminal,
+            stdin,
+        } = msg
+        {
             ensure!(!self.paused, "sandbox paused");
             ensure!(
                 !self.execs.contains_key(&id) && self.execs.len() < MAX_EXECS,
@@ -652,8 +757,10 @@ impl Session {
             if cfg.docker && self.engine.is_none() {
                 self.engine = Some(start_engine(cfg)?);
             }
-            self.execs
-                .insert(id, Execution::spawn(cfg, &argv, terminal)?);
+            self.execs.insert(
+                id,
+                Execution::spawn(cfg, &argv, terminal, stdin && terminal.is_none())?,
+            );
             return Ok(());
         }
         // Input and credits may already be in flight at exit.
@@ -662,6 +769,10 @@ impl Session {
         };
         match msg {
             Exec::Ack if exec.outstanding > 0 => exec.outstanding -= 1,
+            // Piped input is accepted while paused: it waits in the pipe until thawed.
+            Exec::Input(bytes) if exec.piped => exec.pipe(link, id, bytes)?,
+            Exec::CloseInput if exec.piped => exec.close_input(),
+            Exec::CloseInput => {}
             Exec::Input(bytes) if exec.terminal && !self.paused => {
                 ensure!(
                     exec.input.len() + bytes.len() <= WINDOW * CHUNK,
@@ -866,6 +977,13 @@ pub fn run() -> Result<()> {
             }
             fds.push(out);
             fds.push(poll(if read { fd(exec.err.as_ref()) } else { -1 }));
+            let mut stdin = poll(if exec.input.is_empty() || exec.terminal {
+                -1
+            } else {
+                fd(exec.stdin.as_ref())
+            });
+            stdin.events = libc::POLLOUT;
+            fds.push(stdin);
             if exec.out.is_none() && exec.err.is_none() {
                 timeout = timeout.min(10);
             }
@@ -906,7 +1024,7 @@ pub fn run() -> Result<()> {
                 }
             }
         }
-        for (id, ready) in ids.into_iter().zip(fds[1..].as_chunks::<2>().0) {
+        for (id, ready) in ids.into_iter().zip(fds[1..].as_chunks::<3>().0) {
             if let Some(exec) = session.execs.get_mut(&id) {
                 match exec.service(&mut link, id, ready) {
                     Ok(false) => continue,

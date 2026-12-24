@@ -53,6 +53,7 @@ build:
   npm: ['@github/copilot']
 runtime:
   command: [copilot]
+  agent: GitHub Copilot CLI
 requiredHttps:
   - github.com
   - api.github.com
@@ -88,10 +89,61 @@ build:
   npm: ['@anthropic-ai/claude-code']
 runtime:
   command: [claude]
+  agent: Claude Code
 requiredHttps: [api.anthropic.com, claude.ai]
 ```
 
 Sign in **inside the named sandbox** if the vendor supports it. The tool and other code with access to its files can read any login state it saves there. Never sign in during a profile build: files left by build commands become part of the shared image. Neither Git history nor live directories should be assumed secret-free.
+
+## Declare the agent and its MCP servers
+
+`runtime.command` is **how the agent is called**: the exact argument list that `cdsbx attach NAME` and **Agents → ① Agent inside → Launch agent** run inside the VM. The desktop shows it next to the launch button so it can be copied. `runtime.agent` names the agent and marks the profile for ①. Without it, `runtime.command` is just the sandbox's default command and the profile is not offered for ①.
+
+`mcpServers` lists stdio MCP servers installed in the image. Container Desktop can forward their tools to an external agent in **③ Tools inside** without installing anything on the host:
+
+```yaml
+version: 1
+kind: Profile
+name: repo-agent
+extends: dev
+build:
+  network: {mode: allowlist, domains: [dl-cdn.alpinelinux.org, registry.npmjs.org]}
+  packages: [bash, nodejs, npm, ripgrep]
+  npm: ['@modelcontextprotocol/server-filesystem']
+runtime:
+  command: [/bin/bash, -l]
+  agent: Repository shell
+  liveMounts: read-only
+mcpServers:
+  files:
+    description: Read and edit /workspace
+    command: mcp-server-filesystem
+    args: [/workspace]
+    env: {NODE_ENV: production}
+```
+
+| Workflow | Profile or sandbox requirements |
+|---|---|
+| ① Agent inside | `runtime.agent` and `runtime.command`. Not available for temporary job VMs. Live host mounts need `runtime.liveMounts`. |
+| ② Disposable jobs | A profile without live mounts, published ports or a workspace. Any base works, including `base`, `dev` and `docker`. |
+| ③ Tools inside | A persistent sandbox. Any profile works; `mcpServers` adds forwarded guest tools. Live host mounts need `runtime.liveMounts`. |
+
+The **Profiles** page shows ①②③ per profile and explains why a workflow is unavailable. The editor validates the recipe while you type.
+
+**Live host mounts and agents.** A sandbox created with `--mount` or a live workspace (`--mode ro|rw`) shares Windows folders with the guest. Any command the agent runs can read them and, if writable, change files that later run on Windows, such as Git hooks or build scripts. Agent access (① and ③) to such a sandbox is therefore denied unless its profile opts in with `runtime.liveMounts`: `deny` (default), `read-only` (every mount must be read-only) or `read-write`. The setting is copied into each sandbox when it is created, so recreate a sandbox after changing it. It is inherited by child profiles, cannot be set in a project file and cannot be combined with `lockdown`. Workspace copies are not live mounts and need no opt-in.
+
+**Guest MCP discovery.** With a ③ sandbox running, **Discover** reads (but does not execute) these definitions inside the guest, in this order of precedence:
+
+1. Servers added manually in the desktop.
+2. The profile's `mcpServers`.
+3. `/etc/cdsbx/mcp.d/*.json` (image-wide, e.g. written by `build.commands`).
+4. `~/.config/cdsbx/mcp.d/*.json` (the guest user).
+5. `.mcp.json` in the working directory (`mcpServers`).
+6. `.vscode/mcp.json` in the working directory (`servers`).
+
+The `mcp.d` files use the `.mcp.json` format: `{"mcpServers": {"name": {"command": "...", "args": [], "env": {}, "cwd": "/workspace"}}}`. Names use 1–24 lowercase letters, digits or `-`; a duplicate name is shadowed by the higher-precedence definition. HTTP/SSE servers and VS Code `${input:...}` placeholders are listed as unsupported. Executables on `PATH` named `mcp-server-*`, `*-mcp` or `*-mcp-server` are only suggestions; add one explicitly to use it.
+
+**All discovered servers and tools are forwarded by default; opt out per server or per tool.** Only opt-outs and manually added servers are saved, so new tools appear automatically. They are forwarded as `guest_<server>_<tool>` and refreshed when a server reports a changed tool list. Forwarded tools are equivalent to `sandbox_exec`, which a handed-over sandbox always grants: opting out limits what the agent sees, it is not a security boundary. The VM, its network policy and the host transfer folders are. Treat guest tool output as untrusted. Guest servers start on demand, stop after 10 idle minutes and when the sandbox stops, and do not keep an idle sandbox awake.
 
 ## Restrict HTTPS to one operation instead of an entire domain
 
@@ -155,6 +207,9 @@ The two allow rules above are **independent**. Putting `domains` and `destinatio
 | `build.packages`, `build.npm`, `build.commands` | Run in this order in the builder only. Packages and npm entries are strings. Each command is a list of arguments, e.g. `[['/bin/sh', '-ec', 'mkdir -p /opt/tools']]`. Use exact package versions where possible. |
 | `build.network`, `build.environment` | Builder-only grants and non-secret settings. The builder defaults to offline and never inherits runtime network permissions, workspaces, live mounts or login state. |
 | `runtime.command` | Default argument list for `run` and `attach`. `start` boots a VM; `attach` starts the configured command, not a replay of a previous terminal. |
+| `runtime.agent` | Display name (up to 64 characters) of the agent that `runtime.command` launches. Marks the profile for ① Agent inside. Requires an effective `runtime.command`. Inherited by children. |
+| `runtime.liveMounts` | Profiles only. `deny` (default), `read-only` or `read-write`: whether agents (① and ③) may use sandboxes from this profile that have live host mounts. Rejected with `lockdown`. |
+| `mcpServers` | Up to 16 stdio MCP servers by name (1–24 lowercase letters, digits or `-`), each with `command` and optional `args`, `env`, absolute `cwd` and `description`. Merged by name across parents. Not started during builds. |
 | `runtime.user`, `runtime.workdir` | Guest `user` or `root`, and an absolute Linux directory. Default directory `/workspace`. Docker access is effectively guest root. |
 | `environment` | Non-secret guest environment values, merged by key. Quote strings like `"1"`. Plans, records and inspection output are not secret stores. |
 | `requiredHttps` | Exact DNS names, not URLs, paths, wildcards or IP addresses. Requirements accumulate across parents. They declare mandatory HTTPS on port 443, not a guarantee that a service is online. |

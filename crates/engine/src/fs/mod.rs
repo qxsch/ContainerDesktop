@@ -122,6 +122,14 @@ impl Engine {
         Ok(self.image_index(id).await?.summary(id))
     }
 
+    /// Use the same export for layer totals and the size of the merged filesystem.
+    pub async fn image_efficiency(&self, id: &str) -> Result<(ImageLayers, u64)> {
+        let index = self.image_index(id).await?;
+        let summary = index.summary(id);
+        let visible = tokio::task::spawn_blocking(move || index.visible_bytes()).await?;
+        Ok((summary, visible))
+    }
+
     pub async fn fs_list(&self, target: &FsTarget, path: &str) -> Result<FsListing> {
         let path = util::normalize(path);
         match target {

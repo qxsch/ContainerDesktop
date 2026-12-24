@@ -214,6 +214,8 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(
     let mut s = broker.state.lock().unwrap();
     s.sessions.remove(&id);
     s.grants.remove(&id);
+    s.reviews.retain(|_, r| r.session != id);
+    s.notify();
     s.log(
         if mode == 3 { "Sandbox agent" } else { &client },
         "Disconnected",
