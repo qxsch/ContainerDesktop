@@ -232,7 +232,11 @@ pub fn init(store: Store) {
             store.soft_reload();
         }
     });
-    api::listen::<PullProgress>(events::PULL, move |progress| store.pull.set(Some(progress)));
+    api::listen::<(u32, PullProgress)>(events::PULL, move |(id, progress)| {
+        if id != 0 && store.pull.with_untracked(|(active, _)| *active == id) {
+            store.pull.set((id, Some(progress)));
+        }
+    });
     api::listen::<ToolInstallProgress>(events::TOOL_INSTALL, move |progress| {
         store.tool_installs.update(|m| {
             if matches!(progress.phase.as_str(), "done" | "failed") {

@@ -78,20 +78,34 @@ pub fn init(store: Store) -> ImageOps {
         }
     });
     // Pins belong to one engine, so they are read again whenever the engine or its connection changes.
+    let engine = Memo::new(move |_| store.status.with(|s| (s.connected, s.endpoint.clone())));
     Effect::new(move |_| {
-        let _ = store.status.with(|s| (s.connected, s.context.clone()));
+        engine.track();
         ops.refresh_pins(store);
     });
     ops
 }
 
 impl ImageOps {
+    pub fn clear_engine_views(self) {
+        self.menu.set(None);
+        self.retag.set(None);
+        self.pull.set(None);
+        self.pins.set(Vec::new());
+        self.pins_error.set(None);
+    }
+
     pub fn refresh_pins(self, store: Store) {
-        if !store.connected() {
+        if !store.status.with_untracked(|s| s.connected) {
             return;
         }
+        let source = store.engine_scope();
         leptos::task::spawn_local(async move {
-            match api::image_pins().await {
+            let result = api::image_pins().await;
+            if store.engine_scope() != source {
+                return;
+            }
+            match result {
                 Ok(pins) => {
                     self.pins.set(pins);
                     self.pins_error.set(None);
@@ -119,7 +133,7 @@ impl ImageOps {
                 store.toast(kind, text);
             }
         }
-        if job.state != ImageJobState::Failed {
+        if !shown && job.state != ImageJobState::Failed {
             let linger = if job.state == ImageJobState::Done { DONE_LINGER } else { CANCELLED_LINGER };
             let id = job.id.clone();
             set_timeout(move || self.dismiss(&id), linger);
@@ -159,14 +173,14 @@ impl ImageOps {
     /// Starts a pull and shows it in the dialog, opening the dialog when needed.
     pub fn start_pull(self, store: Store, reference: String) {
         self.menu.set(None);
-        self.pull.update(|p| {
-            let dialog = p.get_or_insert_with(|| PullDialog { initial: reference.clone(), ..Default::default() });
-            dialog.job = None;
-            dialog.error = None;
-            dialog.starting = true;
-        });
+        let source = store.engine_scope();
+        self.pull.set(Some(PullDialog { initial: reference.clone(), starting: true, ..Default::default() }));
         leptos::task::spawn_local(async move {
-            match api::image_pull(&reference).await {
+            let result = api::image_pull(&reference).await;
+            let waiting = store.engine_scope() == source && self.pull.with_untracked(|p| {
+                p.as_ref().is_some_and(|d| d.starting && d.initial == reference)
+            });
+            match result {
                 Ok(job) => {
                     let id = job.id.clone();
                     self.jobs.update(|l| {
@@ -174,22 +188,13 @@ impl ImageOps {
                             l.push(job);
                         }
                     });
-                    self.pull.update(|p| {
-                        if let Some(dialog) = p {
-                            dialog.job = Some(id);
-                            dialog.starting = false;
-                        }
-                    });
+                    if waiting {
+                        self.pull.set(Some(PullDialog { initial: reference, job: Some(id), ..Default::default() }));
+                    }
                 }
                 Err(e) => {
-                    let open = self.pull.with_untracked(|p| p.is_some());
-                    if open {
-                        self.pull.update(|p| {
-                            if let Some(dialog) = p {
-                                dialog.starting = false;
-                                dialog.error = Some(e);
-                            }
-                        });
+                    if waiting {
+                        self.pull.set(Some(PullDialog { initial: reference, error: Some(e), ..Default::default() }));
                     } else {
                         store.toast(ToastKind::Bad, e);
                     }
@@ -237,14 +242,20 @@ impl ImageOps {
         if images.is_empty() {
             return;
         }
+        let source = store.engine_scope();
         leptos::task::spawn_local(async move {
             let mut done = Vec::new();
             let mut failure = None;
             for image in &images {
+                if store.engine_scope() != source {
+                    return store.toast(ToastKind::Info, "Engine changed. Remaining pin changes skipped.");
+                }
                 match api::image_pin(&image.id, pinned).await {
                     Ok(pins) => {
-                        self.pins.set(pins);
-                        self.pins_error.set(None);
+                        if store.engine_scope() == source {
+                            self.pins.set(pins);
+                            self.pins_error.set(None);
+                        }
                         done.push(crate::pages::images::image_label(image));
                     }
                     Err(e) => {
@@ -281,7 +292,9 @@ impl ImageOps {
 /// Whether the Pull dialog follows `job`: it is the pull the dialog started, or the dialog is still waiting for the
 /// backend to name its pull.
 pub fn dialog_follows(pull: &Option<PullDialog>, job: &ImageJob) -> bool {
-    job.kind == ImageJobKind::Pull && pull.as_ref().is_some_and(|d| d.job.as_deref() == Some(job.id.as_str()) || (d.starting && d.job.is_none()))
+    job.kind == ImageJobKind::Pull && pull.as_ref().is_some_and(|d| {
+        d.job.as_deref() == Some(job.id.as_str()) || (d.starting && d.job.is_none() && d.initial == job.subject)
+    })
 }
 
 /// Adds a job to the list, or replaces the one with the same ID. A job that ended is never put back to running by a
@@ -550,8 +563,9 @@ mod tests {
         let other = ImageJob { id: "j2".into(), ..job(ImageJobKind::Pull, ImageJobState::Running) };
         assert!(dialog_follows(&Some(dialog.clone()), &job(ImageJobKind::Pull, ImageJobState::Running)));
         assert!(!dialog_follows(&Some(dialog), &other));
-        let starting = PullDialog { starting: true, ..Default::default() };
+        let starting = PullDialog { initial: "nginx:latest".into(), starting: true, ..Default::default() };
         assert!(dialog_follows(&Some(starting.clone()), &other), "the pull it is starting has no ID yet");
+        assert!(!dialog_follows(&Some(starting.clone()), &ImageJob { subject: "redis:7".into(), ..other.clone() }));
         assert!(!dialog_follows(&Some(starting), &job(ImageJobKind::Save, ImageJobState::Running)));
         assert!(!dialog_follows(&None, &other));
     }

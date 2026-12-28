@@ -334,7 +334,7 @@ pub mod events {
     pub const UPDATE_PROMPT: &str = "cd://update-prompt";
     /// An `S2sStatus` while an Azure connection is being set up, changed or removed.
     pub const S2S: &str = "cd://s2s";
-    /// A `PullProgress` while an image is pulled for a new container.
+    /// A `(request_id, PullProgress)` while an image is pulled for a container dialog.
     pub const PULL: &str = "cd://pull";
     /// An `ImageJob` snapshot whenever a pull, a save or a load of images moves on.
     pub const IMAGE_JOB: &str = "cd://image-job";

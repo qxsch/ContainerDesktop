@@ -108,15 +108,11 @@ pub(super) fn Browser(host: String) -> impl IntoView {
         tag.set(reference.clone());
         inspect.set(Some((repo.get_untracked().trim().into(), reference)));
     };
+    let ops = expect_context::<crate::pages::image_ops::ImageOps>();
     let pull = move |value: String| {
-        transfer(
-            store,
-            panel,
-            Request::Pull {
-                repository: repo.get_untracked().trim().into(),
-                tag: value,
-            },
-        )
+        let separator = if valid_digest(&value) { '@' } else { ':' };
+        let reference = format!("{}/{}{separator}{value}", panel.host.get_value(), repo.get_untracked().trim());
+        ops.start_pull(store, reference);
     };
     let can_pull = move || store.connected() && !busy();
     view! {
@@ -173,7 +169,7 @@ pub(super) fn Browser(host: String) -> impl IntoView {
                 <div class="reg-line">
                     <input class="input mono" aria-label="Tag or digest" placeholder="Tag or sha256 digest" prop:value=move || tag.get() on:input=move |ev| tag.set(event_target_value(&ev))/>
                     <button class="btn primary" disabled=move || busy() || !valid_repository(repo.get().trim()) || tag.get().trim().is_empty() on:click=move |_| open(tag.get_untracked().trim().into())>"Inspect"</button>
-                    <button class="btn" disabled=move || !can_pull() || !valid_repository(repo.get().trim()) || !valid_tag(tag.get().trim()) on:click=move |_| pull(tag.get_untracked().trim().into())><Icon name="download" size=15/>"Pull"</button>
+                    <button class="btn" disabled=move || !can_pull() || !valid_repository(repo.get().trim()) || !tag.with(|v| valid_tag(v.trim()) || valid_digest(v.trim())) on:click=move |_| pull(tag.get_untracked().trim().into())><Icon name="download" size=15/>"Pull"</button>
                 </div>
                 <Show when=move || !store.connected()><p class="muted">"Connect an engine to pull or push. Remote inspection is still available."</p></Show>
                 {move || tags.get().map(|list| {

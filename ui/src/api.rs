@@ -308,14 +308,14 @@ pub async fn create_volume(request: &VolumeCreate) -> Result<String, String> {
     call("create_volume", &serde_json::json!({ "request": request })).await
 }
 /// Pulls the image first when the engine does not have it; `events::PULL` tells how far that is.
-pub async fn create_container(request: &ContainerCreate) -> Result<ContainerCreated, String> {
-    call("create_container", &serde_json::json!({ "request": request })).await
+pub async fn create_container(request: &ContainerCreate, request_id: u32) -> Result<ContainerCreated, String> {
+    call("create_container", &serde_json::json!({ "request": request, "request_id": request_id })).await
 }
 pub async fn container_template(id: &str) -> Result<ContainerTemplate, String> {
     call("container_template", &Id { id }).await
 }
-pub async fn edit_container(request: &ContainerEdit) -> Result<ContainerCreated, String> {
-    call("edit_container", &serde_json::json!({ "request": request })).await
+pub async fn edit_container(request: &ContainerEdit, request_id: u32) -> Result<ContainerCreated, String> {
+    call("edit_container", &serde_json::json!({ "request": request, "request_id": request_id })).await
 }
 pub async fn commit_container(id: &str, reference: &str) -> Result<String, String> {
     call("commit_container", &serde_json::json!({ "id": id, "reference": reference })).await

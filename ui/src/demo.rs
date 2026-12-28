@@ -15,6 +15,7 @@ pub(crate) struct Demo {
     pub(crate) configs: HashMap<String, ContainerCreate>,
     paused: HashSet<String>,
     pub(crate) images: Vec<ImageSummary>,
+    pub(crate) image_pins: Vec<ImagePin>,
     pub(crate) volumes: Vec<VolumeSummary>,
     pub(crate) networks: Vec<NetworkSummary>,
     cache: Vec<BuildCacheEntry>,
@@ -46,6 +47,11 @@ pub(crate) enum DemoEngine {
 impl DemoEngine {
     pub(crate) fn current() -> Self {
         SELECTED.with_borrow(|s| if s == "desktop-linux" { Self::Desktop } else { Self::Default })
+    }
+
+    pub(crate) fn context(self) -> ContextInfo {
+        let [default, desktop] = contexts();
+        if self == Self::Desktop { desktop } else { default }
     }
 
     pub(crate) fn with<R>(self, f: impl FnOnce(&mut Demo) -> R) -> R {
@@ -174,7 +180,9 @@ impl Demo {
                 shared: i % 3 == 0,
             })
             .collect();
-        Demo { containers, configs: HashMap::new(), paused: HashSet::new(), images, volumes, networks, cache, phase: 0.0 }
+        let image_pins = images.iter().filter(|i| i.repo_tags.iter().any(|t| t == "node:22-alpine"))
+            .map(|i| ImagePin { id: i.id.clone(), label: i.repo_tags[0].clone(), pinned: i.created }).collect();
+        Demo { containers, configs: HashMap::new(), paused: HashSet::new(), images, image_pins, volumes, networks, cache, phase: 0.0 }
     }
 }
 
@@ -287,8 +295,7 @@ fn select_context(name: String) -> Result<String, String> {
 
 fn info() -> EngineInfo {
     let desktop = DemoEngine::current() == DemoEngine::Desktop;
-    let [default, docker] = contexts();
-    let context = if desktop { docker } else { default };
+    let context = DemoEngine::current().context();
     let (running, total) = with(|d| (d.containers.iter().filter(|c| c.state == "running").count() as u32, d.containers.len() as u32));
     EngineInfo {
         context: context.name,

@@ -88,12 +88,7 @@ impl Engine {
     }
 }
 
-pub async fn execute(
-    engine: Option<Engine>,
-    host: &str,
-    request: Request,
-    report: impl Fn(PullProgress) + Send + Sync,
-) -> Result<Response> {
+pub async fn execute(engine: Option<Engine>, host: &str, request: Request) -> Result<Response> {
     let engine = || engine.as_ref().context("Connect a container engine first");
     if let Request::Mirrors { save } = request {
         return Ok(Response::Mirrors(
@@ -106,8 +101,7 @@ pub async fn execute(
     | Request::Referrers { repository, .. }
     | Request::Files { repository, .. }
     | Request::Filesystem { repository, .. }
-    | Request::Push { repository, .. }
-    | Request::Pull { repository, .. } = &request
+    | Request::Push { repository, .. } = &request
     {
         ensure!(
             valid_repository(repository),
@@ -124,12 +118,6 @@ pub async fn execute(
         }
         Request::Logout => auth::set(host, None),
         Request::UseDocker => auth::reset(host),
-        Request::Pull { repository, tag } => {
-            ensure!(valid_tag(&tag), "Invalid image tag");
-            let reference = format!("{host}/{repository}:{tag}");
-            engine()?.registry_pull(&reference, &report).await?;
-            return Ok(Response::Message(format!("Pulled {reference}")));
-        }
         Request::Push { id, repository, tag } => return engine()?.push(host, &repository, &tag, &id).await,
         other => {
             let public = matches!(other, Request::Repositories { .. }) && matches!(host, HUB | "ghcr.io" | "quay.io");
@@ -176,10 +164,10 @@ mod tests {
     async fn login_and_anonymous_mode_never_return_credentials() {
         let host = "session.example";
         auth::set(host, Some(auth::basic(host, "fixture", "fixture-only").unwrap()));
-        let response = execute(None, host, Request::Status, |_| {}).await.unwrap();
+        let response = execute(None, host, Request::Status).await.unwrap();
         assert_eq!(serde_json::to_string(&response).unwrap(), r#"{"Status":"Session login"}"#);
         assert!(auth::get(host, true).await.unwrap().1.is_some());
-        execute(None, host, Request::Logout, |_| {}).await.unwrap();
+        execute(None, host, Request::Logout).await.unwrap();
         assert!(auth::get(host, true).await.unwrap().1.is_none());
         auth::reset(host);
     }

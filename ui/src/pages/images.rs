@@ -258,21 +258,20 @@ pub fn Images() -> impl IntoView {
                     }.into_any()
                 }}
             </div>
-            {move || {
-                let n = selection.count();
-                (n > 0).then(|| {
-                    let all_pinned = ops.pins.with(|p| selected().iter().all(|i| image_ops::is_pinned(p, &i.id)));
-                    view! {
-                        <div class="bulk-bar" role="toolbar" aria-label="Selected rows">
-                            <span class="bulk-count"><strong>{n}</strong>{format!(" {} selected", if n == 1 { "image".to_string() } else { "images".to_string() })}</span>
-                            <button class="btn ghost sm" on:click=move |_| selection.clear()>"Clear"</button>
-                            <button class="btn sm" title="Save the selected images into one TAR archive" on:click=move |_| ops.save(store, selection.keys())><Icon name="save" size=15/>"Save TAR"</button>
-                            <button class="btn sm" title="Pinned images are never removed by the app's prune" on:click=move |_| ops.set_pinned(store, selected(), !all_pinned)><Icon name="pin" size=15/>{if all_pinned { "Unpin" } else { "Pin" }}</button>
-                            <button class="btn danger sm" on:click=move |_| delete_selected()><Icon name="trash" size=15/>{format!("Delete {n}")}</button>
-                        </div>
-                    }
-                })
-            }}
+            {bulk_bar_with(selection, "image", delete_selected, move |n| {
+                let all_pinned = ops.pins.with(|p| selected().iter().all(|i| image_ops::is_pinned(p, &i.id)));
+                view! {
+                    {(n == 2).then(|| view! {
+                        <button class="btn sm" title="Compare in table order" on:click=move |_| {
+                            if let [base, target] = selection.keys().as_slice() {
+                                store.open_image_comparison(base.clone(), target.clone());
+                            }
+                        }><Icon name="layers" size=15/>"Compare"</button>
+                    })}
+                    <button class="btn sm" title="Save the selected images into one TAR archive" on:click=move |_| ops.save(store, selection.keys())><Icon name="save" size=15/>"Save TAR"</button>
+                    <button class="btn sm" title="Pinned images are never removed by the app's prune" on:click=move |_| ops.set_pinned(store, selected(), !all_pinned)><Icon name="pin" size=15/>{if all_pinned { "Unpin" } else { "Pin" }}</button>
+                }
+            })}
         </div>
     }
 }

@@ -45,10 +45,6 @@ pub enum Request {
         repository: String,
         layers: Vec<String>,
     },
-    Pull {
-        repository: String,
-        tag: String,
-    },
     Push {
         id: String,
         repository: String,

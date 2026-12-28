@@ -171,22 +171,32 @@ fn CreateContainerDialog(initial: ContainerCreate, source: Option<ContainerTempl
     }
     {
         let open = open.clone();
+        let scope = store.engine_scope();
         leptos::task::spawn_local(async move {
-            if let Ok(list) = api::list_images().await {
-                store.images.set(list);
-                store.images_loaded.set(true);
+            let (images, networks, available) = futures_util::join!(api::list_images(), api::list_networks(), api::list_volumes());
+            if !open.load(Ordering::Relaxed) || store.engine_scope() != scope {
+                return;
             }
-            if let Ok(list) = api::list_networks().await {
-                store.networks.set(list);
+            match images {
+                Ok(list) => {
+                    store.images.set(list);
+                    store.images_loaded.set(true);
+                }
+                Err(e) => store.toast(ToastKind::Bad, format!("Cannot list images: {e}")),
             }
-            if let Ok(list) = api::list_volumes().await {
-                if open.load(Ordering::Relaxed) {
+            match networks {
+                Ok(list) => store.networks.set(list),
+                Err(e) => store.toast(ToastKind::Bad, format!("Cannot list networks: {e}")),
+            }
+            match available {
+                Ok(list) => {
                     let mut names = volumes.get_untracked();
                     names.extend(list.into_iter().map(|v| v.name));
                     names.sort();
                     names.dedup();
                     volumes.set(names);
                 }
+                Err(e) => store.toast(ToastKind::Bad, format!("Cannot list volumes: {e}")),
             }
         });
     }
@@ -303,29 +313,33 @@ fn CreateContainerDialog(initial: ContainerCreate, source: Option<ContainerTempl
     let apply = move |request: ContainerCreate, edit: Option<ContainerEdit>| {
         busy.set(true);
         error.set(None);
-        store.pull.set(None);
+        let request_id = next_id();
+        store.pull.set((request_id, None));
+        let scope = store.engine_scope();
         let open = open.clone();
         leptos::task::spawn_local(async move {
             let result = match &edit {
-                Some(edit) => api::edit_container(edit).await,
-                None => api::create_container(&request).await,
+                Some(edit) => api::edit_container(edit, request_id).await,
+                None => api::create_container(&request, request_id).await,
             };
-            store.pull.set(None);
-            let still_open = open.load(Ordering::Relaxed);
+            if store.pull.with_untracked(|(id, _)| *id == request_id) {
+                store.pull.set((0, None));
+            }
+            let still_open = open.load(Ordering::Relaxed) && store.engine_scope() == scope;
             match result {
                 Ok(created) => {
                     let what = if editing { "updated" } else if created.started { "started" } else { "created" };
                     store.toast(ToastKind::Ok, format!("Container {} {what}", created.name));
-                    if let Some(edit) = edit.filter(|_| editing) {
+                    if let Some(edit) = edit.filter(|_| editing && still_open) {
                         if edit.source.id != created.id && store.drawer.get_untracked().as_ref() == Some(&edit.source.id) {
                             store.open_container(created.id, Some("config"));
                         }
                     }
                     if still_open {
                         store.container_create.set(None);
-                    }
-                    if store.page.get_untracked() != Page::Containers {
-                        store.go(Page::Containers);
+                        if store.page.get_untracked() != Page::Containers {
+                            store.go(Page::Containers);
+                        }
                     }
                     store.reload();
                 }
@@ -363,12 +377,12 @@ fn CreateContainerDialog(initial: ContainerCreate, source: Option<ContainerTempl
         });
     };
 
-    let pulling = move || store.pull.with(|p| p.as_ref().is_some_and(|p| !p.done));
+    let pulling = move || store.pull.with(|(_, p)| p.as_ref().is_some_and(|p| !p.done));
     let pull_block = move || {
         if !busy.get() {
             return None;
         }
-        let progress = store.pull.get().filter(|p| !p.done)?;
+        let progress = store.pull.get().1.filter(|p| !p.done)?;
         let percent = progress.percent();
         let mut detail = vec![progress.status.clone()];
         if progress.total > 0 {
@@ -642,12 +656,15 @@ fn CreateVolumeDialog(target: VolumeTarget) -> impl IntoView {
             match api::create_volume(&request).await {
                 Ok(created) => {
                     store.toast(ToastKind::Ok, format!("Volume {} created", display_name(&created)));
-                    store.volume_create.set(None);
-                    if let Some(callback) = on_created {
-                        callback.run(created);
+                    if !busy.is_disposed() {
+                        store.volume_create.set(None);
+                        if let Some(callback) = on_created {
+                            callback.run(created);
+                        }
                     }
                     store.reload();
                 }
+                Err(e) if busy.is_disposed() => store.toast(ToastKind::Bad, e),
                 Err(e) => {
                     error.set(Some(e));
                     busy.set(false);

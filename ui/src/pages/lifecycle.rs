@@ -63,18 +63,22 @@ fn live_change(store: Store, source: &ContainerTemplate, config: ContainerCreate
     }
     let request = ContainerEdit { source: source.clone(), config, duplicate: false };
     store.run(async move {
-        let result = api::edit_container(&request).await?;
+        let result = api::edit_container(&request, 0).await?;
         Ok(format!("Updated {} in place", result.name))
     });
 }
 
 fn open(store: Store, id: String, action: Action) {
     store.container_create.set(None);
+    let scope = store.engine_scope();
     leptos::task::spawn_local(async move {
         let source = match api::container_template(&id).await {
             Ok(source) => source,
             Err(e) => return store.toast(ToastKind::Bad, e),
         };
+        if store.engine_scope() != scope || store.container_create.with_untracked(Option::is_some) {
+            return;
+        }
         let old = &source.config;
         match action {
             Action::Rename => {

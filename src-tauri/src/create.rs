@@ -17,11 +17,11 @@ pub async fn create_volume(state: State<'_, AppState>, request: VolumeCreate) ->
 
 /// Pulls the image first when needed, telling the window how far the pull is.
 #[tauri::command(rename_all = "snake_case")]
-pub async fn create_container(app: AppHandle, state: State<'_, AppState>, request: ContainerCreate) -> Result<ContainerCreated, String> {
+pub async fn create_container(app: AppHandle, state: State<'_, AppState>, request: ContainerCreate, request_id: u32) -> Result<ContainerCreated, String> {
     let engine = state.engine()?;
     engine
         .container_create(&request, move |progress| {
-            let _ = app.emit(events::PULL, progress);
+            let _ = app.emit(events::PULL, (request_id, progress));
         })
         .await
         .map_err(err)
@@ -33,9 +33,9 @@ pub async fn container_template(state: State<'_, AppState>, id: String) -> Resul
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn edit_container(app: AppHandle, state: State<'_, AppState>, request: ContainerEdit) -> Result<ContainerCreated, String> {
+pub async fn edit_container(app: AppHandle, state: State<'_, AppState>, request: ContainerEdit, request_id: u32) -> Result<ContainerCreated, String> {
     state.engine()?.edit_container(&request, move |progress| {
-        let _ = app.emit(events::PULL, progress);
+        let _ = app.emit(events::PULL, (request_id, progress));
     }).await.map_err(err)
 }
 

@@ -325,8 +325,8 @@ pub struct Store {
     pub network_create: RwSignal<bool>,
     pub container_create: RwSignal<Option<ContainerDialog>>,
     pub volume_create: RwSignal<Option<VolumeTarget>>,
-    /// How far the image pull of the container being created has come.
-    pub pull: RwSignal<Option<PullProgress>>,
+    /// Only the current dialog's request can update its progress. Hidden jobs keep running.
+    pub pull: RwSignal<(u32, Option<PullProgress>)>,
     /// Scanners being downloaded, by name.
     pub tool_installs: RwSignal<std::collections::HashMap<String, ToolInstallProgress>>,
     pub compose: RwSignal<Option<Vec<ComposeProject>>>,
@@ -445,7 +445,7 @@ impl Store {
             network_create: RwSignal::new(false),
             container_create: RwSignal::new(None),
             volume_create: RwSignal::new(None),
-            pull: RwSignal::new(None),
+            pull: RwSignal::new((0, None)),
             tool_installs: RwSignal::new(Default::default()),
             compose: RwSignal::new(None),
             compose_selected: RwSignal::new(load_pref("cd.compose").filter(|p| !p.is_empty())),
@@ -533,9 +533,10 @@ impl Store {
 
     /// Closes the New container dialog. A request that is still pulling its image goes on without it.
     pub fn close_container_dialog(&self) {
-        if self.pull.with_untracked(|p| p.as_ref().is_some_and(|p| !p.done)) {
+        if self.pull.with_untracked(|(_, p)| p.as_ref().is_some_and(|p| !p.done)) {
             self.toast(ToastKind::Info, "Still pulling the image. The operation continues in the background.");
         }
+        self.pull.set((0, None));
         self.container_create.set(None);
     }
 
@@ -585,27 +586,30 @@ impl Store {
         }));
     }
 
+    /// Snapshot for asynchronous views and batches. The preference can change before the next status event.
+    pub fn engine_scope(&self) -> (String, String, String) {
+        self.status.with_untracked(|s| (s.context.clone(), s.endpoint.clone(), self.context_pref.get_untracked()))
+    }
+
     /// Deletes several things one after another, marking each busy until it is done, then reports
     /// once: how many went, and why the first that could not be deleted stayed. `jobs` holds the
     /// busy key, the name to report and the deletion of each.
     pub fn delete_many(&self, noun: &'static str, jobs: Vec<(String, String, Job)>) {
         let store = *self;
         let total = jobs.len();
-        let source = store.status.get_untracked();
-        let selection = store.context_pref.get_untracked();
+        let source = store.engine_scope();
         store.busy.update(|b| b.extend(jobs.iter().map(|j| j.0.clone())));
         leptos::task::spawn_local(async move {
             let mut failed: Vec<(String, String)> = Vec::new();
             for (key, name, job) in jobs {
-                let same_engine = store.status.with_untracked(|s| s.context == source.context && s.endpoint == source.endpoint)
-                    && store.context_pref.with_untracked(|pref| *pref == selection);
+                let same_engine = store.engine_scope() == source;
                 let result = if same_engine { job.await } else { Err("Engine changed; deletion skipped.".into()) };
                 store.busy.update(|b| {
                     b.remove(&key);
                 });
                 match result {
                     Ok(()) => {
-                        if store.drawer.get_untracked().as_deref() == Some(key.as_str()) {
+                        if store.engine_scope() == source && store.drawer.get_untracked().as_deref() == Some(key.as_str()) {
                             store.drawer.set(None);
                         }
                     }
@@ -663,8 +667,13 @@ impl Store {
         self.prompt.set(None);
         self.drawer.set(None);
         self.image_drawer.set(None);
+        self.image_compare_with.set(String::new());
+        if let Some(ops) = crate::pages::image_ops::current() {
+            ops.clear_engine_views();
+        }
         self.files.set(None);
         self.container_create.set(None);
+        self.pull.set((0, None));
         self.volume_create.set(None);
         self.network_detail.set(None);
         self.network_topology.set(None);

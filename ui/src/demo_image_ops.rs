@@ -2,7 +2,7 @@
 //! loading from TAR archives, retagging, and pins that the prune honours. It plays the same jobs and events as the
 //! real backend, so the window behaves the same without an engine.
 
-use crate::demo::{arg_str, emit, ok, with};
+use crate::demo::{arg_str, emit, ok, rnd, with, DemoEngine};
 use crate::demo_create::sleep;
 use cd_models::*;
 use serde_json::Value;
@@ -13,10 +13,8 @@ use std::collections::HashSet;
 struct State {
     jobs: Vec<ImageJob>,
     cancelled: HashSet<String>,
-    pins: Vec<ImagePin>,
     next: u64,
     loads: u32,
-    seeded: bool,
 }
 
 thread_local! {
@@ -29,10 +27,6 @@ fn state<R>(f: impl FnOnce(&mut State) -> R) -> R {
 
 fn now() -> i64 {
     (js_sys::Date::now() / 1000.0) as i64
-}
-
-fn rnd() -> f64 {
-    js_sys::Math::random()
 }
 
 /// A stable 64-digit hex string for a name, so pulling the same name again gives the same image.
@@ -49,26 +43,13 @@ fn hex_of(seed: &str) -> String {
     out.chars().take(64).collect()
 }
 
-/// The pin the demo starts with: an unused image, so a prune shows what a pin does.
-fn seed() {
-    let first = state(|s| !std::mem::replace(&mut s.seeded, true));
-    if !first {
-        return;
-    }
-    let pinned = with(|d| d.images.iter().find(|i| i.repo_tags.iter().any(|t| t == "node:22-alpine")).map(|i| (i.id.clone(), i.repo_tags[0].clone())));
-    if let Some((id, label)) = pinned {
-        state(|s| s.pins.push(ImagePin { id, label, pinned: now() - 3 * 86_400 }));
-    }
-}
-
 /// Drops the pin of an image that was removed.
 pub(crate) fn forget(id: &str) {
     let id = normalize_image_id(id);
-    state(|s| s.pins.retain(|p| normalize_image_id(&p.id) != id));
+    with(|d| d.image_pins.retain(|p| normalize_image_id(&p.id) != id));
 }
 
 pub fn handle(cmd: &str, args: &Value) -> Result<String, String> {
-    seed();
     match cmd {
         "image_jobs" => ok(state(|s| s.jobs.clone())),
         "image_job_cancel" => {
@@ -94,8 +75,8 @@ pub fn handle(cmd: &str, args: &Value) -> Result<String, String> {
         "image_retag" => retag(args),
         "image_pins" => {
             let present: HashSet<String> = with(|d| d.images.iter().map(|i| normalize_image_id(&i.id)).collect());
-            state(|s| s.pins.retain(|p| present.contains(&normalize_image_id(&p.id))));
-            ok(state(|s| s.pins.clone()))
+            with(|d| d.image_pins.retain(|p| present.contains(&normalize_image_id(&p.id))));
+            ok(with(|d| d.image_pins.clone()))
         }
         "image_pin" => pin(args),
         _ => Err(format!("demo: unknown command {cmd}")),
@@ -105,6 +86,7 @@ pub fn handle(cmd: &str, args: &Value) -> Result<String, String> {
 // ---------- Jobs ----------
 
 fn begin(kind: ImageJobKind, subject: &str, path: &str, status: &str) -> ImageJob {
+    let context = DemoEngine::current().context();
     let job = state(|s| {
         s.next += 1;
         let prefix = match kind {
@@ -112,7 +94,11 @@ fn begin(kind: ImageJobKind, subject: &str, path: &str, status: &str) -> ImageJo
             ImageJobKind::Save => "save",
             ImageJobKind::Load => "load",
         };
-        let job = ImageJob { id: format!("{prefix}-{}-{}", now(), s.next), kind, subject: subject.into(), path: path.into(), status: status.into(), started: now(), ..Default::default() };
+        let job = ImageJob {
+            id: format!("{prefix}-{}-{}", now(), s.next),
+            context: context.name, endpoint: context.endpoint, kind,
+            subject: subject.into(), path: path.into(), status: status.into(), started: now(), ..Default::default()
+        };
         s.jobs.push(job.clone());
         job
     });
@@ -166,24 +152,27 @@ fn cancelled(id: &str) -> bool {
 
 fn pull(reference: &str) -> Result<String, String> {
     let reference = parse_reference(reference)?.reference();
-    if let Some(running) = state(|s| s.jobs.iter().find(|j| j.kind == ImageJobKind::Pull && j.running() && j.subject == reference).cloned()) {
+    let engine = DemoEngine::current();
+    let endpoint = engine.context().endpoint;
+    if let Some(running) = state(|s| s.jobs.iter().find(|j| j.kind == ImageJobKind::Pull && j.running() && j.endpoint == endpoint && j.subject == reference).cloned()) {
         return ok(running);
     }
     let job = begin(ImageJobKind::Pull, &reference, "", "Starting");
     let id = job.id.clone();
-    leptos::task::spawn_local(async move { run_pull(id, reference).await });
+    leptos::task::spawn_local(async move { run_pull(engine, id, reference).await });
     ok(job)
 }
 
-async fn run_pull(id: String, reference: String) {
+async fn run_pull(engine: DemoEngine, id: String, reference: String) {
     let (repository, tag) = split_image(&reference);
+    let private = repository.split_once('/').is_some_and(|(host, _)| host.starts_with("private.") && !crate::demo_registry::logged_in(host));
     sleep(450).await;
     if cancelled(&id) {
         return finish(&id, ImageJobState::Cancelled, "", "");
     }
-    if repository.contains("no-such") || repository.contains("nonexistent") || repository.starts_with("private.") {
+    if repository.contains("no-such") || repository.contains("nonexistent") || private {
         sleep(300).await;
-        let why = if repository.starts_with("private.") {
+        let why = if private {
             format!("Head \"https://{}/v2/{}/manifests/{tag}\": unauthorized: authentication required", repository.split('/').next().unwrap_or_default(), repository.split_once('/').map_or("", |(_, rest)| rest))
         } else {
             format!("pull access denied for {repository}, repository does not exist or may require 'docker login'")
@@ -194,7 +183,7 @@ async fn run_pull(id: String, reference: String) {
         return finish(&id, ImageJobState::Failed, &format!("manifest for {repository}:{tag} not found: manifest unknown: manifest unknown"), "");
     }
     let wanted = canonical_image(&reference);
-    let local = with(|d| d.images.iter().find(|i| i.repo_tags.iter().any(|t| canonical_image(t) == wanted)).map(|i| i.id.clone()));
+    let local = engine.with(|d| d.images.iter().find(|i| i.repo_tags.iter().any(|t| canonical_image(t) == wanted)).map(|i| i.id.clone()));
     if let Some(image_id) = local {
         update(&id, |job| job.status = "Up to date".into());
         sleep(700).await;
@@ -226,9 +215,10 @@ async fn run_pull(id: String, reference: String) {
         }
     }
     let image_id = format!("sha256:{}", hex_of(&wanted));
-    with(|d| {
+    engine.with(|d| {
         if !d.images.iter().any(|i| i.id == image_id) {
-            d.images.insert(0, ImageSummary { id: image_id.clone(), repo_tags: vec![format!("{repository}:{tag}")], size: total + (rnd() * 40_000_000.0) as u64, created: now() - 86_400 * 3, in_use: 0, dangling: false });
+            let name = if reference.contains('@') { reference } else { format!("{repository}:{tag}") };
+            d.images.insert(0, ImageSummary { id: image_id.clone(), repo_tags: vec![name], size: total + (rnd() * 40_000_000.0) as u64, created: now() - 86_400 * 3, in_use: 0, dangling: false });
         }
     });
     finish(&id, ImageJobState::Done, "", &image_id);
@@ -270,6 +260,7 @@ fn save(args: &Value) -> Result<String, String> {
 /// Stands in for the native file dialog: it always "picks" a demo archive. Every second one is cut short, to show how
 /// a failed load is reported.
 fn load() -> Result<String, String> {
+    let engine = DemoEngine::current();
     let n = state(|s| {
         s.loads += 1;
         s.loads
@@ -299,10 +290,13 @@ fn load() -> Result<String, String> {
         }
         update(&id, |job| job.status = "Importing".into());
         sleep(700).await;
+        if cancelled(&id) {
+            return finish(&id, ImageJobState::Cancelled, "", "");
+        }
         let loaded = [("registry.example.com/acme/worker:1.0", 214u64), ("busybox:1.37", 4)];
         for (tag, mb) in loaded {
             let wanted = canonical_image(tag);
-            with(|d| {
+            engine.with(|d| {
                 if !d.images.iter().any(|i| i.repo_tags.iter().any(|t| canonical_image(t) == wanted)) {
                     d.images.insert(0, ImageSummary { id: format!("sha256:{}", hex_of(&wanted)), repo_tags: vec![tag.to_string()], size: mb * 1_000_000, created: now() - 86_400 * 11, in_use: 0, dangling: false });
                 }
@@ -355,23 +349,22 @@ fn pin(args: &Value) -> Result<String, String> {
     let pinned = args.get("pinned").and_then(|v| v.as_bool()).unwrap_or(true);
     if !pinned {
         forget(&id);
-        return ok(state(|s| s.pins.clone()));
+        return ok(with(|d| d.image_pins.clone()));
     }
     let image = with(|d| d.images.iter().find(|i| normalize_image_id(&i.id) == id).cloned()).ok_or_else(|| "No such image.".to_string())?;
     let label = image.repo_tags.first().cloned().unwrap_or_else(|| short_id(&image.id));
-    state(|s| {
-        if !s.pins.iter().any(|p| normalize_image_id(&p.id) == id) {
-            s.pins.push(ImagePin { id: image.id.clone(), label, pinned: now() });
+    with(|d| {
+        if !d.image_pins.iter().any(|p| normalize_image_id(&p.id) == id) {
+            d.image_pins.push(ImagePin { id: image.id.clone(), label, pinned: now() });
         }
-        ok(s.pins.clone())
+        ok(d.image_pins.clone())
     })
 }
 
 /// The prune of the demo engine: what no container uses goes, except what is pinned.
 pub fn prune(args: &Value) -> Result<String, String> {
-    seed();
     let all = args.get("all_unused").and_then(|v| v.as_bool()).unwrap_or(false);
-    let pins = state(|s| s.pins.clone());
+    let pins = with(|d| d.image_pins.clone());
     let (reclaimed, deleted, kept) = with(|d| {
         let pinned = |i: &ImageSummary| pins.iter().any(|p| normalize_image_id(&p.id) == normalize_image_id(&i.id));
         let eligible = |i: &ImageSummary| i.in_use == 0 && (all || i.dangling);

@@ -382,7 +382,7 @@ impl Engine {
     }
 
     pub async fn remove_image(&self, id: &str, force: bool) -> Result<()> {
-        let o = qp::RemoveImageOptionsBuilder::default().force(force).build();
+        let o = qp::RemoveImageOptionsBuilder::default().force(force).noprune(true).build();
         self.docker.remove_image(id, Some(o), None).await.map_err(|e| anyhow!("{e}"))?;
         Ok(())
     }

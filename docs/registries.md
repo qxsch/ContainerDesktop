@@ -26,7 +26,9 @@ Browsing supports Basic and Bearer authentication over HTTPS. Token endpoints mu
 
 Choose a platform, then **Browse image filesystem** to download all its layers and see the paths left after overwrites and deletions. Filter by path, or choose **Browse files** on a single tar or gzip layer to see only its changes, including whiteouts. **Preview** downloads the file's source layer again to read a regular text file up to 64 KiB. No layers are imported, extracted to disk or run. Per layer the limits are 128 MiB compressed, 512 MiB expanded, 50,000 entries and 4 MiB of paths. The merged view allows up to 128 layers, 512 MiB compressed, 1 GiB expanded, 100,000 entries and 8 MiB of paths in total. Artifact previews are limited to 4 MiB and metadata responses to 8 MiB. Zstd layers are unsupported.
 
-**Pull** imports the selected tag into the connected engine. To publish, open **Images → Local**, choose the image's **Push to a registry** action, select the destination registry and enter a repository and tag. Confirm the full destination. Publishing may replace an existing remote tag; it refuses to overwrite another local image's tag. A new local destination tag remains even if the upload fails.
+**Pull** imports the selected tag or SHA-256 digest into the connected engine. It shares the [local image](../README.md#local-images) pull dialog and job progress. Hide the dialog to keep working or cancel the pull. Switching engines leaves the job on its original engine.
+
+To publish, open **Images → Local**, choose the image's **Push to a registry** action, select the destination registry and enter a repository and tag. Confirm the full destination. Publishing may replace an existing remote tag; it refuses to overwrite another local image's tag. A new local destination tag remains even if the upload fails.
 
 ## Docker Hub mirrors
 

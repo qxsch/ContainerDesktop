@@ -100,7 +100,7 @@ impl Engine {
             if !tags.iter().any(|t| t == old) {
                 outcome.warning = format!("The tag was added. {old} is not a tag of this image, so it was left alone.");
             } else {
-                let options = qp::RemoveImageOptionsBuilder::default().force(false).build();
+                let options = qp::RemoveImageOptionsBuilder::default().force(false).noprune(true).build();
                 match docker.remove_image(old, Some(options), None).await {
                     Ok(_) => outcome.removed = Some(old.to_string()),
                     Err(e) => outcome.warning = format!("The tag was added, but {old} could not be removed: {}", said(e)),
@@ -269,7 +269,8 @@ impl Engine {
             let references = if tags.is_empty() { vec![image.id.clone()] } else { tags };
             let mut removed = false;
             for reference in &references {
-                let options = qp::RemoveImageOptionsBuilder::default().force(false).build();
+                // A dangling parent can itself be pinned. Never let Docker prune ancestors implicitly.
+                let options = qp::RemoveImageOptionsBuilder::default().force(false).noprune(true).build();
                 match docker.remove_image(reference, Some(options), None).await {
                     Ok(items) => removed |= items.iter().any(|i| i.deleted.is_some()),
                     // In use, needed by another image, or already gone: the engine's prune skips these quietly too.

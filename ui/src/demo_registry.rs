@@ -1,7 +1,7 @@
 //! Browser-only fixtures. Never keep a login secret or contact a real registry.
 
 use crate::demo::{emit, ok, with};
-use cd_models::{events, registry::*, ImageSummary};
+use cd_models::{events, registry::*};
 use serde_json::{json, Value};
 use std::{cell::RefCell, collections::HashMap};
 
@@ -14,6 +14,10 @@ struct Demo {
 
 thread_local! {
     static REGISTRIES: RefCell<Demo> = RefCell::new(Demo::default());
+}
+
+pub(crate) fn logged_in(host: &str) -> bool {
+    REGISTRIES.with_borrow(|db| db.mode.get(host).is_some_and(|mode| mode == "Session login (demo)"))
 }
 
 fn digest(n: u8) -> String {
@@ -172,25 +176,6 @@ impl Demo {
                 }
                 emit(events::CHANGED, &());
                 return Ok(Response::Message(format!("Pushed {name} (demo)")));
-            }
-            Request::Pull { repository, tag } => {
-                let name = format!("{host}/{repository}:{tag}");
-                with(|d| {
-                    if !d.images.iter().any(|i| i.repo_tags.contains(&name)) {
-                        d.images.insert(
-                            0,
-                            ImageSummary {
-                                id: format!("sha256:{:064x}", d.images.len() + 100),
-                                repo_tags: vec![name.clone()],
-                                size: 12_000_000,
-                                created: (js_sys::Date::now() / 1000.) as i64,
-                                ..Default::default()
-                            },
-                        );
-                    }
-                });
-                emit(events::CHANGED, &());
-                return Ok(Response::Message(format!("Pulled {name} (demo)")));
             }
         }
         Ok(Response::Status(

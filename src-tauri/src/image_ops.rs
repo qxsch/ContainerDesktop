@@ -2,7 +2,7 @@
 //! shows other pages; retagging; the pins that protect images from pruning; and the prune that honours them.
 //!
 //! Files are chosen in a native dialog that this module opens itself, so the window never hands in a path to write
-//! or read. Private registries are not handled here: a pull goes through `Engine::pull_image` (see `pull_job`).
+//! or read. Pulls use the same registry access settings as the registry browser.
 
 use crate::{err, AppState};
 use cd_engine::image_pins::PinStore;
@@ -40,7 +40,7 @@ struct JobTable {
 }
 
 impl JobTable {
-    fn add(&mut self, kind: ImageJobKind, subject: &str, path: &str, status: &str, started: i64) -> (ImageJob, Arc<Notify>) {
+    fn add(&mut self, (context, endpoint): (&str, &str), kind: ImageJobKind, subject: &str, path: &str, status: &str, started: i64) -> (ImageJob, Arc<Notify>) {
         self.next += 1;
         let prefix = match kind {
             ImageJobKind::Pull => "pull",
@@ -50,6 +50,8 @@ impl JobTable {
         let job = ImageJob {
             id: format!("{prefix}-{started}-{}", self.next),
             kind,
+            context: context.to_owned(),
+            endpoint: endpoint.to_owned(),
             subject: subject.to_string(),
             path: path.to_string(),
             status: status.to_string(),
@@ -88,8 +90,9 @@ impl JobTable {
         Some(job)
     }
 
-    fn running_pull(&self, reference: &str) -> Option<ImageJob> {
-        self.entries.iter().map(|e| &e.job).find(|j| j.kind == ImageJobKind::Pull && j.running() && j.subject == reference).cloned()
+    fn running_pull(&self, endpoint: &str, reference: &str) -> Option<ImageJob> {
+        self.entries.iter().map(|e| &e.job)
+            .find(|j| j.kind == ImageJobKind::Pull && j.running() && j.endpoint == endpoint && j.subject == reference).cloned()
     }
 
     fn cancel(&self, id: &str) {
@@ -123,18 +126,14 @@ fn update(app: &AppHandle, id: &str, change: impl FnOnce(&mut ImageJob)) {
     }
 }
 
-fn start(app: &AppHandle, kind: ImageJobKind, subject: &str, path: &str, status: &str) -> (ImageJob, Arc<Notify>) {
-    let (job, cancel) = table().add(kind, subject, path, status, now());
-    let _ = app.emit(events::IMAGE_JOB, &job);
-    (job, cancel)
-}
-
 /// Runs the work in the background and records how it ended. A cancelled job drops its work at the next await, which
 /// closes the request to the engine and, for an archive, removes the file that was being written.
-fn run_job<Fut>(app: AppHandle, id: String, cancel: Arc<Notify>, work: Fut)
+fn run_job<Fut>(app: AppHandle, job: &ImageJob, cancel: Arc<Notify>, work: Fut)
 where
     Fut: Future<Output = Result<String, String>> + Send + 'static,
 {
+    let _ = app.emit(events::IMAGE_JOB, job);
+    let id = job.id.clone();
     tauri::async_runtime::spawn(async move {
         let outcome = tokio::select! {
             result = work => Some(result),
@@ -186,8 +185,6 @@ pub fn image_job_dismiss(id: String) -> bool {
 
 // ---------- Pull ----------
 
-/// The pull of one image. This is the only place the app starts a pull of its own: a pull that needs the registry's
-/// sign-in goes here, in place of `pull_image`.
 async fn pull_job(app: AppHandle, engine: Engine, id: String, reference: String) -> Result<String, String> {
     let report = {
         let (app, id) = (app.clone(), id.clone());
@@ -201,9 +198,8 @@ async fn pull_job(app: AppHandle, engine: Engine, id: String, reference: String)
             })
         }
     };
-    engine.pull_image(&reference, &report).await.map_err(err)?;
-    // The ID of what was pulled, for the window to find it by.
-    Ok(engine.inspect_image(&reference).await.map(|image| image.id).unwrap_or_default())
+    engine.registry_pull(&reference, &report).await.map_err(err)?;
+    engine.inspect_image(&reference).await.map(|image| image.id).map_err(err)
 }
 
 /// Starts pulling an image as a background job and returns it: the one entry point for every pull of the app, so local
@@ -212,11 +208,14 @@ async fn pull_job(app: AppHandle, engine: Engine, id: String, reference: String)
 /// is checked here, so a typo never reaches the engine.
 pub(crate) fn begin_pull(app: &AppHandle, engine: Engine, reference: &str) -> Result<ImageJob, String> {
     let reference = parse_reference(reference)?.reference();
-    if let Some(running) = table().running_pull(&reference) {
-        return Ok(running);
-    }
-    let (job, cancel) = start(app, ImageJobKind::Pull, &reference, "", "Starting");
-    run_job(app.clone(), job.id.clone(), cancel, pull_job(app.clone(), engine, job.id.clone(), reference));
+    let (job, cancel) = {
+        let mut jobs = table();
+        if let Some(running) = jobs.running_pull(&engine.endpoint, &reference) {
+            return Ok(running);
+        }
+        jobs.add((&engine.context, &engine.endpoint), ImageJobKind::Pull, &reference, "", "Starting", now())
+    };
+    run_job(app.clone(), &job, cancel, pull_job(app.clone(), engine, job.id.clone(), reference));
     Ok(job)
 }
 
@@ -260,10 +259,11 @@ pub async fn image_save(app: AppHandle, state: State<'_, AppState>, window: taur
     let Some(destination) = dialog::choose_save(&window, "Save images to a TAR archive", &archive_name(&labels), start_in).await? else {
         return Ok(None);
     };
-    let (job, cancel) = start(&app, ImageJobKind::Save, &file_name(&destination), &destination.to_string_lossy(), "Writing");
-    let id = job.id.clone();
+    let (job, cancel) = table().add(
+        (&engine.context, &engine.endpoint), ImageJobKind::Save, &file_name(&destination), &destination.to_string_lossy(), "Writing", now(),
+    );
     let work = {
-        let (app, id) = (app.clone(), id.clone());
+        let (app, id) = (app.clone(), job.id.clone());
         async move {
             let report = {
                 let (app, id) = (app.clone(), id.clone());
@@ -273,7 +273,7 @@ pub async fn image_save(app: AppHandle, state: State<'_, AppState>, window: taur
             Ok(destination.to_string_lossy().to_string())
         }
     };
-    run_job(app, id, cancel, work);
+    run_job(app, &job, cancel, work);
     Ok(Some(job))
 }
 
@@ -286,10 +286,11 @@ pub async fn image_load(app: AppHandle, state: State<'_, AppState>, window: taur
         return Ok(None);
     };
     let source = PathBuf::from(picked);
-    let (job, cancel) = start(&app, ImageJobKind::Load, &file_name(&source), &source.to_string_lossy(), "Sending");
-    let id = job.id.clone();
+    let (job, cancel) = table().add(
+        (&engine.context, &engine.endpoint), ImageJobKind::Load, &file_name(&source), &source.to_string_lossy(), "Sending", now(),
+    );
     let work = {
-        let (app, id) = (app.clone(), id.clone());
+        let (app, id) = (app.clone(), job.id.clone());
         async move {
             let report = {
                 let (app, id) = (app.clone(), id.clone());
@@ -304,7 +305,7 @@ pub async fn image_load(app: AppHandle, state: State<'_, AppState>, window: taur
             Ok(engine.images_load(&source, &report).await.map_err(err)?.join("\n"))
         }
     };
-    run_job(app, id, cancel, work);
+    run_job(app, &job, cancel, work);
     Ok(Some(job))
 }
 
@@ -319,6 +320,14 @@ pub async fn image_retag(state: State<'_, AppState>, id: String, target: String,
 
 // ---------- Pins ----------
 
+// Serialize the engine inventory read with changes to its pins and with prune.
+static PINS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn pin_key(engine: &Engine) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(&engine.endpoint))
+}
+
 fn pin_store(app: &AppHandle) -> Result<PinStore, String> {
     Ok(PinStore::new(app.path().app_local_data_dir().map_err(err)?.join("image-pins.json")))
 }
@@ -328,16 +337,19 @@ fn pin_store(app: &AppHandle) -> Result<PinStore, String> {
 pub async fn image_pins(app: AppHandle, state: State<'_, AppState>) -> Result<Vec<ImagePin>, String> {
     let engine = state.engine()?;
     let store = pin_store(&app)?;
+    let _guard = PINS.lock().await;
+    let key = pin_key(&engine);
     let present = engine.image_ids().await.map_err(err)?;
-    store.forget_missing(&engine.context, &present).map_err(err)?;
-    store.list(&engine.context).map_err(err)
+    store.forget_missing(&key, &present).map_err(err)?;
+    store.list(&key).map_err(err)
 }
 
 /// Takes the pins of images that are gone off the list, so a later pull of the same content is not silently protected.
 /// It is a tidy-up: a failure leaves the pins as they were, which only ever protects more.
 pub async fn drop_stale_pins(app: &AppHandle, engine: &Engine) {
+    let _guard = PINS.lock().await;
     let (Ok(store), Ok(present)) = (pin_store(app), engine.image_ids().await) else { return };
-    let _ = store.forget_missing(&engine.context, &present);
+    let _ = store.forget_missing(&pin_key(engine), &present);
 }
 
 /// Pins or unpins an image of the selected engine, and returns that engine's pins.
@@ -345,19 +357,22 @@ pub async fn drop_stale_pins(app: &AppHandle, engine: &Engine) {
 pub async fn image_pin(app: AppHandle, state: State<'_, AppState>, id: String, pinned: bool) -> Result<Vec<ImagePin>, String> {
     let engine = state.engine()?;
     let store = pin_store(&app)?;
+    let _guard = PINS.lock().await;
+    let key = pin_key(&engine);
     if !pinned {
-        return store.unpin(&engine.context, &id).map_err(err);
+        return store.unpin(&key, &id).map_err(err);
     }
     // The ID comes from the engine, so the pin is on the image itself and not on a name that can move.
     let image = engine.inspect_image(&id).await.map_err(err)?;
     let label = image.repo_tags.first().cloned().unwrap_or_else(|| short_id(&image.id));
-    store.pin(&engine.context, &image.id, &label, now()).map_err(err)
+    store.pin(&key, &image.id, &label, now()).map_err(err)
 }
 
 /// The app's image prune. Without pins this is exactly the engine's own prune. With pins the images are removed one
 /// by one, leaving the pinned ones out. Pins that cannot be read stop the prune, as pinned images could go otherwise.
 pub async fn prune(app: &AppHandle, engine: &Engine, all_unused: bool) -> Result<ImagePrune, String> {
-    let keep = pin_store(app)?.ids(&engine.context).map_err(err)?;
+    let _guard = PINS.lock().await;
+    let keep = pin_store(app)?.ids(&pin_key(engine)).map_err(err)?;
     if keep.is_empty() {
         let pruned = engine.prune_images(all_unused).await.map_err(err)?;
         return Ok(ImagePrune { reclaimed: pruned.reclaimed, deleted: pruned.deleted, ..Default::default() });
@@ -482,7 +497,7 @@ mod tests {
     use super::*;
 
     fn add(table: &mut JobTable, kind: ImageJobKind, subject: &str) -> ImageJob {
-        table.add(kind, subject, "", "Starting", 100).0
+        table.add(("default", "engine-a"), kind, subject, "", "Starting", 100).0
     }
 
     #[test]
@@ -492,11 +507,12 @@ mod tests {
         let second = add(&mut table, ImageJobKind::Save, "nginx.tar");
         assert_ne!(first.id, second.id);
         assert!(first.id.starts_with("pull-") && second.id.starts_with("save-"));
-        assert_eq!(table.running_pull("nginx:latest").map(|j| j.id), Some(first.id.clone()));
-        assert!(table.running_pull("redis:7").is_none());
-        assert!(table.running_pull("nginx.tar").is_none(), "a save is not a pull");
+        assert_eq!(table.running_pull("engine-a", "nginx:latest").map(|j| j.id), Some(first.id.clone()));
+        assert!(table.running_pull("engine-b", "nginx:latest").is_none(), "do not join a transfer on a different engine");
+        assert!(table.running_pull("engine-a", "redis:7").is_none());
+        assert!(table.running_pull("engine-a", "nginx.tar").is_none(), "a save is not a pull");
         table.change(&first.id, |j| j.state = ImageJobState::Done);
-        assert!(table.running_pull("nginx:latest").is_none(), "a finished pull can be started again");
+        assert!(table.running_pull("engine-a", "nginx:latest").is_none(), "a finished pull can be started again");
     }
 
     #[test]
@@ -535,11 +551,11 @@ mod tests {
     #[tokio::test]
     async fn cancelling_wakes_only_a_running_job() {
         let mut table = JobTable::default();
-        let (job, cancel) = table.add(ImageJobKind::Pull, "a", "", "Starting", 1);
+        let (job, cancel) = table.add(("default", "engine-a"), ImageJobKind::Pull, "a", "", "Starting", 1);
         table.cancel(&job.id);
         tokio::time::timeout(std::time::Duration::from_secs(1), cancel.notified()).await.expect("the job is told to stop");
 
-        let (done, finished) = table.add(ImageJobKind::Pull, "b", "", "Starting", 1);
+        let (done, finished) = table.add(("default", "engine-a"), ImageJobKind::Pull, "b", "", "Starting", 1);
         table.change(&done.id, |j| j.state = ImageJobState::Done);
         table.cancel(&done.id);
         assert!(tokio::time::timeout(std::time::Duration::from_millis(50), finished.notified()).await.is_err());

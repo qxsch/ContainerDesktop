@@ -238,6 +238,8 @@ pub enum ImageJobState {
 pub struct ImageJob {
     pub id: String,
     pub kind: ImageJobKind,
+    pub context: String,
+    pub endpoint: String,
     /// The reference being pulled, or the file name of the archive.
     pub subject: String,
     /// What it is doing now, such as "Downloading" or "Writing".

@@ -109,7 +109,7 @@ fn PullImageDialog() -> impl IntoView {
     let run_container = move || {
         if let Some(j) = job.get_untracked() {
             ops.close_pull();
-            store.container_create.set(Some(j.subject));
+            store.container_create.set(Some(ContainerDialog::New(j.subject)));
         }
     };
 
@@ -266,9 +266,12 @@ fn RetagDialog() -> impl IntoView {
                     if !done.warning.is_empty() {
                         store.toast(ToastKind::Info, done.warning);
                     }
-                    ops.retag.set(None);
+                    if !busy.is_disposed() {
+                        ops.retag.set(None);
+                    }
                     store.reload();
                 }
+                Err(e) if busy.is_disposed() => store.toast(ToastKind::Bad, e),
                 Err(e) => {
                     error.set(Some(e));
                     busy.set(false);
@@ -420,6 +423,7 @@ fn JobCard(id: String) -> impl IntoView {
         let (cancel_id, dismiss_id, retry_id) = (j.id.clone(), j.id.clone(), j.id.clone());
         let (subject, path, kind, state) = (j.subject.clone(), j.path.clone(), j.kind, j.state);
         let detail = job_detail(&j);
+        let here = store.status.with(|s| s.connected && j.endpoint == s.endpoint);
         Some(view! {
             <div class=tone role="status">
                 <div class="iop-job-head">
@@ -432,14 +436,15 @@ fn JobCard(id: String) -> impl IntoView {
                 {j.running().then(|| view! {
                     <div class=if percent.is_some() { "bar" } else { "bar wait" }><i style=percent.map(|p| format!("width:{p:.1}%")).unwrap_or_default()></i></div>
                 })}
-                {(!detail.is_empty()).then(|| view! { <div                 class=if state == ImageJobState::Failed { "iop-job-error" } else { "pull-sub" }>{detail}</div> })}
-                                <div class="iop-job-actions">
+                {(!here).then(|| view! { <div class="pull-sub">{format!("Engine: {}", j.context)}</div> })}
+                {(!detail.is_empty()).then(|| view! { <div class=if state == ImageJobState::Failed { "iop-job-error" } else { "pull-sub" }>{detail}</div> })}
+                <div class="iop-job-actions">
                     {j.running().then(|| view! {
                         <button class="btn sm" on:click=move |_| ops.cancel(&cancel_id)>"Cancel"</button>
                     })}
-                    {(state == ImageJobState::Done && kind == ImageJobKind::Pull).then(|| {
+                    {(here && state == ImageJobState::Done && kind == ImageJobKind::Pull).then(|| {
                         let subject = subject.clone();
-                        view! { <button class="btn sm" on:click=move |_| store.container_create.set(Some(subject.clone()))><Icon name="play" size=13/>"Run a container"</button> }
+                        view! { <button class="btn sm" on:click=move |_| store.container_create.set(Some(ContainerDialog::New(subject.clone())))><Icon name="play" size=13/>"Run a container"</button> }
                     })}
                     {(state == ImageJobState::Done && kind == ImageJobKind::Save && !path.is_empty()).then(|| {
                         let path = path.clone();
@@ -454,11 +459,11 @@ fn JobCard(id: String) -> impl IntoView {
                             }><Icon name="folder" size=13/>"Show in folder"</button>
                         }
                     })}
-                    {(state == ImageJobState::Failed && kind == ImageJobKind::Pull).then(|| {
+                    {(here && state == ImageJobState::Failed && kind == ImageJobKind::Pull).then(|| {
                         let subject = subject.clone();
                         view! { <button class="btn sm" on:click=move |_| { ops.dismiss(&retry_id); ops.start_pull(store, subject.clone()) }>"Try again"</button> }
                     })}
-                    {(state == ImageJobState::Failed && kind == ImageJobKind::Load).then(|| {
+                    {(here && state == ImageJobState::Failed && kind == ImageJobKind::Load).then(|| {
                         let retry_id = j.id.clone();
                         view! { <button class="btn sm" on:click=move |_| { ops.dismiss(&retry_id); ops.load(store) }>"Choose another file…"</button> }
                     })}

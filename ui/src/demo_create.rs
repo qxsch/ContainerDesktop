@@ -57,11 +57,11 @@ pub fn create_volume(args: &Value) -> Result<String, String> {
 }
 
 /// Plays a pull the way the engine reports it: bytes come in, then the layers are unpacked.
-async fn pull(image: &str) {
+async fn pull(image: &str, request_id: u32) {
     let total = 24_000_000 + (rnd() * 60_000_000.0) as u64;
     let layers = 5 + (rnd() * 4.0) as u32;
-    let progress = |status: &str, current: u64, layers_done: u32, done: bool| PullProgress { image: image.to_string(), status: status.to_string(), current, total, layers, layers_done, done };
-    emit(events::PULL, &PullProgress { image: image.to_string(), status: "Starting".into(), ..Default::default() });
+    let progress = |status: &str, current: u64, layers_done: u32, done: bool| (request_id, PullProgress { image: image.to_string(), status: status.to_string(), current, total, layers, layers_done, done });
+    emit(events::PULL, &progress("Starting", 0, 0, false));
     sleep(250).await;
     let steps = 24u32;
     for step in 1..=steps {
@@ -179,7 +179,8 @@ pub async fn create_container(args: &Value, editing: bool) -> Result<String, Str
     let local = engine.with(|d| d.images.iter().any(|i| i.repo_tags.iter().any(|t| canonical_image(t) == wanted)));
     let pulled = request.pull_always || !local;
     if pulled {
-        pull(&image).await;
+        let request_id = serde_json::from_value(args["request_id"].clone()).map_err(|e| e.to_string())?;
+        pull(&image, request_id).await;
         if !local {
             engine.with(|d| {
                 d.images.insert(

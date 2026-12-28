@@ -389,6 +389,7 @@ async fn a_prune_never_touches_a_pinned_image_or_one_in_use() {
     let outcome = mock.engine().await.prune_images_except(true, &keep).await.unwrap();
 
     let removed = deletions(&mock);
+    assert!(mock.seen().iter().filter(|r| r.method == "DELETE").all(|r| r.path.contains("noprune=true")), "an untagged parent may be pinned");
     assert_eq!(removed, ["/images/spare:1", "/images/spare:latest", "/images/sha256:ddd", "/images/parent:1", "/images/broken:1"]);
     assert!(!removed.iter().any(|c| c.contains("pinned:1") || c.contains("sha256:aaa")), "the pinned image is not even asked about");
     assert!(!removed.iter().any(|c| c.contains("busy:1") || c.contains("sha256:111") || c.contains("sha256:ccc")), "images of containers stay");
