@@ -503,7 +503,7 @@ pub fn handle(cmd: &str, args_json: &str) -> Result<String, String> {
         | "build_history" | "build_history_remove" | "pick_path" => crate::demo_ops::handle(cmd, &args),
         "gpu_report" | "container_gpu" | "gpu_snapshot" | "gpu_watch" | "debug_shell_check" => crate::demo_gpu::handle(cmd, &args).unwrap_or_else(|| Err(format!("Unknown command {cmd}"))),
         "exec_write" | "exec_resize" | "exec_stop" if crate::demo_gpu::owns(&arg_str(&args, "session")) => crate::demo_gpu::exec(cmd, &args),
-        "exec_start" if crate::demo_gpu::exec_refused(&args).is_some() => Err(crate::demo_gpu::exec_refused(&args).unwrap_or_default()),
+        "exec_start" if crate::demo_gpu::lacks_shell(&args) => crate::demo_gpu::exec_without_shell(),
         "engine_status" => ok(status()),
         "engine_info" => ok(info()),
         "list_contexts" => ok(contexts()),

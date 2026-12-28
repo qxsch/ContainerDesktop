@@ -125,7 +125,7 @@ pub enum Failure {
 
 pub fn classify(message: &str) -> Failure {
     let text = message.to_ascii_lowercase();
-    if text.contains("could not select device driver") {
+    if text.contains("could not select device driver") || text.contains("no known gpu vendor") || text.contains("failed to discover gpu vendor") {
         Failure::DriverMissing
     } else if text.contains("cdi") && (text.contains("unresolvable") || text.contains("unknown") || text.contains("not found") || text.contains("no such")) {
         Failure::CdiMissing
@@ -651,6 +651,7 @@ mod tests {
     #[test]
     fn engine_messages_say_what_is_missing() {
         assert_eq!(classify(r#"could not select device driver "" with capabilities: [[gpu]]"#), Failure::DriverMissing);
+        assert_eq!(classify("failed to discover GPU vendor from CDI: no known GPU vendor found"), Failure::DriverMissing, "Docker 29 on an engine without the toolkit");
         assert_eq!(classify("CDI device injection failed: unresolvable CDI devices nvidia.com/gpu=all"), Failure::CdiMissing);
         assert_eq!(classify("nvidia-container-cli: initialization error: nvml error: driver not loaded"), Failure::NoDevice);
         assert_eq!(classify("Failed to initialize NVML: Driver/library version mismatch"), Failure::NoDevice);

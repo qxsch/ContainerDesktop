@@ -24,15 +24,15 @@ const NAME_LABEL: &str = "dev.containerdesktop.debug-name";
 
 /// What the user sees when the shell opens. `TARGET` is the root of the container being debugged.
 const ENTRY: &str = r#"export TARGET=/proc/1/root PS1='[debug] \w # '
-printf '\033[1mDebug shell for %s\033[0m \033[2m(%s)\033[0m\r\n' "$CD_TARGET_NAME" "$CD_TARGET_ID"
+printf '\033[1mDebug shell for %s\033[0m \033[2m(%s)\033[0m\n' "$CD_TARGET_NAME" "$CD_TARGET_ID"
 if ls /proc/1/root/ >/dev/null 2>&1; then
   cd /proc/1/root
-  printf '  files      you are in the container root (also $TARGET)\r\n'
+  printf '  files      you are in the container root (also $TARGET)\n'
 else
-  printf '  files      not readable: the container refused access to its processes\r\n'
+  printf '  files      not readable: the container refused access to its processes\n'
 fi
-printf '  processes  ps shows the container'"'"'s processes\r\n'
-printf '  safety     changes to the target may persist after the helper is removed\r\n\r\n'
+printf '  processes  ps shows the container'"'"'s processes\n'
+printf '  safety     changes to the target may persist after the helper is removed\n\n'
 if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi"#;
 
 /// Why a debug shell cannot open on this container, what it shares, and notes for the user.

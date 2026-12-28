@@ -1,7 +1,6 @@
 //! The Debug tab of a container: a shell for containers that have none (distroless, scratch).
 //!
-//! A temporary helper container joins the container's process and network namespaces, so the container and its image
-//! stay as they are. The terminal is the one of the Terminal tab; only how its session starts differs.
+//! The helper supplies the tools without rebuilding the image. It can modify the running workload and its mounts.
 
 use crate::api;
 use crate::components::*;
@@ -47,6 +46,11 @@ pub async fn start(id: &str, image: &str, cols: u32, rows: u32, pull: data::Pull
 /// Whether a failed terminal start means the container has no shell.
 pub fn is_missing_shell(error: &str) -> bool {
     error.contains("executable file not found")
+}
+
+/// Docker can accept the exec request but report a missing executable in the terminal stream.
+pub fn session_lacks_shell(exit_code: Option<i64>, output: &str) -> bool {
+    matches!(exit_code, Some(126 | 127)) && is_missing_shell(output)
 }
 
 #[component]
@@ -164,6 +168,15 @@ mod tests {
     fn a_missing_shell_is_recognised_in_the_engines_words() {
         assert!(is_missing_shell(r#"OCI runtime exec failed: exec failed: unable to start container process: exec: "sh": executable file not found in $PATH: unknown"#));
         assert!(!is_missing_shell("container is paused"));
+    }
+
+    #[test]
+    fn a_session_that_ended_for_want_of_a_shell_is_recognised() {
+        let real = "OCI runtime exec failed: exec failed: unable to start container process: exec: \"sh\": executable file not found in $PATH\r\n";
+        assert!(session_lacks_shell(Some(127), real));
+        assert!(!session_lacks_shell(Some(0), real));
+        assert!(!session_lacks_shell(Some(127), "bash: foo: command not found"));
+        assert!(!session_lacks_shell(None, real));
     }
 
     #[test]

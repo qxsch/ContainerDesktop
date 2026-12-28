@@ -327,7 +327,6 @@ fn render_row(store: Store, row: Row, collapsed: RwSignal<HashSet<String>>, sele
                                 <span>{sub}</span>
                             </span>
                             {c.is_devcontainer.then(|| view! { <span class="badge accent" title="VS Code dev container"><Icon name="code" size=12/>"dev container"</span> })}
-                            {c.is_s2s.then(|| view! { <span class="badge accent" title="Site-to-site gateway and DNS forwarding"><Icon name="network" size=12/>"S2S"</span> })}
                         </div>
                     </td>
                     <td>

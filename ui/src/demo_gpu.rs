@@ -17,7 +17,7 @@ const GPUS: [(&str, &str, u64); 2] = [("NVIDIA GeForce RTX 4090", "GPU-5c1d3a7e-
 const SEEDED: [(&str, &str); 3] = [("shop-api-1", "0"), ("shop-web-1", "1"), ("grafana", "1")];
 const DISTROLESS: &str = "distroless-api";
 const SHELL_PREFIX: &str = "demo-debug-";
-const NO_SHELL: &str = r#"OCI runtime exec failed: exec failed: unable to start container process: exec: "sh": executable file not found in $PATH: unknown"#;
+const NO_SHELL: &str = r#"OCI runtime exec failed: exec failed: unable to start container process: exec: "sh": executable file not found in $PATH"#;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Mode {
@@ -209,7 +209,7 @@ pub fn gpu_watch() -> Result<String, String> {
     let first = state(|s| !std::mem::replace(&mut s.ticking, true));
     if first {
         let now = now_ms();
-        for back in (1..=45).rev() {
+        for back in (1..=100).rev() {
             state(|s| s.phase += 0.4);
             if let Some(snapshot) = snapshot(now - back * 2_000) {
                 emit(events::GPU, &snapshot);
@@ -316,12 +316,25 @@ pub fn owns(session: &str) -> bool {
     session.starts_with(SHELL_PREFIX)
 }
 
-/// The Terminal tab of a distroless container fails the way the engine does, so the hint to the debug shell shows.
-pub fn exec_refused(args: &Value) -> Option<String> {
-    if args.get("sandbox_id").is_some_and(Value::is_string) {
-        return None;
-    }
-    target(args).ok().filter(|c| c.name == DISTROLESS).map(|_| NO_SHELL.to_string())
+/// Whether the terminal of this container has no shell to start: the demo's distroless container.
+pub fn lacks_shell(args: &Value) -> bool {
+    !args.get("sandbox_id").is_some_and(Value::is_string) && target(args).is_ok_and(|c| c.name == DISTROLESS)
+}
+
+/// The engine starts the terminal anyway: the error is the terminal's output, and the session ends with code 127.
+pub fn exec_without_shell() -> Result<String, String> {
+    let session = state(|s| {
+        s.shell_seq += 1;
+        format!("demo-noshell-{}", s.shell_seq)
+    });
+    let later = session.clone();
+    leptos::task::spawn_local(async move {
+        crate::demo_create::sleep(150).await;
+        emit(events::EXEC, &ExecOutput { session: later.clone(), data: b64(&format!("{NO_SHELL}\r\n")), ended: false, exit_code: None });
+        crate::demo_create::sleep(80).await;
+        emit(events::EXEC, &ExecOutput { session: later, data: String::new(), ended: true, exit_code: Some(127) });
+    });
+    ok(session)
 }
 
 const LISTINGS: [(&str, &str); 6] = [
