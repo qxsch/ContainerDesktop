@@ -50,14 +50,14 @@ impl Engine {
         result
     }
 
-    async fn push(&self, host: &str, repo: &str, tag: &str, id: &str) -> Result<Response> {
+    /// Publish exactly one image and tag through this engine, using the desktop's registry access mode.
+    pub(crate) async fn registry_push(&self, name: &str, tag: &str, id: &str) -> Result<()> {
         ensure!(
             valid_digest(id) && valid_tag(tag),
             "Select a local image and enter a valid destination tag"
         );
-        let auth = credentials(self, host).await?;
-        let name = format!("{host}/{repo}");
         let destination = format!("{name}:{tag}");
+        let auth = credentials(self, &target(&destination)?).await?;
         let docker = self.docker();
         match docker.inspect_image(&destination).await {
             Ok(info) => ensure!(
@@ -65,7 +65,7 @@ impl Engine {
                 "A different local image already has this tag. Choose another tag."
             ),
             Err(Error::DockerResponseServerError { status_code: 404, .. }) => {
-                let options = qp::TagImageOptionsBuilder::default().repo(&name).tag(tag).build();
+                let options = qp::TagImageOptionsBuilder::default().repo(name).tag(tag).build();
                 docker
                     .tag_image(id, Some(options))
                     .await
@@ -74,17 +74,17 @@ impl Engine {
             Err(_) => bail!("Cannot check the destination tag on this engine"),
         }
         let options = qp::PushImageOptionsBuilder::default().tag(tag).build();
-        let mut stream = docker.push_image(&name, Some(options), auth);
+        let mut stream = docker.push_image(name, Some(options), auth);
         let mut received = false;
         while let Some(item) = stream.next().await {
             // Never echo registry error bodies; some contain signed upload URLs.
             if !matches!(item, Ok(ref item) if item.error.is_none() && item.error_detail.is_none()) {
-                bail!("Push failed. Check login and write access. The destination tag remains on the local image.");
+                bail!("Push failed. Check login and write access in Images > Registries.");
             }
             received = true;
         }
         ensure!(received, "The engine closed the push stream without a response");
-        Ok(Response::Message(format!("Pushed {destination}")))
+        Ok(())
     }
 }
 
@@ -118,7 +118,11 @@ pub async fn execute(engine: Option<Engine>, host: &str, request: Request) -> Re
         }
         Request::Logout => auth::set(host, None),
         Request::UseDocker => auth::reset(host),
-        Request::Push { id, repository, tag } => return engine()?.push(host, &repository, &tag, &id).await,
+        Request::Push { id, repository, tag } => {
+            let name = format!("{host}/{repository}");
+            engine()?.registry_push(&name, &tag, &id).await?;
+            return Ok(Response::Message(format!("Pushed {name}:{tag}")));
+        }
         other => {
             let public = matches!(other, Request::Repositories { .. }) && matches!(host, HUB | "ghcr.io" | "quay.io");
             let auth = if public { None } else { auth::get(host, true).await?.1 };
@@ -223,7 +227,7 @@ mod tests {
         auth::set(host, None);
         engine.registry_pull("transfers.example/team/app:stable", &|_| {}).await.unwrap();
         let id = format!("sha256:{}", "1".repeat(64));
-        engine.push(host, "team/app", "v2", &id).await.unwrap();
+        engine.registry_push("transfers.example/team/app", "v2", &id).await.unwrap();
         auth::reset(host);
         let lines = tokio::time::timeout(std::time::Duration::from_secs(5), server)
             .await

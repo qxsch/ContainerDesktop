@@ -25,7 +25,7 @@ fn shared() -> &'static Volumes {
     SHARED.get_or_init(|| {
         let root = std::env::temp_dir().join(format!("cd-volume-e2e-{}", util::new_id()));
         let volumes = Volumes::new(root, Arc::new(|_, _| {}));
-        volumes::install(volumes.clone());
+        volumes::install(Ok(volumes.clone()));
         volumes
     })
 }
@@ -52,7 +52,7 @@ impl Lab {
     }
 
     fn docker(&self, args: &[&str]) -> (bool, String) {
-        let output = Command::new("docker").env("DOCKER_HOST", endpoint().unwrap()).args(args).output().expect("the docker CLI is needed by the tests");
+        let output = Command::new("docker").env_remove("DOCKER_CONTEXT").env("DOCKER_HOST", endpoint().unwrap()).args(args).output().expect("the docker CLI is needed by the tests");
         let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
         (output.status.success(), text)
     }
@@ -133,7 +133,8 @@ impl Lab {
     /// Removes what this lab created, and only that.
     async fn cleanup(&self) {
         let (_, listing) = self.docker(&["ps", "-a", "--format", "{{.Names}}"]);
-        for name in listing.lines().map(str::trim).filter(|n| n.starts_with(&self.prefix)) {
+        let fs_prefix = format!("cd-fs-{}-", self.prefix);
+        for name in listing.lines().map(str::trim).filter(|n| n.starts_with(&self.prefix) || n.starts_with(&fs_prefix)) {
             let _ = self.docker(&["rm", "-f", name]);
         }
         let job_ids: Vec<String> = self.volumes.jobs(&self.engine).into_iter().filter(|j| j.volume.starts_with(&self.prefix)).map(|j| j.id).collect();
@@ -153,7 +154,9 @@ impl Lab {
         for name in doomed {
             let own = name.starts_with(&self.prefix) || name.starts_with("cdsp-");
             assert!(own, "refusing to remove {name}");
-            cd_engine::fs::drop_volume_helper(&self.engine, &name).await;
+            if let Err(e) = cd_engine::fs::drop_volume_helper(&self.engine, &name).await {
+                eprintln!("Could not remove the test helper of {name}: {e:#}");
+            }
             let _ = self.docker(&["volume", "rm", "-f", &name]);
         }
         for record in self.volumes.backups(&self.engine).await.unwrap_or_default() {
@@ -219,7 +222,7 @@ async fn clone_and_save_point_keep_everything_and_restore_replaces_safely() {
         let again = lab.volumes.clone_volume(&lab.engine, CloneRequest { source: source.clone(), name: copy.clone(), quiesce: no_quiesce() }).await;
         assert!(again.unwrap_err().to_string().contains("already exists"), "nothing is overwritten by a clone");
 
-        // Save point: hidden from the volume list, live because nobody wrote, labelled with its source.
+        // Save point: hidden from the volume list and protected from ordinary edits and deletion.
         let point = lab.savepoint(&source, no_quiesce()).await;
         assert_eq!((point.source.as_str(), point.kind, point.source_exists), (source.as_str(), SavePointKind::Manual, true));
         assert_eq!(point.capture.consistency, Consistency::Idle, "no container had the volume mounted for writing");
@@ -228,6 +231,8 @@ async fn clone_and_save_point_keep_everything_and_restore_replaces_safely() {
         assert!(listed.iter().any(|v| v.name == point.volume && v.managed), "save point storage is flagged");
         assert!(listed.iter().any(|v| v.name == source && !v.managed));
         assert!(lab.engine.remove_volume(&point.volume).await.unwrap_err().to_string().contains("is a save point"));
+        let protected = FsTarget::Volume { name: point.volume.clone() };
+        assert!(lab.engine.fs_write(&protected, "/a.txt", "overwrite").await.unwrap_err().to_string().contains("is a save point"));
         assert_eq!(lab.fingerprint_of_savepoint(&point.volume), original);
 
         // Change the source, then restore: refused without confirmation, into an existing name as New, and for a bad id.
@@ -332,12 +337,16 @@ async fn quiesce_distinguishes_live_copies_from_paused_and_stopped_ones() {
         assert!(stopped.capture.application_consistent());
         assert_eq!(lab.container_state(&writer), "running", "stopped containers are started again");
 
-        // A failing flush command cancels everything and changes nothing.
+        // A failing flush cancels the copy, but completed hooks may need to undo their changes.
         let before = lab.volumes.savepoints(&lab.engine).await.unwrap().len();
-        let failing = QuiesceSpec { mode: QuiesceMode::Stop, hooks: vec![QuiesceHook { container: writer.clone(), before: "exit 3".into(), after: String::new() }] };
+        let failing = QuiesceSpec { mode: QuiesceMode::Stop, hooks: vec![
+            QuiesceHook { container: writer.clone(), before: "touch /v/flushing".into(), after: "mv /v/flushing /v/recovered".into() },
+            QuiesceHook { container: writer.clone(), before: "exit 3".into(), after: String::new() },
+        ] };
         let id = lab.volumes.savepoint_create(&lab.engine, SavePointRequest { volume: volume.clone(), note: String::new(), quiesce: failing }).await.unwrap();
         let job = lab.failed(&id).await;
-        assert!(job.error.contains("nothing was changed"), "{}", job.error);
+        assert!(job.error.contains("the copy was cancelled"), "{}", job.error);
+        assert!(lab.fingerprint(&volume).contains("./recovered"), "the earlier hook was unwound");
         assert_eq!(lab.container_state(&writer), "running");
         assert_eq!(lab.volumes.savepoints(&lab.engine).await.unwrap().len(), before, "no save point from a failed flush");
 
@@ -350,6 +359,84 @@ async fn quiesce_distinguishes_live_copies_from_paused_and_stopped_ones() {
         assert_eq!(lab.container_state(&writer), "running", "writers stopped for a restore are started again");
         let restored = lab.fingerprint(&volume);
         assert!(!restored.contains("flush-marker") && !restored.contains("after-marker"), "the volume is the first save point again");
+    });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn copies_leave_pre_paused_and_auto_remove_writers_alone() {
+    lab_test!(lab, {
+        let volume = lab.name("manual");
+        lab.make_volume(&volume);
+        let writer = lab.name("disposable");
+        let (ok, message) = lab.docker(&["run", "--rm", "-d", "--name", &writer, "-v", &format!("{volume}:/v"), BUSYBOX, "sleep", "300"]);
+        assert!(ok, "{message}");
+        let stop = || SavePointRequest {
+            volume: volume.clone(), note: String::new(), quiesce: QuiesceSpec { mode: QuiesceMode::Stop, hooks: vec![] },
+        };
+        let id = lab.volumes.savepoint_create(&lab.engine, stop()).await.unwrap();
+        assert!(lab.failed(&id).await.error.contains("removed automatically"));
+        assert_eq!(lab.container_state(&writer), "running");
+        assert!(lab.docker(&["pause", &writer]).0);
+        let frozen = lab.savepoint(&volume, QuiesceSpec { mode: QuiesceMode::Pause, hooks: vec![] }).await;
+        assert_eq!(frozen.capture.consistency, Consistency::Paused);
+        assert_eq!(lab.container_state(&writer), "paused");
+        let id = lab.volumes.savepoint_create(&lab.engine, stop()).await.unwrap();
+        assert!(lab.failed(&id).await.error.contains("paused"));
+        assert_eq!(lab.container_state(&writer), "paused");
+        assert!(lab.docker(&["unpause", &writer]).0);
+    });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn volume_helpers_require_the_expected_mount_and_never_create_missing_volumes() {
+    lab_test!(lab, {
+        let volume = lab.name("collision");
+        let target = FsTarget::Volume { name: volume.clone() };
+        assert!(lab.engine.fs_list(&target, "/").await.is_err());
+        assert!(!lab.engine_has_volume(&volume));
+        lab.make_volume(&volume);
+        let name = format!("cd-fs-{volume}");
+        let (ok, message) = lab.docker(&["create", "--name", &name, "--label", "dev.containerdesktop.helper=fs",
+            "--label", &format!("dev.containerdesktop.volume={volume}"), BUSYBOX, "sleep", "300"]);
+        assert!(ok, "{message}");
+        assert!(lab.engine.fs_list(&target, "/").await.is_err());
+        lab.engine.remove_volume(&volume).await.unwrap();
+        assert_eq!(lab.container_state(&name), "created", "an unrelated container must not be started or removed");
+
+        let prefix = lab.name(&"a".repeat(80));
+        for suffix in ["one", "two"] {
+            let name = format!("{prefix}-{suffix}");
+            lab.make_volume(&name);
+            lab.engine.fs_write(&FsTarget::Volume { name: name.clone() }, "/marker", suffix).await.unwrap();
+            assert_eq!(lab.sh(&name, "cat /v/marker"), suffix);
+        }
+    });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restore_refuses_a_target_replaced_after_confirmation() {
+    lab_test!(lab, {
+        let name = lab.name("replaced");
+        lab.make_volume(&name);
+        let point = lab.savepoint(&name, no_quiesce()).await;
+        let env = lab.volumes.env(&lab.engine);
+        let plan = env.prepare_restore(RestoreRequest {
+            source: RestoreSource::SavePoint { id: point.id },
+            target: name.clone(),
+            mode: RestoreMode::Replace,
+            stop_users: false,
+            confirm_overwrite: true,
+            secret: None,
+        }).await.unwrap();
+        assert!(lab.docker(&["volume", "rm", &name]).0);
+        assert!(lab.docker(&["volume", "create", "--label", "replacement=true", &name]).0);
+        lab.seed(&name);
+        let replacement = lab.fingerprint(&name);
+        let jobs = volumes::jobs::Jobs::new(Arc::new(|_, _| {}));
+        let ctx = jobs.start(&env.scope, VolumeJobKind::Restore, &name, "Restore", false, &[&name]).unwrap();
+        let error = env.restore(&ctx, plan).await.unwrap_err();
+        assert!(error.to_string().contains("changed during the operation"), "{error:#}");
+        assert_eq!(lab.fingerprint(&name), replacement);
     });
 }
 
@@ -562,6 +649,9 @@ async fn automatic_save_points_protect_edits_and_deletions() {
         let id = lab.volumes.restore(&lab.engine, RestoreRequest { source: RestoreSource::SavePoint { id: points[0].id.clone() }, target: volume.clone(), mode: RestoreMode::Replace, stop_users: false, confirm_overwrite: true, secret: None }).await.unwrap();
         lab.done(&id).await;
         assert!(!lab.fingerprint(&volume).contains("b.txt"), "the edit can be undone");
+        lab.engine.fs_write(&target, "/a.txt", "protected again").await.unwrap();
+        let edited = lab.volumes.savepoints(&lab.engine).await.unwrap().into_iter().filter(|p| p.source == volume && p.kind == SavePointKind::BeforeEdit).count();
+        assert_eq!(edited, 2, "a restore starts a fresh edit window");
 
         // Deleting the volume keeps its content as a save point that brings it back under a new name.
         lab.engine.remove_volume(&volume).await.unwrap();
@@ -592,8 +682,15 @@ async fn a_registry_holds_backups_when_one_is_available() {
         let record_id = lab.done(&id).await.result;
         let record = lab.volumes.backups(&lab.engine).await.unwrap().into_iter().find(|b| b.id == record_id).unwrap();
         assert!(!record.local && !record.registry.is_empty(), "registry only: {record:?}");
+        assert!(!lab.docker(&["image", "inspect", &record.registry]).0, "the publishing tag was removed");
         let id = lab.restore(RestoreSource::Backup { id: record_id }, &restored, RestoreMode::New, None).await.unwrap();
         lab.done(&id).await;
         assert_eq!(lab.fingerprint(&restored), original);
+        assert!(!lab.docker(&["image", "inspect", &record.registry]).0, "the pulled image was removed");
+        let direct = lab.name("reg-direct");
+        lab.volumes.backup_delete(&lab.engine, &record.id).await.unwrap();
+        let id = lab.restore(RestoreSource::Registry { reference: record.registry.clone() }, &direct, RestoreMode::New, None).await.unwrap();
+        lab.done(&id).await;
+        assert_eq!(lab.fingerprint(&direct), original, "an explicit reference works without a local record");
     });
 }

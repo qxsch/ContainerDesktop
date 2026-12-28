@@ -83,8 +83,8 @@ pub fn capture_note(capture: &CaptureInfo) -> String {
         Consistency::Live => "Live copy: files may be half written.".to_string(),
         Consistency::Paused if capture.flushed => format!("Containers were paused after their flush commands ran{who}"),
         Consistency::Paused => format!("Containers were paused without a successful flush command for every writer{who}"),
-        Consistency::Stopped => format!("Containers were stopped for the copy and started again{who}"),
-        Consistency::Idle => "No running container had a writable mount.".to_string(),
+        Consistency::Stopped => format!("Containers were stopped for the copy{who}"),
+        Consistency::Idle => "No active Docker writer was detected.".to_string(),
     }
 }
 
@@ -94,10 +94,8 @@ pub fn check_new_volume_name(name: &str, existing: &[String]) -> Result<String, 
     if name.is_empty() {
         return Err("Give the new volume a name.".to_string());
     }
-    let mut chars = name.chars();
-    let first_ok = chars.next().is_some_and(|c| c.is_ascii_alphanumeric());
-    if !first_ok || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')) || name.len() > 255 {
-        return Err("A volume name starts with a letter or digit and has only letters, digits and _ . -".to_string());
+    if !valid_object_name(name) || name.len() > 200 {
+        return Err("Use 2 to 200 letters, digits and _ . - starting with a letter or digit.".to_string());
     }
     if is_save_point_volume(name) {
         return Err("This name is reserved for save points. Choose another one.".to_string());
@@ -119,9 +117,9 @@ pub fn check_passphrase(passphrase: &str, confirm: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Containers that are running and may write to the volume.
+/// Writers that must be dealt with before a restore, including frozen processes.
 pub fn writers(users: &[VolumeUser]) -> Vec<&VolumeUser> {
-    users.iter().filter(|u| u.running && !u.read_only).collect()
+    users.iter().filter(|u| u.writer()).collect()
 }
 
 pub fn describe_user(user: &VolumeUser) -> String {
@@ -299,7 +297,7 @@ impl QuiesceState {
 const QUIESCE_CHOICES: [(QuiesceMode, &str, &str); 3] = [
     (QuiesceMode::None, "Keep running (live copy)", "Nothing is interrupted. Files that are being written can end up half written in the copy."),
     (QuiesceMode::Pause, "Pause containers that write to the volume", "They are frozen while the copy is made and resumed right after, with their memory intact."),
-    (QuiesceMode::Stop, "Stop containers that write to the volume and start them again", "The cleanest copy: applications shut down properly, and the containers start again when the copy is done."),
+    (QuiesceMode::Stop, "Stop containers that write to the volume and start them again", "Docker gives writers 30 seconds to shut down. Paused and auto-remove writers must be handled manually."),
 ];
 
 /// Asks what happens to the containers that use `volume` while it is copied.
@@ -312,7 +310,7 @@ pub fn QuiescePicker(state: QuiesceState, volume: String) -> impl IntoView {
     let users_note = move || match users.get() {
         None => view! { <Spinner label="Looking for containers that use this volume…"/> }.into_any(),
         Some(Err(e)) => note("warn", "alert", format!("Cannot list the containers that use this volume: {e}")).into_any(),
-        Some(Ok(list)) if list.is_empty() => note("info", "info", "No container uses this volume, so a copy is consistent as it is.").into_any(),
+        Some(Ok(list)) if list.is_empty() => note("info", "info", "No Docker container uses this volume. Check for other writers before copying.").into_any(),
         Some(Ok(list)) => view! {
             <div class="vd-users">
                 <span class="faint">"Containers using this volume: "</span>
@@ -349,7 +347,7 @@ pub fn QuiescePicker(state: QuiesceState, volume: String) -> impl IntoView {
                 let list_id = list_id.clone();
                 view! {
                     <div class="more-box">
-                        <p class="field-hint">"Run a command inside a container before the copy so the application writes out what it holds in memory (for example redis-cli save, or psql -c CHECKPOINT), and another one after the containers run again. A failing “before” command cancels the operation and nothing is changed."</p>
+                        <p class="field-hint">"Use an application-specific flush command for every writer and pause or stop them during the copy. Commands run inside the named container. A failed before-command cancels the copy but cannot undo the commands already run."</p>
                         <datalist id=list_id.clone()>
                             {move || container_names().into_iter().map(|n| view! { <option value=n></option> }).collect_view()}
                         </datalist>
@@ -606,11 +604,17 @@ mod tests {
     }
 
     #[test]
-    fn only_running_containers_with_write_access_are_writers() {
+    fn restore_includes_restarting_and_paused_writers_but_not_read_only_mounts() {
         let user = |name: &str, running: bool, read_only: bool| VolumeUser { name: name.to_string(), running, read_only, state: "running".to_string(), ..Default::default() };
-        let users = vec![user("web", true, false), user("backup", true, true), user("old", false, false)];
+        let users = vec![
+            user("web", true, false),
+            user("backup", true, true),
+            VolumeUser { state: "exited".into(), ..user("old", false, false) },
+            VolumeUser { state: "restarting".into(), ..user("worker", false, false) },
+            VolumeUser { state: "paused".into(), ..user("db", false, false) },
+        ];
         let names: Vec<_> = writers(&users).iter().map(|u| u.name.clone()).collect();
-        assert_eq!(names, ["web"]);
+        assert_eq!(names, ["web", "worker", "db"]);
         assert_eq!(describe_user(&users[1]), "backup (running, read-only mount)");
     }
 

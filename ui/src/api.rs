@@ -277,8 +277,8 @@ pub async fn fs_rename(target: &FsTarget, from: &str, to: &str) -> Result<(), St
 pub async fn fs_download(target: &FsTarget, path: &str) -> Result<String, String> {
     call("fs_download", &serde_json::json!({ "target": target, "path": path })).await
 }
-pub async fn fs_close(target: &FsTarget) -> Result<(), String> {
-    call("fs_close", &serde_json::json!({ "target": target })).await
+pub async fn fs_close(target: &FsTarget, endpoint: &str) -> Result<(), String> {
+    call("fs_close", &serde_json::json!({ "target": target, "endpoint": endpoint })).await
 }
 pub async fn reveal_path(path: &str) -> Result<(), String> {
     call("reveal_path", &serde_json::json!({ "path": path })).await

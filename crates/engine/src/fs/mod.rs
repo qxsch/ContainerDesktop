@@ -17,7 +17,7 @@ use std::time::Duration;
 
 pub use helper::HELPER_LABEL;
 pub(crate) use layers::{convert as layer_entry, merge_layer, LayerEntry};
-pub(crate) use helper::{ensure_image as ensure_busybox, IMAGE as BUSYBOX};
+pub(crate) use helper::{ensure_image as ensure_busybox, is_volume_helper, IMAGE as BUSYBOX};
 
 const IMAGE_CACHE_SLOTS: usize = 3;
 
@@ -53,8 +53,8 @@ pub async fn sweep_previous_helpers(engine: &Engine, started: i64) {
     helper::sweep(engine, Duration::ZERO, Some(started)).await;
 }
 
-pub async fn drop_volume_helper(engine: &Engine, volume: &str) {
-    helper::drop_volume(engine, volume).await;
+pub async fn drop_volume_helper(engine: &Engine, volume: &str) -> Result<()> {
+    helper::drop_volume(engine, volume).await
 }
 
 impl Engine {
@@ -192,40 +192,39 @@ impl Engine {
         }
     }
 
-    /// Volume edits wait for a running volume operation and may take a save point first (see `volumes::guard_edit`).
-    async fn edit_guard(&self, target: &FsTarget) -> Result<()> {
+    async fn edit_guard(&self, target: &FsTarget) -> Result<Option<crate::volumes::jobs::Reservation>> {
         match target {
-            FsTarget::Volume { name } => crate::volumes::guard_edit(self, name).await,
-            _ => Ok(()),
+            FsTarget::Volume { name } => crate::volumes::guard_change(self, name, false).await,
+            _ => Ok(None),
         }
     }
 
     pub async fn fs_write(&self, target: &FsTarget, path: &str, text: &str) -> Result<()> {
-        self.edit_guard(target).await?;
+        let _guard = self.edit_guard(target).await?;
         let root = self.live_root(target).await?;
         live::write(self, &root, &util::normalize(path), text).await
     }
 
     pub async fn fs_upload(&self, target: &FsTarget, dir: &str, name: &str, data: &[u8]) -> Result<()> {
-        self.edit_guard(target).await?;
+        let _guard = self.edit_guard(target).await?;
         let root = self.live_root(target).await?;
         live::upload(self, &root, &util::normalize(dir), name, data).await
     }
 
     pub async fn fs_mkdir(&self, target: &FsTarget, path: &str) -> Result<()> {
-        self.edit_guard(target).await?;
+        let _guard = self.edit_guard(target).await?;
         let root = self.live_root(target).await?;
         live::mkdir(self, &root, &util::normalize(path)).await
     }
 
     pub async fn fs_delete(&self, target: &FsTarget, path: &str) -> Result<()> {
-        self.edit_guard(target).await?;
+        let _guard = self.edit_guard(target).await?;
         let root = self.live_root(target).await?;
         live::delete(self, &root, &util::normalize(path)).await
     }
 
     pub async fn fs_rename(&self, target: &FsTarget, from: &str, to: &str) -> Result<()> {
-        self.edit_guard(target).await?;
+        let _guard = self.edit_guard(target).await?;
         let root = self.live_root(target).await?;
         live::rename(self, &root, &util::normalize(from), &util::normalize(to)).await
     }
@@ -256,9 +255,10 @@ impl Engine {
     }
 
     /// Releases what a browser session held, e.g. the helper container of a volume.
-    pub async fn fs_close(&self, target: &FsTarget) {
+    pub async fn fs_close(&self, target: &FsTarget) -> Result<()> {
         if let FsTarget::Volume { name } = target {
-            helper::drop_volume(self, name).await;
+            helper::drop_volume(self, name).await?;
         }
+        Ok(())
     }
 }

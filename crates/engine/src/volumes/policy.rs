@@ -19,13 +19,14 @@ pub struct Item {
 
 /// The ids retention removes: the newest `keep_last` always stay; of the rest, everything when `max_age_days` is 0, else
 /// what is at least that many days old. The caller passes only items the plan itself created.
-pub fn expired(items: &[Item], retention: &Retention, now: i64) -> Vec<String> {
+pub fn expired(items: &[Item], retention: &Retention, now: i64, just_created: &str) -> Vec<String> {
     let mut newest_first: Vec<&Item> = items.iter().collect();
-    newest_first.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| b.id.cmp(&a.id)));
+    // Timestamps have only second precision and ids are random. Never discard the copy we just made.
+    newest_first.sort_by_key(|item| (item.id != just_created, std::cmp::Reverse(item.created), &item.id));
     newest_first
         .into_iter()
         .skip(retention.keep_last.max(1) as usize)
-        .filter(|item| retention.max_age_days == 0 || now - item.created >= i64::from(retention.max_age_days) * 86_400)
+        .filter(|item| retention.max_age_days == 0 || now.saturating_sub(item.created) >= i64::from(retention.max_age_days) * 86_400)
         .map(|item| item.id.clone())
         .collect()
 }
@@ -82,34 +83,29 @@ pub fn status_mut(view: &mut PolicyView, kind: PlanKind) -> &mut PlanStatus {
 
 #[derive(Serialize, Deserialize, Default)]
 struct File {
-    #[serde(default)]
     policies: Vec<PolicyView>,
 }
 
-fn load_file(path: &Path) -> Vec<PolicyView> {
-    let Ok(bytes) = std::fs::read(path) else { return Vec::new() };
-    match serde_json::from_slice::<File>(&bytes) {
-        Ok(file) => file.policies,
-        Err(_) => {
-            // Never drop schedules silently: keep what could not be read next to the new file.
-            let _ = std::fs::rename(path, path.with_extension("json.unreadable"));
-            Vec::new()
+fn load_file(path: &Path) -> Result<Vec<PolicyView>> {
+    let file: File = util::read_json(path)?;
+    let mut seen = std::collections::HashSet::new();
+    for view in &file.policies {
+        let name = &view.policy.volume;
+        view.policy.validate().map_err(|e| anyhow!("Invalid volume policy for {name} in {}: {e}", path.display()))?;
+        if !seen.insert(name) {
+            return Err(anyhow!("Duplicate volume policy for {name} in {}", path.display()));
         }
     }
+    Ok(file.policies)
 }
 
 fn save_file(path: &Path, policies: &[PolicyView]) -> Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
     let mut policies = policies.to_vec();
     for view in &mut policies {
         view.savepoints.running = false;
         view.backups.running = false;
     }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(&File { policies })?)?;
-    std::fs::rename(&tmp, path).map_err(|e| anyhow!("could not save the schedules: {e}"))
+    util::write_json(path, &File { policies })
 }
 
 impl Env {
@@ -125,7 +121,7 @@ impl Env {
 
     pub fn policies(&self) -> Result<Vec<PolicyView>> {
         let _guard = self.svc.files_lock();
-        let mut list: Vec<PolicyView> = load_file(&self.policy_path()).into_iter().map(|v| self.with_running(v)).collect();
+        let mut list: Vec<PolicyView> = load_file(&self.policy_path())?.into_iter().map(|v| self.with_running(v)).collect();
         list.sort_by(|a, b| a.policy.volume.cmp(&b.policy.volume));
         Ok(list)
     }
@@ -133,7 +129,7 @@ impl Env {
     /// The policy of a volume, or the defaults (everything off) when it has none.
     pub fn policy_view(&self, volume: &str) -> Result<PolicyView> {
         let _guard = self.svc.files_lock();
-        let found = load_file(&self.policy_path()).into_iter().find(|v| v.policy.volume == volume);
+        let found = load_file(&self.policy_path())?.into_iter().find(|v| v.policy.volume == volume);
         Ok(self.with_running(found.unwrap_or_else(|| PolicyView { policy: VolumePolicy::new(volume), ..Default::default() })))
     }
 
@@ -148,7 +144,7 @@ impl Env {
         let now = util::now_secs();
         let _guard = self.svc.files_lock();
         let path = self.policy_path();
-        let mut list = load_file(&path);
+        let mut list = load_file(&path)?;
         let index = list.iter().position(|v| v.policy.volume == policy.volume);
         let old = index.map(|i| list[i].clone());
         let mut view = old.clone().unwrap_or_default();
@@ -164,28 +160,32 @@ impl Env {
             None => list.push(view.clone()),
         }
         save_file(&path, &list)?;
+        if old.is_none_or(|v| v.policy.before_change != view.policy.before_change) {
+            self.svc.reset_edit_window(&self.scope, &view.policy.volume);
+        }
         Ok(self.with_running(view))
     }
 
     pub fn policy_delete(&self, volume: &str) -> Result<()> {
         let _guard = self.svc.files_lock();
         let path = self.policy_path();
-        let mut list = load_file(&path);
+        let mut list = load_file(&path)?;
         let before = list.len();
         list.retain(|v| v.policy.volume != volume);
         if list.len() != before {
             save_file(&path, &list)?;
+            self.svc.reset_edit_window(&self.scope, volume);
         }
         Ok(())
     }
 
     /// Records how a run of a plan went and when the next one is due.
-    pub(crate) fn plan_finished(&self, volume: &str, kind: PlanKind, outcome: &Result<String>, cancelled: bool) {
+    pub(crate) fn plan_finished(&self, volume: &str, kind: PlanKind, outcome: &Result<String>, cancelled: bool) -> Result<()> {
         let now = util::now_secs();
         let _guard = self.svc.files_lock();
         let path = self.policy_path();
-        let mut list = load_file(&path);
-        let Some(view) = list.iter_mut().find(|v| v.policy.volume == volume) else { return };
+        let mut list = load_file(&path)?;
+        let Some(view) = list.iter_mut().find(|v| v.policy.volume == volume) else { return Ok(()) };
         let enabled = plan_enabled(&view.policy, kind);
         let every = plan_every(&view.policy, kind);
         let status = status_mut(view, kind);
@@ -199,17 +199,17 @@ impl Env {
             Err(e) => {
                 status.last_error = if cancelled { "Cancelled".to_string() } else { format!("{e:#}") };
                 if !cancelled {
-                    status.failures += 1;
+                    status.failures = status.failures.saturating_add(1);
                 }
             }
         }
         status.next_run = enabled.then(|| next_after_run(every, outcome.is_ok(), status.failures, now));
-        let _ = save_file(&path, &list);
+        save_file(&path, &list)
     }
 
     /// Notes a failure that happened before a job could start (the volume is gone, say).
-    pub(crate) fn plan_failed_early(&self, volume: &str, kind: PlanKind, message: &str) {
-        self.plan_finished(volume, kind, &Err(anyhow!("{message}")), false);
+    pub(crate) fn plan_failed_early(&self, volume: &str, kind: PlanKind, message: &str) -> Result<()> {
+        self.plan_finished(volume, kind, &Err(anyhow!("{message}")), false)
     }
 }
 
@@ -226,13 +226,16 @@ mod tests {
         let now = 1_800_000_000;
         let all = items(&[0, 1, 2, 3, 10, 20], now);
         let by_count = Retention { keep_last: 3, max_age_days: 0 };
-        assert_eq!(expired(&all, &by_count, now), ["item3", "item4", "item5"]);
+        assert_eq!(expired(&all, &by_count, now, "item0"), ["item3", "item4", "item5"]);
         let by_age = Retention { keep_last: 3, max_age_days: 15 };
-        assert_eq!(expired(&all, &by_age, now), ["item5"], "items beyond the newest 3 stay while younger than 15 days");
+        assert_eq!(expired(&all, &by_age, now, "item0"), ["item5"], "items beyond the newest 3 stay while younger than 15 days");
         let keep_all = Retention { keep_last: 10, max_age_days: 1 };
-        assert!(expired(&all, &keep_all, now).is_empty(), "fewer items than keep_last: nothing is removed whatever their age");
-        assert!(expired(&[], &by_count, now).is_empty());
-        assert_eq!(expired(&all, &Retention { keep_last: 0, max_age_days: 0 }, now).len(), 5, "at least one item is always kept");
+        assert!(expired(&all, &keep_all, now, "item0").is_empty(), "fewer items than keep_last: nothing is removed whatever their age");
+        assert!(expired(&[], &by_count, now, "item0").is_empty());
+        let one = Retention { keep_last: 0, max_age_days: 0 };
+        assert_eq!(expired(&all, &one, now, "item0").len(), 5, "at least one item is always kept");
+        assert_eq!(expired(&items(&[0, 0], now), &one, now, "item1"), ["item0"]);
+        assert_eq!(expired(&items(&[0, 0], now), &one, now, "item0"), ["item1"]);
     }
 
     #[test]
@@ -240,9 +243,9 @@ mod tests {
         let now = 1_800_000_000;
         let mut all = items(&[5, 0, 9, 2], now);
         let retention = Retention { keep_last: 2, max_age_days: 0 };
-        let a = expired(&all, &retention, now);
+        let a = expired(&all, &retention, now, "item1");
         all.reverse();
-        assert_eq!(expired(&all, &retention, now), a);
+        assert_eq!(expired(&all, &retention, now, "item1"), a);
         assert_eq!(a.len(), 2);
     }
 
@@ -282,21 +285,25 @@ mod tests {
     }
 
     #[test]
-    fn schedules_survive_a_restart_and_an_unreadable_file_is_kept_aside() {
+    fn schedules_survive_a_restart_and_unreadable_policies_never_disable_protection() {
         let dir = std::env::temp_dir().join(format!("cd-policy-{}", util::new_id()));
         let path = dir.join("policies.json");
-        assert!(load_file(&path).is_empty());
+        assert!(load_file(&path).unwrap().is_empty());
         let mut view = PolicyView { policy: VolumePolicy::new("data"), ..Default::default() };
         view.savepoints.running = true;
         view.backups.last_error = "boom".into();
         save_file(&path, &[view]).unwrap();
-        let loaded = load_file(&path);
+        let loaded = load_file(&path).unwrap();
         assert_eq!(loaded.len(), 1);
         assert!(!loaded[0].savepoints.running, "running is never persisted");
         assert_eq!(loaded[0].backups.last_error, "boom");
-        std::fs::write(&path, b"{ not json").unwrap();
-        assert!(load_file(&path).is_empty());
-        assert!(path.with_extension("json.unreadable").exists());
+        for broken in ["{ not json", "{}"] {
+            std::fs::write(&path, broken).unwrap();
+            assert!(load_file(&path).is_err());
+            assert!(load_file(&path).is_err(), "an error must not move the damaged file out of the way");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+        }
+        assert!(load_file(&dir).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

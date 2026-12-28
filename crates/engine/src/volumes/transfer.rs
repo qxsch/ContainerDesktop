@@ -41,16 +41,23 @@ pub fn sha256_file(path: &Path, cancel: &AtomicBool) -> Result<String> {
     Ok(super::util::hex(&hasher.finalize()))
 }
 
-/// Streams the files of `volume` (mounted read-only in a throwaway container) into a new archive file at `path`. The
-/// caller removes the file when this fails.
-pub async fn write_archive(engine: &Engine, ctx: &JobCtx, volume: &str, path: &Path, compression: BackupCompression, encryption: &EncryptionSpec) -> Result<Done> {
+/// Only remove an unfinished file if this operation actually created it.
+pub async fn write_archive(engine: &Engine, ctx: &JobCtx, volume: &bollard::models::Volume, path: &Path, compression: BackupCompression, encryption: &EncryptionSpec) -> Result<Done> {
     encryption.validate().map_err(|e| anyhow!(e))?;
     let sink = Sink::create(path, compression, encryption)?;
     ctx.reset_bytes(None);
     ctx.phase("Writing the archive");
-    let helper = Helper::start(engine, ctx, &[bind(volume, "/vol", true)]).await?;
-    let outcome = stream_out(engine, ctx, helper.id(), sink).await;
-    helper.finish().await;
+    let outcome = async {
+        let helper = Helper::start(engine, ctx, &[bind(volume, "/vol", true)]).await?;
+        let outcome = stream_out(engine, ctx, helper.id(), sink).await;
+        helper.finish(ctx).await;
+        outcome
+    }.await;
+    if outcome.is_err() {
+        if let Err(e) = std::fs::remove_file(path) {
+            ctx.warn(&format!("Could not remove {}: {e}", path.display()));
+        }
+    }
     outcome
 }
 

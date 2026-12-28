@@ -15,12 +15,13 @@ use super::registry;
 use super::runner::{self, bind, Helper, COPY_SCRIPT, REPLACE_SCRIPT, WIPE_SCRIPT};
 use super::transfer::{self, Expect};
 use super::{util, vol, Env};
-use anyhow::{anyhow, Result};
-use cd_models::{check_registry_reference, EncryptionKind, QuiesceMode, QuiesceSpec, RestoreMode, RestoreRequest, RestoreSource, SavePoint, SavePointKind, Secret, VolumeJobKind, VolumeUser};
+use anyhow::{anyhow, Context, Result};
+use bollard::models::Volume;
+use cd_models::{check_registry_reference, EncryptionKind, QuiesceMode, QuiesceSpec, RestoreMode, RestoreRequest, RestoreSource, SavePointKind, Secret, VolumeJobKind, VolumeUser};
 use std::path::{Path, PathBuf};
 
 enum Source {
-    SavePoint(SavePoint),
+    SavePoint(Volume),
     /// An archive on this machine.
     Archive { path: PathBuf, expect: Expect },
     /// A backup that lives in a registry only; it is pulled first.
@@ -31,6 +32,7 @@ enum Source {
 pub struct RestorePlan {
     request: RestoreRequest,
     source: Source,
+    existing: Option<Volume>,
 }
 
 impl RestorePlan {
@@ -42,7 +44,13 @@ impl RestorePlan {
     pub fn locks(&self) -> Vec<String> {
         let mut locks = vec![self.target().to_string()];
         if let Source::SavePoint(point) = &self.source {
-            locks.push(point.volume.clone());
+            locks.push(point.name.clone());
+        }
+        if let RestoreSource::Backup { id } = &self.request.source {
+            locks.push(format!("backup:{id}"));
+        }
+        if let Source::Registry { reference } = &self.source {
+            locks.push(format!("registry:{reference}"));
         }
         locks
     }
@@ -87,7 +95,7 @@ fn check_secret(path: &Path, secret: Option<&Secret>) -> Result<()> {
 }
 
 fn writer_names(users: &[VolumeUser]) -> Vec<String> {
-    users.iter().filter(|u| quiesce::writes(u)).map(|u| u.name.clone()).collect()
+    users.iter().filter(|u| u.writer()).map(|u| u.name.clone()).collect()
 }
 
 impl Env {
@@ -101,7 +109,7 @@ impl Env {
         let secret = request.secret.as_ref().filter(|s| !s.is_empty());
 
         let source = match &request.source {
-            RestoreSource::SavePoint { id } => Source::SavePoint(self.savepoint(id).await?),
+            RestoreSource::SavePoint { id } => Source::SavePoint(self.checked_point(id).await?.1),
             RestoreSource::Backup { id } => {
                 let store = self.store();
                 let record = store.get(id)?;
@@ -131,22 +139,19 @@ impl Env {
             RestoreSource::Registry { reference } => {
                 let reference = reference.trim().to_string();
                 check_registry_reference(&reference).map_err(|e| anyhow!(e))?;
-                if !registry::names_a_version(&reference) {
-                    return Err(anyhow!("Enter the full reference including the tag, such as ghcr.io/me/volume-backups:pgdata-20260101t000000z-0123abcd."));
-                }
                 Source::Registry { reference }
             }
         };
 
-        let exists = vol::exists(&self.engine, &target).await?;
+        let existing = vol::inspect(&self.engine, &target).await?;
         match request.mode {
             RestoreMode::New => {
-                if exists {
+                if existing.is_some() {
                     return Err(anyhow!("A volume named {target} already exists, so nothing is restored into it. Pick another name, or choose Replace or Merge to overwrite it."));
                 }
             }
             RestoreMode::Replace | RestoreMode::Merge => {
-                if !exists {
+                if existing.is_none() {
                     return Err(anyhow!("The volume {target} does not exist. Restore into a new volume instead."));
                 }
                 if !request.confirm_overwrite {
@@ -158,35 +163,46 @@ impl Env {
                 }
             }
         }
-        Ok(RestorePlan { request, source })
+        Ok(RestorePlan { request, source, existing })
     }
 
     pub async fn restore(&self, ctx: &JobCtx, plan: RestorePlan) -> Result<String> {
         let safety_kind = plan.safety_kind();
-        let RestorePlan { request, source } = plan;
-        let secret = request.secret.clone().filter(|s| !s.is_empty());
+        let RestorePlan { request, source, existing } = plan;
+        let secret = request.secret.as_ref().filter(|s| !s.is_empty());
         let mut temp: Option<PathBuf> = None;
         let outcome = async {
-            let resolved = self.resolve(ctx, source, secret.as_ref(), &mut temp).await?;
-            self.restore_resolved(ctx, &request, safety_kind, resolved, secret.as_ref()).await
+            let resolved = self.resolve(ctx, source, &request, secret, &mut temp).await?;
+            self.restore_resolved(ctx, &request, existing.as_ref(), safety_kind, resolved, secret).await
         }
         .await;
         if let Some(path) = temp {
-            let _ = std::fs::remove_file(path);
+            if let Err(e) = std::fs::remove_file(&path) {
+                ctx.warn(&format!("Could not remove the temporary archive {}: {e}", path.display()));
+            }
         }
         outcome
     }
 
-    async fn resolve(&self, ctx: &JobCtx, source: Source, secret: Option<&Secret>, temp: &mut Option<PathBuf>) -> Result<Resolved> {
+    async fn resolve(&self, ctx: &JobCtx, source: Source, request: &RestoreRequest, secret: Option<&Secret>, temp: &mut Option<PathBuf>) -> Result<Resolved> {
         match source {
-            Source::SavePoint(point) => Ok(Resolved::Volume(point)),
+            Source::SavePoint(point) => {
+                vol::recheck(&self.engine, &point).await?;
+                Ok(Resolved::Volume(point))
+            }
             Source::Archive { path, expect } => Ok(Resolved::File { path, expect }),
             Source::Registry { reference } => {
                 let dir = self.dir().join("restore-tmp");
                 std::fs::create_dir_all(&dir)?;
                 let dest = dir.join(format!("{}.archive", ctx.id()));
-                *temp = Some(dest.clone());
                 let record = registry::pull(&self.engine, ctx, &reference, &dest).await?;
+                *temp = Some(dest.clone());
+                if let RestoreSource::Backup { id } = &request.source {
+                    let expected = self.store().get(id)?;
+                    if record.id != expected.id || record.sha256 != expected.sha256 {
+                        return Err(anyhow!("The registry copy no longer matches the selected backup."));
+                    }
+                }
                 if secret.is_none() {
                     if let Some(e) = needs_message(record.encryption) {
                         return Err(e);
@@ -198,7 +214,7 @@ impl Env {
         }
     }
 
-    async fn restore_resolved(&self, ctx: &JobCtx, request: &RestoreRequest, safety_kind: SavePointKind, resolved: Resolved, secret: Option<&Secret>) -> Result<String> {
+    async fn restore_resolved(&self, ctx: &JobCtx, request: &RestoreRequest, existing: Option<&Volume>, safety_kind: SavePointKind, resolved: Resolved, secret: Option<&Secret>) -> Result<String> {
         let target = request.target.trim();
         let mut total = None;
         if let Resolved::File { path, expect } = &resolved {
@@ -208,27 +224,45 @@ impl Env {
         match request.mode {
             RestoreMode::New => {
                 ctx.phase("Creating the volume");
-                vol::create_new(&self.engine, target, Default::default(), ctx.id()).await?;
-                if let Err(e) = self.fill(ctx, target, &resolved, secret, total, false, true).await {
-                    vol::remove_created(&self.engine, target).await;
+                let created = vol::create_new(&self.engine, target, Default::default(), ctx.id()).await?;
+                if let Err(e) = self.fill(ctx, &created, &resolved, secret, total, RestoreMode::New).await {
+                    if let Err(cleanup) = vol::remove_created(&self.engine, target, ctx.id()).await {
+                        ctx.warn(&format!("Could not remove the unfinished volume: {cleanup}"));
+                    }
                     return Err(e);
                 }
                 Ok(target.to_string())
             }
-            RestoreMode::Replace | RestoreMode::Merge => self.restore_over(ctx, request, safety_kind, &resolved, secret, total).await,
+            RestoreMode::Replace | RestoreMode::Merge => {
+                let volume = existing.context("No existing volume was selected for the restore.")?;
+                vol::recheck(&self.engine, volume).await?;
+                crate::fs::drop_volume_helper(&self.engine, target).await?;
+                let stopped = if request.stop_users {
+                    let stop = QuiesceSpec { mode: QuiesceMode::Stop, hooks: Vec::new() };
+                    Some(quiesce::begin(&self.engine, &self.journal(), ctx, target, &stop).await?)
+                } else {
+                    None
+                };
+                let result = self.restore_over_stopped(ctx, volume, request.mode, safety_kind, &resolved, secret, total).await;
+                if let Some(stopped) = stopped {
+                    stopped.end(ctx).await;
+                }
+                result
+            }
         }
     }
 
     /// Puts the files of the source into `target`: a copy from a save point, or the archive streamed into it.
-    async fn fill(&self, ctx: &JobCtx, target: &str, resolved: &Resolved, secret: Option<&Secret>, total: Option<u64>, wipe_first: bool, verify: bool) -> Result<()> {
+    async fn fill(&self, ctx: &JobCtx, target: &Volume, resolved: &Resolved, secret: Option<&Secret>, total: Option<u64>, mode: RestoreMode) -> Result<()> {
+        let wipe_first = mode == RestoreMode::Replace;
         match resolved {
             Resolved::Volume(point) => {
                 ctx.phase(if wipe_first { "Replacing the files" } else { "Copying files" });
-                let binds = [bind(&point.volume, "/from", true), bind(target, "/to", false)];
+                let binds = [bind(point, "/from", true), bind(target, "/to", false)];
                 if wipe_first {
                     runner::run_script(&self.engine, ctx, &binds, REPLACE_SCRIPT, &[]).await
                 } else {
-                    runner::run_script(&self.engine, ctx, &binds, COPY_SCRIPT, &[if verify { "verify" } else { "merge" }]).await
+                    runner::run_script(&self.engine, ctx, &binds, COPY_SCRIPT, &[if mode == RestoreMode::New { "verify" } else { "merge" }]).await
                 }
             }
             Resolved::File { path, .. } => {
@@ -241,64 +275,52 @@ impl Env {
                     transfer::upload_archive(&self.engine, ctx, helper.id(), path, secret, total).await.map(|_| ())
                 }
                 .await;
-                helper.finish().await;
+                helper.finish(ctx).await;
                 result
             }
         }
     }
 
-    async fn restore_over(&self, ctx: &JobCtx, request: &RestoreRequest, safety_kind: SavePointKind, resolved: &Resolved, secret: Option<&Secret>, total: Option<u64>) -> Result<String> {
-        let target = request.target.trim();
-        ctx.phase("Preparing the volume");
-        // The file browser's helper container holds the volume open for writing.
-        crate::fs::drop_volume_helper(&self.engine, target).await;
-        let stopped = if request.stop_users {
-            let stop = QuiesceSpec { mode: QuiesceMode::Stop, hooks: Vec::new() };
-            Some(quiesce::begin(&self.engine, &self.journal(), ctx, target, &stop).await?)
-        } else {
-            None
-        };
-        let result = self.restore_over_stopped(ctx, request, safety_kind, resolved, secret, total).await;
-        if let Some(stopped) = stopped {
-            stopped.end(ctx).await;
-        }
-        result
-    }
-
-    async fn restore_over_stopped(&self, ctx: &JobCtx, request: &RestoreRequest, safety_kind: SavePointKind, resolved: &Resolved, secret: Option<&Secret>, total: Option<u64>) -> Result<String> {
-        let target = request.target.trim();
-        let replace = request.mode == RestoreMode::Replace;
-        if !request.stop_users {
-            // A container may have started since the request was checked.
-            let writers = writer_names(&quiesce::users(&self.engine, target).await?);
-            if !writers.is_empty() {
-                return Err(anyhow!("{} started writing to {target}. Nothing was changed.", writers.join(", ")));
-            }
+    async fn restore_over_stopped(&self, ctx: &JobCtx, volume: &Volume, mode: RestoreMode, safety_kind: SavePointKind, resolved: &Resolved, secret: Option<&Secret>, total: Option<u64>) -> Result<String> {
+        let target = &volume.name;
+        let replace = mode == RestoreMode::Replace;
+        let keep = self.policy_view(target)?.policy.before_change.keep;
+        let writers = writer_names(&quiesce::users(&self.engine, target).await?);
+        if !writers.is_empty() {
+            return Err(anyhow!("{} started writing to {target}. Nothing was changed.", writers.join(", ")));
         }
 
         ctx.phase("Saving the current state first");
         let note = format!("Before {} {target}", if replace { "replacing" } else { "merging into" });
         let safety = self.take_savepoint(ctx, target, safety_kind, &note, &QuiesceSpec::default()).await.map_err(|e| anyhow!("The current state of {target} could not be saved first, so nothing was changed: {e:#}"))?;
         ctx.note(&format!("Save point {} holds the state of {target} before the restore.", safety.id));
+        if safety.capture.consistency != cd_models::Consistency::Idle || !writer_names(&quiesce::users(&self.engine, target).await?).is_empty() {
+            return Err(anyhow!("A writer appeared while saving {target}. Nothing was changed."));
+        }
 
         // From here on the volume changes; a cancel would leave it half written, so it is not offered.
+        vol::recheck(&self.engine, volume).await?;
         ctx.set_cancellable(false);
         ctx.check()?;
-        let applied = self.fill(ctx, target, resolved, secret, total, replace, replace).await;
+        self.svc.reset_edit_window(&self.scope, target);
+        let applied = self.fill(ctx, volume, resolved, secret, total, mode).await;
         match applied {
             Ok(()) => {
-                let keep = self.policy_view(target).map(|v| v.policy.before_change.keep).unwrap_or(5);
-                self.enforce_automatic(ctx, target, keep).await;
+                self.enforce_automatic(ctx, &safety, keep).await;
                 Ok(target.to_string())
             }
             Err(error) => {
                 ctx.clear_cancel();
                 ctx.phase("The restore failed. Rolling back to the saved state");
-                let binds = [bind(&safety.volume, "/from", true), bind(target, "/to", false)];
-                match runner::run_script(&self.engine, ctx, &binds, REPLACE_SCRIPT, &[]).await {
+                let rollback = async {
+                    let (_, saved) = self.checked_point(&safety.id).await?;
+                    let binds = [bind(&saved, "/from", true), bind(volume, "/to", false)];
+                    runner::run_script(&self.engine, ctx, &binds, REPLACE_SCRIPT, &[]).await
+                }.await;
+                match rollback {
                     Ok(()) => Err(anyhow!("The restore failed, and {target} was rolled back to its previous state. Cause: {error:#}")),
                     Err(rollback) => Err(anyhow!(
-                        "The restore failed ({error:#}) and the automatic rollback failed too ({rollback:#}). Your previous data is safe in save point {} of {target}: restore it from the Save points tab.",
+                        "The restore failed ({error:#}) and the automatic rollback failed too ({rollback:#}). Check save point {} of {target} in the Save points tab before resuming writes.",
                         safety.id
                     )),
                 }
@@ -308,7 +330,7 @@ impl Env {
 }
 
 enum Resolved {
-    Volume(SavePoint),
+    Volume(Volume),
     File { path: PathBuf, expect: Expect },
 }
 
@@ -320,6 +342,7 @@ mod tests {
         RestorePlan {
             request: RestoreRequest { source, target: " data ".into(), mode, stop_users: false, confirm_overwrite: true, secret: Some(Secret::new("never shown")) },
             source: Source::Registry { reference: String::new() },
+            existing: None,
         }
     }
 

@@ -8,6 +8,7 @@ use super::policy::{self, Item};
 use super::runner::{self, bind, COPY_SCRIPT};
 use super::{is_managed, quiesce, util, vol, Env};
 use anyhow::{anyhow, Result};
+use bollard::models::Volume;
 use cd_models::{labels as l, CaptureInfo, CloneRequest, Consistency, Retention, SavePoint, SavePointKind};
 use std::collections::{HashMap, HashSet};
 
@@ -72,14 +73,47 @@ pub fn verify_arg(capture: &CaptureInfo) -> &'static str {
 }
 
 impl Env {
+    // Docker sets immutable labels at creation. Keep incomplete copies out of the catalog until the helper succeeds.
+    fn pending_points(&self) -> Result<HashMap<String, String>> {
+        util::read_json(&self.dir().join("pending-points.json"))
+    }
+
+    fn mark_pending(&self, id: &str, job: Option<&str>) -> Result<()> {
+        let _guard = self.svc.files_lock();
+        let mut pending = self.pending_points()?;
+        if let Some(job) = job {
+            if pending.insert(id.to_string(), job.to_string()).is_some() {
+                return Err(anyhow!("Save point {id} is already in progress."));
+            }
+        } else {
+            pending.remove(id);
+        }
+        util::write_json(&self.dir().join("pending-points.json"), &pending)
+    }
+
+    pub(super) async fn discard_incomplete(&self) -> Result<()> {
+        for (id, job) in self.pending_points()? {
+            if !util::is_id(&id) || !util::is_id(&job) {
+                return Err(anyhow!("Invalid pending save point in {}.", self.dir().display()));
+            }
+            vol::remove_created(&self.engine, &volume_name(&id), &job).await?;
+            self.mark_pending(&id, None)?;
+        }
+        Ok(())
+    }
+
     /// Save points of this engine, newest first.
     pub async fn savepoints(&self) -> Result<Vec<SavePoint>> {
         let all = vol::list_all(&self.engine).await?;
+        let pending = self.pending_points()?;
         let user_volumes: HashSet<&str> = all.iter().filter(|v| !is_managed(&v.name, &v.labels)).map(|v| v.name.as_str()).collect();
         let mut points: Vec<SavePoint> = all
             .iter()
             .filter_map(|v| {
                 let mut point = decode(&v.name, &v.labels)?;
+                if pending.contains_key(&point.id) {
+                    return None;
+                }
                 point.source_exists = user_volumes.contains(point.source.as_str());
                 Some(point)
             })
@@ -88,33 +122,39 @@ impl Env {
         Ok(points)
     }
 
-    pub async fn savepoint(&self, id: &str) -> Result<SavePoint> {
+    pub(super) async fn checked_point(&self, id: &str) -> Result<(SavePoint, Volume)> {
         if !util::is_id(id) {
             return Err(anyhow!("That is not a save point id."));
         }
         let name = volume_name(id);
-        let found = vol::inspect(&self.engine, &name).await?;
-        let mut point = found.and_then(|v| decode(&v.name, &v.labels)).ok_or_else(|| anyhow!("That save point no longer exists."))?;
-        point.source_exists = !point.source.is_empty() && vol::exists(&self.engine, &point.source).await.unwrap_or(false);
-        Ok(point)
+        let found = vol::require(&self.engine, &name).await?;
+        let mut point = decode(&found.name, &found.labels).ok_or_else(|| anyhow!("That save point no longer exists."))?;
+        if self.pending_points()?.contains_key(id) {
+            return Err(anyhow!("This save point is not complete."));
+        }
+        point.source_exists = !point.source.is_empty() && vol::exists(&self.engine, &point.source).await?;
+        Ok((point, found))
     }
 
     pub async fn delete_savepoint(&self, id: &str) -> Result<()> {
-        let point = self.savepoint(id).await?;
-        if let Some(job) = self.svc.busy(&self.scope, &point.volume) {
-            return Err(anyhow!("This save point is in use by “{}”. Try again when it has finished.", job.title));
-        }
+        let (point, volume) = self.checked_point(id).await?;
+        let _guard = self.svc.0.jobs.reserve(&self.scope, &point.volume)?;
         if !quiesce::users(&self.engine, &point.volume).await?.is_empty() {
             return Err(anyhow!("A container still uses this save point."));
         }
+        vol::recheck(&self.engine, &volume).await?;
         let options = bollard::query_parameters::RemoveVolumeOptionsBuilder::default().force(false).build();
-        self.engine.docker().remove_volume(&point.volume, Some(options)).await.map_err(|e| anyhow!("The save point could not be removed: {e}"))
+        self.engine.docker().remove_volume(&point.volume, Some(options)).await.map_err(|e| anyhow!("The save point could not be removed: {e}"))?;
+        if point.kind == SavePointKind::BeforeEdit {
+            self.svc.reset_edit_window(&self.scope, &point.source);
+        }
+        Ok(())
     }
 
     /// Copies `source` into a new save point. Containers are frozen or stopped first when `spec` says so, and put back
     /// afterwards whatever happens. A failed or cancelled copy leaves nothing behind.
     pub async fn take_savepoint(&self, ctx: &JobCtx, source: &str, kind: SavePointKind, note: &str, spec: &cd_models::QuiesceSpec) -> Result<SavePoint> {
-        vol::require(&self.engine, source).await?;
+        let from = vol::require(&self.engine, source).await?;
         let id = util::new_id();
         let name = volume_name(&id);
         let quiesce = quiesce::begin(&self.engine, &self.journal(), ctx, source, spec).await?;
@@ -122,14 +162,22 @@ impl Env {
         let created = util::now_secs();
         let copied = async {
             ctx.phase("Creating the save point");
-            vol::create_new(&self.engine, &name, encode(&id, source, kind, created, note, &capture), ctx.id()).await?;
-            ctx.phase("Copying files");
-            let binds = [bind(source, "/from", true), bind(&name, "/to", false)];
-            if let Err(e) = runner::run_script(&self.engine, ctx, &binds, COPY_SCRIPT, &[verify_arg(&capture)]).await {
-                vol::remove_created(&self.engine, &name).await;
+            self.mark_pending(&id, Some(ctx.id()))?;
+            let result = async {
+                let to = vol::create_new(&self.engine, &name, encode(&id, source, kind, created, note, &capture), ctx.id()).await?;
+                ctx.phase("Copying files");
+                let binds = [bind(&from, "/from", true), bind(&to, "/to", false)];
+                runner::run_script(&self.engine, ctx, &binds, COPY_SCRIPT, &[verify_arg(&capture)]).await
+            }.await;
+            // An interrupted create request may have reached Docker even if the response never arrived.
+            if let Err(e) = result {
+                match vol::remove_created(&self.engine, &name, ctx.id()).await {
+                    Ok(()) => self.mark_pending(&id, None)?,
+                    Err(cleanup) => ctx.warn(&format!("Could not remove the incomplete copy {name}: {cleanup}")),
+                }
                 return Err(e);
             }
-            Ok(())
+            self.mark_pending(&id, None)
         }
         .await;
         quiesce.end(ctx).await;
@@ -138,10 +186,13 @@ impl Env {
     }
 
     /// Removes the oldest automatic save points of `volume` beyond `keep`, never one that is in use.
-    pub async fn enforce_automatic(&self, ctx: &JobCtx, volume: &str, keep: u32) {
-        let Ok(points) = self.savepoints().await else { return };
-        let items: Vec<Item> = points.iter().filter(|p| p.source == volume && p.kind.automatic()).map(|p| Item { id: p.id.clone(), created: p.created }).collect();
-        let doomed = policy::expired(&items, &Retention { keep_last: keep.max(1), max_age_days: 0 }, util::now_secs());
+    pub async fn enforce_automatic(&self, ctx: &JobCtx, newest: &SavePoint, keep: u32) {
+        let points = match self.savepoints().await {
+            Ok(points) => points,
+            Err(e) => return ctx.warn(&format!("Could not apply save point retention: {e:#}")),
+        };
+        let items: Vec<Item> = points.iter().filter(|p| p.source == newest.source && p.kind.automatic()).map(|p| Item { id: p.id.clone(), created: p.created }).collect();
+        let doomed = policy::expired(&items, &Retention { keep_last: keep.max(1), max_age_days: 0 }, util::now_secs(), &newest.id);
         for id in doomed {
             ctx.phase("Removing old automatic save points");
             if let Err(e) = self.delete_savepoint(&id).await {
@@ -150,7 +201,7 @@ impl Env {
         }
     }
 
-    pub async fn check_clone(&self, request: &CloneRequest) -> Result<()> {
+    pub async fn check_clone(&self, request: &CloneRequest) -> Result<Volume> {
         util::check_volume_name(&request.source)?;
         util::check_volume_name(&request.name)?;
         request.quiesce.validate().map_err(|e| anyhow!(e))?;
@@ -163,26 +214,28 @@ impl Env {
         if request.source == request.name {
             return Err(anyhow!("Pick a name that differs from the source volume."));
         }
-        vol::require(&self.engine, &request.source).await?;
+        let source = vol::require(&self.engine, &request.source).await?;
         if vol::exists(&self.engine, &request.name).await? {
             return Err(anyhow!("A volume named {} already exists. Nothing is overwritten; pick another name.", request.name));
         }
-        Ok(())
+        Ok(source)
     }
 
     pub async fn clone_volume(&self, ctx: &JobCtx, request: &CloneRequest) -> Result<String> {
-        self.check_clone(request).await?;
+        let source = self.check_clone(request).await?;
         let quiesce = quiesce::begin(&self.engine, &self.journal(), ctx, &request.source, &request.quiesce).await?;
         let capture = quiesce.capture.clone();
         let copied = async {
             ctx.phase("Creating the new volume");
             let mut labels = HashMap::new();
             labels.insert("dev.containerdesktop.clone-of".to_string(), request.source.clone());
-            vol::create_new(&self.engine, &request.name, labels, ctx.id()).await?;
+            let target = vol::create_new(&self.engine, &request.name, labels, ctx.id()).await?;
             ctx.phase("Copying files");
-            let binds = [bind(&request.source, "/from", true), bind(&request.name, "/to", false)];
+            let binds = [bind(&source, "/from", true), bind(&target, "/to", false)];
             if let Err(e) = runner::run_script(&self.engine, ctx, &binds, COPY_SCRIPT, &[verify_arg(&capture)]).await {
-                vol::remove_created(&self.engine, &request.name).await;
+                if let Err(cleanup) = vol::remove_created(&self.engine, &request.name, ctx.id()).await {
+                    ctx.warn(&format!("Could not remove the unfinished clone: {cleanup}"));
+                }
                 return Err(e);
             }
             Ok(())
@@ -190,7 +243,7 @@ impl Env {
         .await;
         quiesce.end(ctx).await;
         copied?;
-        if capture.consistency == Consistency::Live && quiesce::users(&self.engine, &request.source).await.map(|u| u.iter().any(quiesce::writes)).unwrap_or(false) {
+        if capture.consistency == Consistency::Live {
             ctx.warn("The source was in use while it was copied. Files that were being written may be incomplete in the clone.");
         }
         Ok(request.name.clone())

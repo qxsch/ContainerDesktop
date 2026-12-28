@@ -106,6 +106,9 @@ impl VolumeCreate {
         if !name.is_empty() && !valid_object_name(name) {
             return Err("A volume name uses letters, digits and _ . - (at least 2 characters, starting with a letter or digit).".to_string());
         }
+        if crate::is_save_point_volume(name) || self.labels.contains_key(crate::labels::SAVEPOINT) {
+            return Err("That volume name or label is reserved for save points.".into());
+        }
         if self.driver.trim().chars().any(char::is_whitespace) {
             return Err("A driver name has no spaces.".to_string());
         }
@@ -259,6 +262,9 @@ impl ContainerCreate {
                     MountKind::Bind => format!("Give the folder to mount at {target}."),
                 });
             }
+            if mount.kind == MountKind::Volume && crate::is_save_point_volume(mount.source.trim()) {
+                return Err("Restore the save point into a new volume before mounting it.".into());
+            }
             if targets.contains(&target) {
                 return Err(format!("Two mounts use {target}."));
             }
@@ -369,6 +375,20 @@ mod tests {
         assert!(!valid_object_name("my web"));
         assert!(VolumeCreate::default().validate().is_ok());
         assert!(VolumeCreate { name: "data!".into(), ..Default::default() }.validate().is_err());
+    }
+
+    #[test]
+    fn ordinary_volumes_and_containers_cannot_claim_save_point_storage() {
+        let reserved = "cdsp-0123456789abcdef";
+        let mut volume = VolumeCreate { name: reserved.into(), ..Default::default() };
+        assert!(volume.validate().is_err());
+        volume.name = "cdsp-project".into();
+        assert!(volume.validate().is_ok());
+        volume.labels.insert(crate::labels::SAVEPOINT.into(), "1".into());
+        assert!(volume.validate().is_err());
+        let mut c = run("busybox");
+        c.mounts.push(MountSpec { source: reserved.into(), target: "/data".into(), ..Default::default() });
+        assert!(c.validate().unwrap_err().contains("save point"));
     }
 
     #[test]

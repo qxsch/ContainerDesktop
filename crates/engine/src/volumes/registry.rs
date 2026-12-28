@@ -1,26 +1,24 @@
-//! A registry as a place for backups. An archive travels as a one-layer image (`backup/archive` and `backup/manifest.json`
-//! on top of nothing) so any OCI registry takes it, and the Docker CLI does the push and pull: it already knows the
-//! credentials `docker login` stored, so this app never reads them.
+//! A backup travels as a one-layer image containing `backup/archive` and `backup/manifest.json`.
+//! Transfers use the same engine and registry credentials as Images. The image is never run.
 
 use super::archive::{ChanReader, ChanWriter};
 use super::jobs::{Cancelled, JobCtx};
 use super::runner::{patient, JOB_KIND, JOB_LABEL};
-use super::util::{self, tail_lines};
-use crate::builders::docker_cmd;
+use super::util;
 use crate::client::Engine;
 use crate::fs::HELPER_LABEL;
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use bollard::errors::Error as DockerError;
 use bollard::models as bm;
 use bollard::query_parameters as qp;
 use bytes::Bytes;
-use cd_models::{check_registry_reference, BackupRecord};
+use cd_models::{check_registry_reference, registry::valid_digest, BackupRecord, BackupTarget};
 use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::Path;
-use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::mpsc;
 
@@ -28,47 +26,38 @@ const MANIFEST_PATH: &str = "backup/manifest.json";
 const ARCHIVE_PATH: &str = "backup/archive";
 const MANIFEST_LIMIT: u64 = 1 << 20;
 
-/// The tag a backup gets: unique per backup, so a push never replaces anything in the registry.
+/// Include the backup id even when two copies of the same volume start in the same second.
 pub fn tag_for(record: &BackupRecord) -> String {
-    format!("{}-{}-{}", util::safe_part(&record.volume, 40), util::utc_stamp(record.created), &record.id[..record.id.len().min(8)]).to_ascii_lowercase()
+    format!("{}-{}-{}", util::safe_part(&record.volume, 40), util::utc_stamp(record.created), record.id).to_ascii_lowercase()
 }
 
-/// Whether a reference already names a tag or a digest.
-pub fn names_a_version(reference: &str) -> bool {
-    reference.contains('@') || reference.rsplit('/').next().is_some_and(|last| last.contains(':'))
-}
-
-fn hint(reference: &str, stderr: &str) -> String {
-    let detail = tail_lines(stderr, 4);
-    let lower = detail.to_ascii_lowercase();
-    let host = reference.split('/').next().unwrap_or(reference);
-    if lower.contains("denied") || lower.contains("unauthorized") || lower.contains("authentication required") || lower.contains("no basic auth credentials") {
-        format!("{detail}. Sign in first with “docker login {host}”; Container Desktop uses the credentials the Docker CLI stored and never reads them.")
-    } else if lower.contains("executable file not found") || lower.contains("not recognized") {
-        "The docker command line is needed for registry backups, and it was not found.".to_string()
-    } else {
-        detail
+async fn image_id(engine: &Engine, reference: &str) -> Result<Option<String>> {
+    match engine.docker().inspect_image(reference).await {
+        Ok(info) => Ok(Some(info.id.filter(|id| valid_digest(id)).context("Docker did not identify the backup image")?)),
+        Err(DockerError::DockerResponseServerError { status_code: 404, .. }) => Ok(None),
+        Err(_) => bail!("Cannot check the local image for {reference}."),
     }
 }
 
-async fn docker_cli(engine: &Engine, ctx: &JobCtx, args: &[&str], reference: &str) -> Result<()> {
-    let mut cmd = docker_cmd(&engine.context);
-    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let child = cmd.spawn().map_err(|e| anyhow!("could not run the docker CLI: {e}"))?;
-    let output = tokio::select! {
-        output = child.wait_with_output() => output.map_err(|e| anyhow!("the docker CLI failed: {e}"))?,
-        _ = ctx.cancelled() => return Err(Cancelled.into()),
-    };
-    if output.status.success() {
-        return Ok(());
+async fn remove_image(engine: &Engine, ctx: &JobCtx, reference: &str, id: &str, imported: bool) {
+    let cleanup: Result<()> = async {
+        let remove = if reference != id && image_id(engine, reference).await?.as_deref() == Some(id) {
+            reference
+        } else if imported {
+            // An import can fail before tagging. Removing by ID would also delete a newly added tag.
+            let info = engine.docker().inspect_image(id).await?;
+            ensure!(info.repo_tags.unwrap_or_default().is_empty(), "The imported image was retagged");
+            id
+        } else {
+            return Ok(());
+        };
+        let options = qp::RemoveImageOptionsBuilder::default().force(false).noprune(true).build();
+        engine.docker().remove_image(remove, Some(options), None).await?;
+        Ok(())
+    }.await;
+    if let Err(e) = cleanup {
+        ctx.warn(&format!("Could not remove the temporary image {id}: {e}"));
     }
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    Err(anyhow!("docker {} failed: {}", args.first().copied().unwrap_or(""), hint(reference, &stderr)))
-}
-
-async fn remove_image(engine: &Engine, reference: &str) {
-    let options = qp::RemoveImageOptionsBuilder::default().force(false).noprune(false).build();
-    let _ = engine.docker().remove_image(reference, Some(options), None).await;
 }
 
 /// Writes the image layer: the manifest and the archive, nothing else.
@@ -97,7 +86,7 @@ struct Watched<R> {
 impl<R: Read> Read for Watched<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.cancel.load(Ordering::Relaxed) {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, Cancelled));
+            return Err(io::Error::other(Cancelled));
         }
         let n = self.inner.read(buf)?;
         self.ctx.add_bytes(n as u64);
@@ -107,25 +96,28 @@ impl<R: Read> Read for Watched<R> {
 
 /// Pushes a stored backup to `repository` (no tag: one is made) and returns the reference it can be restored from.
 pub async fn push(engine: &Engine, ctx: &JobCtx, repository: &str, record: &BackupRecord, archive: &Path) -> Result<String> {
-    let repository = repository.trim().trim_end_matches('/');
-    check_registry_reference(repository).map_err(|e| anyhow!(e))?;
-    if names_a_version(repository) {
-        return Err(anyhow!("Enter the registry repository without a tag, such as ghcr.io/me/volume-backups. A unique tag is added to every backup, so nothing in the registry is overwritten."));
-    }
-    let reference = format!("{repository}:{}", tag_for(record));
+    let repository = repository.trim();
+    BackupTarget { local: false, registry: repository.into() }.validate().map_err(|e| anyhow!(e))?;
+    let tag = tag_for(record);
+    let reference = format!("{repository}:{tag}");
+    ensure!(image_id(engine, &reference).await?.is_none(), "A local image already uses {reference}. It was left unchanged.");
     ctx.reset_bytes(Some(record.bytes));
     ctx.phase("Preparing the image");
-    import_image(engine, ctx, repository, &tag_for(record), record, archive).await?;
+    let id = import_image(engine, ctx, record, archive).await?;
     ctx.reset_bytes(None);
     ctx.phase("Pushing to the registry");
-    let pushed = docker_cli(engine, ctx, &["push", "-q", "--", &reference], &reference).await;
-    remove_image(engine, &reference).await;
+    let pushed = tokio::select! {
+        biased;
+        _ = ctx.cancelled() => Err(Cancelled.into()),
+        result = engine.registry_push(repository, &tag, &id) => result,
+    };
+    remove_image(engine, ctx, &reference, &id, true).await;
     pushed?;
     ctx.note(&format!("Pushed {reference}"));
     Ok(reference)
 }
 
-async fn import_image(engine: &Engine, ctx: &JobCtx, repository: &str, tag: &str, record: &BackupRecord, archive: &Path) -> Result<()> {
+async fn import_image(engine: &Engine, ctx: &JobCtx, record: &BackupRecord, archive: &Path) -> Result<String> {
     let manifest = serde_json::to_vec_pretty(record)?;
     let (tx, mut rx) = mpsc::channel::<io::Result<Bytes>>(8);
     let (path, cancel, progress) = (archive.to_path_buf(), ctx.cancel_flag(), ctx.clone());
@@ -145,50 +137,55 @@ async fn import_image(engine: &Engine, ctx: &JobCtx, repository: &str, tag: &str
         }
     });
     let body = bollard::body_try_stream(futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx)));
-    let options = qp::CreateImageOptionsBuilder::default().from_src("-").repo(repository).tag(tag).build();
+    // Import by ID first. Tagging is a separate, collision-checked operation.
+    let options = qp::CreateImageOptionsBuilder::default().from_src("-").build();
     let docker = patient(engine);
     let mut stream = docker.create_image(Some(options), Some(body), None);
-    let mut imported: Result<()> = Ok(());
-    loop {
+    let mut id = None;
+    let imported: Result<()> = loop {
         tokio::select! {
             item = stream.next() => match item {
-                Some(Ok(_)) => {}
-                Some(Err(e)) => {
-                    imported = Err(anyhow!("the engine could not create the image: {e}"));
-                    break;
+                Some(Ok(info)) if info.error.is_none() && info.error_detail.is_none() => {
+                    if let Some(digest) = info.status.filter(|s| valid_digest(s)) {
+                        id = Some(digest);
+                    }
                 }
-                None => break,
+                Some(_) => break Err(anyhow!("The engine could not create the backup image.")),
+                None => break Ok(()),
             },
-            _ = ctx.cancelled() => {
-                imported = Err(Cancelled.into());
-                break;
-            }
+            _ = ctx.cancelled() => break Err(Cancelled.into()),
         }
-    }
+    };
     drop(stream);
     let built = builder.await.map_err(|e| anyhow!("{e}"))?;
-    ctx.check()?;
-    imported?;
-    built
+    if let Err(e) = imported.and(built) {
+        if let Some(id) = &id {
+            remove_image(engine, ctx, id, id, true).await;
+        }
+        ctx.check()?;
+        return Err(e);
+    }
+    id.context("The engine did not return an ID for the imported backup image.")
 }
 
 /// Pulls the backup at `reference`, verifies it against the checksum in its manifest and stores the archive at `dest`
 /// (which must not exist). Returns the manifest. The image is removed again unless it was there before.
 pub async fn pull(engine: &Engine, ctx: &JobCtx, reference: &str, dest: &Path) -> Result<BackupRecord> {
     check_registry_reference(reference).map_err(|e| anyhow!(e))?;
-    let existed = engine.docker().inspect_image(reference).await.is_ok();
+    if let Some(id) = image_id(engine, reference).await? {
+        ensure!(reference.contains('@'), "A local image already uses {reference}. Restore by digest or move the local tag first.");
+        return extract(engine, ctx, &id, dest).await;
+    }
     ctx.phase("Pulling from the registry");
-    let pulled = docker_cli(engine, ctx, &["pull", "-q", "--", reference], reference).await;
-    let result = match pulled {
-        Ok(()) => extract(engine, ctx, reference, dest).await,
-        Err(e) => Err(e),
-    };
-    if !existed {
-        remove_image(engine, reference).await;
+    tokio::select! {
+        _ = ctx.cancelled() => return Err(Cancelled.into()),
+        result = engine.registry_pull(reference, &|_| {}) => {
+            result.map_err(|_| anyhow!("Cannot pull {reference}. Check the backup reference and read access in Images > Registries. Authenticated transfers require a local engine."))?;
+        }
     }
-    if result.is_err() {
-        let _ = std::fs::remove_file(dest);
-    }
+    let id = image_id(engine, reference).await?.context("The engine did not return the pulled backup image.")?;
+    let result = extract(engine, ctx, &id, dest).await;
+    remove_image(engine, ctx, reference, &id, false).await;
     result
 }
 
@@ -199,21 +196,36 @@ async fn extract(engine: &Engine, ctx: &JobCtx, reference: &str, dest: &Path) ->
     let body = bm::ContainerCreateBody { image: Some(reference.to_string()), cmd: Some(vec!["/backup/archive".to_string()]), labels: Some(labels), ..Default::default() };
     let id = engine.docker().create_container(None::<qp::CreateContainerOptions>, body).await.map_err(|e| anyhow!("could not read the image: {e}"))?.id;
     let outcome = async {
-        let manifest = read_manifest(engine, &id).await?;
-        if manifest.sha256.is_empty() {
-            return Err(anyhow!("This image has no checksum; it is not a Container Desktop volume backup."));
-        }
-        ctx.reset_bytes(Some(manifest.bytes).filter(|b| *b > 0));
+        let manifest = tokio::select! {
+            result = read_manifest(engine, &id) => result?,
+            _ = ctx.cancelled() => return Err(Cancelled.into()),
+        };
+        ctx.reset_bytes(Some(manifest.bytes));
         ctx.phase("Downloading the archive");
-        let sha = copy_archive(engine, ctx, &id, dest).await?;
-        if sha != manifest.sha256 {
-            return Err(anyhow!("The archive in the registry does not match the checksum recorded when it was made. It is not restored."));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
         }
-        Ok(manifest)
+        let file = options.open(dest).with_context(|| format!("Cannot create {}", dest.display()))?;
+        let copied = copy_archive(engine, ctx, &id, file, manifest.bytes).await.and_then(|sha| {
+            ensure!(sha == manifest.sha256, "The archive in the registry does not match the checksum recorded when it was made.");
+            Ok(manifest)
+        });
+        if copied.is_err() {
+            if let Err(e) = std::fs::remove_file(dest) {
+                ctx.warn(&format!("Could not remove the incomplete archive {}: {e}", dest.display()));
+            }
+        }
+        copied
     }
     .await;
-    let options = qp::RemoveContainerOptionsBuilder::default().force(true).v(false).build();
-    let _ = engine.docker().remove_container(&id, Some(options)).await;
+    let options = qp::RemoveContainerOptionsBuilder::default().force(true).v(true).build();
+    if let Err(e) = engine.docker().remove_container(&id, Some(options)).await {
+        ctx.warn(&format!("Could not remove the backup reader {id}: {e}"));
+    }
     outcome
 }
 
@@ -236,19 +248,20 @@ fn parse_manifest(tar_bytes: &[u8]) -> Result<BackupRecord> {
     let mut archive = tar::Archive::new(tar_bytes);
     let mut entries = archive.entries().map_err(|e| anyhow!("{e}"))?;
     let entry = entries.next().ok_or_else(|| anyhow!("This image is not a Container Desktop volume backup."))?.map_err(|e| anyhow!("{e}"))?;
+    ensure!(entry.header().entry_type().is_file() && entry.size() <= MANIFEST_LIMIT, "Invalid backup manifest");
     let mut text = Vec::new();
     entry.take(MANIFEST_LIMIT).read_to_end(&mut text)?;
     let record: BackupRecord = serde_json::from_slice(&text).map_err(|_| anyhow!("This image is not a Container Desktop volume backup."))?;
-    if !util::is_id(&record.id) {
+    if !util::is_id(&record.id) || !valid_digest(&format!("sha256:{}", record.sha256)) || record.bytes == 0 {
         return Err(anyhow!("This image is not a Container Desktop volume backup."));
     }
     Ok(record)
 }
 
-/// Streams the archive out of the image into `dest` (created new) and returns its SHA-256.
-async fn copy_archive(engine: &Engine, ctx: &JobCtx, container: &str, dest: &Path) -> Result<String> {
+/// Streams the archive out of the image into a newly created file and returns its SHA-256.
+async fn copy_archive(engine: &Engine, ctx: &JobCtx, container: &str, mut file: File, bytes: u64) -> Result<String> {
     let (tx, rx) = mpsc::channel::<std::result::Result<Bytes, String>>(8);
-    let (dest, cancel, progress) = (dest.to_path_buf(), ctx.cancel_flag(), ctx.clone());
+    let (cancel, progress) = (ctx.cancel_flag(), ctx.clone());
     let writer = tokio::task::spawn_blocking(move || -> Result<String> {
         let mut archive = tar::Archive::new(ChanReader::new(rx));
         let mut entries = archive.entries().map_err(|e| anyhow!("{e}"))?;
@@ -256,9 +269,7 @@ async fn copy_archive(engine: &Engine, ctx: &JobCtx, container: &str, dest: &Pat
         if !entry.header().entry_type().is_file() {
             return Err(anyhow!("The image does not contain an archive."));
         }
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        let mut file = options.open(&dest).map_err(|e| anyhow!("cannot create {}: {e}", dest.display()))?;
+        ensure!(entry.size() == bytes, "The archive size does not match the backup manifest.");
         let mut hasher = Sha256::new();
         let mut buf = vec![0u8; 256 * 1024];
         loop {
@@ -315,29 +326,15 @@ mod tests {
     use cd_models::BackupCompression;
 
     fn record() -> BackupRecord {
-        BackupRecord { id: "0123456789abcdef".into(), volume: "My Data/Vol".into(), created: 1_700_000_000, compression: BackupCompression::Gzip, sha256: "ab".repeat(32), ..Default::default() }
+        BackupRecord { id: "0123456789abcdef".into(), volume: "My Data/Vol".into(), created: 1_700_000_000, compression: BackupCompression::Gzip, bytes: 5000, sha256: "ab".repeat(32), ..Default::default() }
     }
 
     #[test]
     fn tags_are_unique_per_backup_and_valid() {
         let tag = tag_for(&record());
-        assert_eq!(tag, "my-data-vol-20231114t221320z-01234567");
-        assert!(tag.len() <= 128 && tag.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.')));
-    }
-
-    #[test]
-    fn repositories_with_a_tag_or_digest_are_recognised() {
-        assert!(!names_a_version("ghcr.io/me/volume-backups"));
-        assert!(!names_a_version("localhost:5000/backups"), "a port is not a tag");
-        assert!(names_a_version("ghcr.io/me/backups:nightly"));
-        assert!(names_a_version("me/backups@sha256:abcd"));
-    }
-
-    #[test]
-    fn denied_pushes_tell_the_user_how_to_sign_in_without_this_app_reading_credentials() {
-        let message = hint("ghcr.io/me/b:t", "denied: requested access to the resource is denied\n");
-        assert!(message.contains("docker login ghcr.io") && message.contains("never reads them"), "{message}");
-        assert_eq!(hint("x/y:t", "some other failure\n"), "some other failure");
+        let other = BackupRecord { id: "0123456700000000".into(), ..record() };
+        assert_ne!(tag, tag_for(&other));
+        assert!(check_registry_reference(&format!("localhost:5000/team/backups:{tag}")).is_ok());
     }
 
     #[test]

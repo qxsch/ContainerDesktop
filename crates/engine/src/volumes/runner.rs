@@ -3,6 +3,7 @@
 
 use super::jobs::{Cancelled, JobCtx};
 use super::util::tail_lines;
+use super::vol;
 use crate::client::Engine;
 use crate::fs::{ensure_busybox, BUSYBOX, HELPER_LABEL};
 use anyhow::{anyhow, Result};
@@ -16,9 +17,14 @@ pub const JOB_LABEL: &str = "dev.containerdesktop.job";
 /// themselves to.
 pub const JOB_KIND: &str = "volume-job";
 
-/// Mounts `name` at `path`, read-only when `ro`.
-pub fn bind(name: &str, path: &str, ro: bool) -> String {
-    format!("{name}:{path}{}", if ro { ":ro" } else { "" })
+pub struct Bind<'a> {
+    volume: &'a bm::Volume,
+    spec: String,
+}
+
+/// Keep the volume inspected before the job started, not just its reusable name.
+pub fn bind<'a>(volume: &'a bm::Volume, path: &str, ro: bool) -> Bind<'a> {
+    Bind { volume, spec: format!("{}:{path}{}", volume.name, if ro { ":ro" } else { "" }) }
 }
 
 /// A client for requests the engine answers only when a long transfer is done (uploads, imports, waiting for a copy);
@@ -27,8 +33,12 @@ pub fn patient(engine: &Engine) -> bollard::Docker {
     engine.docker().clone().with_timeout(std::time::Duration::from_secs(7 * 24 * 3600))
 }
 
-async fn create(engine: &Engine, ctx: &JobCtx, binds: &[String], cmd: Vec<String>) -> Result<String> {
+async fn create(engine: &Engine, ctx: &JobCtx, binds: &[Bind<'_>], cmd: Vec<String>) -> Result<String> {
     ensure_busybox(engine).await?;
+    for bind in binds {
+        vol::recheck(engine, bind.volume).await?;
+    }
+    ctx.check()?;
     let mut labels = HashMap::new();
     labels.insert(HELPER_LABEL.to_string(), JOB_KIND.to_string());
     labels.insert(JOB_LABEL.to_string(), ctx.id().to_string());
@@ -36,15 +46,26 @@ async fn create(engine: &Engine, ctx: &JobCtx, binds: &[String], cmd: Vec<String
         image: Some(BUSYBOX.to_string()),
         cmd: Some(cmd),
         labels: Some(labels),
-        host_config: Some(bm::HostConfig { binds: Some(binds.to_vec()), network_mode: Some("none".to_string()), ..Default::default() }),
+        host_config: Some(bm::HostConfig { binds: Some(binds.iter().map(|b| b.spec.clone()).collect()), network_mode: Some("none".to_string()), ..Default::default() }),
         ..Default::default()
     };
-    Ok(engine.docker().create_container(None::<qp::CreateContainerOptions>, body).await.map_err(|e| anyhow!("could not create the helper container: {e}"))?.id)
+    let id = engine.docker().create_container(None::<qp::CreateContainerOptions>, body).await.map_err(|e| anyhow!("could not create the helper container: {e}"))?.id;
+    // Now that Docker holds the mounts, check once more before a helper can change any files.
+    for bind in binds {
+        if let Err(e) = vol::recheck(engine, bind.volume).await {
+            remove(engine, ctx, &id).await;
+            return Err(e);
+        }
+    }
+    Ok(id)
 }
 
-async fn remove(engine: &Engine, id: &str) {
+async fn remove(engine: &Engine, ctx: &JobCtx, id: &str) {
     let opts = qp::RemoveContainerOptionsBuilder::default().force(true).v(false).build();
-    let _ = engine.docker().remove_container(id, Some(opts)).await;
+    match engine.docker().remove_container(id, Some(opts)).await {
+        Ok(()) | Err(bollard::errors::Error::DockerResponseServerError { status_code: 404, .. }) => {}
+        Err(e) => ctx.warn(&format!("Could not remove the volume helper {id}: {e}")),
+    }
 }
 
 async fn output(engine: &Engine, id: &str) -> String {
@@ -64,19 +85,19 @@ async fn exit_code(engine: &Engine, id: &str) -> Result<i64> {
     let docker = patient(engine);
     let opts = qp::WaitContainerOptionsBuilder::default().condition("not-running").build();
     let mut stream = docker.wait_container(id, Some(opts));
-    let mut code = 0;
+    let mut code = None;
     while let Some(item) = stream.next().await {
         match item {
-            Ok(done) => code = done.status_code,
-            Err(bollard::errors::Error::DockerContainerWaitError { code: c, .. }) => code = c,
+            Ok(done) => code = Some(done.status_code),
+            Err(bollard::errors::Error::DockerContainerWaitError { code: c, .. }) => code = Some(c),
             Err(e) => return Err(anyhow!("{e}")),
         }
     }
-    Ok(code)
+    code.ok_or_else(|| anyhow!("Docker did not report the copy helper's exit status."))
 }
 
 /// Runs `script` (as `sh -c script sh args…`) with the binds mounted and waits for it. Cancelling the job kills it.
-pub async fn run_script(engine: &Engine, ctx: &JobCtx, binds: &[String], script: &str, args: &[&str]) -> Result<()> {
+pub async fn run_script(engine: &Engine, ctx: &JobCtx, binds: &[Bind<'_>], script: &str, args: &[&str]) -> Result<()> {
     ctx.check()?;
     let mut cmd: Vec<String> = vec!["sh".into(), "-c".into(), script.into(), "sh".into()];
     cmd.extend(args.iter().map(|a| a.to_string()));
@@ -98,7 +119,7 @@ pub async fn run_script(engine: &Engine, ctx: &JobCtx, binds: &[String], script:
         Ok(())
     }
     .await;
-    remove(engine, &id).await;
+    remove(engine, ctx, &id).await;
     result
 }
 
@@ -109,10 +130,10 @@ pub struct Helper {
 }
 
 impl Helper {
-    pub async fn start(engine: &Engine, ctx: &JobCtx, binds: &[String]) -> Result<Helper> {
+    pub async fn start(engine: &Engine, ctx: &JobCtx, binds: &[Bind<'_>]) -> Result<Helper> {
         let id = create(engine, ctx, binds, vec!["sleep".into(), "86400".into()]).await?;
         if let Err(e) = engine.docker().start_container(&id, None::<qp::StartContainerOptions>).await {
-            remove(engine, &id).await;
+            remove(engine, ctx, &id).await;
             return Err(anyhow!("could not start the helper container: {e}"));
         }
         Ok(Helper { engine: engine.clone(), id })
@@ -128,8 +149,8 @@ impl Helper {
         self.engine.exec_capture(&self.id, &cmd, None).await?.ok().map(|_| ())
     }
 
-    pub async fn finish(self) {
-        remove(&self.engine, &self.id).await;
+    pub async fn finish(self, ctx: &JobCtx) {
+        remove(&self.engine, ctx, &self.id).await;
     }
 }
 
@@ -173,8 +194,9 @@ mod tests {
 
     #[test]
     fn binds_mount_read_only_when_asked() {
-        assert_eq!(bind("data", "/from", true), "data:/from:ro");
-        assert_eq!(bind("data", "/to", false), "data:/to");
+        let volume = bm::Volume { name: "data".into(), ..Default::default() };
+        assert_eq!(bind(&volume, "/from", true).spec, "data:/from:ro");
+        assert_eq!(bind(&volume, "/to", false).spec, "data:/to");
     }
 
     #[test]

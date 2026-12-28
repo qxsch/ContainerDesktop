@@ -36,12 +36,11 @@ pub fn setup(app: &AppHandle) {
                     let _ = handle.emit(events::VOLUME_JOB, (&engine.endpoint, job));
                 }
             });
-            let volumes = Volumes::new(dir.join("volumes"), emit);
-            cd_engine::volumes::install(volumes.clone());
-            Ok(volumes)
+            Ok(Volumes::new(dir.join("volumes"), emit))
         }
         Err(e) => Err(format!("Volume safety needs the app data folder: {e}")),
     };
+    cd_engine::volumes::install(service.clone());
     app.manage(VolumeSafety(service));
 }
 
@@ -54,7 +53,9 @@ pub fn schedule(app: &AppHandle) {
             let service = handle.state::<VolumeSafety>().0.clone();
             let engine = handle.state::<AppState>().manager.engine();
             if let (Ok(volumes), Some(engine)) = (service, engine) {
-                volumes.tick(&engine).await;
+                if let Err(e) = volumes.tick(&engine).await {
+                    eprintln!("Cannot run volume schedules: {e:#}");
+                }
             }
             tokio::time::sleep(Duration::from_secs(60)).await;
         }

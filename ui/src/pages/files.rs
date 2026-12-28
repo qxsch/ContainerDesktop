@@ -86,6 +86,8 @@ pub fn FileBrowser(
 ) -> impl IntoView {
     let store = expect_context::<Store>();
     let is_image = matches!(base, FsTarget::Image { .. });
+    let scope = StoredValue::new(store.engine_scope());
+    let active = move || scope.try_with_value(|source| store.engine_scope() == *source) == Some(true);
     let target = {
         let base = base.clone();
         Memo::new(move |_| match &base {
@@ -148,17 +150,16 @@ pub fn FileBrowser(
         });
     });
 
-    // The live filesystems are closed again when the browser goes away (volume helper container).
-    on_cleanup({
-        let base = base.clone();
-        move || {
-            if !matches!(base, FsTarget::Image { .. }) {
-                leptos::task::spawn_local(async move {
-                    let _ = api::fs_close(&base).await;
-                });
-            }
-        }
-    });
+    if matches!(base, FsTarget::Volume { .. }) {
+        let endpoint = store.engine_scope().1;
+        on_cleanup(move || {
+            leptos::task::spawn_local(async move {
+                if let Err(e) = api::fs_close(&base, &endpoint).await {
+                    store.toast(ToastKind::Bad, format!("Could not close the volume helper: {e}"));
+                }
+            });
+        });
+    }
 
     let navigate = move |p: String| {
         selected.set(None);
@@ -188,19 +189,22 @@ pub fn FileBrowser(
 
     let mutate = move |work: std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>>>>| {
         leptos::task::spawn_local(async move {
+            if !active() {
+                return;
+            }
             match work.await {
                 Ok(msg) if !msg.is_empty() => store.toast(ToastKind::Ok, msg),
                 Ok(_) => {}
                 Err(e) => store.toast(ToastKind::Bad, e),
             }
-            reload.update(|r| *r += 1);
+            reload.try_update(|r| *r += 1);
         });
     };
 
     let new_folder = move |_| {
         let dir = path.get_untracked();
         store.prompt("New folder", "Folder name", "", "Create", move |name| {
-            let t = target.get_untracked();
+            let Some(t) = target.try_get_untracked() else { return };
             let full = join(&dir, &name);
             mutate(Box::pin(async move { api::fs_mkdir(&t, &full).await.map(|_| String::new()) }));
         });
@@ -208,13 +212,16 @@ pub fn FileBrowser(
     let new_file = move |_| {
         let dir = path.get_untracked();
         store.prompt("New file", "File name", "", "Create", move |name| {
-            let t = target.get_untracked();
+            let Some(t) = target.try_get_untracked() else { return };
             let dir = dir.clone();
             leptos::task::spawn_local(async move {
+                if !active() {
+                    return;
+                }
                 match api::fs_upload(&t, &dir, &name, "").await {
                     Ok(()) => {
-                        reload.update(|r| *r += 1);
-                        selected.set(Some(join(&dir, &name)));
+                        reload.try_update(|r| *r += 1);
+                        selected.try_set(Some(join(&dir, &name)));
                     }
                     Err(e) => store.toast(ToastKind::Bad, e),
                 }
@@ -224,7 +231,7 @@ pub fn FileBrowser(
     let rename = move |entry_path: String| {
         let old_name = base_name(&entry_path);
         store.prompt("Rename", "New name", old_name, "Rename", move |name| {
-            let t = target.get_untracked();
+            let Some(t) = target.try_get_untracked() else { return };
             let from = entry_path.clone();
             let to = join(&parent_of(&entry_path), &name);
             if selected.get_untracked().as_deref() == Some(from.as_str()) {
@@ -242,7 +249,7 @@ pub fn FileBrowser(
             "Delete",
             true,
             move || {
-                let t = target.get_untracked();
+                let Some(t) = target.try_get_untracked() else { return };
                 let p = entry.path.clone();
                 if selected.get_untracked().as_deref().map(|s| s.starts_with(&p)).unwrap_or(false) {
                     selected.set(None);
@@ -263,7 +270,14 @@ pub fn FileBrowser(
                     store.toast(ToastKind::Bad, format!("{} is larger than 96 MB", f.name()));
                     continue;
                 }
-                let Ok(buffer) = wasm_bindgen_futures::JsFuture::from(f.array_buffer()).await else { continue };
+                let Ok(buffer) = wasm_bindgen_futures::JsFuture::from(f.array_buffer()).await else {
+                    store.toast(ToastKind::Bad, format!("Could not read {}", f.name()));
+                    continue;
+                };
+                if !active() {
+                    store.toast(ToastKind::Info, "Upload stopped because the file browser closed or the engine changed.");
+                    break;
+                }
                 let bytes = js_sys::Uint8Array::new(&buffer).to_vec();
                 let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
                 match api::fs_upload(&t, &dir, &f.name(), &encoded).await {
@@ -274,7 +288,7 @@ pub fn FileBrowser(
             if sent > 0 {
                 store.toast(ToastKind::Ok, format!("Uploaded {}", fmt::count(sent, "file")));
             }
-            reload.update(|r| *r += 1);
+            reload.try_update(|r| *r += 1);
         });
     };
 
@@ -284,15 +298,19 @@ pub fn FileBrowser(
         let text = draft.get_untracked();
         saving.set(true);
         leptos::task::spawn_local(async move {
+            if !active() {
+                saving.try_set(false);
+                return;
+            }
             match api::fs_write(&t, &p, &text).await {
                 Ok(()) => {
                     store.toast(ToastKind::Ok, "Saved");
-                    file_tick.update(|n| *n += 1);
-                    reload.update(|r| *r += 1);
+                    file_tick.try_update(|n| *n += 1);
+                    reload.try_update(|r| *r += 1);
                 }
                 Err(e) => store.toast(ToastKind::Bad, e),
             }
-            saving.set(false);
+            saving.try_set(false);
         });
     };
 

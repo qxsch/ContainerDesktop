@@ -1,21 +1,24 @@
 # Volume safety: clones, save points, backups and restores
 
-Container Desktop can copy, protect and recover Docker volumes of the selected engine. Everything is a real Docker operation against that engine: data is moved by short-lived helper containers (a `busybox` image the app already uses for the Files tab) and, for backups, by the Docker Engine API. Open a volume (Volumes page, Browse files) to get its drawer: **Files**, **Save points**, **Backups** and **Schedule**. The existing Files actions are unchanged.
+Open a volume in **Volumes** to use its **Files**, **Save points**, **Backups** and **Schedule** tabs. The desktop app moves data on the selected engine through the Docker Engine API and short-lived BusyBox containers. The browser demo simulates these operations.
 
 ## Live copy or consistent copy
 
-Every copy (clone, save point, export, backup, scheduled run) is one of these, and the label is shown wherever the copy is listed:
+For a clone, save point, export or backup, choose whether to leave writers running, pause them or stop them. The label describes the capture procedure, not a guarantee about database consistency. Check for other writers outside Docker and follow the application's backup instructions.
 
-| Label | What happened | Application-consistent? |
-| --- | --- | --- |
-| **Live copy** | Containers that write to the volume kept running. Files can be half written (a database mid-transaction). | No |
-| **Idle** | No container with a read-write mount was running. Nothing could change the files. | Yes |
-| **Paused** | Writers were frozen (`docker pause`) while the copy was taken, then resumed. | Only when a flush command ran first |
-| **Stopped** | Writers were stopped and started again afterwards. | Yes |
+| Label | What happened |
+| --- | --- |
+| **Live copy** | Writers kept running. A file can be copied mid-write. |
+| **No active writers** | Docker reported no active containers with a writable mount of this volume. |
+| **Paused** | Writers were frozen during the copy. Pausing does not flush application buffers. |
+| **Paused, flushed** | A before-command succeeded for every writer before the pause. The app cannot check what those commands flushed. |
+| **Stopped** | Docker stopped the writers before the copy. After a 30-second shutdown deadline Docker can force them to exit. |
 
-The choice is made per copy: *Keep running (live copy)*, *Pause containers that write to the volume*, *Stop containers that write to the volume and start them again*. Containers that mount the volume read-only are never touched.
+Only containers with writable mounts are automatically paused or stopped. A writer that was already paused stays paused. Handle paused, restarting or auto-remove writers manually before choosing **Stop**: stopping an auto-remove container would delete it.
 
-Pausing alone freezes processes but does not make a database write its buffers to disk, so a paused copy is marked application-consistent only when it also ran a **flush command**. The advanced "Application-consistent workflow" section takes a command per container: it runs before the freeze (for example `psql -c CHECKPOINT` or `redis-cli SAVE`) and an optional one after the resume. The sequence is flush, freeze, copy, resume. If a *before* command fails, the whole operation is cancelled and nothing was changed. Hooks run inside the container with `docker exec` and have 120 seconds. Stopped containers are started again even when the copy fails or is cancelled, and a journal in the app data folder puts frozen or stopped containers back if the app was killed in between (at the next start).
+Under **Application-consistent workflow**, enter application-specific commands to run inside each named container before the copy and, optionally, after resuming. Each command has a 120-second timeout. A failed before-command cancels the copy and the app attempts the after-commands for earlier completed steps. Cancellation cannot undo commands already run.
+
+The app attempts to resume or restart the containers it changed, even after a failed or cancelled copy. It records pending changes in a journal before asking Docker to pause or stop a writer. If recovery fails, check the job warnings and container states. Unfinished entries are retried on shutdown or when the engine is first used after an app restart. Recovery does not replay application commands.
 
 ## Clone
 
@@ -25,16 +28,16 @@ Copies a volume into a **new** volume (the target name must not exist; nothing i
 
 A save point is a copy of a volume kept next to it in the same engine, so it is fast and needs no extra tools. Technically it is a volume named `cdsp-<id>` whose labels (`dev.containerdesktop.savepoint*`) record the source volume, the time, the note, how it was taken and which containers were paused or stopped. They:
 
-* are hidden from the volume list and from bulk selection (the Volumes header shows "N save points"), are excluded from reclaimable space and **cannot be deleted through the normal volume delete** (use the Save points tab);
-* are excluded from *Prune unused* (the app adds a `label!` filter). A manual `docker volume prune --all` on the command line does not know about this and would remove them;
+* are hidden from ordinary volume and mount pickers, excluded from reclaimable space and protected from normal file edits and deletion. Manage them on the **Save points** tab;
+* are excluded from **Prune unused**. The desktop removes unused local volumes individually so it can honor before-delete protection. A manual `docker volume prune --all` outside the app can still delete save points;
 * survive the deletion of their source volume. The **Save points** button on the Volumes page lists those, so a deleted volume can be recovered as a new volume.
 
 Kinds: manual, scheduled, before edit, before delete, before restore, before import.
 
 ### Automatic save points
 
-* Every **restore and import into an existing volume** first takes a save point of the current state (always, not optional). If that fails, the restore does not start and nothing is changed.
-* **Before changes** (Schedule tab, opt-in per volume): a save point before the first edit in the Files tab (one per ten minutes; if it fails the edit is blocked) and before the volume is deleted. A volume that a container still uses cannot be deleted anyway, so a before-delete save point is only taken when no container uses it. Save points can also not be deleted while a job uses them.
+* Every **restore and import into an existing volume** first takes a mandatory save point. If that fails, the app does not overwrite the target.
+* **Before changes** (Schedule tab, opt-in per volume) takes a save point before the first Files edit in a ten-minute window and before deletion. A failed copy blocks the change. A restore starts a fresh edit window. A container still using the volume blocks deletion. Save points in use by a job cannot be deleted.
 * The number of automatic save points kept is `keep` (default 5), applied after each new one.
 
 ## Restore
@@ -43,16 +46,16 @@ Kinds: manual, scheduled, before edit, before delete, before restore, before imp
 
 | Mode | Behaviour |
 | --- | --- |
-| **New** (default) | The target must not exist. A new volume is created and filled. If it fails, the new volume is removed again. |
+| **New** (default) | The target must not exist. The app creates and fills a volume and attempts to remove its own unfinished volume on failure. |
 | **Replace** | The target's content is replaced by the source's (files that are not in the source are removed). |
 | **Merge** | The source's files are written over the target; other files stay. |
 
 Replace and Merge ask for an explicit confirmation that names the target. Safety rules:
 
-1. The source is **verified first**: archive checksum and decryption are checked, the tar is validated end to end, and nothing is written yet.
-2. Running writers must be stopped. The app refuses while containers write to the target unless you tick *Stop these containers for the restore and start them again*.
-3. A **save point of the current state is taken first**. If the restore fails, the volume is **rolled back** automatically from it, and the error says so (or names the save point when even the rollback failed). That save point is kept afterwards (it is the "restore previous state" button: restore it to go back).
-4. From the moment the data is replaced the job can no longer be cancelled, because stopping halfway would leave a half-replaced volume.
+1. The app checks the selected save point or validates an archive end to end, including decryption and the recorded checksum when available, before changing the target.
+2. Stop writers yourself or choose *Stop these containers for the restore and start them again*. The app checks for writers again around the safety copy and rechecks the target's Docker metadata before overwriting it.
+3. The app takes a **save point of the current state**. If applying the restore fails, it attempts to roll back from this point. If rollback also fails, the error identifies the save point to inspect before resuming writes. You can also restore that point later to undo a successful restore, subject to automatic retention.
+4. Once replacement starts, the job can no longer be cancelled. Do not start other writers or replace the volume during a restore.
 
 ## Export and import
 
@@ -69,17 +72,18 @@ An archive is untrusted input. Every entry is checked before and while it is wri
 * set-uid files only produce a warning;
 * the engine runs the extraction in a helper container with only the target volume mounted, never a host path.
 
-A rejected or failing archive leaves the target as it was (new volumes are removed, existing ones are restored from the pre-change save point).
+An archive rejected during preflight does not change the target. A failure during extraction triggers the cleanup or rollback described above.
 
 ## Backups
 
-A backup is an archive of a volume stored outside the engine: a file in the app's **backup folder** (`<app data>/volumes/<engine>/backups`, shown by *Open backup folder*), and/or an image in an OCI registry. A small manifest records the volume, when, the size (stored and raw), compression, encryption, the SHA-256 of the archive, the capture (live, idle, paused, stopped and the containers), whether it is local, and the registry reference.
+A backup is an archive stored outside the engine, in the app's **Backup folder** (`<app local data>/volumes/<engine>/backups`), in an OCI registry or both. The manifest records the volume, time, sizes, compression, encryption, SHA-256 checksum, capture details and storage location. Open **Volumes > Backups** for the selected engine's catalog, including backups of deleted volumes. Use **From registry** with an explicit tag or SHA-256 digest to restore without a local record.
 
 * **Compression**: gzip (default) or none.
 * **Encryption**: [age](https://age-encryption.org) (the `age` Rust crate, the reference format; files can be opened with the age command line tool as well). Either a **passphrase** (minimum 8 characters, never stored, you need it to restore) or an **age public key** (recipient). *Generate key* creates a key pair: the public key goes into the form, the secret key is shown once and is never stored by the app. Store it somewhere safe; without it or the passphrase an encrypted backup cannot be read, by anyone.
-* **Local folder**: files are written to a `.partial` name first, the manifest is written, and only then the archive gets its final name, so a crash never leaves something that looks complete. Folders are private to the user (`0700`/`0600` on Unix).
-* **Registry**: pushes the archive as a single-layer image built from scratch (it holds `backup/manifest.json` and `backup/archive`) to a repository you name (for example `ghcr.io/me/backups`, no tag; a unique tag `<volume>-<time>-<id>` is generated, so nothing in the registry is ever overwritten). The docker CLI of the selected engine pushes it, using the credentials stored by `docker login`. Container Desktop never reads or stores them; if the registry says denied, the error tells you to `docker login <host>`. Restoring from the registry pulls the image, verifies the checksum and removes the image again if it was not there before. Needs the `docker` CLI in the PATH.
-* **Verify before trust**: a restore checks the SHA-256 and the tar structure before it writes anything.
+* **Local folder**: the app writes a `.partial` file and its manifest before publishing the archive without overwriting an existing file. On Unix, the backup folder uses `0700` and new files use `0600`.
+* **Registry**: enter a repository without a tag, for example `ghcr.io/me/backups`. The engine pushes a single-layer image containing `backup/manifest.json` and `backup/archive`. The generated tag includes the volume, UTC time and a random backup ID to avoid collisions. Use registry-side tag protection if overwrites must be prevented. Encryption protects the archive, not the tag or manifest.
+* **Access**: transfers use the selected engine and the [Images > Registries credential mode](registries.md#credentials), not a separate Docker CLI login. Authenticated transfers require a local socket or named pipe. Schedule unattended backups with credentials that will be available after a restart.
+* **Restore**: the app refuses a local tag collision and can reuse a local image by immutable digest. It reads the files without running the image and attempts to remove temporary readers and image references. It checks the archive against the manifest and, when restoring a registry copy from the catalog, compares the backup ID and checksum with the local record. A checksum alone does not authenticate the publisher. Only use trusted sources.
 * **Delete** removes the local archive and the record. The registry copy stays; remove it with your registry's tools.
 
 ## Schedules and retention
@@ -92,20 +96,18 @@ The Schedule tab has two plans per volume, **Save points** and **Backups**, each
 
 A new plan first runs about five minutes after you enable it, then every interval. After a failure it retries after one hour, doubling with each further failure (2, 4, 8 hours) but never later than the interval; the failure and its message stay visible on the plan, and a failed plan does not stop other plans. A volume that no longer exists records a failure. **Run now** runs a plan immediately.
 
-**Schedules only run while Container Desktop is running.** Runs that were missed while it was closed happen shortly after the next start (about 30 seconds after launch, then every minute).
+**Schedules run only while Container Desktop is running and the engine is selected and connected.** Missed runs are picked up when that engine is available again. The scheduler checks about 30 seconds after launch, then once a minute.
 
 ## Jobs
 
-Operations run in the backend, not in the page, so they go on when you open another page or close the drawer. The UI keeps the list in its store: running jobs show the phase, bytes and a progress bar where the total is known; a failed job stays listed in red with its message and log until you dismiss it; warnings (a live copy, a container that could not be resumed) are amber. At most two data-moving jobs run at a time, and one volume has at most one running job. Quitting the app cancels running jobs and starts paused or stopped containers again; a step that can no longer be cancelled (the data replacement of a restore) is given 20 seconds, after which the pre-change save point is the way back.
+Closing the drawer or switching engines does not move or cancel a job. Return to its engine to see progress, failures and warnings. At most two data-moving jobs run at a time, with one job per volume. On exit the app requests cancellation and waits up to 20 seconds for running jobs. Avoid quitting during a restore: an interrupted replacement may need manual recovery from the pre-change save point.
 
 ## Limits
 
-* Schedules need the app to be running.
 * Retention applies only to what the app created itself and never to the registry.
-* Clones, save points and restores that use a save point copy with BusyBox `tar`, which does not carry extended attributes or ACLs; archives made by the Docker Engine API keep them.
+* Clones, save points and restores from save points use BusyBox `tar`, which does not carry extended attributes or ACLs. Test recovery with your workload before relying on a backup.
 * Compression is gzip only; sparse files are written out in full and sparse archives are refused on import.
 * A live copy is only as consistent as the files were while it ran.
-* The registry destination needs the `docker` CLI and a prior `docker login` for private registries.
 * `docker volume prune --all` on the command line can remove save points.
 
 ## For developers

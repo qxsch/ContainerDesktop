@@ -215,7 +215,7 @@ fn users_of(volume: &str) -> Vec<VolumeUser> {
 
 /// Running containers that can write to the volume: the ones a quiesce acts on.
 fn writer_names(volume: &str) -> Vec<String> {
-    users_of(volume).into_iter().filter(|u| u.running && !u.read_only).map(|u| u.name).collect()
+    users_of(volume).into_iter().filter(VolumeUser::writer).map(|u| u.name).collect()
 }
 
 /// What a copy taken under `spec` can claim about its consistency.
@@ -247,6 +247,9 @@ fn store_point(d: &mut Demo, point: SavePoint) -> Result<(), String> {
 fn remove_point(d: &mut Demo, id: &str) -> Option<SavePoint> {
     let at = d.recovery.points.iter().position(|p| p.id == id)?;
     let point = d.recovery.points.remove(at);
+    if point.kind == SavePointKind::BeforeEdit {
+        d.recovery.last_edit.remove(&point.source);
+    }
     d.volumes.retain(|v| v.name != point.volume);
     drop_volume_tree(d.recovery.engine, &point.volume);
     Some(point)
@@ -306,9 +309,7 @@ fn expired(items: &[(i64, String)], retention: Retention, now: i64) -> Vec<Strin
 }
 
 fn registry_reference(registry: &str, volume: &str, stamp: &str) -> String {
-    let registry = registry.trim();
-    let tagged = registry.rsplit('/').next().is_some_and(|last| last.contains(':') || last.contains('@'));
-    if tagged { registry.to_string() } else { format!("{registry}:{volume}-{stamp}") }
+    format!("{}:{volume}-{stamp}", registry.trim())
 }
 
 // ---------------------------------------------------------------- policies
@@ -322,6 +323,9 @@ fn set_policy(policy: VolumePolicy) -> Result<PolicyView, String> {
     let now = now_secs();
     Ok(state(|s| {
         let old = s.policies.remove(&policy.volume).unwrap_or_default();
+        if old.policy.before_change != policy.before_change {
+            s.last_edit.remove(&policy.volume);
+        }
         let view = PolicyView {
             savepoints: PlanStatus { next_run: policy.savepoints.enabled.then(|| now + i64::from(policy.savepoints.every_hours) * HOUR), ..old.savepoints },
             backups: PlanStatus { next_run: policy.backups.enabled.then(|| now + i64::from(policy.backups.every_hours) * HOUR), ..old.backups },
@@ -419,7 +423,10 @@ pub fn handle(cmd: &str, args: &Value) -> Result<String, String> {
         "volume_policy_set" => set_policy(arg(args, "policy")?).and_then(ok),
         "volume_policy_delete" => {
             let volume = arg_str(args, "volume");
-            state(|s| s.policies.remove(&volume));
+            state(|s| {
+                s.policies.remove(&volume);
+                s.last_edit.remove(&volume);
+            });
             ok(())
         }
         "volume_keypair" => ok(keypair()),
@@ -463,6 +470,5 @@ mod tests {
     fn a_registry_without_a_tag_gets_one() {
         assert_eq!(registry_reference("ghcr.io/me/backups", "data", "20261004-0930"), "ghcr.io/me/backups:data-20261004-0930");
         assert_eq!(registry_reference("localhost:5000/backups", "data", "x"), "localhost:5000/backups:data-x");
-        assert_eq!(registry_reference("ghcr.io/me/backups:weekly", "data", "x"), "ghcr.io/me/backups:weekly");
     }
 }

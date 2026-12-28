@@ -469,10 +469,12 @@ impl Engine {
     }
 
     pub async fn remove_volume(&self, name: &str) -> Result<()> {
+        let volume = crate::volumes::vol::require(self, name).await?;
         // Refuses while a volume operation holds it, and takes a save point first when the volume's policy asks for it.
-        crate::volumes::guard_delete(self, name).await?;
+        let _guard = crate::volumes::guard_change(self, name, true).await?;
         // The file browser may still hold the volume through its helper container.
-        crate::fs::drop_volume_helper(self, name).await;
+        crate::fs::drop_volume_helper(self, name).await?;
+        crate::volumes::vol::recheck(self, &volume).await?;
         let o = qp::RemoveVolumeOptionsBuilder::default().force(false).build();
         self.docker.remove_volume(name, Some(o)).await.map_err(|e| anyhow!("{e}"))
     }
@@ -480,6 +482,23 @@ impl Engine {
     /// With `all`, named volumes are pruned too (the engine default only prunes anonymous ones). Save points are never
     /// pruned: they are unused by design.
     pub async fn prune_volumes(&self, all: bool) -> Result<m::PruneResult> {
+        if let Some(svc) = crate::volumes::current()? {
+            // The engine's bulk endpoint cannot run our before-delete policy or reserve each volume.
+            svc.policies(self).await?;
+            let mut result = m::PruneResult { reclaimed: 0, deleted: 0 };
+            for v in self.docker.df(None).await?.volumes.unwrap_or_default() {
+                if v.driver != "local" || v.labels.contains_key(crate::volumes::SAVEPOINT_FILTER)
+                    || (!all && !v.labels.contains_key("com.docker.volume.anonymous"))
+                {
+                    continue;
+                }
+                let Some(usage) = v.usage_data.filter(|u| u.ref_count == 0) else { continue };
+                self.remove_volume(&v.name).await.map_err(|e| anyhow!("Removed {} volumes. Stopped at {}: {e:#}", result.deleted, v.name))?;
+                result.reclaimed += nonneg(usage.size);
+                result.deleted += 1;
+            }
+            return Ok(result);
+        }
         let mut filters: HashMap<&str, Vec<&str>> = HashMap::new();
         if all {
             filters.insert("all", vec!["true"]);

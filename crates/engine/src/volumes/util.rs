@@ -1,8 +1,10 @@
 //! Small helpers shared by the volume modules: ids, time, names.
 
 use crate::client::Engine;
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use sha2::{Digest, Sha256};
+use std::io::{ErrorKind, Write};
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn now_secs() -> i64 {
@@ -37,8 +39,41 @@ pub fn scope_of(engine: &Engine) -> String {
 }
 
 pub fn scope_for(endpoint: &str) -> String {
-    let digest = Sha256::digest(endpoint.trim().to_ascii_lowercase().as_bytes());
+    let endpoint = endpoint.trim();
+    let digest = if endpoint.get(..6).is_some_and(|scheme| scheme.eq_ignore_ascii_case("npipe:")) {
+        Sha256::digest(endpoint.to_ascii_lowercase())
+    } else {
+        Sha256::digest(endpoint)
+    };
     hex(&digest[..8])
+}
+
+/// Only a missing file means this engine has no policies or outstanding recoveries.
+pub(super) fn read_json<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<T> {
+    match std::fs::read(path) {
+        Ok(data) => serde_json::from_slice(&data).with_context(|| format!("Invalid volume data in {}", path.display())),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(T::default()),
+        Err(e) => Err(anyhow!("Cannot read {}: {e}", path.display())),
+    }
+}
+
+pub(super) fn write_json(path: &Path, value: &(impl serde::Serialize + ?Sized)) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp).with_context(|| format!("Cannot write {}", tmp.display()))?;
+    file.write_all(&serde_json::to_vec_pretty(value)?)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp, path).with_context(|| format!("Cannot save {}", path.display()))
 }
 
 /// `20261228T213142Z`, for names of files and tags.
@@ -107,6 +142,7 @@ mod tests {
         assert!(is_id(&id), "{id}");
         assert_ne!(new_id(), new_id());
         assert_eq!(scope_for("npipe:////./pipe/docker_engine"), scope_for(" NPIPE:////./pipe/docker_engine "));
+        assert_ne!(scope_for("unix:///run/A.sock"), scope_for("unix:///run/a.sock"));
         assert_ne!(scope_for("tcp://a:2375"), scope_for("tcp://b:2375"));
         assert!(!is_id("ABCDEF0123456789") && !is_id("abc"));
     }

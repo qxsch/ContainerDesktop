@@ -52,7 +52,9 @@ impl Env {
                 PlanKind::Backups => env.scheduled_backup(&ctx, &policy).await,
             };
             let cancelled = outcome.as_ref().err().is_some_and(is_cancelled);
-            env.plan_finished(&policy.volume, kind, &outcome, cancelled);
+            if let Err(e) = env.plan_finished(&policy.volume, kind, &outcome, cancelled) {
+                ctx.warn(&format!("Cannot save the schedule's last result and next run: {e:#}"));
+            }
             outcome
         })
     }
@@ -62,7 +64,7 @@ impl Env {
         ctx.phase("Applying retention");
         let points = self.savepoints().await?;
         let items: Vec<Item> = points.iter().filter(|p| p.source == policy.volume && p.kind == SavePointKind::Scheduled).map(|p| Item { id: p.id.clone(), created: p.created }).collect();
-        for id in policy::expired(&items, &policy.savepoints.retention, util::now_secs()) {
+        for id in policy::expired(&items, &policy.savepoints.retention, util::now_secs(), &point.id) {
             if let Err(e) = self.delete_savepoint(&id).await {
                 ctx.warn(&format!("An old save point was kept: {e}"));
             }
@@ -76,9 +78,9 @@ impl Env {
         let store = self.store();
         let mine: Vec<_> = store.list()?.into_iter().filter(|r| r.origin == BackupOrigin::Schedule && r.volume == policy.volume).collect();
         let items: Vec<Item> = mine.iter().map(|r| Item { id: r.id.clone(), created: r.created }).collect();
-        for id in policy::expired(&items, &policy.backups.retention, util::now_secs()) {
+        for id in policy::expired(&items, &policy.backups.retention, util::now_secs(), &record.id) {
             let registry = mine.iter().find(|r| r.id == id).map(|r| r.registry.clone()).unwrap_or_default();
-            match store.delete(&id) {
+            match self.delete_backup(&id) {
                 Ok(()) if !registry.is_empty() => ctx.note(&format!("Removed an old backup; its copy in the registry ({registry}) stays.")),
                 Ok(()) => {}
                 Err(e) => ctx.warn(&format!("An old backup was kept: {e}")),
@@ -90,9 +92,9 @@ impl Env {
 
 impl Volumes {
     /// Starts every plan of this engine that is due. Called about once a minute while the app runs.
-    pub async fn tick(&self, engine: &Engine) {
+    pub async fn tick(&self, engine: &Engine) -> Result<()> {
         let env = self.ensure(engine).await;
-        let Ok(views) = env.policies() else { return };
+        let views = env.policies()?;
         let now = util::now_secs();
         for view in views {
             for kind in [PlanKind::SavePoints, PlanKind::Backups] {
@@ -106,16 +108,24 @@ impl Volumes {
                 match vol::exists(engine, &view.policy.volume).await {
                     Ok(true) => {}
                     Ok(false) => {
-                        env.plan_failed_early(&view.policy.volume, kind, "The volume does not exist any more.");
+                        env.plan_failed_early(&view.policy.volume, kind, "The volume does not exist any more.")?;
                         continue;
                     }
                     // The engine did not answer; try again at the next tick.
-                    Err(_) => continue,
+                    Err(e) => {
+                        eprintln!("Cannot check volume {} for scheduled work: {e:#}", view.policy.volume);
+                        continue;
+                    }
                 }
                 // Busy volumes and plans that are already running simply wait for the next tick.
-                let _ = env.run_plan(&view.policy.volume, kind, true);
+                if !self.0.jobs.locked(&env.scope, &view.policy.volume) {
+                    if let Err(e) = env.run_plan(&view.policy.volume, kind, true) {
+                        eprintln!("Cannot start scheduled work on {}: {e:#}", view.policy.volume);
+                    }
+                }
             }
         }
+        Ok(())
     }
 }
 

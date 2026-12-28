@@ -1,6 +1,6 @@
 //! A snapshot of the editable settings, not a substitute for the engine's full inspect response.
 
-use crate::{split_image, valid_object_name, ContainerCreate, ContainerSummary};
+use crate::{valid_object_name, ContainerCreate, ContainerSummary};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -156,20 +156,7 @@ impl ContainerEdit {
     }
 }
 
-pub fn commit_target(reference: &str) -> Result<(String, String), String> {
-    let (repo, tag) = split_image(reference);
-    if reference.contains('@')
-        || repo.is_empty()
-        || repo.chars().any(char::is_whitespace)
-        || tag.is_empty()
-        || tag.len() > 128
-        || tag.starts_with(['.', '-'])
-        || !tag.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
-    {
-        return Err("Enter an image repository and optional tag, not a digest.".into());
-    }
-    Ok((repo, tag))
-}
+pub use crate::image_ops::tag_target as commit_target;
 
 #[cfg(test)]
 mod tests {
@@ -231,5 +218,6 @@ mod tests {
         assert_eq!(commit_target("localhost:5000/app").unwrap(), ("localhost:5000/app".into(), "latest".into()));
         assert!(commit_target("app@sha256:123").is_err());
         assert!(commit_target("app:").is_err());
+        assert!(commit_target("team/../app:v1").is_err());
     }
 }

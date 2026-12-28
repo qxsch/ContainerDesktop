@@ -184,7 +184,7 @@ fn PolicyEditor(volume: String, initial: PolicyView) -> impl IntoView {
 
     view! {
         <div class="vd-schedule">
-            {note("info", "clock", "Schedules run while Container Desktop is running. Missed runs happen when it starts again.")}
+            {note("info", "clock", "Schedules run while Container Desktop is open and this engine is selected and connected. Missed runs are picked up when it reconnects.")}
 
             <PlanCard title="Save points" icon="history" form=sp status=sp_status.into() busy=job_running run=Callback::new(move |_| save.run(Some(PlanKind::SavePoints))) noun="save points">
                 <p class="field-hint">"Quick copies inside the engine, the best way to undo a mistake."</p>

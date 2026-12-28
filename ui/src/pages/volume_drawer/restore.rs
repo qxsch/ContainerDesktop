@@ -84,9 +84,7 @@ fn fmt_count(n: usize, noun: &str) -> String {
 /// The name proposed for a new volume: the original name when it is free, else a numbered variant of it.
 pub fn default_new_name(original: &str, volumes: &[String]) -> String {
     let original = original.trim();
-    if original.is_empty() {
-        return "imported".to_string();
-    }
+    let original = if original.is_empty() { "imported" } else { original };
     if !volumes.iter().any(|v| v == original) {
         return original.to_string();
     }
@@ -211,7 +209,11 @@ pub fn RestoreDialog(intent: RestoreIntent) -> impl IntoView {
         let m = mode.get_untracked();
         if m.overwrites() {
             match users.get_untracked() {
-                Some((name, Ok(_))) if name == existing.get_untracked() => {}
+                Some((name, Ok(list))) if name == existing.get_untracked() => {
+                    if let Some(user) = writers(&list).iter().find(|u| u.state == "paused") {
+                        return error.set(Some(format!("{} is paused. Stop it manually before restoring.", user.name)));
+                    }
+                }
                 Some((_, Err(e))) => return error.set(Some(format!("Cannot check volume users: {e}"))),
                 _ => return error.set(Some("Wait for the writer check to finish.".into())),
             }

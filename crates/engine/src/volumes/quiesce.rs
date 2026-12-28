@@ -1,11 +1,11 @@
-//! Making a copy of a volume trustworthy: finding the containers that write to it, running the user's flush commands,
-//! then pausing or stopping those containers while the copy is made, and putting everything back afterwards. A journal
-//! on disk remembers what was changed so an interrupted run can be undone the next time the app starts.
+//! Flush, pause or stop the writers of a volume for a copy. The journal records each intended change before Docker
+//! receives it, so recovery can also handle interrupted requests and interrupted recovery attempts.
 
-use super::jobs::JobCtx;
+use super::{jobs::JobCtx, util};
 use crate::client::Engine;
-use crate::fs::HELPER_LABEL;
-use anyhow::{anyhow, Result};
+use crate::fs::is_volume_helper;
+use anyhow::{anyhow, bail, Context, Result};
+use bollard::models::MountPoint;
 use bollard::query_parameters as qp;
 use cd_models::{CaptureInfo, Consistency, QuiesceMode, QuiesceSpec, VolumeUser};
 use serde::{Deserialize, Serialize};
@@ -17,35 +17,34 @@ use std::time::Duration;
 const HOOK_TIMEOUT: Duration = Duration::from_secs(120);
 const STOP_SECONDS: i32 = 30;
 
-/// Containers that have the volume mounted. The app's own helpers are not listed.
+fn read_only(mounts: &[MountPoint], volume: &str) -> Option<bool> {
+    mounts.iter().filter(|m| m.name.as_deref() == Some(volume)).map(|m| m.rw == Some(false)).reduce(|a, b| a && b)
+}
+
+/// Only the file browser's helper is excluded from the users of a volume.
 pub async fn users(engine: &Engine, volume: &str) -> Result<Vec<VolumeUser>> {
     let mut filters: HashMap<&str, Vec<&str>> = HashMap::new();
     filters.insert("volume", vec![volume]);
     let opts = qp::ListContainersOptionsBuilder::default().all(true).filters(&filters).build();
-    let list = engine.docker().list_containers(Some(opts)).await.map_err(|e| anyhow!("{e}"))?;
+    let list = engine.docker().list_containers(Some(opts)).await?;
     let mut users = Vec::new();
     for c in list {
-        if c.labels.as_ref().is_some_and(|l| l.contains_key(HELPER_LABEL)) {
+        if is_volume_helper(&c, volume) {
             continue;
         }
-        let Some(mount) = c.mounts.as_ref().and_then(|m| m.iter().find(|m| m.name.as_deref() == Some(volume))) else { continue };
-        let state = c.state.map(|s| s.to_string()).unwrap_or_default();
+        let Some(read_only) = c.mounts.as_deref().and_then(|mounts| read_only(mounts, volume)) else { continue };
+        let state = c.state.context("Docker did not report a volume user's state")?.to_string();
         users.push(VolumeUser {
-            id: c.id.unwrap_or_default(),
+            id: c.id.context("Docker did not identify a container using the volume")?,
             name: c.names.as_ref().and_then(|n| n.first()).map(|n| n.trim_start_matches('/').to_string()).unwrap_or_default(),
             image: c.image.unwrap_or_default(),
             running: state == "running",
-            read_only: !mount.rw.unwrap_or(true),
+            read_only,
             state,
         });
     }
     users.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(users)
-}
-
-/// Whether the container may change the volume's files right now.
-pub fn writes(user: &VolumeUser) -> bool {
-    !user.read_only && matches!(user.state.as_str(), "running" | "restarting")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -58,70 +57,49 @@ struct Entry {
     stopped: Vec<String>,
 }
 
-/// What has been paused or stopped on this engine and not yet put back.
-#[derive(Clone)]
-pub struct Journal(Arc<JournalInner>);
+impl Entry {
+    fn contains(&self, id: &String) -> bool {
+        self.paused.contains(id) || self.stopped.contains(id)
+    }
 
-struct JournalInner {
-    path: PathBuf,
-    lock: Mutex<()>,
+    fn empty(&self) -> bool {
+        self.paused.is_empty() && self.stopped.is_empty()
+    }
 }
+
+#[derive(Clone)]
+pub struct Journal(Arc<Mutex<PathBuf>>);
 
 impl Journal {
     pub fn new(path: PathBuf) -> Self {
-        Journal(Arc::new(JournalInner { path, lock: Mutex::new(()) }))
+        Journal(Arc::new(Mutex::new(path)))
     }
 
-    fn read(&self) -> Vec<Entry> {
-        std::fs::read(&self.0.path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    fn entries(&self) -> Result<Vec<Entry>> {
+        util::read_json(&self.0.lock().unwrap())
     }
 
-    fn write(&self, entries: &[Entry]) {
-        if entries.is_empty() {
-            let _ = std::fs::remove_file(&self.0.path);
-            return;
-        }
-        if let Some(dir) = self.0.path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        if let Ok(bytes) = serde_json::to_vec(entries) {
-            let tmp = self.0.path.with_extension("tmp");
-            if std::fs::write(&tmp, bytes).is_ok() {
-                let _ = std::fs::rename(&tmp, &self.0.path);
+    /// An empty entry releases only this job, leaving concurrent jobs' recovery data intact.
+    fn save(&self, entry: &Entry) -> Result<()> {
+        let path = self.0.lock().unwrap();
+        let mut entries: Vec<Entry> = util::read_json(&path)?;
+        entries.retain(|e| e.job != entry.job);
+        for id in entry.paused.iter().chain(&entry.stopped) {
+            if entries.iter().any(|e| e.contains(id)) {
+                bail!("A container using {} is already being handled by another volume operation.", entry.volume);
             }
         }
-    }
-
-    fn put(&self, entry: Entry) {
-        let _guard = self.0.lock.lock().unwrap();
-        let mut entries = self.read();
-        entries.retain(|e| e.job != entry.job);
-        entries.push(entry);
-        self.write(&entries);
-    }
-
-    fn remove(&self, job: &str) {
-        let _guard = self.0.lock.lock().unwrap();
-        let mut entries = self.read();
-        entries.retain(|e| e.job != job);
-        self.write(&entries);
-    }
-
-    fn take_all(&self) -> Vec<Entry> {
-        let _guard = self.0.lock.lock().unwrap();
-        let entries = self.read();
-        self.write(&[]);
-        entries
+        if !entry.empty() {
+            entries.push(entry.clone());
+        }
+        util::write_json(&path, &entries).context("Cannot update the volume recovery journal")
     }
 }
 
-/// What a quiesce did, so [`Quiesce::end`] can undo exactly that.
 pub struct Quiesce {
     engine: Engine,
     journal: Journal,
-    job: String,
-    paused: Vec<(String, String)>,
-    stopped: Vec<(String, String)>,
+    entry: Entry,
     after: Vec<(String, String)>,
     pub capture: CaptureInfo,
 }
@@ -135,145 +113,121 @@ async fn run_hook(engine: &Engine, container: &str, command: &str) -> Result<()>
 
 fn find<'a>(users: &'a [VolumeUser], reference: &str) -> Option<&'a VolumeUser> {
     let reference = reference.trim().trim_start_matches('/');
-    users.iter().find(|u| u.name == reference || (reference.len() >= 4 && u.id.starts_with(reference)))
+    if let Some(user) = users.iter().find(|u| u.name == reference) {
+        return Some(user);
+    }
+    let mut matches = users.iter().filter(|u| reference.len() >= 4 && u.id.starts_with(reference));
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
 }
 
-/// Runs the flush commands, then pauses or stops the writers according to `spec`.
+fn capture(users: &[VolumeUser], spec: &QuiesceSpec) -> CaptureInfo {
+    let writers: Vec<_> = users.iter().filter(|u| u.writer()).collect();
+    let consistency = match spec.mode {
+        _ if writers.is_empty() => Consistency::Idle,
+        QuiesceMode::None if writers.iter().any(|u| u.state != "paused") => Consistency::Live,
+        QuiesceMode::Stop => Consistency::Stopped,
+        _ => Consistency::Paused,
+    };
+    let flushed = !writers.is_empty() && writers.iter().all(|u| {
+        spec.hooks.iter().any(|hook| !hook.before.trim().is_empty() && find(users, &hook.container).is_some_and(|v| v.id == u.id))
+    });
+    let containers = writers.into_iter().map(|u| u.name.clone()).collect();
+    CaptureInfo { consistency, flushed, containers }
+}
+
 pub async fn begin(engine: &Engine, journal: &Journal, ctx: &JobCtx, volume: &str, spec: &QuiesceSpec) -> Result<Quiesce> {
     spec.validate().map_err(|e| anyhow!(e))?;
     let users = users(engine, volume).await?;
+    let mut hooks = Vec::new();
+    for hook in &spec.hooks {
+        let user = find(&users, &hook.container).ok_or_else(|| anyhow!("{} does not uniquely identify a container with {volume} mounted.", hook.container))?;
+        if !user.running {
+            bail!("{} is not running, so it cannot flush {volume}.", user.name);
+        }
+        hooks.push((user, hook));
+    }
+    // A writer stopped for another volume must not be mistaken for an idle application.
+    for other in journal.entries()?.iter().filter(|e| e.job != ctx.id()) {
+        if users.iter().any(|u| !u.read_only && other.contains(&u.id)) {
+            bail!("A writer of {volume} is still being handled by an operation on {}.", other.volume);
+        }
+    }
+    let mut targets = Vec::new();
+    for user in users.iter().filter(|u| u.writer()) {
+        if spec.mode == QuiesceMode::None || (spec.mode == QuiesceMode::Pause && user.state == "paused") {
+            continue;
+        }
+        if !user.running {
+            bail!("{} is {}. Stop it manually before continuing.", user.name, user.state);
+        }
+        if spec.mode == QuiesceMode::Stop {
+            let info = engine.docker().inspect_container(&user.id, None::<qp::InspectContainerOptions>).await?;
+            if info.host_config.and_then(|h| h.auto_remove) != Some(false) {
+                bail!("{} may be removed automatically on stop. Stop it manually or choose Pause for a copy.", user.name);
+            }
+        }
+        targets.push(user);
+    }
     let mut quiesce = Quiesce {
         engine: engine.clone(),
         journal: journal.clone(),
-        job: ctx.id().to_string(),
-        paused: Vec::new(),
-        stopped: Vec::new(),
+        entry: Entry { job: ctx.id().to_string(), volume: volume.to_string(), ..Default::default() },
         after: Vec::new(),
-        capture: CaptureInfo::default(),
+        capture: capture(&users, spec),
     };
-
-    // Flush before anything is frozen; a failure here changes nothing.
-    let mut flushed = false;
-    for hook in &spec.hooks {
-        let user = find(&users, &hook.container).ok_or_else(|| anyhow!("{} does not have {volume} mounted.", hook.container))?;
-        if !user.running {
-            return Err(anyhow!("{} is not running, so it cannot flush {volume}.", user.name));
+    let result: Result<()> = async {
+        for (user, hook) in hooks {
+            ctx.check()?;
+            if !hook.before.trim().is_empty() {
+                ctx.phase(&format!("Flushing {} before the copy", user.name));
+                run_hook(engine, &user.id, hook.before.trim()).await.with_context(|| format!("The flush command in {} failed; the copy was cancelled", user.name))?;
+            }
+            if !hook.after.trim().is_empty() {
+                quiesce.after.push((user.id.clone(), hook.after.trim().to_string()));
+            }
         }
-        if !hook.before.trim().is_empty() {
-            ctx.phase(&format!("Flushing {} before the copy", user.name));
-            run_hook(engine, &user.id, hook.before.trim()).await.map_err(|e| anyhow!("The flush command in {} failed, nothing was changed: {e}", user.name))?;
-            flushed = true;
-        }
-        if !hook.after.trim().is_empty() {
-            quiesce.after.push((user.id.clone(), hook.after.trim().to_string()));
-        }
-    }
-    ctx.check()?;
-
-    let mut targets: Vec<&VolumeUser> = match spec.mode {
-        QuiesceMode::None => Vec::new(),
-        QuiesceMode::Pause => users.iter().filter(|u| writes(u)).collect(),
-        QuiesceMode::Stop => users.iter().filter(|u| writes(u) || (u.state == "paused" && !u.read_only)).collect(),
-    };
-    targets.sort_by(|a, b| a.name.cmp(&b.name));
-    let still_writing = users.iter().any(writes);
-
-    if !targets.is_empty() {
-        quiesce.journal.put(Entry {
-            job: quiesce.job.clone(),
-            volume: volume.to_string(),
-            paused: if spec.mode == QuiesceMode::Pause { targets.iter().map(|u| u.id.clone()).collect() } else { Vec::new() },
-            stopped: if spec.mode == QuiesceMode::Stop { targets.iter().map(|u| u.id.clone()).collect() } else { Vec::new() },
-        });
-    }
-    for user in targets {
-        let step: Result<()> = async {
+        for user in targets {
+            ctx.check()?;
+            let mut next = quiesce.entry.clone();
+            if spec.mode == QuiesceMode::Pause {
+                next.paused.push(user.id.clone());
+            } else {
+                next.stopped.push(user.id.clone());
+            }
+            journal.save(&next)?;
+            quiesce.entry = next;
             match spec.mode {
                 QuiesceMode::Pause => {
                     ctx.phase(&format!("Pausing {}", user.name));
-                    engine.docker().pause_container(&user.id).await.map_err(|e| anyhow!("{e}"))?;
-                    quiesce.paused.push((user.id.clone(), user.name.clone()));
+                    engine.docker().pause_container(&user.id).await.with_context(|| format!("Could not pause {}", user.name))?;
                 }
                 QuiesceMode::Stop => {
                     ctx.phase(&format!("Stopping {}", user.name));
-                    if user.state == "paused" {
-                        engine.docker().unpause_container(&user.id).await.map_err(|e| anyhow!("{e}"))?;
-                    }
                     let opts = qp::StopContainerOptionsBuilder::default().t(STOP_SECONDS).build();
-                    engine.docker().stop_container(&user.id, Some(opts)).await.map_err(|e| anyhow!("{e}"))?;
-                    quiesce.stopped.push((user.id.clone(), user.name.clone()));
+                    engine.docker().stop_container(&user.id, Some(opts)).await.with_context(|| format!("Could not stop {}", user.name))?;
                 }
                 QuiesceMode::None => {}
             }
-            Ok(())
         }
-        .await;
-        if let Err(e) = step {
-            let name = user.name.clone();
-            quiesce.end_silently().await;
-            return Err(anyhow!("Could not {} {name}: {e}", if spec.mode == QuiesceMode::Pause { "pause" } else { "stop" }));
-        }
-        if ctx.check().is_err() {
-            quiesce.end_silently().await;
-            return Err(super::jobs::Cancelled.into());
-        }
+        ctx.check()
+    }.await;
+    if let Err(e) = result {
+        quiesce.end(ctx).await;
+        return Err(e);
     }
-
-    let touched: Vec<String> = quiesce.paused.iter().chain(quiesce.stopped.iter()).map(|(_, name)| name.clone()).collect();
-    quiesce.capture = CaptureInfo {
-        consistency: match spec.mode {
-            QuiesceMode::Pause if !touched.is_empty() => Consistency::Paused,
-            QuiesceMode::Stop if !touched.is_empty() => Consistency::Stopped,
-            // Nothing was frozen: the copy is only as good as the absence of writers.
-            _ if still_writing && touched.is_empty() => Consistency::Live,
-            _ => Consistency::Idle,
-        },
-        flushed,
-        containers: touched,
-    };
     Ok(quiesce)
 }
 
 impl Quiesce {
-    async fn restore_state(&mut self) -> Vec<String> {
-        let docker = self.engine.docker();
-        let mut problems = Vec::new();
-        for (id, name) in std::mem::take(&mut self.paused) {
-            if let Err(e) = docker.unpause_container(&id).await {
-                if !e.to_string().contains("not paused") {
-                    problems.push(format!("{name} could not be resumed: {e}"));
-                }
+    pub async fn end(self, ctx: &JobCtx) {
+        if !self.entry.empty() {
+            ctx.phase("Resuming containers");
+            if let Err(e) = restore_state(&self.engine, &self.journal, self.entry).await {
+                ctx.warn(&format!("Container recovery needs attention: {e:#}"));
             }
         }
-        for (id, name) in std::mem::take(&mut self.stopped) {
-            if let Err(e) = docker.start_container(&id, None::<qp::StartContainerOptions>).await {
-                if !e.to_string().contains("already") && !e.to_string().contains("304") {
-                    problems.push(format!("{name} could not be started again: {e}"));
-                }
-            }
-        }
-        problems
-    }
-
-    async fn end_silently(&mut self) {
-        let problems = self.restore_state().await;
-        if problems.is_empty() {
-            self.journal.remove(&self.job);
-        }
-    }
-
-    /// Resumes what was paused, starts what was stopped, then runs the "after" commands. Problems become warnings of
-    /// the job; the journal entry is only dropped when everything was put back.
-    pub async fn end(mut self, ctx: &JobCtx) {
-        ctx.phase("Resuming containers");
-        let problems = self.restore_state().await;
-        for problem in &problems {
-            ctx.warn(problem);
-        }
-        if problems.is_empty() {
-            self.journal.remove(&self.job);
-        }
-        for (id, command) in std::mem::take(&mut self.after) {
+        for (id, command) in self.after {
             if let Err(e) = run_hook(&self.engine, &id, &command).await {
                 ctx.warn(&format!("The command run after the copy failed: {e}"));
             }
@@ -281,56 +235,59 @@ impl Quiesce {
     }
 }
 
-/// Puts containers back that an interrupted run left paused or stopped. Returns what it did. What could not be handled
-/// because the engine did not answer stays in the journal for the next start.
-pub async fn recover(engine: &Engine, journal: &Journal) -> Vec<String> {
-    let missing = |e: &bollard::errors::Error| matches!(e, bollard::errors::Error::DockerResponseServerError { status_code: 404, .. });
-    let mut done = Vec::new();
-    let mut retry = Vec::new();
-    for entry in journal.take_all() {
-        let mut again = Entry { paused: Vec::new(), stopped: Vec::new(), ..entry.clone() };
-        for id in &entry.paused {
-            match engine.docker().inspect_container(id, None::<qp::InspectContainerOptions>).await {
-                Ok(info) => {
-                    if info.state.as_ref().and_then(|s| s.paused).unwrap_or(false) {
-                        match engine.docker().unpause_container(id).await {
-                            Ok(()) => done.push(format!("Resumed {} that an interrupted operation on {} had left paused.", info.name.unwrap_or_default().trim_start_matches('/'), entry.volume)),
-                            Err(e) => {
-                                done.push(format!("Could not resume a container paused for {}: {e}", entry.volume));
-                                again.paused.push(id.clone());
-                            }
-                        }
-                    }
+async fn resume(engine: &Engine, id: &str, paused: bool) -> Result<bool> {
+    let docker = engine.docker();
+    let info = match docker.inspect_container(id, None::<qp::InspectContainerOptions>).await {
+        Ok(info) => info,
+        Err(bollard::errors::Error::DockerResponseServerError { status_code: 404, .. }) => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    let state = info.state.context("Docker returned no container state")?;
+    if paused && state.paused.context("Unknown pause state")? {
+        docker.unpause_container(id).await?;
+    } else if !paused && !state.running.context("Unknown running state")? {
+        docker.start_container(id, None::<qp::StartContainerOptions>).await?;
+    } else {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+async fn restore_state(engine: &Engine, journal: &Journal, mut entry: Entry) -> Result<usize> {
+    let mut done = 0;
+    let mut errors = Vec::new();
+    for (ids, paused) in [(&mut entry.paused, true), (&mut entry.stopped, false)] {
+        for id in std::mem::take(ids) {
+            match resume(engine, &id, paused).await {
+                Ok(changed) => done += usize::from(changed),
+                Err(e) => {
+                    errors.push(format!("Could not resume {id} for {}: {e:#}", entry.volume));
+                    ids.push(id);
                 }
-                Err(e) if missing(&e) => {}
-                Err(_) => again.paused.push(id.clone()),
             }
         }
-        for id in &entry.stopped {
-            match engine.docker().inspect_container(id, None::<qp::InspectContainerOptions>).await {
-                Ok(info) => {
-                    if !info.state.as_ref().and_then(|s| s.running).unwrap_or(false) {
-                        match engine.docker().start_container(id, None::<qp::StartContainerOptions>).await {
-                            Ok(()) => done.push(format!("Started {} again; an interrupted operation on {} had stopped it.", info.name.unwrap_or_default().trim_start_matches('/'), entry.volume)),
-                            Err(e) => {
-                                done.push(format!("Could not start a container stopped for {}: {e}", entry.volume));
-                                again.stopped.push(id.clone());
-                            }
-                        }
-                    }
-                }
-                Err(e) if missing(&e) => {}
-                Err(_) => again.stopped.push(id.clone()),
-            }
-        }
-        if !again.paused.is_empty() || !again.stopped.is_empty() {
-            retry.push(again);
+    }
+    journal.save(&entry)?;
+    if !errors.is_empty() {
+        bail!("{}", errors.join("; "));
+    }
+    Ok(done)
+}
+
+/// A second interruption during recovery must leave the unfinished work in the journal.
+pub async fn recover(engine: &Engine, journal: &Journal) -> Result<usize> {
+    let mut done = 0;
+    let mut errors = Vec::new();
+    for entry in journal.entries()? {
+        match restore_state(engine, journal, entry).await {
+            Ok(n) => done += n,
+            Err(e) => errors.push(format!("{e:#}")),
         }
     }
-    for entry in retry {
-        journal.put(entry);
+    if !errors.is_empty() {
+        bail!("{}", errors.join("; "));
     }
-    done
+    Ok(done)
 }
 
 #[cfg(test)]
@@ -342,12 +299,17 @@ mod tests {
     }
 
     #[test]
-    fn only_running_writers_count_as_writing() {
-        assert!(writes(&user("db", "running", false)));
-        assert!(writes(&user("db", "restarting", false)));
-        assert!(!writes(&user("db", "running", true)), "a read-only mount cannot change the volume");
-        assert!(!writes(&user("db", "paused", false)));
-        assert!(!writes(&user("db", "exited", false)));
+    fn one_writable_mount_is_enough_and_all_writers_need_a_flush() {
+        let mount = |rw| MountPoint { name: Some("data".into()), rw, ..Default::default() };
+        assert_eq!(read_only(&[mount(Some(false)), mount(Some(true))], "data"), Some(false));
+        assert_eq!(read_only(&[mount(None)], "data"), Some(false));
+        let users = [user("db", "running", false), user("worker", "running", false), user("web", "running", true)];
+        let flush = |name: &str| cd_models::QuiesceHook { container: name.into(), before: "sync".into(), ..Default::default() };
+        let mut spec = QuiesceSpec { mode: QuiesceMode::Pause, hooks: vec![flush("db")] };
+        assert!(!capture(&users, &spec).flushed);
+        spec.hooks.push(flush("worker"));
+        assert!(capture(&users, &spec).flushed);
+        assert_eq!(capture(&[user("db", "paused", false)], &QuiesceSpec::default()).consistency, Consistency::Paused);
     }
 
     #[test]
@@ -361,15 +323,26 @@ mod tests {
 
     #[test]
     fn the_journal_remembers_and_forgets_runs() {
-        let dir = std::env::temp_dir().join(format!("cd-journal-{}", super::super::util::new_id()));
-        let journal = Journal::new(dir.join("journal.json"));
-        journal.put(Entry { job: "a".into(), volume: "v".into(), paused: vec!["c1".into()], stopped: vec![] });
-        journal.put(Entry { job: "b".into(), volume: "w".into(), paused: vec![], stopped: vec!["c2".into()] });
-        journal.remove("a");
-        let left = journal.take_all();
+        let dir = std::env::temp_dir().join(format!("cd-journal-{}", util::new_id()));
+        let path = dir.join("journal.json");
+        let journal = Journal::new(path.clone());
+        let mut a = Entry { job: "a".into(), volume: "v".into(), paused: vec!["c1".into()], stopped: vec![] };
+        let mut b = Entry { job: "b".into(), volume: "w".into(), paused: vec![], stopped: vec!["c2".into()] };
+        journal.save(&a).unwrap();
+        journal.save(&b).unwrap();
+        assert!(journal.save(&Entry { job: "other".into(), ..a.clone() }).is_err());
+        a.paused.clear();
+        journal.save(&a).unwrap();
+        let left = journal.entries().unwrap();
         assert_eq!(left.iter().map(|e| e.job.as_str()).collect::<Vec<_>>(), ["b"]);
-        assert!(journal.take_all().is_empty());
-        assert!(!dir.join("journal.json").exists());
+        assert_eq!(journal.entries().unwrap(), left);
+        b.stopped.clear();
+        journal.save(&b).unwrap();
+        assert!(journal.entries().unwrap().is_empty());
+        std::fs::write(&path, b"broken").unwrap();
+        assert!(journal.save(&a).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"broken");
+        assert!(Journal::new(path.join("child")).save(&a).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

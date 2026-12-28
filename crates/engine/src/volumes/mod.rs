@@ -19,7 +19,7 @@ pub mod vol;
 use crate::client::Engine;
 use anyhow::{anyhow, Result};
 use cd_models::{BackupRecord, BackupRequest, CloneRequest, ExportRequest, KeyPair, PlanKind, PolicyView, QuiesceSpec, RestoreRequest, SavePoint, SavePointKind, SavePointRequest, Secret, VolumeJob, VolumeJobKind, VolumePolicy, VolumeUser};
-use jobs::{Cancelled, Emit, JobCtx, Jobs};
+use jobs::{Cancelled, Emit, JobCtx, Jobs, Reservation};
 use quiesce::Journal;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -41,32 +41,29 @@ pub fn is_managed(name: &str, labels: &HashMap<String, String>) -> bool {
     labels.contains_key(cd_models::labels::SAVEPOINT) && cd_models::is_save_point_volume(name)
 }
 
-static CURRENT: OnceLock<Volumes> = OnceLock::new();
+static CURRENT: OnceLock<Result<Volumes, String>> = OnceLock::new();
 
-/// Makes `volumes` the service the engine's file and volume operations consult (see [`guard_edit`], [`guard_delete`]).
-pub fn install(volumes: Volumes) {
-    let _ = CURRENT.set(volumes);
-}
-
-pub fn current() -> Option<Volumes> {
-    CURRENT.get().cloned()
-}
-
-/// Called before a change in the Files tab: refuses while a volume operation holds the volume, and takes a save point
-/// first when the volume's policy asks for it.
-pub async fn guard_edit(engine: &Engine, volume: &str) -> Result<()> {
-    match current() {
-        Some(volumes) => volumes.guard_edit(engine, volume).await,
-        None => Ok(()),
+/// The desktop must not bypass configured protection when its data folder is unavailable.
+pub fn install(service: Result<Volumes, String>) {
+    if CURRENT.set(service).is_err() {
+        eprintln!("The volume service was already installed");
     }
 }
 
-/// Called before a volume is removed.
-pub async fn guard_delete(engine: &Engine, volume: &str) -> Result<()> {
-    match current() {
-        Some(volumes) => volumes.guard_delete(engine, volume).await,
-        None => Ok(()),
+pub(crate) fn current() -> Result<Option<&'static Volumes>> {
+    CURRENT.get().map(|service| service.as_ref().map_err(|e| anyhow!("{e}"))).transpose()
+}
+
+/// Keep the reservation until the edit or deletion itself finishes, not just until its safety copy is ready.
+pub(crate) async fn guard_change(engine: &Engine, volume: &str, deleting: bool) -> Result<Option<Reservation>> {
+    if cd_models::is_save_point_volume(volume) && vol::inspect(engine, volume).await?.is_some_and(|v| is_managed(volume, &v.labels)) {
+        return Err(anyhow!("{volume} is a save point. Manage it from the Save points list of its volume."));
     }
+    let Some(svc) = current()? else { return Ok(None) };
+    let env = svc.ensure(engine).await;
+    let reservation = svc.0.jobs.reserve(&env.scope, volume)?;
+    svc.protect_change(&env, volume, deleting).await?;
+    Ok(Some(reservation))
 }
 
 struct Inner {
@@ -130,15 +127,18 @@ impl Volumes {
         let env = self.env(engine);
         let mut ready = self.0.ready.lock().await;
         if ready.insert(env.scope.clone()) {
-            let _ = std::fs::create_dir_all(env.dir());
-            env.store().sweep();
-            let notes = quiesce::recover(engine, &env.journal()).await;
-            if !notes.is_empty() {
-                if let Ok(ctx) = self.0.jobs.start(&env.scope, VolumeJobKind::Recovery, "", "Put containers back", false, &[]) {
-                    for note in &notes {
-                        ctx.warn(note);
+            let recovered = quiesce::recover(engine, &env.journal()).await;
+            let copies = env.discard_incomplete().await;
+            let backups = env.store().sweep();
+            if !matches!(recovered, Ok(0)) || copies.is_err() || backups.is_err() {
+                match self.0.jobs.start(&env.scope, VolumeJobKind::Recovery, "", "Volume recovery", false, &[]) {
+                    Ok(ctx) => {
+                        for error in [copies, backups].into_iter().filter_map(Result::err) {
+                            ctx.warn(&format!("Cleanup of unfinished copies failed: {error:#}"));
+                        }
+                        ctx.finish(recovered.map(|n| format!("{n} container(s) resumed")));
                     }
-                    ctx.finish(Ok(format!("{} container(s) put back", notes.len())));
+                    Err(e) => eprintln!("Cannot report volume recovery: {e:#}"),
                 }
             }
         }
@@ -171,7 +171,9 @@ impl Volumes {
         }
         if let (Some(engine), 0) = (engine, self.0.jobs.running_count()) {
             let env = self.env(engine);
-            quiesce::recover(engine, &env.journal()).await;
+            if let Err(e) = quiesce::recover(engine, &env.journal()).await {
+                eprintln!("Volume recovery will be retried on startup: {e:#}");
+            }
         }
     }
 
@@ -204,13 +206,19 @@ impl Volumes {
     }
 
     /// Like [`spawn`](Self::spawn) but waits for the result. The job is shown like any other.
-    pub(crate) async fn run_inline<F, Fut>(&self, env: &Env, kind: VolumeJobKind, volume: &str, title: &str, locks: &[&str], work: F) -> Result<String>
+    async fn run_inline<F, Fut>(&self, env: &Env, volume: &str, title: &str, work: F) -> Result<String>
     where
         F: FnOnce(Env, JobCtx) -> Fut,
         Fut: Future<Output = Result<String>>,
     {
-        let ctx = self.0.jobs.start(&env.scope, kind, volume, title, false, locks)?;
-        let result = work(env.clone(), ctx.clone()).await;
+        let ctx = self.0.jobs.start(&env.scope, VolumeJobKind::SavePoint, volume, title, false, &[])?;
+        let result = tokio::select! {
+            permit = self.0.gate.acquire() => {
+                let _permit = permit?;
+                work(env.clone(), ctx.clone()).await
+            }
+            _ = ctx.cancelled() => Err(Cancelled.into()),
+        };
         match &result {
             Ok(text) => ctx.finish(Ok(text.clone())),
             Err(e) if jobs::is_cancelled(e) => ctx.finish(Err(Cancelled.into())),
@@ -250,11 +258,13 @@ impl Volumes {
     }
 
     pub async fn savepoints(&self, engine: &Engine) -> Result<Vec<SavePoint>> {
-        self.env(engine).savepoints().await
+        self.ensure(engine).await.savepoints().await
     }
 
     pub async fn savepoint_delete(&self, engine: &Engine, id: &str) -> Result<()> {
         let env = self.ensure(engine).await;
+        let (point, _) = env.checked_point(id).await?;
+        let _guard = self.0.jobs.reserve(&env.scope, &point.source)?;
         env.delete_savepoint(id).await
     }
 
@@ -294,15 +304,17 @@ impl Volumes {
 
     pub async fn backup_delete(&self, engine: &Engine, id: &str) -> Result<()> {
         let env = self.ensure(engine).await;
-        env.store().delete(id)
+        let backup = env.store().get(id)?;
+        let _guard = self.0.jobs.reserve(&env.scope, &backup.volume)?;
+        env.delete_backup(id)
     }
 
     /// The folder the backups of this engine live in (created when missing).
     pub async fn backup_dir(&self, engine: &Engine) -> Result<PathBuf> {
         let env = self.ensure(engine).await;
-        let dir = env.store().dir().to_path_buf();
-        std::fs::create_dir_all(&dir)?;
-        Ok(dir)
+        let store = env.store();
+        store.ensure_dir()?;
+        Ok(store.dir().to_path_buf())
     }
 
     /// A fresh age key pair. The secret key is handed out once and never stored.
@@ -326,11 +338,13 @@ impl Volumes {
 
     pub async fn policy_set(&self, engine: &Engine, policy: VolumePolicy) -> Result<PolicyView> {
         let env = self.ensure(engine).await;
+        let _guard = self.0.jobs.reserve(&env.scope, &policy.volume)?;
         env.policy_set(policy)
     }
 
     pub async fn policy_delete(&self, engine: &Engine, volume: &str) -> Result<()> {
         let env = self.ensure(engine).await;
+        let _guard = self.0.jobs.reserve(&env.scope, volume)?;
         env.policy_delete(volume)
     }
 
@@ -341,63 +355,41 @@ impl Volumes {
 
     // ------------------------------------------------------------ guards used by the file browser and volume removal
 
-    async fn guard_edit(&self, engine: &Engine, volume: &str) -> Result<()> {
-        let env = self.env(engine);
-        if let Some(job) = self.0.jobs.busy(&env.scope, volume) {
-            return Err(anyhow!("{volume} is busy: {}. Changes wait until it has finished.", job.title));
+    fn reset_edit_window(&self, scope: &str, volume: &str) {
+        self.0.edits.lock().unwrap().remove(&(scope.to_string(), volume.to_string()));
+    }
+
+    async fn protect_change(&self, env: &Env, volume: &str, deleting: bool) -> Result<()> {
+        let policy = env.policy_view(volume)?.policy.before_change;
+        if deleting {
+            self.reset_edit_window(&env.scope, volume);
         }
-        let view = env.policy_view(volume)?;
-        if !view.policy.before_change.enabled {
+        if !policy.enabled {
             return Ok(());
         }
         let key = (env.scope.clone(), volume.to_string());
-        if self.0.edits.lock().unwrap().get(&key).is_some_and(|t| t.elapsed() < EDIT_WINDOW) {
+        if !deleting && self.0.edits.lock().unwrap().get(&key).is_some_and(|t| t.elapsed() < EDIT_WINDOW) {
             return Ok(());
         }
-        let env = self.ensure(engine).await;
-        let keep = view.policy.before_change.keep;
-        let name = volume.to_string();
-        self.run_inline(&env, VolumeJobKind::SavePoint, volume, &format!("Save point before changing {volume}"), &[volume], |env, ctx| async move {
-            let point = env.take_savepoint(&ctx, &name, SavePointKind::BeforeEdit, "Before changing files", &QuiesceSpec::default()).await?;
-            env.enforce_automatic(&ctx, &name, keep).await;
-            Ok(point.id)
-        })
-        .await
-        .map_err(|e| anyhow!("The save point that protects this change could not be taken, so nothing was changed: {e:#}"))?;
-        self.0.edits.lock().unwrap().insert(key, Instant::now());
-        Ok(())
-    }
-
-    async fn guard_delete(&self, engine: &Engine, volume: &str) -> Result<()> {
-        let env = self.env(engine);
-        if cd_models::is_save_point_volume(volume) {
-            if let Some(found) = vol::inspect(engine, volume).await? {
-                if is_managed(volume, &found.labels) {
-                    return Err(anyhow!("{volume} is a save point. Delete it from the Save points list of its volume."));
-                }
+        let (kind, action, note) = if deleting {
+            if !quiesce::users(&env.engine, volume).await?.is_empty() {
+                return Err(anyhow!("A container still uses {volume}. Remove the container first."));
             }
-        }
-        if let Some(job) = self.0.jobs.busy(&env.scope, volume) {
-            return Err(anyhow!("{volume} is busy: {}. It cannot be removed until that has finished.", job.title));
-        }
-        let view = env.policy_view(volume)?;
-        if !view.policy.before_change.enabled {
-            return Ok(());
-        }
-        // A container that still uses the volume makes the engine refuse the removal anyway; no copy is needed then.
-        if !quiesce::users(engine, volume).await.unwrap_or_default().is_empty() {
-            return Ok(());
-        }
-        let env = self.ensure(engine).await;
-        let keep = view.policy.before_change.keep;
-        let name = volume.to_string();
-        self.run_inline(&env, VolumeJobKind::SavePoint, volume, &format!("Save point before deleting {volume}"), &[volume], |env, ctx| async move {
-            let point = env.take_savepoint(&ctx, &name, SavePointKind::BeforeDelete, "Before the volume was deleted", &QuiesceSpec::default()).await?;
-            env.enforce_automatic(&ctx, &name, keep).await;
+            (SavePointKind::BeforeDelete, "deleting", "Before the volume was deleted")
+        } else {
+            (SavePointKind::BeforeEdit, "changing", "Before changing files")
+        };
+        self.run_inline(env, volume, &format!("Save point before {action} {volume}"), |env, ctx| async move {
+            let point = env.take_savepoint(&ctx, volume, kind, note, &QuiesceSpec::default()).await?;
+            env.enforce_automatic(&ctx, &point, policy.keep).await;
+            ctx.check()?;
             Ok(point.id)
         })
         .await
-        .map_err(|e| anyhow!("The save point that protects this volume could not be taken, so it was not deleted: {e:#}"))?;
+        .map_err(|e| anyhow!("Could not protect {volume} before {action} it. Nothing was changed: {e:#}"))?;
+        if !deleting {
+            self.0.edits.lock().unwrap().insert(key, Instant::now());
+        }
         Ok(())
     }
 
@@ -419,9 +411,5 @@ impl Volumes {
 
     pub(crate) fn files_lock(&self) -> std::sync::MutexGuard<'_, ()> {
         self.0.files.lock().unwrap()
-    }
-
-    pub(crate) fn busy(&self, scope: &str, volume: &str) -> Option<VolumeJob> {
-        self.0.jobs.busy(scope, volume)
     }
 }

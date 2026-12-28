@@ -103,8 +103,8 @@ pub fn BackupCatalog() -> impl IntoView {
     let error = RwSignal::new(None);
     let from_registry = move |_| {
         let reference = reference.get_untracked().trim().to_string();
-        match parse_reference(&reference) {
-            Ok(parsed) if parsed.tag.is_some() || parsed.digest.is_some() => {
+        match check_registry_reference(&reference) {
+            Ok(()) => {
                 store.volume_dialog.set(Some(VolumeDialog::Restore(RestoreIntent {
                     label: reference.clone(),
                     source: RestoreSource::Registry { reference },
@@ -114,7 +114,6 @@ pub fn BackupCatalog() -> impl IntoView {
                     only_new: false,
                 })));
             }
-            Ok(_) => error.set(Some("Include the backup tag or digest.".into())),
             Err(e) => error.set(Some(e)),
         }
     };
@@ -182,7 +181,7 @@ fn BackupTable(backups: Vec<BackupRecord>, show_source: bool) -> impl IntoView {
                 let (restore, delete) = (b.clone(), b.clone());
                 let busy = {
                     let volume = b.volume.clone();
-                    move || store.volume_jobs.with(|jobs| busy_volume(jobs, &volume))
+                    Signal::derive(move || store.volume_jobs.with(|jobs| busy_volume(jobs, &volume)))
                 };
                 let only_registry = registry_only(&b);
                 view! {

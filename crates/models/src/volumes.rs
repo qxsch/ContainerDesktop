@@ -47,8 +47,7 @@ impl fmt::Debug for Secret {
 
 // ---------------------------------------------------------------- consistency
 
-/// How trustworthy the copy of a volume is. A copy taken while containers keep writing (`Live`) can contain files
-/// that were half written; the other values mean nothing could write while the copy was made.
+/// Docker writer state observed during the copy. Other writers and application-level consistency cannot be inferred.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum Consistency {
@@ -59,7 +58,7 @@ pub enum Consistency {
     Paused,
     /// Containers writing to the volume were stopped during the copy.
     Stopped,
-    /// No container had the volume mounted for writing.
+    /// No active Docker writer was detected.
     Idle,
 }
 
@@ -145,7 +144,7 @@ impl QuiesceSpec {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct CaptureInfo {
     pub consistency: Consistency,
-    /// Every flush command succeeded before the volume was frozen or stopped.
+    /// Every writer had a successful before-command.
     #[serde(default)]
     pub flushed: bool,
     /// Containers that were paused or stopped during the copy.
@@ -154,8 +153,7 @@ pub struct CaptureInfo {
 }
 
 impl CaptureInfo {
-    /// A copy applications can start from without repairing: nothing was writing, and a frozen application had
-    /// flushed first.
+    /// Whether the workflow met the writer and flush requirements, not a guarantee about application data.
     pub fn application_consistent(&self) -> bool {
         match self.consistency {
             Consistency::Live => false,
@@ -170,7 +168,7 @@ impl CaptureInfo {
             Consistency::Paused if self.flushed => "Paused, flushed",
             Consistency::Paused => "Paused",
             Consistency::Stopped => "Stopped",
-            Consistency::Idle => "Not in use",
+            Consistency::Idle => "No active writers",
         }
     }
 }
@@ -280,6 +278,12 @@ pub struct VolumeUser {
     pub read_only: bool,
 }
 
+impl VolumeUser {
+    pub fn writer(&self) -> bool {
+        !self.read_only && (self.running || matches!(self.state.as_str(), "running" | "restarting" | "paused"))
+    }
+}
+
 // ---------------------------------------------------------------- backups
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -361,8 +365,7 @@ pub struct BackupTarget {
     /// Keep the archive in the app's backup folder.
     #[serde(default = "yes")]
     pub local: bool,
-    /// A registry repository such as `ghcr.io/me/volume-backups`; empty to skip. Uses the credentials `docker login`
-    /// stored; the app never reads them.
+    /// A registry repository such as `ghcr.io/me/volume-backups`; empty to skip. Uses the desktop registry settings.
     #[serde(default)]
     pub registry: String,
 }
@@ -383,39 +386,33 @@ impl BackupTarget {
             return Err("Choose where the backup goes: the backup folder, a registry, or both.".to_string());
         }
         if !self.registry.trim().is_empty() {
-            check_registry_reference(&self.registry)?;
+            let parsed = backup_reference(&self.registry)?;
+            if parsed.tag.is_some() || parsed.digest.is_some() {
+                return Err("Enter the registry repository without a tag or digest. Each backup gets its own tag.".into());
+            }
         }
         Ok(())
     }
 }
 
-/// Checks a registry repository or reference (`ghcr.io/me/backups`, `localhost:5000/backups:tag`). It refuses anything
-/// that could be read as an option by the Docker CLI.
+fn backup_reference(text: &str) -> Result<crate::ImageRef, String> {
+    let parsed = crate::parse_reference(text)?;
+    if let Some((prefix, _)) = parsed.repository.split_once('/') {
+        if (prefix.contains(['.', ':']) || prefix.bytes().any(|b| b.is_ascii_uppercase())) && !crate::registry::valid_host(prefix) {
+            return Err("Invalid registry host or port.".into());
+        }
+    }
+    Ok(parsed)
+}
+
+/// Restoring must select an explicit backup rather than implicitly pulling `latest`.
 pub fn check_registry_reference(text: &str) -> Result<(), String> {
-    let text = text.trim();
-    let bad = |why: &str| Err(format!("“{text}” is not a valid registry reference: {why}."));
-    if text.is_empty() {
-        return bad("it is empty");
+    let parsed = backup_reference(text)?;
+    if parsed.digest.as_deref().is_some_and(|digest| !crate::registry::valid_digest(digest)) {
+        return Err("Use a sha256 digest with 64 lowercase hex digits.".into());
     }
-    if text.len() > 255 {
-        return bad("it is longer than 255 characters");
-    }
-    if text.starts_with('-') || text.starts_with('/') || text.starts_with('.') {
-        return bad("it must start with a letter or digit");
-    }
-    if !text.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/' | b':' | b'@')) {
-        return bad("only letters, digits and . _ - / : @ are allowed");
-    }
-    if text.contains("//") || text.contains("..") || text.matches('@').count() > 1 {
-        return bad("the path is malformed");
-    }
-    let path = text.split('@').next().unwrap_or(text);
-    let name = path.rsplit_once(':').filter(|(_, tag)| !tag.contains('/')).map_or(path, |(name, _)| name);
-    if !name.contains('/') && !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')) {
-        return bad("repository names are lowercase");
-    }
-    if name.split('/').skip(1).any(|part| part.is_empty() || !part.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))) {
-        return bad("repository names are lowercase");
+    if parsed.tag.is_some() == parsed.digest.is_some() {
+        return Err("Include the backup tag or digest, not both.".into());
     }
     Ok(())
 }
@@ -680,8 +677,8 @@ impl VolumePolicy {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if self.volume.trim().is_empty() {
-            return Err("A policy needs a volume.".to_string());
+        if !crate::valid_object_name(&self.volume) || self.volume.len() > 200 || is_save_point_volume(&self.volume) {
+            return Err("Choose an ordinary volume for this policy.".to_string());
         }
         for (what, every) in [("save points", self.savepoints.every_hours), ("backups", self.backups.every_hours)] {
             if every == 0 || every > MAX_EVERY_HOURS {
@@ -843,11 +840,17 @@ mod tests {
     }
 
     #[test]
-    fn registry_references_are_safe_for_the_cli() {
-        for good in ["ghcr.io/me/volume-backups", "localhost:5000/backups", "ghcr.io/me/backups:tag", "me/backups@sha256:abcd", "registry.example.com:5443/a/b"] {
-            assert!(check_registry_reference(good).is_ok(), "{good}");
+    fn backups_need_a_repository_and_restore_needs_an_explicit_version() {
+        let destination = |registry: &str| BackupTarget { local: false, registry: registry.into() }.validate();
+        for repo in ["ghcr.io/me/volume-backups", "localhost:5000/backups", "registry.example.com:5443/a/b"] {
+            assert!(destination(repo).is_ok(), "{repo}");
+            assert!(check_registry_reference(repo).is_err());
+            assert!(check_registry_reference(&format!("{repo}:tag")).is_ok());
+            assert!(destination(&format!("{repo}:tag")).is_err());
         }
-        for bad in ["", "-v /:/host", "--help", "a b/c", "/abs/path", "GHCR.io/Me/x", "a//b", "a/../b", "x/y;rm", "../x", "a@b@c"] {
+        assert!(check_registry_reference(&format!("me/backups@sha256:{}", "a".repeat(64))).is_ok());
+        for bad in ["", "-v /:/host", "--help", "a b/c", "/abs/path", "GHCR.io/Me/x", "a//b", "a/../b", "x/y;rm", "../x", "a@b@c", "me/backups@sha256:abcd", "localhost:99999/a:v"] {
+            assert!(destination(bad).is_err(), "{bad}");
             assert!(check_registry_reference(bad).is_err(), "{bad}");
         }
     }

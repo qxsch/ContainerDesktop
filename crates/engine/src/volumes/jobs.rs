@@ -53,9 +53,34 @@ pub struct Jobs {
     emit: Emit,
 }
 
+/// File operations, deletion and retention share the background jobs' locks.
+#[must_use]
+pub(crate) struct Reservation {
+    state: Arc<Mutex<State>>,
+    key: (String, String),
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.state.lock().unwrap().locks.remove(&self.key);
+    }
+}
+
 impl Jobs {
     pub fn new(emit: Emit) -> Self {
         Jobs { state: Arc::new(Mutex::new(State::default())), emit }
+    }
+
+    pub(crate) fn reserve(&self, scope: &str, name: &str) -> Result<Reservation> {
+        let key = (scope.to_string(), name.to_string());
+        if !self.state.lock().unwrap().locks.insert(key.clone()) {
+            return Err(anyhow!("{name} is busy. Wait for its volume operation to finish."));
+        }
+        Ok(Reservation { state: self.state.clone(), key })
+    }
+
+    pub(crate) fn locked(&self, scope: &str, name: &str) -> bool {
+        self.state.lock().unwrap().locks.contains(&(scope.to_string(), name.to_string()))
     }
 
     /// Registers a running job and takes the lock of every volume it touches. Fails while another job holds one.
@@ -353,6 +378,21 @@ mod tests {
         first.finish(Ok("done".into()));
         assert!(jobs.busy("e1", "data").is_none());
         assert!(jobs.start("e1", VolumeJobKind::Restore, "data", "Restore", false, &["data", "other"]).is_ok());
+    }
+
+    #[test]
+    fn a_file_change_holds_the_lock_even_after_its_save_point_finishes() {
+        let (jobs, _) = jobs();
+        let edit = jobs.reserve("e1", "data").unwrap();
+        jobs.start("e1", VolumeJobKind::SavePoint, "data", "Before edit", false, &[]).unwrap().finish(Ok(String::new()));
+        let start = || jobs.start("e1", VolumeJobKind::Restore, "data", "Restore", false, &["data"]);
+        assert!(start().is_err());
+        assert!(jobs.reserve("e2", "data").is_ok());
+        drop(edit);
+        let restore = start().unwrap();
+        assert!(jobs.reserve("e1", "data").is_err());
+        restore.finish(Ok(String::new()));
+        assert!(jobs.reserve("e1", "data").is_ok());
     }
 
     #[test]

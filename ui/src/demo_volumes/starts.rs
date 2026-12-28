@@ -108,7 +108,7 @@ fn backup_record(volume: &str, origin: BackupOrigin, note: &str, compression: Ba
         raw_bytes: raw,
         sha256: hex(64),
         local: target.local,
-        registry: if registry.is_empty() { String::new() } else { registry_reference(registry, volume, &stamp()) },
+        registry: if registry.is_empty() { String::new() } else { registry_reference(registry, volume, &format!("{}-{}", stamp(), hex(8))) },
         context: String::new(),
     }
 }
