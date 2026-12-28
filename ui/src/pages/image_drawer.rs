@@ -202,7 +202,7 @@ fn ImageDrawerBody(id: String) -> impl IntoView {
                     <h2 title=move || name.get()>{move || name.get()}</h2>
                     <div class="sub">{sub}</div>
                 </div>
-                <span style="display:inline-flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">{actions}</span>
+                <span class="drawer-actions">{actions}</span>
                 <button class="btn ghost icon-only" title="Close (Esc)" on:click=close><Icon name="x" size=18/></button>
             </div>
             <div class="tabs">

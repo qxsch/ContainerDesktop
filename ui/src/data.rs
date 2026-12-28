@@ -372,6 +372,9 @@ fn engine_status(store: Store, status: EngineStatus) {
         REFRESH.with(|q| q.borrow_mut().cancel());
         store.clear_engine_views();
     }
+    if switched || !status.connected {
+        crate::gpu::sync_engine(false, "");
+    }
     store.status.set(status);
 }
 

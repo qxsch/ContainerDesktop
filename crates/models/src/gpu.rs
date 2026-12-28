@@ -29,7 +29,7 @@ pub enum GpuSelection {
     None,
     /// Every GPU of the engine.
     All,
-    /// This many GPUs; the engine picks which.
+    /// This many GPUs; the runtime chooses, or CDI requests consecutive indices from zero.
     Count(u32),
     /// These GPUs, by index or UUID.
     Devices(Vec<String>),

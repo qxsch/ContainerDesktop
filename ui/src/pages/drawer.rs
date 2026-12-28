@@ -60,7 +60,7 @@ fn DrawerBody(id: String) -> impl IntoView {
             leptos::task::spawn_local(async move {
                 let result = api::inspect_container(&id).await;
                 if store.drawer.get_untracked().as_deref() == Some(id.as_str()) {
-                    detail.set(Some(result));
+                    detail.try_set(Some(result));
                 }
             });
         });
@@ -129,7 +129,7 @@ fn DrawerBody(id: String) -> impl IntoView {
                     <h2>{move || summary.get().map(|c| c.name).unwrap_or_else(|| "Container".to_string())}</h2>
                     <div class="sub">{move || summary.get().map(|c| format!("{} · {}", c.image, short_id(&c.id))).unwrap_or_default()}</div>
                 </div>
-                <span style="display:inline-flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">{actions}</span>
+                <span class="drawer-actions">{actions}</span>
                 <button class="btn ghost icon-only" title="Close (Esc)" on:click=close><Icon name="x" size=18/></button>
             </div>
             <div class="tabs">

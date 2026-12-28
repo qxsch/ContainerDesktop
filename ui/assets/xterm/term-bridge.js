@@ -51,12 +51,21 @@
       };
       const ro = new ResizeObserver(refit);
       ro.observe(el);
-      term.onData((d) => onData(d));
-      term.onResize((s) => onResize(s.cols, s.rows));
+      const data = term.onData((d) => onData(d));
+      const resize = term.onResize((s) => onResize(s.cols, s.rows));
       const themeObserver = new MutationObserver(() => { term.options.theme = palette(); });
       themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
       try { fit.fit(); } catch (e) { /* not laid out yet */ }
-      terms.set(id, { term, fit, ro, themeObserver });
+      terms.set(id, { term, dispose() {
+        ro.disconnect();
+        clearTimeout(timer);
+        themeObserver.disconnect();
+        data.dispose();
+        resize.dispose();
+        // open() queues xterm's first viewport measurement. An immediate exec
+        // failure must not destroy the renderer before that timer runs.
+        setTimeout(() => term.dispose(), 0);
+      } });
       return id;
     },
     size(id) {
@@ -86,10 +95,8 @@
     dispose(id) {
       const t = terms.get(id);
       if (!t) return;
-      t.ro.disconnect();
-      t.themeObserver.disconnect();
-      t.term.dispose();
       terms.delete(id);
+      t.dispose();
     },
   };
 })();

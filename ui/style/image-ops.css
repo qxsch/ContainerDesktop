@@ -1,5 +1,21 @@
 /* Local image operations: the row menu, the job dock and the Pull and Retag dialogs. */
 
+.iop-tools { margin-bottom: 14px; }
+.iop-tools .input-wrap { flex: 1 1 155px; }
+.iop-tools .input { width: 100%; }
+.iop-table { container: images / inline-size; }
+.iop-table .table td:nth-child(2),
+.iop-table .table td:nth-child(6) { padding-inline: 8px; }
+@container images (max-width: 924px) {
+  .iop-table .table .right {
+    position: sticky;
+    right: 0;
+    box-shadow: -1px 0 var(--border-strong);
+  }
+  .iop-table .table td.right { background: var(--panel); }
+  .iop-table .row-actions { opacity: 1; }
+}
+
 /* ---------- Row menu ---------- */
 .iop-menu-backdrop {
   position: fixed;
@@ -58,14 +74,16 @@
   bottom: 48px;
   z-index: 35;
   width: min(360px, calc(100vw - var(--sidebar-w, 244px) - 36px));
+  max-height: 50vh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   gap: 10px;
-  pointer-events: none;
 }
 .iop-dock:empty { display: none; }
 .iop-job {
-  pointer-events: auto;
+  flex: none;
   display: grid;
   gap: 8px;
   padding: 11px 12px 12px;

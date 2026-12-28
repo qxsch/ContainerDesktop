@@ -379,11 +379,12 @@ pub fn GpuPicker(value: RwSignal<GpuRequest>, #[prop(optional, into)] disabled: 
             _ => 1,
         });
         let max = gpu.ready().map(|r| r.devices.len()).unwrap_or(1).max(1);
+        let hint = if value.with(|v| v.path == GpuPath::Cdi) { "starting at GPU 0" } else { "the engine picks which" };
         Some(view! {
             <div class="gpu-count">
                 <input class="input mono" type="number" min="1" max=max.to_string() prop:value=n.to_string() disabled=move || disabled.get()
                     on:input=move |ev| choose(GpuSelection::Count(event_target_value(&ev).trim().parse().unwrap_or(0)))/>
-                <span class="faint">{format!("of {max} · the engine picks which")}</span>
+                <span class="faint">{format!("of {max} · {hint}")}</span>
             </div>
         })
     };

@@ -155,26 +155,28 @@ pub fn Images() -> impl IntoView {
                 "Images",
                 summary,
                 view! {
-                    <div class="input-wrap">
-                        <Icon name="search" size=16/>
-                        <input class="input" placeholder="Search images…" prop:value=move || query.get() on:input=move |ev| query.set(event_target_value(&ev))/>
-                    </div>
-                    <div class="seg">
-                        <button class=move || if filter.get() == Filter::All { "on" } else { "" } on:click=move |_| filter.set(Filter::All)>"All"</button>
-                        <button class=move || if filter.get() == Filter::InUse { "on" } else { "" } on:click=move |_| filter.set(Filter::InUse)>"In use"</button>
-                        <button class=move || if filter.get() == Filter::Unused { "on" } else { "" } on:click=move |_| filter.set(Filter::Unused)>"Unused"<span class="count">{unused_count}</span></button>
-                    </div>
                     <button class="btn primary" title="Download an image from a registry" on:click=move |_| ops.open_pull("")><Icon name="download" size=15/>"Pull image"</button>
                     <button class="btn" title="Import images from a TAR archive" on:click=move |_| ops.load(store)><Icon name="upload" size=15/>"Load TAR"</button>
                     <button class="btn" title="Charts and reports from Syft, Trivy and Grype across all images" on:click=move |_| store.go(Page::Security)><Icon name="shield" size=15/>"Security report"</button>
-                    <button class="btn" on:click=move |_| prune(false)><Icon name="trash" size=15/>"Prune dangling"</button>
-                    <button class="btn danger" on:click=move |_| prune(true)><Icon name="trash" size=15/>"Prune unused"</button>
                 },
             )}
+            <div class="page-actions iop-tools">
+                <div class="input-wrap">
+                    <Icon name="search" size=16/>
+                    <input class="input" placeholder="Search images…" prop:value=move || query.get() on:input=move |ev| query.set(event_target_value(&ev))/>
+                </div>
+                <div class="seg">
+                    <button class=move || if filter.get() == Filter::All { "on" } else { "" } on:click=move |_| filter.set(Filter::All)>"All"</button>
+                    <button class=move || if filter.get() == Filter::InUse { "on" } else { "" } on:click=move |_| filter.set(Filter::InUse)>"In use"</button>
+                    <button class=move || if filter.get() == Filter::Unused { "on" } else { "" } on:click=move |_| filter.set(Filter::Unused)>"Unused"<span class="count">{unused_count}</span></button>
+                </div>
+                <button class="btn" on:click=move |_| prune(false)><Icon name="trash" size=15/>"Prune dangling"</button>
+                <button class="btn danger" on:click=move |_| prune(true)><Icon name="trash" size=15/>"Prune unused"</button>
+            </div>
             {move || ops.pins_error.get().map(|e| view! {
                 <div class="form-error pin-error"><strong>"The pinned images could not be read, so nothing is pruned until they can. "</strong>{e}</div>
             })}
-            <div class="table-wrap" node_ref=cols.wrap()>
+            <div class="table-wrap iop-table" node_ref=cols.wrap()>
                 {move || {
                     if loading.get() {
                         return skeleton_rows(5).into_any();
