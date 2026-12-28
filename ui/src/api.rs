@@ -107,6 +107,9 @@ pub async fn list_containers() -> Result<Vec<ContainerSummary>, String> {
 pub async fn inspect_container(id: &str) -> Result<ContainerDetail, String> {
     call("inspect_container", &Id { id }).await
 }
+pub async fn container_connections(id: &str) -> Result<ContainerConnections, String> {
+    call("container_connections", &Id { id }).await
+}
 pub async fn container_action(id: &str, action: ContainerAction) -> Result<(), String> {
     #[derive(Serialize)]
     struct A<'a> {

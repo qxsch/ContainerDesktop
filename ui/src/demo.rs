@@ -234,6 +234,10 @@ fn tick() {
         StatsSnapshot { ts_ms: js_sys::Date::now() as i64, containers: stats }
     });
     emit(events::STATS, &snapshot);
+    // Connections are sampled every 2 seconds.
+    if with(|d| (d.phase / 0.35).round() as u64 % 2 == 0) {
+        crate::demo_conns::tick();
+    }
 }
 
 fn info() -> EngineInfo {
@@ -420,6 +424,7 @@ pub fn handle(cmd: &str, args_json: &str) -> Result<String, String> {
         "select_context" => ok(()),
         "list_containers" => ok(with(|d| d.containers.clone())),
         "inspect_container" => detail(&arg_str(&args, "id")).and_then(ok),
+        "container_connections" => ok(crate::demo_conns::container(&arg_str(&args, "id"))),
         "container_action" => {
             let act: ContainerAction = serde_json::from_value(args.get("action").cloned().unwrap_or(Value::Null)).map_err(|e| e.to_string())?;
             action(&arg_str(&args, "id"), act).and_then(|_| ok(()))

@@ -37,6 +37,9 @@
 .graph-edges-hot .graph-edge-line { stroke: var(--accent); stroke-width: 3.5px; }
 .graph-edges-hot .graph-edge-label { fill: var(--text); font-weight: 700; }
 .graph-node.focus rect { stroke-width: 3.5px; filter: drop-shadow(0 0 6px var(--accent)); }
+/* Connection graphs: arrows without a connection open right now are dashed. */
+.graph-edge.conn-seen .graph-edge-line { stroke-dasharray: 5 4; }
+.graph-edge.conn-seen .graph-edge-label { fill: var(--text-3); }
 .graph-toolbar {
   position: absolute;
   top: 8px;
@@ -55,6 +58,24 @@
 .topology-panel .resource-graph { flex: 1 1 0; min-height: 240px; }
 .modal-body.topology-panel { padding: 16px 22px 22px; }
 .topology-scope { margin: 0 0 12px; }
+/* Containers list: open incoming and outgoing connections. */
+.conn-cell { display: inline-flex; align-items: center; gap: 10px; padding: 3px 8px; border: 1px solid transparent; border-radius: var(--radius-sm); background: none; color: var(--text); font: inherit; font-variant-numeric: tabular-nums; cursor: pointer; }
+.conn-cell:hover { border-color: var(--border); background: var(--hover); }
+.conn-cell span { display: inline-flex; align-items: center; gap: 3px; }
+.conn-cell .conn-in .icon { color: var(--graph-ok); }
+.conn-cell .conn-out .icon { color: var(--accent); }
+.conn-cell.idle { color: var(--text-3); }
+.conn-cell.idle .icon { color: inherit; }
+/* The container drawer's Connections tab. */
+.conn-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-bottom: 12px; }
+.conn-notice { display: flex; align-items: center; gap: 8px; margin: 0 0 12px; padding: 8px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-2); color: var(--text-2); font-size: 12.5px; }
+.conn-notice.bad { border-color: rgba(248, 113, 113, 0.45); color: var(--bad); }
+.conn-more { margin: 6px 0 0; font-size: 12px; }
+.conn-none { margin: 0; font-size: 12.5px; }
+.conn-table .names { display: grid; gap: 1px; min-width: 0; }
+.conn-table .names span { color: var(--text-3); font-size: 11.5px; }
+.conn-proto { display: inline-flex; align-items: baseline; gap: 6px; }
+.conn-footnote { margin: 16px 0 30px; font-size: 11.5px; }
 .network-trace { margin-top: 14px; }
 .diagnostics-page > section { margin-top: 14px; }
 .diagnostics-summary { margin: 0 0 14px; }

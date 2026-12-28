@@ -314,6 +314,8 @@ pub mod events {
     pub const MCP_PENDING: &str = "cd://mcp-pending";
     pub const MCP_NAVIGATE: &str = "cd://mcp-navigate";
     pub const STATS: &str = "cd://stats";
+    /// A `ConnectionsSnapshot` after every sample of the containers' TCP connections.
+    pub const CONNECTIONS: &str = "cd://connections";
     pub const STATUS: &str = "cd://status";
     pub const ENGINE_EVENT: &str = "cd://engine-event";
     pub const CHANGED: &str = "cd://changed";
@@ -338,6 +340,7 @@ pub mod events {
 }
 
 mod azure;
+mod conn;
 mod create;
 mod fs;
 mod net;
@@ -345,6 +348,7 @@ mod ops;
 mod system;
 mod update;
 pub use azure::*;
+pub use conn::*;
 pub use create::*;
 pub use fs::*;
 pub use net::*;

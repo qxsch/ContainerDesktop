@@ -3,8 +3,8 @@
 //! and reconnects on its own.
 
 use crate::client::Engine;
-use crate::{contexts, events, stats};
-use cd_models::{EngineEvent, EngineStatus, StatsSnapshot};
+use crate::{connections, contexts, events, stats};
+use cd_models::{ConnectionsSnapshot, EngineEvent, EngineStatus, StatsSnapshot};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::sync::watch;
@@ -12,6 +12,7 @@ use tokio::sync::watch;
 pub trait Emitter: Send + Sync + 'static {
     fn status(&self, status: &EngineStatus);
     fn stats(&self, snapshot: &StatsSnapshot);
+    fn connections(&self, _snapshot: &ConnectionsSnapshot) {}
     fn event(&self, event: &EngineEvent);
     fn changed(&self);
 }
@@ -21,6 +22,7 @@ pub struct EngineManager {
     status: RwLock<EngineStatus>,
     selected: watch::Sender<String>,
     stats_active: watch::Sender<bool>,
+    connections: Arc<connections::Tracker>,
 }
 
 impl EngineManager {
@@ -32,7 +34,13 @@ impl EngineManager {
             status: RwLock::new(EngineStatus::default()),
             selected,
             stats_active,
+            connections: connections::Tracker::new(),
         })
+    }
+
+    /// The TCP connections seen in the containers; sampled together with the live statistics.
+    pub fn connections(&self) -> &Arc<connections::Tracker> {
+        &self.connections
     }
 
     pub fn engine(&self) -> Option<Engine> {
@@ -151,6 +159,13 @@ impl EngineManager {
                         self.stats_active.subscribe(),
                         Arc::new(move |s| stats_emitter.stats(&s)),
                     );
+                    let connections_emitter = emitter.clone();
+                    let connections_task = connections::spawn(
+                        engine.clone(),
+                        self.stats_active.subscribe(),
+                        self.connections.clone(),
+                        Arc::new(move |s| connections_emitter.connections(&s)),
+                    );
                     let events_task = events::spawn(engine.clone(), emitter.clone());
 
                     let context_changed = loop {
@@ -164,6 +179,7 @@ impl EngineManager {
                         }
                     };
                     stats_task.abort();
+                    connections_task.abort();
                     events_task.abort();
                     *self.engine.write().unwrap() = None;
                     if !context_changed {

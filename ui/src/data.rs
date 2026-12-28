@@ -192,6 +192,17 @@ pub fn init(store: Store) {
         }
     });
 
+    api::listen::<ConnectionsSnapshot>(events::CONNECTIONS, move |snap| {
+        let map: HashMap<String, ConnectionCounts> = snap.containers.into_iter().map(|c| (c.id.clone(), c)).collect();
+        if store.connections.with_untracked(|m| *m != map) {
+            store.connections.set(map);
+        }
+        if store.connections_error.with_untracked(|e| *e != snap.error) {
+            store.connections_error.set(snap.error);
+        }
+        store.connections_at.set(snap.ts_ms);
+    });
+
     api::listen::<EngineEvent>(events::ENGINE_EVENT, move |event| {
         store.events.update(|list| {
             list.insert(0, event);

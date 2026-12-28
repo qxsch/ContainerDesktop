@@ -3,6 +3,7 @@ pub mod backend;
 pub mod builders;
 pub mod client;
 pub mod compose;
+pub mod connections;
 pub mod contexts;
 pub mod create;
 pub mod events;
