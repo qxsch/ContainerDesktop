@@ -15,11 +15,13 @@ use leptos::prelude::*;
 use std::collections::{BTreeMap, HashMap};
 
 mod findings;
+mod analysis;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Overview,
     Layers,
+    Compare,
     Files,
     Packages,
     Vulnerabilities,
@@ -46,6 +48,7 @@ fn ImageDrawerBody(id: String) -> impl IntoView {
     let store = expect_context::<Store>();
     let tab = RwSignal::new(match store.image_drawer_tab.get_untracked() {
         Some("layers") => Tab::Layers,
+        Some("compare") => Tab::Compare,
         Some("files") => Tab::Files,
         Some("packages") => Tab::Packages,
         Some("vulnerabilities") => Tab::Vulnerabilities,
@@ -53,8 +56,13 @@ fn ImageDrawerBody(id: String) -> impl IntoView {
     });
     store.image_drawer_tab.set(None);
     let detail: Loaded<ImageDetail> = RwSignal::new(None);
-    let layers: Loaded<ImageLayers> = RwSignal::new(None);
+    let layers: Loaded<(ImageLayers, u64)> = RwSignal::new(None);
     let layer: RwSignal<Option<u32>> = RwSignal::new(None);
+    let history = RwSignal::new(String::new());
+    let on_history = Callback::new(move |path: String| {
+        history.set(path);
+        tab.set(Tab::Layers);
+    });
     let reports_loaded = RwSignal::new(false);
 
     let summary = {
@@ -97,7 +105,7 @@ fn ImageDrawerBody(id: String) -> impl IntoView {
                 requested.set_value(true);
                 let id = id.clone();
                 leptos::task::spawn_local(async move {
-                    let result = api::image_layers(&id).await;
+                    let result = api::image_efficiency(&id).await;
                     layers.try_set(Some(result));
                 });
             }
@@ -201,14 +209,16 @@ fn ImageDrawerBody(id: String) -> impl IntoView {
                 {tab_button(Tab::Overview, "Overview", None)}
                 {tab_button(Tab::Layers, "Layers", Some(layer_count))}
                 {tab_button(Tab::Files, "Files", None)}
+                {tab_button(Tab::Compare, "Compare", None)}
                 {tab_button(Tab::Packages, "Packages", Some(package_count))}
                 {tab_button(Tab::Vulnerabilities, "Vulnerabilities", Some(finding_count))}
             </div>
             <div class=move || if tab.get() == Tab::Files { "drawer-body flush" } else { "drawer-body" }>
                 {move || match tab.get() {
-                    Tab::Overview => view! { <OverviewTab id=id_overview.clone() summary=summary detail=detail reports=reports tab=tab/> }.into_any(),
-                    Tab::Layers => view! { <LayersTab layers=layers layer=layer tab=tab/> }.into_any(),
-                    Tab::Files => view! { <FilesTab id=id_files.clone() layers=layers layer=layer/> }.into_any(),
+                    Tab::Overview => view! { <OverviewTab id=id_overview.clone() summary=summary detail=detail reports=reports loaded=reports_loaded tab=tab/> }.into_any(),
+                    Tab::Layers => view! { <LayersTab layers=layers layer=layer history=history tab=tab/> }.into_any(),
+                    Tab::Files => view! { <FilesTab id=id_files.clone() layers=layers layer=layer on_history=on_history/> }.into_any(),
+                    Tab::Compare => view! { <analysis::CompareTab id=id.clone() history=history/> }.into_any(),
                     Tab::Packages => view! { <PackagesTab id=id_packages.clone() reports=reports loaded=reports_loaded tab=tab/> }.into_any(),
                     Tab::Vulnerabilities => view! { <VulnerabilitiesTab id=id_vulns.clone() reports=reports loaded=reports_loaded/> }.into_any(),
                 }}
@@ -248,7 +258,7 @@ pub(crate) fn open_external(store: Store, url: String) {
 }
 
 #[component]
-fn OverviewTab(id: String, summary: Memo<Option<ImageSummary>>, detail: Loaded<ImageDetail>, reports: Memo<Option<ImageReports>>, tab: RwSignal<Tab>) -> impl IntoView {
+fn OverviewTab(id: String, summary: Memo<Option<ImageSummary>>, detail: Loaded<ImageDetail>, reports: Memo<Option<ImageReports>>, loaded: RwSignal<bool>, tab: RwSignal<Tab>) -> impl IntoView {
     let store = expect_context::<Store>();
     let security = {
         let id = id.clone();
@@ -342,6 +352,7 @@ fn OverviewTab(id: String, summary: Memo<Option<ImageSummary>>, detail: Loaded<I
             {mini_stat("Created", created, created_day)}
             {mini_stat("Containers", containers, running)}
         </div>
+        {move || info.with(|d| d.as_ref().map(|d| reports.with(|r| analysis::readiness(d, r.as_ref(), loaded.get()))))}
         {move || match detail.get() {
             None => skeleton_rows(5).into_any(),
             Some(Err(e)) => empty_state("alert", "Cannot inspect this image", e).into_any(),
@@ -466,11 +477,11 @@ fn layers_loading() -> impl IntoView {
 }
 
 #[component]
-fn LayersTab(layers: Loaded<ImageLayers>, layer: RwSignal<Option<u32>>, tab: RwSignal<Tab>) -> impl IntoView {
+fn LayersTab(layers: Loaded<(ImageLayers, u64)>, layer: RwSignal<Option<u32>>, history: RwSignal<String>, tab: RwSignal<Tab>) -> impl IntoView {
     move || match layers.get() {
         None => layers_loading().into_any(),
         Some(Err(e)) => empty_state("alert", "Cannot read this image", e).into_any(),
-        Some(Ok(info)) => {
+        Some(Ok((info, visible))) => {
             let fs: Vec<ImageLayer> = info.layers.iter().filter(|l| l.index.is_some()).cloned().collect();
             let total = fs.iter().map(|l| l.size).sum::<u64>().max(1);
             let biggest = fs.iter().map(|l| l.size).max().unwrap_or(1).max(1);
@@ -482,6 +493,9 @@ fn LayersTab(layers: Loaded<ImageLayers>, layer: RwSignal<Option<u32>>, tab: RwS
                 info.layers.len()
             );
             view! {
+                {analysis::efficiency(info.total_size, visible)}
+                <analysis::PathReview id=info.id.clone() path=history/>
+                <analysis::Tools id=info.id/>
                 <p class="muted img-layers-head">{headline}</p>
                 <div class="layer-stack" title="Each filesystem layer's share of the image">
                     {fs.iter().map(|l| {
@@ -531,12 +545,12 @@ fn LayersTab(layers: Loaded<ImageLayers>, layer: RwSignal<Option<u32>>, tab: RwS
 }
 
 #[component]
-fn FilesTab(id: String, layers: Loaded<ImageLayers>, layer: RwSignal<Option<u32>>) -> impl IntoView {
+fn FilesTab(id: String, layers: Loaded<(ImageLayers, u64)>, layer: RwSignal<Option<u32>>, on_history: Callback<String>) -> impl IntoView {
     let base = FsTarget::Image { id, layer: None };
     move || match layers.get() {
         None => view! { <div style="padding:14px 18px">{layers_loading()}</div> }.into_any(),
         Some(Err(e)) => empty_state("alert", "Cannot read this image", e).into_any(),
-        Some(Ok(info)) => {
+        Some(Ok((info, _))) => {
             let base = base.clone();
             let options = info
                 .layers
@@ -558,7 +572,7 @@ fn FilesTab(id: String, layers: Loaded<ImageLayers>, layer: RwSignal<Option<u32>
                     </select>
                     {move || layer.get().is_some().then(|| view! { <span class="faint" style="font-size:12px;white-space:nowrap">"Changes of this layer are marked"</span> })}
                 </div>
-                <div class="fb-tabbody"><FileBrowser base=base layer=layer/></div>
+                <div class="fb-tabbody"><FileBrowser base=base layer=layer on_history=on_history/></div>
             }
             .into_any()
         }

@@ -8,7 +8,7 @@ mod util;
 use crate::client::Engine;
 use anyhow::{anyhow, Result};
 use bollard::query_parameters as qp;
-use cd_models::{FsFile, FsListing, FsTarget, ImageLayers};
+use cd_models::{FsFile, FsListing, FsTarget, ImageLayers, PathRevision};
 use futures_util::StreamExt;
 use layers::ImageIndex;
 use std::path::{Path, PathBuf};
@@ -73,13 +73,21 @@ impl Engine {
     }
 
     async fn image_index(&self, id: &str) -> Result<Arc<ImageIndex>> {
-        if let Some((_, index)) = cache().lock().unwrap().iter().find(|(k, _)| k == id) {
-            return Ok(index.clone());
+        use sha2::{Digest, Sha256};
+        let key = format!("{:x}", Sha256::digest(format!("{}\0{id}", self.endpoint)));
+        let cached = || cache().lock().unwrap().iter().find(|(k, _)| *k == key).map(|(_, i)| i.clone());
+        if let Some(index) = cached() {
+            return Ok(index);
+        }
+        // The layer tab, history and comparison can request the same export concurrently.
+        static BUILD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _guard = BUILD.lock().await;
+        if let Some(index) = cached() {
+            return Ok(index);
         }
         let dir = cache_dir();
         tokio::fs::create_dir_all(&dir).await?;
-        let safe: String = id.chars().filter(|c| c.is_ascii_alphanumeric()).take(64).collect();
-        let tar = dir.join(format!("{safe}.tar"));
+        let tar = dir.join(format!("{key}.tar"));
         if !tar.exists() {
             self.export_image_to(id, &tar).await?;
         }
@@ -89,8 +97,7 @@ impl Engine {
         let index = Arc::new(index);
 
         let mut slots = cache().lock().unwrap();
-        slots.retain(|(k, _)| k != id);
-        slots.push((id.to_string(), index.clone()));
+        slots.push((key, index.clone()));
         while slots.len() > IMAGE_CACHE_SLOTS {
             let (_, old) = slots.remove(0);
             let _ = std::fs::remove_file(old.tar_path());
@@ -130,6 +137,23 @@ impl Engine {
         let summary = index.summary(id);
         let visible = tokio::task::spawn_blocking(move || index.visible_bytes()).await?;
         Ok((summary, visible))
+    }
+
+    pub async fn image_path_history(&self, id: &str, path: &str) -> Result<Vec<PathRevision>> {
+        let index = self.image_index(id).await?;
+        let path = util::normalize(path);
+        Ok(tokio::task::spawn_blocking(move || index.history(&path)).await?)
+    }
+
+    pub async fn image_text(&self, id: &str, layer: Option<u32>, path: &str) -> Result<Option<String>> {
+        let index = self.image_index(id).await?;
+        let path = util::normalize(path);
+        tokio::task::spawn_blocking(move || index.text(layer, &path)).await?
+    }
+
+    /// Use an archive-only tool source, never an image reference that might trigger a pull.
+    pub async fn image_archive(&self, id: &str) -> Result<PathBuf> {
+        Ok(self.image_index(id).await?.tar_path().to_owned())
     }
 
     pub async fn fs_list(&self, target: &FsTarget, path: &str) -> Result<FsListing> {

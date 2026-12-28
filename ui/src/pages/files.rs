@@ -82,6 +82,7 @@ pub fn FileBrowser(
     /// What to browse. For images the layer comes from `layer`.
     base: FsTarget,
     #[prop(optional)] layer: Option<RwSignal<Option<u32>>>,
+    #[prop(optional)] on_history: Option<Callback<String>>,
 ) -> impl IntoView {
     let store = expect_context::<Store>();
     let is_image = matches!(base, FsTarget::Image { .. });
@@ -348,6 +349,7 @@ pub fn FileBrowser(
                                 let path_sel = entry.path.clone();
                                 let path_dl = entry.path.clone();
                                 let path_ren = entry.path.clone();
+                                let path_history = entry.path.clone();
                                 let is_dir = entry.kind == FsKind::Dir;
                                 let deleted = entry.change == Some(FsChange::Deleted);
                                 let can_download = !deleted && (!is_image || !is_dir);
@@ -379,6 +381,9 @@ pub fn FileBrowser(
                                         <td class="mono fb-col-mode" style="font-size:11.5px">{entry.mode.clone()}<span class="faint">{if entry.owner.is_empty() { String::new() } else { format!(" · {}", entry.owner) }}</span></td>
                                         <td class="right" on:click=|ev| ev.stop_propagation()>
                                             <span class="row-actions">
+                                                {on_history.filter(|_| !is_dir).map(|history| view! {
+                                                    <button class="btn ghost icon-only sm" title="Show layer history and text changes" on:click=move |_| history.run(path_history.clone())><Icon name="history" size=14/></button>
+                                                })}
                                                 {can_download.then(|| view! {
                                                     <button class="btn ghost icon-only sm" title="Download" on:click=move |_| download(path_dl.clone())><Icon name="download" size=14/></button>
                                                 })}

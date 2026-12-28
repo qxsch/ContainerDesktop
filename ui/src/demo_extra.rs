@@ -286,6 +286,18 @@ fn with_tree<R>(target: &FsTarget, f: impl FnOnce(&mut Vec<Node>) -> R) -> R {
     x(|e| {
         let tree = e.trees.entry(key).or_insert_with(|| match target {
             FsTarget::Volume { .. } => data_tree(),
+            FsTarget::Image { id, .. } => {
+                let mut nodes = app_tree();
+                for n in &mut nodes {
+                    if n.path == "/etc/nginx/nginx.conf" && n.layer == 2 {
+                        n.text.push_str(&format!("# build {}\n", short_id(id)));
+                    }
+                    if id.starts_with("sha256:b27d40") && n.path == "/app/package.json" {
+                        n.text = n.text.replace("2.4.1", "2.4.0");
+                    }
+                }
+                nodes
+            }
             _ => app_tree(),
         });
         f(tree)
@@ -495,10 +507,12 @@ fn fs_command(cmd: &str, args: &Value) -> Result<String, String> {
     }
 }
 
-fn image_layers(id: &str) -> ImageLayers {
+pub(super) fn image_layers(id: &str) -> ImageLayers {
     let step = |index: Option<u32>, size: u64, files: u32, cmd: &str, age: i64| ImageLayer {
         index,
-        digest: index.map(|i| format!("sha256:{}", tag(i as u64 + 7, 24))).unwrap_or_default(),
+        digest: index.map(|i| if i >= 2 {
+            format!("sha256:{i}{}", short_id(id))
+        } else { format!("sha256:{}", tag(i as u64 + 7, 24)) }).unwrap_or_default(),
         size,
         files,
         created_by: cmd.into(),
@@ -507,7 +521,7 @@ fn image_layers(id: &str) -> ImageLayers {
     ImageLayers {
         id: id.into(),
         platform: "linux/amd64".into(),
-        total_size: 312_400_000,
+        total_size: 312_302_400,
         layers: vec![
             step(Some(0), 8_100_000, 482, "/bin/sh -c #(nop) ADD file:7b2c5d in / ", 21),
             step(None, 0, 0, "/bin/sh -c #(nop)  CMD [\"/bin/sh\"]", 21),
@@ -519,6 +533,18 @@ fn image_layers(id: &str) -> ImageLayers {
             step(None, 0, 0, "/bin/sh -c #(nop)  CMD [\"nginx\" \"-g\" \"daemon off;\"]", 1),
         ],
     }
+}
+
+fn demo_text(id: String, path: &str, layer: Option<u32>) -> Result<Option<String>, String> {
+    with_tree(&FsTarget::Image { id, layer }, |tree| {
+        let Some(n) = visible(tree, layer).into_iter().find(|n| n.path == path && n.change != Some(FsChange::Deleted)) else {
+            return Ok(None);
+        };
+        if n.binary || n.dir || n.link.is_some() || n.huge.is_some() {
+            return Err("Only UTF-8 text files up to 1 MiB can be compared.".into());
+        }
+        Ok(Some(n.text.clone()))
+    })
 }
 
 // ------------------------------------------------------------------ terminal
@@ -1407,6 +1433,28 @@ pub fn handle(cmd: &str, args: &Value) -> Result<String, String> {
         c if c.starts_with("az_") || c.starts_with("s2s_") => crate::demo_azure::handle(c, args),
         c if c.starts_with("update_") => update_command(c, args),
         "image_layers" => ok(image_layers(&arg_str(args, "id"))),
+        "image_efficiency" => ok((image_layers(&arg_str(args, "id")), 272_802_400u64)),
+        "image_compare" => crate::demo_images::comparison(&arg_str(args, "id"), &arg_str(args, "other")).and_then(ok),
+        "image_path_history" => {
+            let path = norm(&arg_str(args, "path"));
+            let target = FsTarget::Image { id: arg_str(args, "id"), layer: None };
+            ok(with_tree(&target, |tree| tree.iter().filter(|n| n.path == path).map(|n| PathRevision {
+                layer: n.layer, size: n.huge.unwrap_or(n.text.len() as u64), change: n.change.unwrap_or(FsChange::Added),
+                kind: if n.dir { FsKind::Dir } else if n.link.is_some() { FsKind::Symlink } else { FsKind::File },
+            }).collect::<Vec<_>>()))
+        }
+        "image_text_pair" => {
+            let path = norm(&arg_str(args, "path"));
+            let layer = |key: &str| args[key].as_u64().map(|v| v as u32);
+            ok((demo_text(arg_str(args, "id"), &path, layer("left_layer"))?,
+                demo_text(arg_str(args, "other"), &path, layer("right_layer"))?))
+        }
+        "image_analysis_tool" => match arg_str(args, "tool").as_str() {
+            "dive" => ok("Demo Dive report · 87.4% efficiency\n39500000 bytes · 2 references · /var/cache/apk"),
+            "dredge" if args["other"].is_string() => ok("Demo Dredge comparison\nModified: /etc/nginx/nginx.conf"),
+            "dredge" => ok("Demo Dredge root listing\netc/  i=0  m=2\napp/  i=3\nbin/  i=0"),
+            _ => Err("Unsupported image analysis tool.".into()),
+        },
         "reveal_path" | "window_theme" => ok(()),
         "exec_start" => {
             let id = arg_str(args, "id");

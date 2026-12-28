@@ -204,8 +204,20 @@ pub async fn open_url(url: &str) -> Result<(), String> {
 pub async fn inspect_image(id: &str) -> Result<ImageDetail, String> {
     call("inspect_image", &Id { id }).await
 }
-pub async fn image_layers(id: &str) -> Result<ImageLayers, String> {
-    call("image_layers", &Id { id }).await
+pub async fn image_efficiency(id: &str) -> Result<(ImageLayers, u64), String> {
+    call("image_efficiency", &Id { id }).await
+}
+pub async fn image_compare(id: &str, other: &str) -> Result<ImageComparison, String> {
+    call("image_compare", &serde_json::json!({ "id": id, "other": other })).await
+}
+pub async fn image_path_history(id: &str, path: &str) -> Result<Vec<PathRevision>, String> {
+    call("image_path_history", &serde_json::json!({ "id": id, "path": path })).await
+}
+pub async fn image_text_pair(id: &str, other: &str, path: &str, left_layer: Option<u32>, right_layer: Option<u32>) -> Result<(Option<String>, Option<String>), String> {
+    call("image_text_pair", &serde_json::json!({ "id": id, "other": other, "path": path, "left_layer": left_layer, "right_layer": right_layer })).await
+}
+pub async fn image_analysis_tool(id: &str, other: Option<&str>, tool: &str) -> Result<String, String> {
+    call("image_analysis_tool", &serde_json::json!({ "id": id, "other": other, "tool": tool })).await
 }
 pub async fn fs_list(target: &FsTarget, path: &str) -> Result<FsListing, String> {
     call("fs_list", &serde_json::json!({ "target": target, "path": path })).await

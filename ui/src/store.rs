@@ -310,6 +310,7 @@ pub struct Store {
     pub image_drawer: RwSignal<Option<String>>,
     /// Tab the image drawer should open on ("files", "packages", "vulnerabilities"), consumed when it opens.
     pub image_drawer_tab: RwSignal<Option<&'static str>>,
+    pub image_compare_with: RwSignal<String>,
     /// What is known about the security of each scanned image, by image ID.
     pub image_security: RwSignal<HashMap<String, ImageSecurity>>,
     /// The full SBOM and scans of images whose drawer was opened, by image ID.
@@ -433,6 +434,7 @@ impl Store {
             files: RwSignal::new(None),
             image_drawer: RwSignal::new(None),
             image_drawer_tab: RwSignal::new(None),
+            image_compare_with: RwSignal::new(String::new()),
             image_security: RwSignal::new(HashMap::new()),
             image_reports: RwSignal::new(HashMap::new()),
             scan_jobs: RwSignal::new(Vec::new()),
@@ -507,8 +509,14 @@ impl Store {
     /// Opens the image drawer, optionally on a specific tab.
     pub fn open_image(&self, id: String, tab: Option<&'static str>) {
         self.drawer.set(None);
+        self.image_compare_with.set(String::new());
         self.image_drawer_tab.set(tab);
         self.image_drawer.set(Some(id));
+    }
+
+    pub fn open_image_comparison(&self, base: String, target: String) {
+        self.open_image(base, Some("compare"));
+        self.image_compare_with.set(target);
     }
 
     /// Whether `tool` is running for the image (any tool when `tool` is empty).

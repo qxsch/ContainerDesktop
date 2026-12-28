@@ -94,6 +94,49 @@
 .table tbody tr.row.clickable { cursor: pointer; }
 
 /* ---------- image drawer ---------- */
+.image-drawer > .tabs { flex: none; flex-wrap: wrap; gap: 2px; }
+.image-drawer > .tabs button { padding-inline: 9px; white-space: nowrap; }
+.ia-box {
+  margin: 12px 0;
+  padding: 12px 14px;
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--panel-2);
+  overflow-wrap: anywhere;
+}
+.ia-box summary { cursor: pointer; font-weight: 600; }
+.ia-box summary span { display: inline-block; margin-left: 12px; font-size: 12px; font-weight: 500; }
+.ia-box p { margin: 6px 0; font-size: 12px; }
+.ia-box small { display: block; margin-top: 6px; font-size: 12px; color: var(--text-2); }
+.ia-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; justify-content: space-between; }
+.ia-row .input { min-width: 0; flex: 1 1 130px; }
+.ia-revision { padding: 6px 0; border-top: 1px solid var(--border); justify-content: flex-start; }
+.ia-revision button { margin-left: auto; }
+.ia-meter { height: 9px; background: var(--warn); border-radius: 8px; margin: 9px 0; overflow: hidden; }
+.ia-meter > i { display: block; height: 100%; background: var(--ok); }
+.ia-check, .ia-layer {
+  display: grid;
+  grid-template-columns: 62px minmax(76px, 1fr) 3fr;
+  gap: 6px;
+  align-items: center;
+  padding: 6px 0;
+  border-top: 1px solid var(--border);
+  font-size: 12px;
+}
+.ia-check .badge { justify-self: start; }
+.ia-layer { grid-template-columns: 36px 1fr 40px 1fr; }
+.ia-columns { display: grid; gap: 10px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.ia-scroll, .ia-output { margin: 10px 0 0; max-height: 280px; overflow: auto; user-select: text; font-size: 12px; }
+.ia-output, .ia-diff { padding: 8px; background: var(--code-bg); border-radius: var(--radius-xs); }
+.ia-diff > div { display: grid; grid-template-columns: 5ch 5ch minmax(0, 1fr); gap: 6px; font-family: var(--mono); }
+.ia-diff > div > span { color: var(--text-2); text-align: right; user-select: none; }
+.ia-diff code { white-space: pre-wrap; tab-size: 4; }
+.ia-plus { color: var(--ok); }
+.ia-minus { color: var(--bad); }
+.ia-warn { color: var(--warn); }
+.ia-diff .ia-plus { background: color-mix(in srgb, var(--ok) 10%, transparent); }
+.ia-diff .ia-minus { background: color-mix(in srgb, var(--bad) 10%, transparent); }
 .drawer-glyph {
   display: grid;
   place-items: center;

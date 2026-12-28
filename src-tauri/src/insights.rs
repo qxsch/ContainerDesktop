@@ -21,6 +21,8 @@ static REPORTS: Mutex<()> = Mutex::new(());
 const STDERR_LIMIT: u64 = 1024 * 1024;
 static TEMP_ID: AtomicU64 = AtomicU64::new(1);
 
+pub(crate) mod image_analysis;
+
 #[tauri::command(rename_all = "snake_case")]
 pub async fn network_topology(state: State<'_, AppState>) -> Result<ResourceGraph, String> {
     state
@@ -98,6 +100,14 @@ async fn run_bounded(
     command: &mut tokio::process::Command,
     output_limit: u64,
 ) -> Result<Vec<u8>, String> {
+    run_with_status(command, output_limit, &[0]).await
+}
+
+async fn run_with_status(
+    command: &mut tokio::process::Command,
+    output_limit: u64,
+    accepted: &[i32],
+) -> Result<Vec<u8>, String> {
     use std::process::Stdio;
     command
         .stdin(Stdio::null())
@@ -148,10 +158,13 @@ async fn run_bounded(
     let output = out_task.await.map_err(|e| e.to_string())??;
     let error = err_task.await.map_err(|e| e.to_string())??;
     if output.len() as u64 > output_limit {
-        return Err("The tool output exceeds the 32 MiB safety limit.".into());
+        return Err(format!("The tool output exceeds the {output_limit} byte safety limit."));
     }
-    if !status.success() {
+    if !status.code().is_some_and(|code| accepted.contains(&code)) {
         let text = String::from_utf8_lossy(&error);
+        if text.trim().is_empty() {
+            return Err(format!("The optional tool failed ({status})."));
+        }
         return Err(text.chars().take(4096).collect::<String>());
     }
     Ok(output)

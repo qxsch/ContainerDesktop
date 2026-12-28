@@ -7,6 +7,8 @@ mod insights;
 pub use insights::*;
 mod security;
 pub use security::*;
+mod image_analysis;
+pub use image_analysis::*;
 
 pub mod mcp;
 pub mod registry;
