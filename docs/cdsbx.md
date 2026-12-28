@@ -6,7 +6,7 @@
 
 Use an ordinary container when a shared Linux kernel, shared engine and the normal container network are acceptable. A microVM costs more memory and startup time but gives each environment its own kernel, writable state, network boundary and optionally its own Docker daemon. A writable Windows share still grants access to real files. Prefer copying a small project or mounting it read-only.
 
-## Installed with the full edition
+## Installed with the Windows x64 full edition
 
 The desktop UI and CLI use the same per-user inventory. In **Sandboxes > Profiles**, extend `base`, `dev` or `docker`, choose resource limits and optionally add [profile YAML](cdsbx-profiles.md) for packages, commands and networking. Review the resolved runtime and builder permissions before saving. Built-ins are read-only. Editing a custom profile saves a local recipe without rewriting an external YAML file or changing existing instances. Deleting the registration does not erase disks or prune cached images.
 
@@ -14,7 +14,7 @@ Use **Sandboxes > Instances** to search and filter VMs, create a private disk fr
 
 Open **Sandboxes > Agents** for [three agent workflows](mcp.md#three-ways-to-sandbox-an-agent-full-edition). Launch an agent from a profile recipe in an interactive terminal, allow a paired agent to create disposable jobs from specific profiles, or choose **Tools inside** to [export a private MCP file](mcp.md#hand-over-one-sandbox-to-an-agent-full-edition) for a persistent sandbox. The latter is also available under **Instances > Inspect**. Command execution in that VM is always enabled. Grant other tools individually, including uploads and downloads with separate host base directories. Forward the MCP servers installed in that VM; all discovered tools are enabled until you opt out. Revoke the key from the same view.
 
-The full MSI installs `cdsbx.exe` in `<install>\bin` (usually `C:\Program Files\Container Desktop\bin`), which it adds to the system `PATH`, and its runtime in `<install>\bin\cdsbx-runtime`. The runtime's third-party notices are in `<install>\licenses\cdsbx`, and its source links are in `<install>\licenses\sources.txt`. The full MSI enables Windows Hypervisor Platform (`HypervisorPlatform`) if needed, even when WSL 2 is already installed. Restart Windows before using `cdsbx` if setup requests it.
+The x64 full MSI installs `cdsbx.exe` in `<install>\bin` (usually `C:\Program Files\Container Desktop\bin`), which it adds to the system `PATH`, and its runtime in `<install>\bin\cdsbx-runtime`. The runtime's third-party notices are in `<install>\licenses\cdsbx`, and its source links are in `<install>\licenses\sources.txt`. This MSI enables Windows Hypervisor Platform (`HypervisorPlatform`) if needed, even when WSL 2 is already installed. Restart Windows before using `cdsbx` if setup requests it.
 
 Then, in a new console:
 
