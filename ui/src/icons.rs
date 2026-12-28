@@ -69,6 +69,8 @@ pub fn inner(name: &str) -> &'static str {
         "x-circle" => "<circle cx='12' cy='12' r='9'/><path d='M9 9l6 6M15 9l-6 6'/>",
         "check-circle" => "<circle cx='12' cy='12' r='9'/><path d='M8 12.5l2.8 2.8L16.5 9.5'/>",
         "zap" => "<path d='M13 3L5 13.5h6L10 21l8-10.5h-6z'/>",
+        "more" => "<path d='M5.5 12h.01M12 12h.01M18.5 12h.01' stroke-width='3'/>",
+        "pin" => "<path d='M9 3.5h6M10 3.5l-.5 6L6.5 13h11l-3-3.5-.5-6'/><path d='M12 13v7.5'/>",
         _ => "<circle cx='12' cy='12' r='8'/>",
     }
 }

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 mod lifecycle;
 
 /// The engine's own words, without the transport details bollard puts around them.
-fn said(e: DockerError) -> anyhow::Error {
+pub(crate) fn said(e: DockerError) -> anyhow::Error {
     match e {
         DockerError::DockerResponseServerError { message, .. } => anyhow!(message),
         DockerError::DockerStreamError { error } => anyhow!(error),

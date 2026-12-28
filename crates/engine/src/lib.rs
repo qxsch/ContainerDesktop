@@ -9,6 +9,8 @@ pub mod create;
 pub mod events;
 pub mod exec;
 pub mod fs;
+pub mod image_ops;
+pub mod image_pins;
 pub mod insights;
 pub mod kube;
 pub mod kube_releases;

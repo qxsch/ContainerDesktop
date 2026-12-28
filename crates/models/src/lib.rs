@@ -336,6 +336,8 @@ pub mod events {
     pub const S2S: &str = "cd://s2s";
     /// A `PullProgress` while an image is pulled for a new container.
     pub const PULL: &str = "cd://pull";
+    /// An `ImageJob` snapshot whenever a pull, a save or a load of images moves on.
+    pub const IMAGE_JOB: &str = "cd://image-job";
     /// A `ToolInstallProgress` while a scanner is downloaded and unpacked.
     pub const TOOL_INSTALL: &str = "cd://tool-install";
     /// An `OperationOutput` while a Compose or build command runs.
@@ -346,6 +348,7 @@ mod azure;
 mod conn;
 mod create;
 mod fs;
+mod image_ops;
 mod lifecycle;
 mod net;
 mod ops;
@@ -355,6 +358,7 @@ pub use azure::*;
 pub use conn::*;
 pub use create::*;
 pub use fs::*;
+pub use image_ops::*;
 pub use lifecycle::*;
 pub use net::*;
 pub use ops::*;

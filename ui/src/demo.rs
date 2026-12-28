@@ -145,6 +145,8 @@ impl Demo {
             img("0a7d3f", &["vsc-ledger-service-7c1e92-uid"], 1480, 0, 1),
             img("1b8e40", &["nginx:1.27", "nginx:latest"], 192, 14, 1),
             img("3dafe2", &[], 184, 9, 0),
+            img("7e2a19", &["node:22-alpine"], 142, 12, 0),
+            img("8f3b2a", &["python:3.13-slim"], 126, 33, 0),
         ];
         let volumes = vec![
             vol("shop_pgdata", 640, 1, Some("shop")),
@@ -497,22 +499,17 @@ pub fn handle(cmd: &str, args_json: &str) -> Result<String, String> {
             action(DemoEngine::current(), &arg_str(&args, "id"), act).and_then(|_| ok(()))
         }
         "list_images" => ok(with(|d| d.images.clone())),
+        "image_pull" | "image_save" | "image_load" | "image_jobs" | "image_job_cancel" | "image_job_dismiss" | "image_retag" | "image_pins" | "image_pin" => {
+            crate::demo_image_ops::handle(cmd, &args)
+        }
         "remove_image" => {
             let id = arg_str(&args, "id");
             with(|d| d.images.retain(|i| i.id != id));
+            crate::demo_image_ops::forget(&id);
             emit(events::CHANGED, &());
             ok(())
         }
-        "prune_images" => {
-            let all = args.get("all_unused").and_then(|v| v.as_bool()).unwrap_or(false);
-            let (reclaimed, deleted) = with(|d| {
-                let before: Vec<_> = d.images.iter().filter(|i| i.in_use == 0 && (all || i.dangling)).map(|i| i.size).collect();
-                d.images.retain(|i| !(i.in_use == 0 && (all || i.dangling)));
-                (before.iter().sum::<u64>(), before.len() as u32)
-            });
-            emit(events::CHANGED, &());
-            ok(PruneResult { reclaimed, deleted })
-        }
+        "prune_images" => crate::demo_image_ops::prune(&args),
         "list_networks" => ok(with(|d| d.networks.clone())),
         "remove_network" => {
             let id = arg_str(&args, "id");

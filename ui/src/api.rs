@@ -132,12 +132,46 @@ pub async fn remove_image(id: &str, force: bool) -> Result<(), String> {
     }
     call("remove_image", &A { id, force }).await
 }
-pub async fn prune_images(all_unused: bool) -> Result<PruneResult, String> {
+pub async fn prune_images(all_unused: bool) -> Result<ImagePrune, String> {
     #[derive(Serialize)]
     struct A {
         all_unused: bool,
     }
     call("prune_images", &A { all_unused }).await
+}
+
+// ----- local image operations -----
+
+/// Starts pulling an image in the background; follow it with the `IMAGE_JOB` event.
+pub async fn image_pull(reference: &str) -> Result<ImageJob, String> {
+    call("image_pull", &serde_json::json!({ "reference": reference })).await
+}
+/// Asks for a file in a native dialog, then saves the images into it in the background. `None` when the dialog was cancelled.
+pub async fn image_save(images: &[String]) -> Result<Option<ImageJob>, String> {
+    call("image_save", &serde_json::json!({ "images": images })).await
+}
+/// Asks for an archive in a native dialog, then loads it in the background. `None` when the dialog was cancelled.
+pub async fn image_load() -> Result<Option<ImageJob>, String> {
+    call("image_load", &NoArgs {}).await
+}
+pub async fn image_jobs() -> Result<Vec<ImageJob>, String> {
+    call("image_jobs", &NoArgs {}).await
+}
+pub async fn image_job_cancel(id: &str) -> Result<(), String> {
+    call("image_job_cancel", &Id { id }).await
+}
+pub async fn image_job_dismiss(id: &str) -> Result<bool, String> {
+    call("image_job_dismiss", &Id { id }).await
+}
+/// Adds `target` as a tag of the image; `remove_old` names one of its tags to take off again (a rename).
+pub async fn image_retag(id: &str, target: &str, remove_old: Option<&str>) -> Result<Retagged, String> {
+    call("image_retag", &serde_json::json!({ "id": id, "target": target, "remove_old": remove_old })).await
+}
+pub async fn image_pins() -> Result<Vec<ImagePin>, String> {
+    call("image_pins", &NoArgs {}).await
+}
+pub async fn image_pin(id: &str, pinned: bool) -> Result<Vec<ImagePin>, String> {
+    call("image_pin", &serde_json::json!({ "id": id, "pinned": pinned })).await
 }
 pub async fn list_networks() -> Result<Vec<NetworkSummary>, String> {
     call("list_networks", &NoArgs {}).await

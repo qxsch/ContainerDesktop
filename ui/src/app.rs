@@ -52,6 +52,7 @@ pub fn App() -> impl IntoView {
     let store = Store::new();
     provide_context(store);
     data::init(store);
+    let image_ops = crate::pages::image_ops::init(store);
 
     // Page-local selections, forms and previews belong to one engine, not just a resource name.
     let engine = Memo::new(move |_| store.status.with(|s| (s.context.clone(), s.endpoint.clone())));
@@ -100,6 +101,8 @@ pub fn App() -> impl IntoView {
             store.prompt.set(None);
         } else if store.confirm.get_untracked().is_some() {
             store.confirm.set(None);
+        } else if image_ops.close_top() {
+            // A row menu, or the Pull or Retag dialog, was open and is closed now.
         } else if store.update_open.get_untracked() {
             if !store.update.with_untracked(|s| s.installing()) {
                 store.update_open.set(false);
@@ -163,6 +166,7 @@ pub fn App() -> impl IntoView {
             <FilesDialog/>
             <NetworkDialogs/>
             <CreateDialogs/>
+            <crate::pages::image_dialogs::ImageOpsHost/>
             <DeployDialog/>
             <BuildDialog/>
             <UpdateDialog/>

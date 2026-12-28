@@ -8,6 +8,7 @@ mod demo_azure;
 mod demo_conns;
 mod demo_create;
 mod demo_extra;
+mod demo_image_ops;
 mod demo_images;
 mod demo_logs;
 mod demo_mcp;

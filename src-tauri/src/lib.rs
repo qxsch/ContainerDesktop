@@ -6,6 +6,7 @@ mod cluster;
 mod create;
 mod files;
 mod host;
+mod image_ops;
 mod insights;
 mod login;
 mod ops;
@@ -143,13 +144,17 @@ async fn inspect_image(state: State<'_, AppState>, id: String) -> Result<ImageDe
 }
 
 #[tauri::command(rename_all = "snake_case")]
-async fn remove_image(state: State<'_, AppState>, id: String, force: bool) -> Result<(), String> {
-    state.engine()?.remove_image(&id, force).await.map_err(err)
+async fn remove_image(app: AppHandle, state: State<'_, AppState>, id: String, force: bool) -> Result<(), String> {
+    let engine = state.engine()?;
+    engine.remove_image(&id, force).await.map_err(err)?;
+    image_ops::drop_stale_pins(&app, &engine).await;
+    Ok(())
 }
 
+/// Honours the pins: pinned images are never removed, and without pins this is the engine's own prune.
 #[tauri::command(rename_all = "snake_case")]
-async fn prune_images(state: State<'_, AppState>, all_unused: bool) -> Result<PruneResult, String> {
-    state.engine()?.prune_images(all_unused).await.map_err(err)
+async fn prune_images(app: AppHandle, state: State<'_, AppState>, all_unused: bool) -> Result<cd_models::ImagePrune, String> {
+    image_ops::prune(&app, &state.engine()?, all_unused).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -364,6 +369,15 @@ pub fn run() {
             list_images,
             remove_image,
             prune_images,
+            image_ops::image_pull,
+            image_ops::image_save,
+            image_ops::image_load,
+            image_ops::image_jobs,
+            image_ops::image_job_cancel,
+            image_ops::image_job_dismiss,
+            image_ops::image_retag,
+            image_ops::image_pins,
+            image_ops::image_pin,
             list_networks,
             remove_network,
             disk_usage,
