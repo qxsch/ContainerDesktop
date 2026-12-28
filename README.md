@@ -356,7 +356,7 @@ Open **Terminal** on a running Linux container. If the container has no shell, t
 
 **Overview** checks the connected Linux engine for NVIDIA support. The engine needs a compatible GPU, driver and NVIDIA Container Toolkit or CDI configuration; none of these are installed by the app. Support is not guaranteed on the built-in Alpine engine. If a runtime is detected, or you choose **Check for a GPU**, the app tests `nvidia-smi` in a temporary BusyBox container. **More options > GPU** defaults to none. Select all devices, a count or specific GPUs. Changes require recreation; custom device configurations are retained rather than overwritten.
 
-GPU utilization and memory are **whole-device readings**, including other applications such as those running on the Windows host under WSL 2. A hidden helper samples every two seconds while a GPU view is active. A container's **Stats** tab only shows a device chart for an unambiguous, exclusive container assignment; shared devices are explained rather than counted more than once.
+GPU utilization and memory are **whole-device readings**, including other applications such as those running on the Windows host under WSL 2. **Given to** lists up to four running containers per GPU, not a ranking by usage. A hidden helper samples every two seconds while a GPU view is active. A container's **Stats** tab only shows a device chart for an unambiguous, exclusive container assignment; shared devices are explained rather than counted more than once.
 
 ## Azure site-to-site networks (experimental)
 

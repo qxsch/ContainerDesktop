@@ -135,7 +135,7 @@ fn GpuDeviceRow(gpu: Gpu, device: GpuDevice) -> impl IntoView {
                 } else {
                     view! {
                         <span class="faint">"Given to"</span>
-                        {users.into_iter().map(|(name, sure)| view! {
+                        {users.into_iter().take(4).map(|(name, sure)| view! {
                             <span class="badge" title=if sure { "" } else { "Asked for some of the GPUs; the engine chooses which, so it may be this one." }>{if sure { name } else { format!("{name} ?") }}</span>
                         }).collect_view()}
                     }.into_any()
