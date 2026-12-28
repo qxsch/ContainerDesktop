@@ -49,6 +49,22 @@ jobs:
       - name: Check the UI (wasm)
         run: cargo check -p cd-ui --target wasm32-unknown-unknown --locked
 
+  # Cross-compile on the x64 host with the ARM64 MSVC tools. Do not stage any full-edition payload.
+  windows-arm64:
+    name: Windows ARM64 UI installer
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-windows
+      - run: rustup target add aarch64-pc-windows-msvc
+      - run: cargo tauri build --ci --target aarch64-pc-windows-msvc
+      - name: Check the native ARM64 installer and its payload
+        shell: pwsh
+        run: |
+          $built = @(Get-ChildItem target/aarch64-pc-windows-msvc/release/bundle/msi/*.msi)
+          if ($built.Count -ne 1) { throw "Expected one MSI, found: $($built.Name -join ', ')" }
+          ./scripts/check-arm64-msi.ps1 -Path $built[0].FullName
+
   # The macOS editions: the same code, with the Lima backend of the full edition instead of WSL.
   macos:
     name: Tests (macOS)
