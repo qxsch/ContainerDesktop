@@ -96,17 +96,28 @@ pub async fn drop_volume(engine: &Engine, volume: &str) {
     last_used().lock().unwrap().remove(volume);
 }
 
-/// Removes volume helpers nobody used for `idle`; with `idle` zero every helper goes, also the connections reader.
-pub async fn sweep(engine: &Engine, idle: Duration) {
+/// With zero idle, include non-volume helpers such as the connections reader.
+pub async fn sweep(engine: &Engine, idle: Duration, created_before: Option<i64>) {
     let docker = engine.docker();
     let mut filters: HashMap<String, Vec<String>> = HashMap::new();
     filters.insert("label".to_string(), vec![HELPER_LABEL.to_string()]);
     let opts = qp::ListContainersOptionsBuilder::default().all(true).filters(&filters).build();
     let Ok(list) = docker.list_containers(Some(opts)).await else { return };
     for c in list {
-        let labels = c.labels.clone().unwrap_or_default();
-        if !idle.is_zero() && labels.get(HELPER_LABEL).map(String::as_str) != Some("fs") {
+        if created_before.is_some_and(|start| c.created.is_none_or(|created| created >= start)) {
             continue;
+        }
+        let labels = c.labels.clone().unwrap_or_default();
+        let Some(kind) = labels.get(HELPER_LABEL) else { continue };
+        if !idle.is_zero() && kind != "fs" {
+            continue;
+        }
+        if kind == "debug" {
+            let Some(target) = labels.get(cd_models::DEBUG_LABEL) else { continue };
+            let prefix = format!("/cd-debug-{}-", cd_models::short_id(target));
+            if !c.names.iter().flatten().any(|name| name.starts_with(&prefix)) {
+                continue;
+            }
         }
         let volume = labels.get(VOLUME_LABEL).cloned().unwrap_or_default();
         let stale = if idle.is_zero() {

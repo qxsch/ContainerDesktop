@@ -94,7 +94,11 @@ fn helper_image(image: &str) -> String {
 
 /// The helper: unprivileged, no host mounts or namespaces, limited, and gone when its process ends.
 fn helper_body(target_id: &str, target_name: &str, image: &str, shares_network: bool) -> bm::ContainerCreateBody {
-    let labels = HashMap::from([(DEBUG_LABEL.to_string(), target_id.to_string()), (NAME_LABEL.to_string(), target_name.to_string())]);
+    let labels = HashMap::from([
+        (crate::fs::HELPER_LABEL.to_string(), "debug".to_string()),
+        (DEBUG_LABEL.to_string(), target_id.to_string()),
+        (NAME_LABEL.to_string(), target_name.to_string()),
+    ]);
     bm::ContainerCreateBody {
         image: Some(image.to_string()),
         user: Some("0".into()),
@@ -255,22 +259,6 @@ where
     }
 }
 
-/// Removes every debug helper: their shells cannot outlive the app, so any that is left was missed by a crash.
-pub async fn sweep(engine: &Engine) {
-    let filters = HashMap::from([("label".to_string(), vec![DEBUG_LABEL.to_string()])]);
-    let opts = qp::ListContainersOptionsBuilder::default().all(true).filters(&filters).build();
-    let Ok(list) = engine.docker().list_containers(Some(opts)).await else { return };
-    for helper in list {
-        let Some(target) = helper.labels.as_ref().and_then(|l| l.get(DEBUG_LABEL)) else { continue };
-        let prefix = format!("/cd-debug-{}-", cd_models::short_id(target));
-        if helper.names.iter().flatten().any(|n| n.starts_with(&prefix)) {
-            if let Some(id) = helper.id {
-                remove(engine, &id).await;
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -325,7 +313,7 @@ mod tests {
     }
 
     #[test]
-    fn the_helper_gets_no_host_access() {
+    fn the_hidden_helper_has_no_direct_host_mounts_or_namespaces() {
         let body = helper_body("abc123", "web", "busybox:latest", true);
         let host = body.host_config.unwrap();
         assert_eq!(host.pid_mode.as_deref(), Some("container:abc123"));
@@ -337,7 +325,9 @@ mod tests {
         assert!(host.binds.is_none() && host.mounts.is_none() && host.devices.is_none() && host.device_requests.is_none());
         assert!(host.ipc_mode.is_none() && host.uts_mode.is_none() && host.userns_mode.is_none() && host.cgroupns_mode.is_none());
         assert!(host.memory.unwrap() > 0 && host.pids_limit.unwrap() > 0, "the helper is limited");
-        assert_eq!(body.labels.unwrap()[DEBUG_LABEL], "abc123");
+        let labels = body.labels.unwrap();
+        assert_eq!(labels[DEBUG_LABEL], "abc123");
+        assert_eq!(labels[crate::fs::HELPER_LABEL], "debug");
         assert_eq!((body.entrypoint, body.cmd), (Some(vec!["sleep".into()]), Some(vec![MAX_LIFETIME_SECS.to_string()])));
     }
 

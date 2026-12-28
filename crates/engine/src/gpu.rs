@@ -519,17 +519,21 @@ impl Monitor {
             return Ok(id.clone());
         }
         let docker = self.engine.docker();
-        if let Ok(info) = docker.inspect_container(MONITOR_NAME, None::<qp::InspectContainerOptions>).await {
-            let label = info.config.as_ref().and_then(|c| c.labels.as_ref()).and_then(|l| l.get(crate::fs::HELPER_LABEL));
-            if label.map(String::as_str) != Some(HELPER_KIND) {
-                return Err(anyhow!("The name {MONITOR_NAME} is already in use by another container."));
+        match docker.inspect_container(MONITOR_NAME, None::<qp::InspectContainerOptions>).await {
+            Ok(info) => {
+                let label = info.config.as_ref().and_then(|c| c.labels.as_ref()).and_then(|l| l.get(crate::fs::HELPER_LABEL));
+                if label.map(String::as_str) != Some(HELPER_KIND) {
+                    return Err(anyhow!("The name {MONITOR_NAME} is already in use by another container."));
+                }
+                let id = info.id.ok_or_else(|| anyhow!("Missing GPU monitor container ID"))?;
+                if info.state.as_ref().and_then(|s| s.running).unwrap_or(false) {
+                    self.helper = Some(id.clone());
+                    return Ok(id);
+                }
+                remove(&self.engine, &id).await;
             }
-            let id = info.id.ok_or_else(|| anyhow!("Missing GPU monitor container ID"))?;
-            if info.state.as_ref().and_then(|s| s.running).unwrap_or(false) {
-                self.helper = Some(id.clone());
-                return Ok(id);
-            }
-            remove(&self.engine, &id).await;
+            Err(bollard::errors::Error::DockerResponseServerError { status_code: 404, .. }) => {}
+            Err(e) => return Err(e.into()),
         }
         crate::fs::ensure_busybox(&self.engine).await?;
         let mut body = smi_body(&all_gpus(self.path), vec!["sleep".to_string(), "86400".to_string()], 64 << 20);
@@ -559,8 +563,7 @@ impl Monitor {
                 Ok(samples)
             }
             Err(e) => {
-                // The helper may be gone (the sweep removes helpers); the next sample makes a new one.
-                self.helper = None;
+                self.stop().await;
                 Err(e)
             }
         }
@@ -576,9 +579,13 @@ impl Monitor {
                 given.name.clone_from(name);
                 continue;
             }
-            let Ok(info) = self.engine.docker().inspect_container(id, None::<qp::InspectContainerOptions>).await else { continue };
-            let env = info.config.as_ref().and_then(|c| c.env.clone()).unwrap_or_default();
-            let request = request_from_container(info.host_config.as_ref(), &env);
+            let info = match self.engine.docker().inspect_container(id, None::<qp::InspectContainerOptions>).await {
+                Ok(info) => info,
+                Err(bollard::errors::Error::DockerResponseServerError { status_code: 404, .. }) => continue,
+                Err(e) => return Err(e.into()),
+            };
+            let env = info.config.as_ref().and_then(|c| c.env.as_deref()).unwrap_or_default();
+            let request = request_from_container(info.host_config.as_ref(), env);
             self.given.insert(id.clone(), GpuAssignment { id: id.clone(), name: name.clone(), request });
         }
         let mut list: Vec<GpuAssignment> = self.given.values().filter(|a| a.request.is_requested()).cloned().collect();

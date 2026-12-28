@@ -295,6 +295,7 @@ pub fn run() {
             }
         })
         .setup(|app| {
+            let started = cd_engine::stats::now_ms() / 1000;
             telemetry::init(app.handle());
             // The full edition has its own engine: the CLI context is registered up front, so the app finds the
             // pipe as soon as the backend is up.
@@ -340,16 +341,18 @@ pub fn run() {
             update::sweep(app.handle());
             update::schedule(app.handle().clone());
 
-            // Hidden volume helpers left behind by an earlier run go on the first sweep,
-            // later sweeps only remove helpers nobody has used for ten minutes.
+            // Later sweeps only remove idle volume helpers, never live sessions.
             tauri::async_runtime::spawn(async move {
                 let mut first = true;
                 loop {
                     tokio::time::sleep(Duration::from_secs(if first { 5 } else { 120 })).await;
                     if let Some(engine) = manager.engine() {
-                        let idle = if first { Duration::ZERO } else { Duration::from_secs(600) };
-                        cd_engine::fs::sweep_helpers(&engine, idle).await;
-                        first = false;
+                        if first {
+                            cd_engine::fs::sweep_previous_helpers(&engine, started).await;
+                            first = false;
+                        } else {
+                            cd_engine::fs::sweep_helpers(&engine, Duration::from_secs(600)).await;
+                        }
                     }
                 }
             });

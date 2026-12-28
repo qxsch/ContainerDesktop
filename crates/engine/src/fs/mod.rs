@@ -43,12 +43,14 @@ pub fn clear_image_cache() {
     let _ = std::fs::remove_dir_all(cache_dir());
 }
 
-/// Removes volume helpers nobody has used for a while.
+/// Removes idle volume helpers, or all helpers on shutdown.
 pub async fn sweep_helpers(engine: &Engine, idle: Duration) {
-    helper::sweep(engine, idle).await;
-    if idle.is_zero() {
-        crate::debug::sweep(engine).await;
-    }
+    helper::sweep(engine, idle, None).await;
+}
+
+/// Startup cleanup can race a freshly opened terminal or an automatic GPU probe.
+pub async fn sweep_previous_helpers(engine: &Engine, started: i64) {
+    helper::sweep(engine, Duration::ZERO, Some(started)).await;
 }
 
 pub async fn drop_volume_helper(engine: &Engine, volume: &str) {

@@ -615,7 +615,7 @@ impl Engine {
             let opts = qp::ListImagesOptionsBuilder::default().filters(&filters).build();
             for image in docker.list_images(Some(opts)).await.unwrap_or_default() {
                 let _ = docker
-                    .remove_image(&image.id, Some(qp::RemoveImageOptionsBuilder::default().force(true).build()), None)
+                    .remove_image(&image.id, Some(qp::RemoveImageOptionsBuilder::default().force(true).noprune(true).build()), None)
                     .await;
             }
         }

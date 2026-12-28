@@ -22,12 +22,13 @@ const RETRY_AFTER: Duration = Duration::from_secs(8);
 struct Meter {
     running: bool,
     beat: Instant,
+    endpoint: String,
     last: Option<GpuSnapshot>,
 }
 
 fn meter() -> &'static Mutex<Meter> {
     static METER: OnceLock<Mutex<Meter>> = OnceLock::new();
-    METER.get_or_init(|| Mutex::new(Meter { running: false, beat: Instant::now(), last: None }))
+    METER.get_or_init(|| Mutex::new(Meter { running: false, beat: Instant::now(), endpoint: String::new(), last: None }))
 }
 
 /// What the engine can do about GPUs. A recent report is reused; `force` runs the test container, which is how an
@@ -57,6 +58,10 @@ pub fn gpu_watch(app: AppHandle) -> Option<GpuSnapshot> {
     let engine = app.state::<AppState>().manager.engine()?;
     let mut meter = meter().lock().unwrap();
     meter.beat = Instant::now();
+    if meter.endpoint != engine.endpoint {
+        meter.endpoint.clone_from(&engine.endpoint);
+        meter.last = None;
+    }
     if !meter.running {
         meter.running = true;
         tauri::async_runtime::spawn(run(app));
@@ -85,15 +90,16 @@ async fn run(app: AppHandle) {
     loop {
         tokio::time::sleep(pause).await;
         pause = SAMPLE_EVERY;
-        {
+        let watched = {
             let mut meter = meter().lock().unwrap();
             if meter.beat.elapsed() > BEAT_TIMEOUT {
                 meter.running = false;
                 break;
             }
-        }
+            meter.endpoint.clone()
+        };
         let manager = app.state::<AppState>().manager.clone();
-        let Some(engine) = manager.engine() else {
+        let Some(engine) = manager.engine().filter(|e| e.endpoint == watched) else {
             if let Some((_, mut old)) = current.take() {
                 old.stop().await;
             }
