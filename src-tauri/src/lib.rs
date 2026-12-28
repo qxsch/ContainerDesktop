@@ -9,6 +9,7 @@ mod host;
 mod insights;
 mod login;
 mod ops;
+mod registry;
 mod telemetry;
 mod toast;
 mod tools;
@@ -341,6 +342,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            registry::registry_action,
             automation::mcp_dashboard,
             automation::mcp_admin,
             automation::mcp_recipes,

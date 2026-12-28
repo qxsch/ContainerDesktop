@@ -17,6 +17,7 @@ pub mod net_dialogs;
 pub mod networks;
 pub mod ops;
 pub mod overview;
+pub mod registries;
 pub mod resources;
 pub mod sandboxes;
 pub mod scanners;

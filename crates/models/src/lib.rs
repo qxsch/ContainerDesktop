@@ -9,6 +9,7 @@ mod security;
 pub use security::*;
 
 pub mod mcp;
+pub mod registry;
 pub mod sandbox;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]

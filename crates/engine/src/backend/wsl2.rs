@@ -231,7 +231,7 @@ struct Active {
 
 static ACTIVE: Mutex<Option<Active>> = Mutex::new(None);
 
-fn is_alive() -> bool {
+pub(super) fn is_alive() -> bool {
     ACTIVE.lock().unwrap().as_ref().is_some_and(|a| a.alive.load(Ordering::SeqCst))
 }
 

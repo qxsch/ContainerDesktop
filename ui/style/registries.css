@@ -1,0 +1,81 @@
+.tabs.images-tabs {
+  flex: none;
+  padding: 8px 32px 0;
+}
+.registry {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+}
+.registry .card {
+  min-width: 0;
+}
+.reg-line {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.reg-line > .input {
+  flex: 1 1 150px;
+  min-width: 0;
+}
+.registry .reg-line + .reg-line,
+.registry .reg-list,
+.registry details,
+.registry .rd-note {
+  margin-top: 12px;
+}
+.reg-line h3 {
+  margin: 0 auto 0 0;
+}
+.reg-list {
+  display: grid;
+  gap: 4px;
+  max-height: 300px;
+  overflow-y: auto;
+}
+.reg-list .btn {
+  min-width: 0;
+  justify-content: flex-start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+.reg-list .reg-line {
+  margin-top: 0 !important;
+}
+.reg-list .reg-line > :first-child {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.registry summary {
+  cursor: pointer;
+  color: var(--accent);
+}
+.registry pre {
+  max-height: 360px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  user-select: text;
+}
+.reg-digest {
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  user-select: text;
+}
+.reg-browser {
+  display: grid;
+  grid-template-columns: minmax(260px, 2fr) minmax(340px, 3fr);
+  gap: 16px;
+  align-items: start;
+}
+@media (max-width: 960px) {
+  .reg-browser { grid-template-columns: minmax(0, 1fr); }
+}

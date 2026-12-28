@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 pub use helper::HELPER_LABEL;
+pub(crate) use layers::convert as layer_entry;
 pub(crate) use helper::{ensure_image as ensure_busybox, IMAGE as BUSYBOX};
 
 const IMAGE_CACHE_SLOTS: usize = 3;

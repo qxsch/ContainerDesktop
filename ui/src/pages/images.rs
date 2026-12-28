@@ -98,7 +98,7 @@ pub fn Images() -> impl IntoView {
     let loading = Memo::new(move |_| !store.images_loaded.get() && store.connected());
     let no_rows = Memo::new(move |_| rows.with(|r| r.is_empty()));
     // Preferred and minimum widths: image (also takes any spare room), ID, size, created, used by, security, actions.
-    let cols = ColumnSizes::new(&[(300.0, 160.0), (134.0, 124.0), (92.0, 76.0), (112.0, 92.0), (124.0, 104.0), (186.0, 150.0), (188.0, 188.0)]);
+    let cols = ColumnSizes::new(&[(300.0, 160.0), (134.0, 124.0), (92.0, 76.0), (112.0, 92.0), (124.0, 104.0), (186.0, 150.0), (218.0, 218.0)]);
     let selection = Selection::new(move || rows.with(|r| r.iter().map(|i| i.id.clone()).collect()));
     let delete_selected = move || {
         let ids = selection.keys();
@@ -201,6 +201,7 @@ pub fn Images() -> impl IntoView {
                                                 <td>{if in_use > 0 { view! { <span class="badge ok">{format!("{}", fmt::count(in_use as u64, "container"))}</span> }.into_any() } else { view! { <span class="faint">"Unused"</span> }.into_any() }}</td>
                                                 <td>{scanners::security_cell(store, sec_id)}</td>
                                                 <td class="right"><span class="row-actions" on:click=|ev| ev.stop_propagation()>
+                                                    <crate::pages::registries::PushButton image=image.clone()/>
                                                     {run_image.map(|reference| view! {
                                                         <button class="btn ghost icon-only sm" title="Run a container from this image" on:click=move |_| store.container_create.set(Some(reference.clone()))><Icon name="play" size=15/></button>
                                                     })}

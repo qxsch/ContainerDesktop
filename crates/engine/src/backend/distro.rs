@@ -11,7 +11,7 @@ pub const DISTRO: &str = "container-desktop";
 /// Distributions of other engines. They share the WSL VM's network with this one, so only one runs at a time.
 pub const OTHER_ENGINES: [(&str, &str); 2] = [("rancher-desktop", "Rancher Desktop"), ("docker-desktop", "Docker Desktop")];
 
-fn wsl() -> Command {
+pub(super) fn wsl() -> Command {
     let mut cmd = Command::new("wsl.exe");
     cmd.kill_on_drop(true);
     #[cfg(windows)]

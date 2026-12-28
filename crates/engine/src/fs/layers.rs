@@ -113,7 +113,7 @@ fn clean_path(raw: &str) -> String {
     raw.replace('\\', "/").trim_start_matches("./").trim_start_matches('/').trim_end_matches('/').to_string()
 }
 
-fn convert<R: Read>(entry: &mut tar::Entry<'_, R>, plain: bool) -> Option<LayerEntry> {
+pub(crate) fn convert<R: Read>(entry: &mut tar::Entry<'_, R>, plain: bool) -> Option<LayerEntry> {
     let raw = entry.path().ok()?.to_string_lossy().to_string();
     let path = clean_path(&raw);
     if path.is_empty() || path == "." {

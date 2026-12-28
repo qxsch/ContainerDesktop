@@ -197,9 +197,13 @@ impl Engine {
     }
 
     pub async fn pull_image(&self, reference: &str, report: &(impl Fn(m::PullProgress) + Send + Sync)) -> Result<()> {
+        self.pull_with_auth(reference, None, report).await
+    }
+
+    pub(crate) async fn pull_with_auth(&self, reference: &str, credentials: Option<bollard::auth::DockerCredentials>, report: &(impl Fn(m::PullProgress) + Send + Sync)) -> Result<()> {
         let (repository, tag) = m::split_image(reference);
         let options = qp::CreateImageOptionsBuilder::default().from_image(&repository).tag(&tag).build();
-        let mut stream = self.docker().create_image(Some(options), None, None);
+        let mut stream = self.docker().create_image(Some(options), None, credentials);
 
         let mut layers: HashMap<String, Layer> = HashMap::new();
         let mut status = "Starting".to_string();
@@ -209,6 +213,9 @@ impl Engine {
             let info = item.map_err(said)?;
             if let Some(error) = info.error.as_deref().filter(|e| !e.is_empty()) {
                 return Err(anyhow!("{error}"));
+            }
+            if let Some(detail) = info.error_detail {
+                return Err(anyhow!("{}", detail.message.as_deref().unwrap_or("The engine could not pull the image")));
             }
             let line = info.status.unwrap_or_default();
             match info.id {

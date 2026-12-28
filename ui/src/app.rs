@@ -142,7 +142,7 @@ pub fn App() -> impl IntoView {
                     Page::Overview => view! { <Overview/> }.into_any(),
                     Page::Containers => view! { <Containers/> }.into_any(),
                     Page::Compose => view! { <Compose/> }.into_any(),
-                    Page::Images => view! { <Images/> }.into_any(),
+                    Page::Images => view! { <crate::pages::registries::ImagesWorkspace><Images/></crate::pages::registries::ImagesWorkspace> }.into_any(),
                     Page::Security => view! { <crate::pages::security::Security/> }.into_any(),
                     Page::Volumes => view! { <Volumes/> }.into_any(),
                     Page::Networks => view! { <Networks/> }.into_any(),

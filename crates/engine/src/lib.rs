@@ -17,6 +17,7 @@ pub mod manager;
 pub mod networks;
 pub mod platform;
 pub mod rancher;
+pub mod registry;
 pub mod s2s;
 pub mod stats;
 pub mod wsl;
