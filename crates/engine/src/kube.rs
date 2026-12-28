@@ -10,7 +10,7 @@ use futures_util::StreamExt;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 pub mod helm;
@@ -32,23 +32,23 @@ const HTTPS_PORT: u16 = 8443;
 const NODE_PORTS: std::ops::RangeInclusive<u16> = 30000..=30009;
 const K3S_IMAGE: &str = "rancher/k3s";
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Runtime {
     progress: Option<String>,
     error: Option<String>,
 }
 
-fn runtime() -> &'static Mutex<Runtime> {
-    static RT: OnceLock<Mutex<Runtime>> = OnceLock::new();
-    RT.get_or_init(|| Mutex::new(Runtime::default()))
-}
+// Background operations can outlive a context change and an engine reconnect.
+static RUNTIMES: LazyLock<Mutex<HashMap<String, Runtime>>> = LazyLock::new(Default::default);
 
-fn set_progress(text: Option<&str>) {
-    runtime().lock().unwrap().progress = text.map(|t| t.to_string());
-}
+impl Engine {
+    fn kube_progress(&self, text: Option<&str>) {
+        RUNTIMES.lock().unwrap().entry(self.endpoint.clone()).or_default().progress = text.map(str::to_owned);
+    }
 
-fn set_error(text: Option<String>) {
-    runtime().lock().unwrap().error = text;
+    fn kube_error(&self, text: Option<String>) {
+        RUNTIMES.lock().unwrap().entry(self.endpoint.clone()).or_default().error = text;
+    }
 }
 
 fn home() -> PathBuf {
@@ -338,10 +338,7 @@ impl Engine {
 
     pub async fn kube_status(&self) -> KubeStatus {
         let docker = self.docker();
-        let (progress, error) = {
-            let rt = runtime().lock().unwrap();
-            (rt.progress.clone(), rt.error.clone())
-        };
+        let Runtime { progress, error } = RUNTIMES.lock().unwrap().get(&self.endpoint).cloned().unwrap_or_default();
         let mut status = KubeStatus {
             version: DEFAULT_VERSION.to_string(),
             image: image_ref(DEFAULT_VERSION),
@@ -402,11 +399,11 @@ impl Engine {
     pub async fn kube_enable(&self, version: &str, on_progress: impl Fn()) -> Result<()> {
         let version = if version.trim().is_empty() { DEFAULT_VERSION } else { version.trim() };
         let image = image_ref(version);
-        set_error(None);
+        self.kube_error(None);
         let result = self.kube_enable_inner(version, &image, &on_progress).await;
-        set_progress(None);
+        self.kube_progress(None);
         if let Err(e) = &result {
-            set_error(Some(e.to_string()));
+            self.kube_error(Some(e.to_string()));
         }
         on_progress();
         result
@@ -417,7 +414,7 @@ impl Engine {
         if docker.inspect_container(CONTAINER, None::<qp::InspectContainerOptions>).await.is_ok() {
             return Err(anyhow!("the cluster already exists"));
         }
-        set_progress(Some(&format!("Pulling {image}")));
+        self.kube_progress(Some(&format!("Pulling {image}")));
         on_progress();
         if docker.inspect_image(image).await.is_err() {
             self.pull(image).await?;
@@ -428,7 +425,7 @@ impl Engine {
     /// Creates and starts the cluster container on the shared data volume, then waits for the node.
     async fn create_cluster(&self, version: &str, image: &str, on_progress: &impl Fn()) -> Result<()> {
         let docker = self.docker();
-        set_progress(Some("Creating the cluster container"));
+        self.kube_progress(Some("Creating the cluster container"));
         on_progress();
         let mut bindings: HashMap<String, Option<Vec<bm::PortBinding>>> = HashMap::new();
         let mut bind = |container_port: u16, host_port: u16| {
@@ -472,7 +469,7 @@ impl Engine {
         let opts = qp::CreateContainerOptionsBuilder::default().name(CONTAINER).build();
         docker.create_container(Some(opts), body).await?;
 
-        set_progress(Some("Starting k3s"));
+        self.kube_progress(Some("Starting k3s"));
         on_progress();
         if let Err(e) = docker.start_container(CONTAINER, None::<qp::StartContainerOptions>).await {
             let _ = docker
@@ -481,10 +478,10 @@ impl Engine {
             return Err(anyhow!("could not start the cluster: {e}. Another program may be using port {API_PORT}, {HTTP_PORT} or {HTTPS_PORT}."));
         }
 
-        set_progress(Some("Waiting for the node to become ready"));
+        self.kube_progress(Some("Waiting for the node to become ready"));
         on_progress();
         self.wait_ready(Duration::from_secs(180), Some(version)).await?;
-        set_progress(Some("Writing the kubeconfig"));
+        self.kube_progress(Some("Writing the kubeconfig"));
         on_progress();
         self.kube_write_kubeconfig().await?;
         Ok(())
@@ -494,11 +491,11 @@ impl Engine {
     /// certificates (and with them every kubeconfig) are kept. The old container is parked and
     /// restored when the new version does not come up.
     pub async fn kube_upgrade(&self, version: &str, on_progress: impl Fn()) -> Result<()> {
-        set_error(None);
+        self.kube_error(None);
         let result = self.kube_upgrade_inner(version.trim(), &on_progress).await;
-        set_progress(None);
+        self.kube_progress(None);
         if let Err(e) = &result {
-            set_error(Some(e.to_string()));
+            self.kube_error(Some(e.to_string()));
         }
         on_progress();
         result
@@ -524,13 +521,13 @@ impl Engine {
         let image = image_ref(version);
         let (from, to) = (k3s_display(&current), k3s_display(version));
 
-        set_progress(Some(&format!("Upgrading to {to}: pulling {image}")));
+        self.kube_progress(Some(&format!("Upgrading to {to}: pulling {image}")));
         on_progress();
         if docker.inspect_image(&image).await.is_err() {
             self.pull(&image).await?;
         }
 
-        set_progress(Some(&format!("Upgrading to {to}: stopping {from}")));
+        self.kube_progress(Some(&format!("Upgrading to {to}: stopping {from}")));
         on_progress();
         let _ = docker.remove_container(PREVIOUS, force()).await;
         if was_running {
@@ -547,7 +544,7 @@ impl Engine {
                 Ok(())
             }
             Err(e) => {
-                set_progress(Some(&format!("{to} did not come up, restoring {from}")));
+                self.kube_progress(Some(&format!("{to} did not come up, restoring {from}")));
                 on_progress();
                 let _ = docker.remove_container(CONTAINER, force()).await;
                 docker
@@ -578,19 +575,19 @@ impl Engine {
     }
 
     pub async fn kube_start(&self, on_progress: impl Fn()) -> Result<()> {
-        set_error(None);
-        set_progress(Some("Starting k3s"));
+        self.kube_error(None);
+        self.kube_progress(Some("Starting k3s"));
         on_progress();
         let result = async {
             self.docker().start_container(CONTAINER, None::<qp::StartContainerOptions>).await?;
-            set_progress(Some("Waiting for the node to become ready"));
+            self.kube_progress(Some("Waiting for the node to become ready"));
             on_progress();
             self.wait_ready(Duration::from_secs(180), None).await
         }
         .await;
-        set_progress(None);
+        self.kube_progress(None);
         if let Err(e) = &result {
-            set_error(Some(e.to_string()));
+            self.kube_error(Some(e.to_string()));
         }
         on_progress();
         result
@@ -605,7 +602,7 @@ impl Engine {
     /// Removes the cluster, its data volume, the kubeconfig entries and optionally the k3s images.
     pub async fn kube_disable(&self, remove_images: bool) -> Result<()> {
         let docker = self.docker();
-        set_error(None);
+        self.kube_error(None);
         let opts = qp::RemoveContainerOptionsBuilder::default().force(true).v(true).build();
         let _ = docker.remove_container(CONTAINER, Some(opts.clone())).await;
         let _ = docker.remove_container(PREVIOUS, Some(opts)).await;

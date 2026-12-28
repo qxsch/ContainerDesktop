@@ -288,6 +288,7 @@ fn select_context(name: String) -> Result<String, String> {
     }
     let previous = SELECTED.with(|s| s.replace(name));
     if desktop != (previous == "desktop-linux") {
+        crate::demo_extra::clear_forwards();
         emit(events::STATUS, &status());
     }
     ok(())

@@ -1,7 +1,7 @@
 //! Demo-mode backend for the file browser, terminal, networks, Kubernetes, Rancher Desktop and WSL.
 //! Only used when the UI runs outside the Tauri shell (browser preview, screenshots).
 
-use crate::demo::{arg_str, emit, ok, with};
+use crate::demo::{arg_str, emit, ok, with, DemoEngine};
 use base64::Engine as _;
 use cd_models::*;
 use serde_json::Value;
@@ -145,18 +145,21 @@ struct Term {
 
 struct Extra {
     trees: HashMap<String, Vec<Node>>,
-    terms: HashMap<String, Term>,
-    term_seq: u32,
     kube: KubeStatus,
     cluster: cluster::DemoCluster,
     releases_checked: i64,
     deps: Vec<Dep>,
     svcs: Vec<Svc>,
+    endpoints: HashMap<String, Vec<NetworkEndpoint>>,
+    net_meta: HashMap<String, NetMeta>,
+}
+
+struct Shared {
+    terms: HashMap<String, Term>,
+    term_seq: u32,
     rd: RdStatus,
     wsl: WslResources,
     prefs: AppPrefs,
-    endpoints: HashMap<String, Vec<NetworkEndpoint>>,
-    net_meta: HashMap<String, NetMeta>,
 }
 
 #[derive(Clone, Default)]
@@ -205,13 +208,22 @@ impl Extra {
     fn new() -> Self {
         Extra {
             trees: HashMap::new(),
-            terms: HashMap::new(),
-            term_seq: 0,
             kube: fresh_kube(),
             cluster: Default::default(),
             releases_checked: now_s() - 7 * 60,
             deps: Vec::new(),
             svcs: Vec::new(),
+            endpoints: HashMap::new(),
+            net_meta: HashMap::new(),
+        }
+    }
+}
+
+impl Shared {
+    fn new() -> Self {
+        Shared {
+            terms: HashMap::new(),
+            term_seq: 0,
             rd: if demo_full() {
                 RdStatus {
                     kind: BackendKind::Bundled,
@@ -259,22 +271,30 @@ impl Extra {
                 ..WslResources::default()
             } },
             prefs: AppPrefs::default(),
-            endpoints: HashMap::new(),
-            net_meta: HashMap::new(),
         }
     }
 }
 
 thread_local! {
-    static X: RefCell<Option<Extra>> = const { RefCell::new(None) };
+    static EXTRAS: RefCell<HashMap<DemoEngine, Extra>> = RefCell::default();
+    static SHARED: RefCell<Shared> = RefCell::new(Shared::new());
     static LAUNCH_AT_LOGIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn x<R>(f: impl FnOnce(&mut Extra) -> R) -> R {
-    X.with(|cell| {
-        let mut cell = cell.borrow_mut();
-        f(cell.get_or_insert_with(Extra::new))
-    })
+    extra_on(DemoEngine::current(), f)
+}
+
+fn extra_on<R>(engine: DemoEngine, f: impl FnOnce(&mut Extra) -> R) -> R {
+    EXTRAS.with_borrow_mut(|states| f(states.entry(engine).or_insert_with(Extra::new)))
+}
+
+fn shared<R>(f: impl FnOnce(&mut Shared) -> R) -> R {
+    SHARED.with_borrow_mut(f)
+}
+
+pub(crate) fn clear_forwards() {
+    EXTRAS.with_borrow_mut(|states| states.values_mut().for_each(|e| e.cluster.forwards.clear()));
 }
 
 fn target_key(target: &FsTarget) -> String {
@@ -564,12 +584,12 @@ fn prompt(t: &Term) -> String {
 fn run_line(session: &str, line: &str) {
     let mut words = line.split_whitespace();
     let Some(name) = words.next() else {
-        let p = x(|e| e.terms.get(session).map(prompt)).unwrap_or_default();
+        let p = shared(|e| e.terms.get(session).map(prompt)).unwrap_or_default();
         term_send(session, &format!("\r\n{p}"), false);
         return;
     };
     let rest: Vec<&str> = words.collect();
-    let (key, cwd, host) = x(|e| e.terms.get(session).map(|t| (t.key.clone(), t.cwd.clone(), t.host.clone()))).unwrap_or_default();
+    let (key, cwd, host) = shared(|e| e.terms.get(session).map(|t| (t.key.clone(), t.cwd.clone(), t.host.clone()))).unwrap_or_default();
     let target = if let Some(id) = key.strip_prefix("c:") { FsTarget::Container { id: id.into() } } else { FsTarget::Volume { name: key.clone() } };
     let mut out = String::from("\r\n");
     let mut end = false;
@@ -588,7 +608,7 @@ fn run_line(session: &str, line: &str) {
             let dest = rest.first().map(|p| resolve(&cwd, p)).unwrap_or_else(|| "/root".into());
             let exists = dest == "/" || with_tree(&target, |t| t.iter().any(|n| n.path == dest || n.path.starts_with(&format!("{dest}/"))));
             if exists {
-                x(|e| {
+                shared(|e| {
                     if let Some(t) = e.terms.get_mut(session) {
                         t.cwd = dest;
                     }
@@ -631,7 +651,7 @@ fn run_line(session: &str, line: &str) {
         term_send(session, "\r\nlogout\r\n", true);
         return;
     }
-    let p = x(|e| e.terms.get(session).map(prompt)).unwrap_or_default();
+    let p = shared(|e| e.terms.get(session).map(prompt)).unwrap_or_default();
     term_send(session, &format!("{out}{p}"), false);
 }
 
@@ -642,7 +662,7 @@ fn exec_write(session: &str, data: &str) {
     let mut echo = String::new();
     let mut lines: Vec<String> = Vec::new();
     let mut interrupted = false;
-    x(|e| {
+    shared(|e| {
         let Some(t) = e.terms.get_mut(session) else { return };
         for ch in data.chars() {
             match ch {
@@ -665,7 +685,7 @@ fn exec_write(session: &str, data: &str) {
         }
     });
     if interrupted {
-        let p = x(|e| e.terms.get(session).map(prompt)).unwrap_or_default();
+        let p = shared(|e| e.terms.get(session).map(prompt)).unwrap_or_default();
         term_send(session, &format!("^C\r\n{p}"), false);
         return;
     }
@@ -759,15 +779,22 @@ fn kube_overview() -> KubeOverview {
 }
 
 fn kube_publish(f: impl FnOnce(&mut Extra)) {
-    let status = x(|e| {
+    kube_update(DemoEngine::current(), f);
+}
+
+fn kube_update(engine: DemoEngine, f: impl FnOnce(&mut Extra)) {
+    let status = extra_on(engine, |e| {
         f(e);
         e.kube.clone()
     });
-    emit(events::KUBE, &status);
+    if engine == DemoEngine::current() {
+        emit(events::KUBE, &status);
+    }
 }
 
 fn kube_after(ms: u64, f: impl FnOnce(&mut Extra) + 'static) {
-    leptos::prelude::set_timeout(move || kube_publish(f), Duration::from_millis(ms));
+    let engine = DemoEngine::current();
+    leptos::prelude::set_timeout(move || kube_update(engine, f), Duration::from_millis(ms));
 }
 
 fn kube_boot(e: &mut Extra) {
@@ -989,7 +1016,7 @@ fn rd_engine_name() -> &'static str {
 }
 
 fn rd_publish(f: impl FnOnce(&mut RdStatus)) {
-    let status = x(|e| {
+    let status = shared(|e| {
         f(&mut e.rd);
         e.rd.clone()
     });
@@ -1387,14 +1414,14 @@ pub fn handle(cmd: &str, args: &Value) -> Result<String, String> {
         "reveal_path" | "window_theme" => ok(()),
         "exec_start" | "kube_terminal" => {
             let id = if cmd == "kube_terminal" { arg_str(&args["target"], "pod") } else { arg_str(args, "id") };
-            let session = x(|e| {
+            let session = shared(|e| {
                 e.term_seq += 1;
                 let session = format!("demo-term-{}", e.term_seq);
                 let host: String = id.chars().take(12).collect();
                 e.terms.insert(session.clone(), Term { key: format!("c:{id}"), cwd: "/".into(), line: String::new(), host });
                 session
             });
-            let banner = x(|e| e.terms.get(&session).map(prompt)).unwrap_or_default();
+            let banner = shared(|e| e.terms.get(&session).map(prompt)).unwrap_or_default();
             let title=if args["sandbox_id"].is_string() {"Demo only · simulated agent terminal · type help"}else{"demo shell · type help for commands"};
             term_send(&session, &format!("\x1b[2m{title}\x1b[0m\r\n{banner}"), false);
             ok(session)
@@ -1406,12 +1433,12 @@ pub fn handle(cmd: &str, args: &Value) -> Result<String, String> {
         "exec_resize" => ok(()),
         "exec_stop" => {
             let session = arg_str(args, "session");
-            x(|e| e.terms.remove(&session));
+            shared(|e| e.terms.remove(&session));
             ok(())
         }
         "create_network" | "inspect_network" | "connect_network" | "disconnect_network" | "prune_networks" => network_command(cmd, args),
         c if c.starts_with("kube_") => kube_command(c, args),
-        "rd_status" => ok(x(|e| e.rd.clone())),
+        "rd_status" => ok(shared(|e| e.rd.clone())),
         "rd_start" => {
             rd_publish(|r| {
                 r.phase = RdPhase::Starting;
@@ -1475,11 +1502,11 @@ pub fn handle(cmd: &str, args: &Value) -> Result<String, String> {
         }
         "backend_grow_data_disk" => {
             let gib = args.get("gib").and_then(Value::as_u64).unwrap_or(0);
-            let current = x(|e| e.rd.data_disk.as_ref().map(|d| d.limit).unwrap_or(0));
+            let current = shared(|e| e.rd.data_disk.as_ref().map(|d| d.limit).unwrap_or(0));
             if gib << 30 <= current {
                 return Err(format!("The limit can only be raised: the data disk's limit is {} already.", cd_models::gib(current)));
             }
-            let running = x(|e| e.rd.phase == RdPhase::Running);
+            let running = shared(|e| e.rd.phase == RdPhase::Running);
             rd_publish(move |r| {
                 if running {
                     r.phase = RdPhase::Starting;
@@ -1500,7 +1527,7 @@ pub fn handle(cmd: &str, args: &Value) -> Result<String, String> {
             });
             ok(())
         }
-        "wsl_resources" => ok(x(|e| e.wsl.clone())),
+        "wsl_resources" => ok(shared(|e| e.wsl.clone())),
         "wsl_save" | "wsl_apply" => {
             let settings: WslSettings = serde_json::from_value(args.get("settings").cloned().unwrap_or(Value::Null)).map_err(|e| e.to_string())?;
             if let Some(mem) = settings.memory_mb {
@@ -1508,7 +1535,7 @@ pub fn handle(cmd: &str, args: &Value) -> Result<String, String> {
                     return Err("Memory must be at least 1 GB.".into());
                 }
             }
-            x(|e| e.wsl.settings = settings);
+            shared(|e| e.wsl.settings = settings);
             if cmd == "wsl_apply" {
                 rd_cycle(if crate::platform::is_mac() { "Stopping the VM to apply the new limits…" } else { "Shutting down WSL to apply the new limits…" }, if demo_full() { "Restarting the built-in backend…" } else { "Restarting Rancher Desktop…" });
             }
@@ -1520,10 +1547,10 @@ pub fn handle(cmd: &str, args: &Value) -> Result<String, String> {
             LAUNCH_AT_LOGIN.set(enabled);
             ok(enabled)
         }
-        "get_prefs" => ok(x(|e| e.prefs.clone())),
+        "get_prefs" => ok(shared(|e| e.prefs.clone())),
         "set_prefs" => {
             let prefs: AppPrefs = serde_json::from_value(args.get("prefs").cloned().unwrap_or(Value::Null)).map_err(|e| e.to_string())?;
-            x(|e| e.prefs = prefs);
+            shared(|e| e.prefs = prefs);
             ok(())
         }
         other => Err(format!("demo backend: unknown command {other}")),

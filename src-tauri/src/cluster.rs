@@ -49,7 +49,10 @@ pub async fn prune_networks(state: State<'_, AppState>) -> Result<PruneResult, S
 // ----- Kubernetes -----
 
 async fn publish(app: &AppHandle, engine: &Engine) {
-    let _ = app.emit(events::KUBE, engine.kube_status().await);
+    let status = engine.kube_status().await;
+    if app.state::<AppState>().manager.engine().is_some_and(|e| e.endpoint == engine.endpoint) {
+        let _ = app.emit(events::KUBE, status);
+    }
 }
 
 fn publish_soon(app: AppHandle, engine: Engine) {

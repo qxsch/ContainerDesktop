@@ -380,6 +380,12 @@ Need a gateway first? Follow the [Azure VPN Gateway setup guide](docs/azure-vpn-
 
 Kubernetes is off until you enable it on the Kubernetes page. It runs as one k3s container (`cd-k3s`) with one data volume (`cd-k3s-data`), publishes the API on `127.0.0.1:6443`, ingress on `8880`/`8443` and NodePorts `30000-30009`, and writes its kubeconfig to `~\.kube\container-desktop.yaml`. Merging it into `~\.kube\config` is optional; the first merge keeps a backup as `config.cd-backup`. "Remove completely" deletes the container, the volume and the kubeconfig entries, and optionally the k3s images.
 
+**Resources** discovers listable API kinds, including custom resources, on that cluster. Choose an object for **Describe**, UID-specific **Events** or **Edit YAML**. Secrets show metadata only. Preview an edit with a server dry run, then replace the same object at the same resource version. Reopen it if it changed. Use **Apply YAML** for new resources or multiple documents. **Metrics** needs the Kubernetes Metrics API and groups pod CPU and memory usage by workload.
+
+Pod terminals use the cluster's own `kubectl` and require `/bin/sh` in the selected container. Forwarding TCP ports from pods and services requires `kubectl` on the desktop's `PATH`. Forwards listen only on `127.0.0.1` and stop on cluster stop, removal or upgrade, engine switch or disconnect, or app exit.
+
+**Helm** uses `helm` on the desktop's `PATH`. Add public HTTPS chart repositories, refresh their indexes, search charts and install or upgrade with values. Open release history to roll back or uninstall. The app stores its own repository configuration and indexes under `~/.kube/container-desktop-helm`. Host tools use the app's verified kubeconfig and `container-desktop` context, not your current CLI context. Only use trusted charts and review values before submitting them; Helm stores release values in the cluster.
+
 ### Versions and upgrades
 
 - The version list comes from the [k3s release channel feed](https://update.k3s.io/v1-release/channels), the same feed k3s uses for its own upgrades. It offers the newest release of the three most recent minor versions and recommends the `stable` channel, so new k3s releases show up without an app update.
