@@ -1,0 +1,196 @@
+use crate::api;
+use crate::components::*;
+use crate::store::*;
+use cd_models::*;
+use leptos::prelude::*;
+
+#[derive(Clone, Copy)]
+enum Action {
+    Edit,
+    Duplicate,
+    Rename,
+    Restart,
+}
+
+pub fn preview(store: Store, edit: &ContainerEdit, changes: ContainerChanges, apply: impl Fn() + Send + Sync + 'static) {
+    let old = &edit.source.config;
+    let mut items = Vec::new();
+    let (title, message, label) = if edit.duplicate {
+        let message = "Uses the image, not the original writable layer. Mounted data is shared, not copied. Concurrent writes may damage it. Image defaults may be restored for removed settings.";
+        (format!("Duplicate as {}?", edit.config.name), message.to_string(), if edit.config.start { "Duplicate and start" } else { "Duplicate" })
+    } else {
+        if !changes.live.is_empty() {
+            items.push(format!("Can change live: {}", changes.live.join(", ")));
+        }
+        if changes.recreate.is_empty() {
+            (format!("Update {}?", old.name), "Applies live. The container ID and writable layer stay the same.".to_string(), "Apply live")
+        } else {
+            items.push(format!("Requires recreation: {}", changes.recreate.join(", ")));
+            let state = if old.start {
+                "The original stops during the switch. Its writable layer is deleted after startup checks. Commit it first to keep those files."
+                    .to_string()
+            } else {
+                format!(
+                    "The replacement stays stopped. The original and its writable layer remain as {}-backup-{} with restart disabled.",
+                    old.name,
+                    short_id(&edit.source.id)
+                )
+            };
+            let message = format!("All changes go on a new container. {state} Volumes are not deleted. Mounts may be written to, even on rollback. Image defaults can return for removed settings.");
+            (format!("Recreate {}?", old.name), message, "Recreate")
+        }
+    };
+    if edit.duplicate || !changes.recreate.is_empty() {
+        if old.image != edit.config.image || edit.config.pull_always {
+            items.push(format!("Image: {}. Existing commands and environment are carried over.", edit.config.image));
+        }
+        if edit.duplicate || old.ports != edit.config.ports {
+            items.extend(edit.config.ports.iter().map(|p| {
+                let host = if p.host_port == 0 { "random".into() } else { p.host_port.to_string() };
+                format!("Host {host} → {}/{}", p.container_port, p.proto())
+            }));
+        }
+        items
+            .extend(edit.config.mounts.iter().map(|m| format!("{} → {} ({})", m.source, m.target, if m.read_only { "read-only" } else { "writable" })));
+        items.extend(old.mounts.iter().filter(|m| !edit.config.mounts.contains(m)).map(|m| format!("Detached: {} → {}", m.source, m.target)));
+    }
+    store.confirm_list(title, message, items, label, !edit.duplicate && !changes.recreate.is_empty(), apply);
+}
+
+fn live_change(store: Store, source: &ContainerTemplate, config: ContainerCreate) {
+    if config == source.config {
+        return;
+    }
+    let request = ContainerEdit { source: source.clone(), config, duplicate: false };
+    store.run(async move {
+        let result = api::edit_container(&request).await?;
+        Ok(format!("Updated {} in place", result.name))
+    });
+}
+
+fn open(store: Store, id: String, action: Action) {
+    store.container_create.set(None);
+    leptos::task::spawn_local(async move {
+        let source = match api::container_template(&id).await {
+            Ok(source) => source,
+            Err(e) => return store.toast(ToastKind::Bad, e),
+        };
+        let old = &source.config;
+        match action {
+            Action::Rename => {
+                store.prompt("Rename container", "New name", old.name.clone(), "Rename", move |name| {
+                    live_change(store, &source, ContainerCreate { name, ..source.config.clone() });
+                });
+            }
+            Action::Restart => {
+                if old.auto_remove {
+                    return store.toast(ToastKind::Info, "Auto-remove containers cannot have a restart policy.");
+                }
+                let mut choices = vec![
+                    ("", "No", "Never restart automatically"),
+                    ("always", "Always", "Restart even after the engine restarts"),
+                    ("unless-stopped", "Unless stopped", "Keep manually stopped containers stopped"),
+                    ("on-failure", "On failure", "Restart after a non-zero exit"),
+                ];
+                choices.sort_by_key(|(value, ..)| *value != old.restart);
+                let choices = choices
+                    .into_iter()
+                    .map(|(value, label, detail)| {
+                        let source = source.clone();
+                        Choice::new(label, detail, "Apply", false, move || {
+                            live_change(store, &source, ContainerCreate { restart: value.into(), ..source.config.clone() });
+                        })
+                    })
+                    .collect();
+                store.choose(format!("Restart policy for {}", old.name), "Applies in place without restarting the container.", choices);
+            }
+            Action::Edit | Action::Duplicate => {
+                let duplicate = matches!(action, Action::Duplicate);
+                if let Some(reason) = &source.recreate_blocker {
+                    if duplicate {
+                        return store.toast(ToastKind::Bad, reason.clone());
+                    }
+                }
+                store.container_create.set(Some(ContainerDialog::Edit { source, duplicate }));
+            }
+        }
+    });
+}
+
+pub fn actions(c: ContainerSummary, menu: bool) -> AnyView {
+    let store = expect_context::<Store>();
+    if c.is_s2s || managed_container_name(&c.name) {
+        return view! { <span class="faint">"Managed infrastructure"</span> }.into_any();
+    }
+    let button = |icon, label: &'static str, action| {
+        let id = c.id.clone();
+        view! {
+            <button class="btn sm" on:click=move |_| open(store, id.clone(), action)><Icon name=icon size=14/>{label}</button>
+        }
+    };
+    let editing = if let Some(project) = c.compose_project {
+        view! {
+            <button class="btn sm" on:click=move |_| {
+                store.container_create.set(None);
+                store.drawer.set(None);
+                crate::pages::compose::open_project(store, &project);
+            }><Icon name="stack" size=14/>"Edit in Compose"</button>
+        }
+        .into_any()
+    } else {
+        view! {
+            {button("edit", "Edit configuration", Action::Edit)}
+            {button("tag", "Rename", Action::Rename)}
+            {button("restart", "Restart policy", Action::Restart)}
+        }
+        .into_any()
+    };
+    let commit_id = c.id.clone();
+    let commit_name = c.name.clone();
+    let export_id = c.id.clone();
+    let export_name = c.name.clone();
+    view! {
+        {editing}
+        {button("copy", "Duplicate", Action::Duplicate)}
+        <button class="btn sm" on:click=move |_| {
+            store.container_create.set(None);
+            let id = commit_id.clone();
+            store.prompt(format!("Commit {commit_name} as image"), "Repository[:tag]. Docker briefly pauses a running container. Includes writable files and configuration, possibly secrets, but not mounted data.", format!("{}:snapshot", commit_name.to_lowercase()), "Commit", move |reference| {
+                let id = id.clone();
+                store.run(async move {
+                    let image = api::commit_container(&id, &reference).await?;
+                    Ok(format!("Created {reference} ({})", short_id(&image)))
+                });
+            });
+        }><Icon name="save" size=14/>"Commit as image"</button>
+        <button class="btn sm" on:click=move |_| {
+            store.container_create.set(None);
+            let id = export_id.clone();
+            store.confirm(format!("Export {export_name}?"), "Save the flattened filesystem to Downloads as a tar archive. Includes writable files, possibly secrets, but not mounted data, image history or configuration.", "Export", false, move || {
+                let id = id.clone();
+                store.run(async move { api::export_container(&id).await });
+            });
+        }><Icon name="download" size=14/>"Export filesystem"</button>
+        {menu.then(|| view! {
+            <button class="btn sm danger" on:click=move |_| {
+                store.container_create.set(None);
+                let id = c.id.clone();
+                store.confirm(format!("Delete {}?", c.name), "The container and its writable layer are removed. Named volumes are kept.", "Delete", true,
+                    move || store.container_action(id.clone(), ContainerAction::Remove));
+            }><Icon name="trash" size=14/>"Delete"</button>
+        })}
+    }.into_any()
+}
+
+pub fn menu(container: ContainerSummary, x: i32, y: i32) -> impl IntoView {
+    let store = expect_context::<Store>();
+    view! {
+        <div class="container-menu-wrap" on:click=move |_| store.container_create.set(None)>
+            <div class="container-menu" style=format!("left:clamp(8px,{}px,100vw - 236px);top:clamp(8px,{}px,100vh - 280px)", x - 218, y + 8)
+                on:click=|ev| ev.stop_propagation()>
+                <strong class="ellipsis">{container.name.clone()}</strong>
+                {actions(container, true)}
+            </div>
+        </div>
+    }
+}

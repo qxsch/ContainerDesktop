@@ -1,6 +1,6 @@
 //! Demo backend for creating containers and volumes, including a simulated image pull.
 
-use crate::demo::{emit, ok, with, DemoEngine};
+use crate::demo::{arg_str, detail, emit, ok, with, Demo, DemoEngine};
 use cd_models::*;
 use serde_json::Value;
 
@@ -77,9 +77,97 @@ async fn pull(image: &str) {
     emit(events::PULL, &progress("Finishing", total, layers, true));
 }
 
-pub async fn create_container(args: &Value) -> Result<String, String> {
+fn template(engine: DemoEngine, id: &str) -> Result<ContainerTemplate, String> {
+    let d = detail(engine, id)?;
+    if managed_container_name(&d.name) {
+        return Err("This infrastructure container is managed by its service.".into());
+    }
+    let mut config = engine.with(|db| db.configs.get(id).cloned()).unwrap_or_else(|| ContainerCreate {
+        image: d.image, command: d.command, entrypoint: d.entrypoint, user: d.user, working_dir: d.working_dir,
+        labels: d.labels, restart: if d.restart_policy == "no" { String::new() } else { d.restart_policy },
+        network: d.networks.first().map(|n| n.network.clone()).unwrap_or_default(),
+        env: d.env.iter().filter_map(|s| s.split_once('=')).map(|(name, value)| EnvSpec { name: name.into(), value: value.into() }).collect(),
+        mounts: d.mounts.into_iter().map(|m| MountSpec {
+            kind: if m.kind == "volume" { MountKind::Volume } else { MountKind::Bind },
+            source: m.source, target: m.destination, read_only: !m.read_write,
+        }).collect(),
+        ports: d.ports.into_iter().map(|p| PortSpec { host_ip: p.ip, host_port: p.public_port.unwrap_or_default(), container_port: p.private_port, proto: p.proto }).collect(),
+        ..Default::default()
+    });
+    config.name = d.name;
+    config.start = matches!(d.state.as_str(), "running" | "paused" | "restarting");
+    config.pull_always = false;
+    let recreate_blocker = matches!(d.state.as_str(), "paused" | "restarting").then(|| "Wait for the container to be running or stopped.".into());
+    Ok(ContainerTemplate { id: id.into(), config, recreate_blocker })
+}
+
+pub fn lifecycle(cmd: &str, args: &Value) -> Result<String, String> {
+    let source = template(DemoEngine::current(), &arg_str(args, "id"))?;
+    match cmd {
+        "container_template" => ok(source),
+        "export_container" => ok(format!("Demo only: {}-filesystem.tar would be saved in Downloads.", source.config.name)),
+        "commit_container" => {
+            let (repo, tag) = commit_target(&arg_str(args, "reference"))?;
+            let reference = format!("{repo}:{tag}");
+            if with(|d| d.images.iter().any(|i| i.repo_tags.iter().any(|s| canonical_image(s) == canonical_image(&reference)))) {
+                return Err("That image tag is already in use. Choose another tag.".into());
+            }
+            let id = format!("sha256:{}", hex(64));
+            with(|d| d.images.insert(0, ImageSummary {
+                id: id.clone(), repo_tags: vec![reference], created: now(), size: 24_000_000, ..Default::default()
+            }));
+            emit(events::CHANGED, &());
+            ok(id)
+        }
+        _ => Err("Unknown container operation".into()),
+    }
+}
+
+pub fn remove(d: &mut Demo, index: usize) {
+    let container = d.containers.remove(index);
+    if let Some(config) = d.configs.remove(&container.id) {
+        for m in config.mounts.iter().filter(|m| m.kind == MountKind::Volume) {
+            if let Some(v) = d.volumes.iter_mut().find(|v| v.name == m.source) {
+                v.ref_count = v.ref_count.map(|n| (n - 1).max(0));
+            }
+        }
+    }
+    if let Some(image) = d.images.iter_mut().find(|i| i.repo_tags.iter().any(|t| canonical_image(t) == canonical_image(&container.image))) {
+        image.in_use = image.in_use.saturating_sub(1);
+    }
+}
+
+pub fn mappings(request: &ContainerCreate) -> Vec<PortMapping> {
+    request.ports.iter().map(|p| PortMapping {
+        ip: if p.host_ip.trim().is_empty() { "0.0.0.0".to_string() } else { p.host_ip.trim().to_string() },
+        private_port: p.container_port,
+        public_port: Some(if p.host_port == 0 { 32768 + (rnd() * 20_000.0) as u16 } else { p.host_port }),
+        proto: p.proto().to_string(),
+    }).collect()
+}
+
+pub async fn create_container(args: &Value, editing: bool) -> Result<String, String> {
     let engine = DemoEngine::current();
-    let request: ContainerCreate = request(args)?;
+    let edit: Option<ContainerEdit> = if editing { Some(request(args)?) } else { None };
+    let request: ContainerCreate = if let Some(edit) = &edit {
+        let changes = edit.changes()?;
+        let id = &edit.source.id;
+        if template(engine, id)? != edit.source {
+            return Err("Container settings changed. Reopen the editor.".into());
+        }
+        engine.with(|d| edit.check_conflicts(&d.containers))?;
+        if !edit.duplicate && changes.recreate.is_empty() {
+            engine.with(|d| {
+                if let Some(c) = d.containers.iter_mut().find(|c| c.id == *id) {
+                    c.name = edit.config.name.clone();
+                    d.configs.insert(id.clone(), edit.config.clone());
+                }
+            });
+            emit(events::CHANGED, &());
+            return ok(ContainerCreated { id: id.clone(), name: edit.config.name.clone(), started: edit.config.start, pulled: false });
+        }
+        edit.config.clone()
+    } else { request(args)? };
     request.validate()?;
     let image = request.image.trim().to_string();
     let (repository, tag) = split_image(&image);
@@ -110,10 +198,19 @@ pub async fn create_container(args: &Value) -> Result<String, String> {
     } else {
         request.name.trim().to_string()
     };
-    if let Some(existing) = engine.with(|d| d.containers.iter().find(|c| c.name == name).map(|c| c.id.clone())) {
+    let replaced = edit.as_ref().filter(|e| !e.duplicate).map(|e| &e.source);
+    if let Some(source) = replaced {
+        if template(engine, &source.id)? != *source {
+            return Err("The original changed during preparation. Reopen the editor.".into());
+        }
+    }
+    let other = |c: &ContainerSummary| replaced.is_none_or(|s| c.id != s.id);
+    if let Some(existing) = engine.with(|d| d.containers.iter().find(|c| other(c) && c.name == name).map(|c| c.id.clone())) {
         return Err(format!("Conflict. The container name \"/{name}\" is already in use by container \"{existing}\". You have to remove (or rename) that container to be able to reuse that name."));
     }
-    if request.start {
+    if let Some(edit) = &edit {
+        engine.with(|d| edit.check_conflicts(&d.containers))?;
+    } else if request.start {
         let taken = engine.with(|d| {
             request.ports.iter().find(|p| p.host_port != 0 && d.containers.iter().any(|c| c.is_running() && c.ports.iter().any(|m| m.public_port == Some(p.host_port) && m.proto == p.proto())))
                 .map(|p| (if p.host_ip.trim().is_empty() { "0.0.0.0".to_string() } else { p.host_ip.trim().to_string() }, p.host_port))
@@ -124,16 +221,7 @@ pub async fn create_container(args: &Value) -> Result<String, String> {
     }
 
     let id = hex(64);
-    let ports: Vec<PortMapping> = request
-        .ports
-        .iter()
-        .map(|p| PortMapping {
-            ip: if p.host_ip.trim().is_empty() { "0.0.0.0".to_string() } else { p.host_ip.trim().to_string() },
-            private_port: p.container_port,
-            public_port: Some(if p.host_port == 0 { 32768 + (rnd() * 20_000.0) as u16 } else { p.host_port }),
-            proto: p.proto().to_string(),
-        })
-        .collect();
+    let ports = mappings(&request);
     let command = request.command_args().unwrap_or_default().join(" ");
     let summary = ContainerSummary {
         id: id.clone(),
@@ -150,7 +238,22 @@ pub async fn create_container(args: &Value) -> Result<String, String> {
         is_devcontainer: false,
         is_s2s: false,
     };
-    engine.with(|d| {
+    engine.with(|d| -> Result<(), String> {
+        if let Some(source) = replaced {
+            let index = d.containers.iter().position(|c| c.id == source.id).ok_or("No such container")?;
+            if source.config.start {
+                remove(d, index);
+            } else {
+                let mut backup = source.config.clone();
+                backup.name = format!("{}-backup-{}", backup.name, short_id(&source.id));
+                backup.restart.clear();
+                if d.containers.iter().any(|c| c.name == backup.name) {
+                    return Err("Backup name already in use.".into());
+                }
+                d.containers[index].name = backup.name.clone();
+                d.configs.insert(source.id.clone(), backup);
+            }
+        }
         for mount in request.mounts.iter().filter(|m| m.kind == MountKind::Volume) {
             if let Some(volume) = d.volumes.iter_mut().find(|v| v.name == mount.source) {
                 volume.ref_count = Some(volume.ref_count.unwrap_or(0) + 1);
@@ -160,7 +263,9 @@ pub async fn create_container(args: &Value) -> Result<String, String> {
             entry.in_use += 1;
         }
         d.containers.insert(0, summary);
-    });
+        d.configs.insert(id.clone(), request.clone());
+        Ok(())
+    })?;
     if engine == DemoEngine::current() {
         emit(events::ENGINE_EVENT, &EngineEvent { ts: now(), kind: "container".into(), action: "create".into(), id: id.clone(), name: name.clone(), detail: image });
         emit(events::CHANGED, &());

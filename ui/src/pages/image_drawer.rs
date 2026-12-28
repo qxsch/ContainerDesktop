@@ -149,7 +149,7 @@ fn ImageDrawerBody(id: String) -> impl IntoView {
         }
         view! {
             {run.map(|reference| view! {
-                <button class="btn sm" title="Run a container from this image" on:click=move |_| store.container_create.set(Some(reference.clone()))><Icon name="play" size=14/>"Run"</button>
+                <button class="btn sm" title="Run a container from this image" on:click=move |_| store.container_create.set(Some(ContainerDialog::New(reference.clone())))><Icon name="play" size=14/>"Run"</button>
             })}
             {scanners::full_scan_button(store, scan_id.clone())}
             <button class="btn sm danger" disabled=move || summary.with(Option::is_none) on:click=move |_| {

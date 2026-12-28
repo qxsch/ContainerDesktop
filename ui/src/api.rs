@@ -265,6 +265,18 @@ pub async fn create_volume(request: &VolumeCreate) -> Result<String, String> {
 pub async fn create_container(request: &ContainerCreate) -> Result<ContainerCreated, String> {
     call("create_container", &serde_json::json!({ "request": request })).await
 }
+pub async fn container_template(id: &str) -> Result<ContainerTemplate, String> {
+    call("container_template", &Id { id }).await
+}
+pub async fn edit_container(request: &ContainerEdit) -> Result<ContainerCreated, String> {
+    call("edit_container", &serde_json::json!({ "request": request })).await
+}
+pub async fn commit_container(id: &str, reference: &str) -> Result<String, String> {
+    call("commit_container", &serde_json::json!({ "id": id, "reference": reference })).await
+}
+pub async fn export_container(id: &str) -> Result<String, String> {
+    call("export_container", &Id { id }).await
+}
 
 // ----- networks -----
 

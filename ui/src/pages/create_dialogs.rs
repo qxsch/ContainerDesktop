@@ -103,35 +103,63 @@ fn reset_select(ev: &web_sys::Event, value: &str) {
 pub fn CreateDialogs() -> impl IntoView {
     let store = expect_context::<Store>();
     view! {
-        {move || store.container_create.get().map(|image| view! { <CreateContainerDialog image=image/> })}
+        {move || store.container_create.get().map(|dialog| match dialog {
+            ContainerDialog::Menu { container, x, y } => super::lifecycle::menu(container, x, y).into_any(),
+            ContainerDialog::New(image) => {
+                let initial = ContainerCreate { image, start: true, ..Default::default() };
+                view! { <CreateContainerDialog initial=initial source=None duplicate=false/> }.into_any()
+            }
+            ContainerDialog::Edit { source, duplicate } => {
+                let initial = if duplicate { store.containers.with_untracked(|cs| source.duplicate(cs)) } else { source.config.clone() };
+                view! { <CreateContainerDialog initial=initial source=Some(source) duplicate=duplicate/> }.into_any()
+            }
+        })}
         {move || store.volume_create.get().map(|target| view! { <CreateVolumeDialog target=target/> })}
     }
 }
 
 #[component]
-fn CreateContainerDialog(image: String) -> impl IntoView {
+fn CreateContainerDialog(initial: ContainerCreate, source: Option<ContainerTemplate>, duplicate: bool) -> impl IntoView {
     let store = expect_context::<Store>();
-    let prefilled = !image.is_empty();
-    let image = RwSignal::new(image);
-    let name = text_signal();
-    let command = text_signal();
-    let ports: RwSignal<Vec<PortRow>> = RwSignal::new(Vec::new());
-    let envs: RwSignal<Vec<EnvRow>> = RwSignal::new(Vec::new());
-    let mounts: RwSignal<Vec<MountRow>> = RwSignal::new(Vec::new());
-    let network = text_signal();
-    let restart = text_signal();
-    let start = RwSignal::new(true);
-    let interactive = RwSignal::new(false);
-    let auto_remove = RwSignal::new(false);
+    let editing = source.is_some() && !duplicate;
+    let title = match &source {
+        None => "New container".into(),
+        Some(s) if duplicate => format!("Duplicate {}", s.config.name),
+        Some(s) => format!("Edit {}", s.config.name),
+    };
+    let blocker = source.as_ref().and_then(|s| s.recreate_blocker.clone());
+    let source = StoredValue::new(source);
+    let prefilled = !initial.image.is_empty();
+    let image = RwSignal::new(initial.image);
+    let name = RwSignal::new(initial.name);
+    let command = RwSignal::new(initial.command);
+    let ports: RwSignal<Vec<PortRow>> = RwSignal::new(initial.ports.into_iter().map(|p| PortRow {
+        id: next_id(), proto: RwSignal::new(p.proto().into()), host_ip: RwSignal::new(p.host_ip),
+        host_port: RwSignal::new(if p.host_port == 0 { String::new() } else { p.host_port.to_string() }),
+        container_port: RwSignal::new(p.container_port.to_string()),
+    }).collect());
+    let envs: RwSignal<Vec<EnvRow>> = RwSignal::new(initial.env.into_iter().map(|e| EnvRow {
+        id: next_id(), name: RwSignal::new(e.name), value: RwSignal::new(e.value),
+    }).collect());
+    let mounts: RwSignal<Vec<MountRow>> = RwSignal::new(initial.mounts.into_iter().map(|m| MountRow {
+        id: next_id(), kind: RwSignal::new(m.kind), source: RwSignal::new(m.source),
+        target: RwSignal::new(m.target), read_only: RwSignal::new(m.read_only),
+    }).collect());
+    let network = RwSignal::new(initial.network);
+    let restart = RwSignal::new(initial.restart);
+    let start = RwSignal::new(initial.start);
+    let interactive = RwSignal::new(initial.interactive);
+    let auto_remove = RwSignal::new(initial.auto_remove);
     let more = RwSignal::new(false);
-    let entrypoint = text_signal();
-    let working_dir = text_signal();
-    let user = text_signal();
-    let memory = text_signal();
-    let cpus = text_signal();
-    let labels = text_signal();
+    let entrypoint = RwSignal::new(initial.entrypoint);
+    let working_dir = RwSignal::new(initial.working_dir);
+    let user = RwSignal::new(initial.user);
+    let memory = RwSignal::new(if initial.memory_mb == 0 { String::new() } else { initial.memory_mb.to_string() });
+    let cpus = RwSignal::new(if initial.cpus == 0.0 { String::new() } else { initial.cpus.to_string() });
+    let labels = RwSignal::new(initial.labels.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("\n"));
     let pull_always = RwSignal::new(false);
-    let volumes: RwSignal<Vec<String>> = RwSignal::new(Vec::new());
+    let volumes: RwSignal<Vec<String>> = RwSignal::new(mounts.with_untracked(|rows| rows.iter()
+        .filter(|m| m.kind.get_untracked() == MountKind::Volume).map(|m| m.source.get_untracked()).collect()));
     let busy = RwSignal::new(false);
     let error: RwSignal<Option<String>> = RwSignal::new(None);
 
@@ -153,8 +181,10 @@ fn CreateContainerDialog(image: String) -> impl IntoView {
             }
             if let Ok(list) = api::list_volumes().await {
                 if open.load(Ordering::Relaxed) {
-                    let mut names: Vec<String> = list.into_iter().map(|v| v.name).collect();
+                    let mut names = volumes.get_untracked();
+                    names.extend(list.into_iter().map(|v| v.name));
                     names.sort();
+                    names.dedup();
                     volumes.set(names);
                 }
             }
@@ -175,7 +205,14 @@ fn CreateContainerDialog(image: String) -> impl IntoView {
         tags.dedup();
         tags
     });
-    let networks = Memo::new(move |_| store.networks.with(|l| l.iter().filter(|n| !n.builtin).map(|n| n.name.clone()).collect::<Vec<_>>()));
+    let networks = Memo::new(move |_| {
+        let mut names = store.networks.with(|l| l.iter().filter(|n| !n.builtin).map(|n| n.name.clone()).collect::<Vec<_>>());
+        let current = network.get();
+        if !matches!(current.as_str(), "" | "host" | "none") && !names.contains(&current) {
+            names.push(current);
+        }
+        names
+    });
     // Whether the engine has the image already; unknown until the image list is in or for a digest.
     let on_machine = move || {
         let reference = image.get();
@@ -234,6 +271,11 @@ fn CreateContainerDialog(image: String) -> impl IntoView {
             "" => 0.0,
             text => text.parse::<f64>().map_err(|_| "The CPU limit is a number of CPUs, such as 1.5.".to_string())?,
         };
+        let label_text = labels.get_untracked();
+        let parsed_labels = parse_labels(&label_text);
+        if (editing || duplicate) && parsed_labels.len() != label_text.lines().filter(|l| !l.trim().is_empty()).count() {
+            return Err("Use one key=value per label, with a different key on each line.".into());
+        }
         let request = ContainerCreate {
             image: image.get_untracked().trim().to_string(),
             name: name.get_untracked().trim().to_string(),
@@ -252,32 +294,33 @@ fn CreateContainerDialog(image: String) -> impl IntoView {
             auto_remove: auto_remove.get_untracked(),
             start: start.get_untracked(),
             pull_always: pull_always.get_untracked(),
-            labels: parse_labels(&labels.get_untracked()),
+            labels: parsed_labels,
         };
         request.validate()?;
         Ok(request)
     };
 
-    let submit = move |_| {
-        let request = match collect() {
-            Ok(request) => request,
-            Err(e) => {
-                error.set(Some(e));
-                return;
-            }
-        };
+    let apply = move |request: ContainerCreate, edit: Option<ContainerEdit>| {
         busy.set(true);
         error.set(None);
         store.pull.set(None);
         let open = open.clone();
         leptos::task::spawn_local(async move {
-            let result = api::create_container(&request).await;
+            let result = match &edit {
+                Some(edit) => api::edit_container(edit).await,
+                None => api::create_container(&request).await,
+            };
             store.pull.set(None);
             let still_open = open.load(Ordering::Relaxed);
             match result {
                 Ok(created) => {
-                    let what = if created.started { "started" } else { "created" };
+                    let what = if editing { "updated" } else if created.started { "started" } else { "created" };
                     store.toast(ToastKind::Ok, format!("Container {} {what}", created.name));
+                    if let Some(edit) = edit.filter(|_| editing) {
+                        if edit.source.id != created.id && store.drawer.get_untracked().as_ref() == Some(&edit.source.id) {
+                            store.open_container(created.id, Some("config"));
+                        }
+                    }
                     if still_open {
                         store.container_create.set(None);
                     }
@@ -290,8 +333,33 @@ fn CreateContainerDialog(image: String) -> impl IntoView {
                     error.set(Some(e));
                     busy.set(false);
                 }
-                Err(e) => store.toast(ToastKind::Bad, format!("Could not create the container: {e}")),
+                Err(e) => store.toast(ToastKind::Bad, e),
             }
+        });
+    };
+
+    let submit = move |_| {
+        let request = match collect() {
+            Ok(request) => request,
+            Err(e) => return error.set(Some(e)),
+        };
+        let Some(source) = source.get_value() else {
+            return apply(request, None);
+        };
+        let edit = ContainerEdit { source, config: request.clone(), duplicate };
+        let changes = match edit.changes() {
+            Ok(changes) => changes,
+            Err(e) => return error.set(Some(e)),
+        };
+        if duplicate || !changes.recreate.is_empty() {
+            if let Err(e) = store.containers.with_untracked(|cs| edit.check_conflicts(cs)) {
+                return error.set(Some(e));
+            }
+        }
+        let apply = apply.clone();
+        super::lifecycle::preview(store, &edit, changes, {
+            let edit = edit.clone();
+            move || apply(request.clone(), Some(edit.clone()))
         });
     };
 
@@ -322,10 +390,12 @@ fn CreateContainerDialog(image: String) -> impl IntoView {
         <div class="modal-wrap" on:click=move |_| close()>
             <div class="modal mid" on:click=|ev| ev.stop_propagation()>
                 <div class="modal-head">
-                    <h3>"New container"</h3>
+                    <h3>{title}</h3>
                     <button class="btn ghost icon-only" title="Close (Esc)" on:click=move |_| close()><Icon name="x" size=18/></button>
                 </div>
                 <div class="modal-body pad">
+                    {blocker.map(|reason| view! { <p class="field-hint">{format!("In-place changes only. {reason}")}</p> })}
+                    {duplicate.then(|| view! { <p>"Standalone copy. Host ports are reset to random. Review shared mounts before starting."</p> })}
                     <div class="form-grid">
                         <div class="field span-2">
                             <label class="field-label field-label-row">
@@ -342,7 +412,7 @@ fn CreateContainerDialog(image: String) -> impl IntoView {
                             </datalist>
                         </div>
                         <div class="field">
-                            <label class="field-label">"Name (optional)"</label>
+                            <label class="field-label">{if editing || duplicate { "Name" } else { "Name (optional)" }}</label>
                             <input class="input" placeholder="web" node_ref=name_field prop:value=move || name.get() on:input=move |ev| name.set(event_target_value(&ev))/>
                         </div>
                         <div class="field">
@@ -370,6 +440,7 @@ fn CreateContainerDialog(image: String) -> impl IntoView {
                                     <select class="input" prop:value=move || row.proto.get() on:change=move |ev| row.proto.set(event_target_value(&ev))>
                                         <option value="tcp">"TCP"</option>
                                         <option value="udp">"UDP"</option>
+                                        <option value="sctp">"SCTP"</option>
                                     </select>
                                     <button class="btn ghost icon-only sm" title="Remove" on:click=move |_| ports.update(|p| p.retain(|r| r.id != row.id))><Icon name="x" size=14/></button>
                                 </div>
@@ -453,7 +524,10 @@ fn CreateContainerDialog(image: String) -> impl IntoView {
                             <label class="field-label">"Network"</label>
                             <select class="input" prop:value=move || network.get() on:change=move |ev| network.set(event_target_value(&ev))>
                                 <option value="">"bridge (default)"</option>
-                                {move || networks.get().into_iter().map(|n| view! { <option value=n.clone()>{n.clone()}</option> }).collect_view()}
+                                {move || networks.get().into_iter().map(|n| {
+                                    let chosen = n.clone();
+                                    view! { <option value=n.clone() prop:selected=move || network.get() == chosen>{n.clone()}</option> }
+                                }).collect_view()}
                                 <option value="host">"host · share this machine's network"</option>
                                 <option value="none">"none · no network"</option>
                             </select>
@@ -470,9 +544,11 @@ fn CreateContainerDialog(image: String) -> impl IntoView {
                     </div>
 
                     <div class="check-row">
-                        <label class="check"><input type="checkbox" prop:checked=move || start.get() on:change=move |ev| start.set(event_target_checked(&ev))/><span><strong>"Start it"</strong>" right after creating it"</span></label>
+                        {(!editing).then(|| view! {
+                            <label class="check"><input type="checkbox" prop:checked=move || start.get() on:change=move |ev| start.set(event_target_checked(&ev))/><span><strong>"Start it"</strong>" right after creating it"</span></label>
+                        })}
                         <label class="check"><input type="checkbox" prop:checked=move || interactive.get() on:change=move |ev| interactive.set(event_target_checked(&ev))/><span><strong>"Keep a terminal open"</strong>" · lets shells such as sh or bash stay running"</span></label>
-                        <label class="check"><input type="checkbox" prop:checked=move || auto_remove.get() on:change=move |ev| auto_remove.set(event_target_checked(&ev))/><span><strong>"Remove it when it stops"</strong>" · like docker run --rm"</span></label>
+                        <label class="check"><input type="checkbox" disabled=editing prop:checked=move || auto_remove.get() on:change=move |ev| auto_remove.set(event_target_checked(&ev))/><span><strong>"Remove it when it stops"</strong>" · like docker run --rm"</span></label>
                     </div>
 
                     <button class="more-toggle" class:open=move || more.get() on:click=move |_| more.update(|m| *m = !*m)>
@@ -521,7 +597,7 @@ fn CreateContainerDialog(image: String) -> impl IntoView {
                 <div class="modal-actions pad">
                     <button class="btn" on:click=move |_| close()>"Cancel"</button>
                     <button class="btn primary" disabled=move || busy.get() on:click=submit>
-                        {move || if busy.get() { if pulling() { "Pulling image…" } else { "Creating…" } } else if start.get() { "Create and start" } else { "Create" }}
+                        {move || if busy.get() { if pulling() { "Pulling image…" } else if editing { "Applying…" } else { "Creating…" } } else if editing { "Preview changes" } else if duplicate { "Review duplicate" } else if start.get() { "Create and start" } else { "Create" }}
                     </button>
                 </div>
             </div>

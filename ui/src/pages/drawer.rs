@@ -36,6 +36,7 @@ fn DrawerBody(id: String) -> impl IntoView {
         Some("files") => Tab::Files,
         Some("logs") => Tab::Logs,
         Some("connections") => Tab::Connections,
+        Some("config") => Tab::Config,
         _ => Tab::Overview,
     };
     store.drawer_tab.set(None);
@@ -106,7 +107,7 @@ fn DrawerBody(id: String) -> impl IntoView {
         (Tab::Topology, "Topology"),
         (Tab::Config, "Config"),
     ];
-    let (id_overview, id_logs, id_stats, id_config, id_term, id_files, id_topology) = (id.clone(), id.clone(), id.clone(), id.clone(), id.clone(), id.clone(), id.clone());
+    let (id_overview, id_logs, id_stats, id_term, id_files, id_topology) = (id.clone(), id.clone(), id.clone(), id.clone(), id.clone(), id.clone());
     let id_conns = id.clone();
     let running = Signal::derive(move || summary.get().map(|c| c.state == "running").unwrap_or(false));
 
@@ -143,7 +144,7 @@ fn DrawerBody(id: String) -> impl IntoView {
                     Tab::Stats => view! { <StatsTab id=id_stats.clone()/> }.into_any(),
                     Tab::Connections => view! { <ConnectionsTab id=id_conns.clone() summary=summary/> }.into_any(),
                     Tab::Topology => view! { <TopologyTab id=id_topology.clone() summary=summary/> }.into_any(),
-                    Tab::Config => view! { <ConfigTab id=id_config.clone() detail=detail/> }.into_any(),
+                    Tab::Config => view! { <ConfigTab summary=summary detail=detail/> }.into_any(),
                 }}
             </div>
         </aside>
@@ -284,9 +285,11 @@ fn OverviewTab(id: String, summary: Memo<Option<ContainerSummary>>, detail: RwSi
 }
 
 #[component]
-fn ConfigTab(id: String, detail: RwSignal<Option<Result<ContainerDetail, String>>>) -> impl IntoView {
-    let _ = id;
+fn ConfigTab(summary: Memo<Option<ContainerSummary>>, detail: RwSignal<Option<Result<ContainerDetail, String>>>) -> impl IntoView {
     view! {
+        <div class="container-config-actions">
+            {move || summary.get().map(|c| crate::pages::lifecycle::actions(c, false))}
+        </div>
         {detail_state(detail)}
         {move || detail.get().and_then(|r| r.ok()).map(|d| view! {
             <div class="section-title">"Environment"</div>

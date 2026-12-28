@@ -203,7 +203,7 @@ pub fn Images() -> impl IntoView {
                                                 <td class="right"><span class="row-actions" on:click=|ev| ev.stop_propagation()>
                                                     <crate::pages::registries::PushButton image=image.clone()/>
                                                     {run_image.map(|reference| view! {
-                                                        <button class="btn ghost icon-only sm" title="Run a container from this image" on:click=move |_| store.container_create.set(Some(reference.clone()))><Icon name="play" size=15/></button>
+                                                        <button class="btn ghost icon-only sm" title="Run a container from this image" on:click=move |_| store.container_create.set(Some(ContainerDialog::New(reference.clone())))><Icon name="play" size=15/></button>
                                                     })}
                                                     {kube_image.map(|reference| view! {
                                                         <button class="btn ghost icon-only sm" title="Load into the Kubernetes cluster" disabled=move || store.kube.with(|k| k.state != KubeState::Running) on:click=move |_| {

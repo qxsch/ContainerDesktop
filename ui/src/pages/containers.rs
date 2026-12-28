@@ -22,7 +22,7 @@ enum Row {
 fn row_key(row: &Row) -> String {
     match row {
         Row::Group { project, total, running, collapsed, .. } => format!("g|{project}|{total}|{running}|{collapsed}"),
-        Row::Item { c, grouped } => format!("c|{}|{}|{}|{grouped}", c.id, c.state, c.status),
+        Row::Item { c, grouped } => format!("c|{}|{}|{}|{}|{grouped}", c.id, c.name, c.state, c.status),
     }
 }
 
@@ -143,19 +143,12 @@ fn tab_btn(store: Store, id: String, icon: &'static str, title: &'static str, ta
     }
 }
 
-fn delete_btn(store: Store, id: String, name: String) -> impl IntoView {
+fn more_btn(store: Store, container: ContainerSummary) -> impl IntoView {
     view! {
-        <button class="btn ghost icon-only sm" title="Delete" on:click=move |ev| {
+        <button class="btn ghost icon-only sm" title="More actions" aria-label=format!("More actions for {}", container.name) on:click=move |ev| {
             ev.stop_propagation();
-            let id = id.clone();
-            store.confirm(
-                format!("Delete {name}?"),
-                "The container and its writable layer are removed. Named volumes are kept.",
-                "Delete",
-                true,
-                move || store.container_action(id.clone(), ContainerAction::Remove),
-            );
-        }><Icon name="trash" size=15/></button>
+            store.container_create.set(Some(ContainerDialog::Menu { container: container.clone(), x: ev.client_x(), y: ev.client_y() }));
+        }>"•••"</button>
     }
 }
 
@@ -282,7 +275,7 @@ fn render_row(store: Store, row: Row, collapsed: RwSignal<HashSet<String>>, sele
             let state = c.state.clone();
             let actions = {
                 let id = id.clone();
-                let name = c.name.clone();
+                let container = c.clone();
                 move || {
                     if busy() {
                         return view! { <button class="btn ghost icon-only sm spinning" disabled=true><Icon name="refresh" size=15/></button> }.into_any();
@@ -294,20 +287,20 @@ fn render_row(store: Store, row: Row, collapsed: RwSignal<HashSet<String>>, sele
                             {act_btn(store, id.clone(), "pause", "Pause", ContainerAction::Pause)}
                             {act_btn(store, id.clone(), "stop", "Stop", ContainerAction::Stop)}
                             {act_btn(store, id.clone(), "restart", "Restart", ContainerAction::Restart)}
-                            {delete_btn(store, id.clone(), name.clone())}
+                            {more_btn(store, container.clone())}
                         }
                         .into_any(),
                         "paused" => view! {
                             {tab_btn(store, id.clone(), "folder", "Browse files", "files")}
                             {act_btn(store, id.clone(), "play", "Resume", ContainerAction::Unpause)}
                             {act_btn(store, id.clone(), "stop", "Stop", ContainerAction::Stop)}
-                            {delete_btn(store, id.clone(), name.clone())}
+                            {more_btn(store, container.clone())}
                         }
                         .into_any(),
                         _ => view! {
                             {tab_btn(store, id.clone(), "folder", "Browse files", "files")}
                             {act_btn(store, id.clone(), "play", "Start", ContainerAction::Start)}
-                            {delete_btn(store, id.clone(), name.clone())}
+                            {more_btn(store, container.clone())}
                         }
                         .into_any(),
                     }
@@ -407,7 +400,7 @@ pub fn Containers() -> impl IntoView {
                         <button class=move || if filter.get() == Filter::Running { "on" } else { "" } on:click=move |_| filter.set(Filter::Running)>"Running"<span class="count">{move || counts().1}</span></button>
                         <button class=move || if filter.get() == Filter::Stopped { "on" } else { "" } on:click=move |_| filter.set(Filter::Stopped)>"Stopped"<span class="count">{move || { let (t, r) = counts(); t - r }}</span></button>
                     </div>
-                    <button class="btn primary" on:click=move |_| store.container_create.set(Some(String::new()))><Icon name="plus" size=15/>"New container"</button>
+                    <button class="btn primary" on:click=move |_| store.container_create.set(Some(ContainerDialog::New(String::new())))><Icon name="plus" size=15/>"New container"</button>
                 },
             )}
 
@@ -419,7 +412,7 @@ pub fn Containers() -> impl IntoView {
                     if no_containers.get() {
                         return empty_state("box", "No containers yet", view! {
                             "Start one from an image, or try " <span class="chip">"docker run -d -p 8080:80 nginx"</span> " in a terminal. It shows up here instantly."
-                            <div class="empty-action"><button class="btn primary" on:click=move |_| store.container_create.set(Some(String::new()))><Icon name="plus" size=15/>"New container"</button></div>
+                            <div class="empty-action"><button class="btn primary" on:click=move |_| store.container_create.set(Some(ContainerDialog::New(String::new())))><Icon name="plus" size=15/>"New container"</button></div>
                         }).into_any();
                     }
                     if no_rows.get() {

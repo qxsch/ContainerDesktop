@@ -11,6 +11,8 @@ use futures_util::StreamExt;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+mod lifecycle;
+
 /// The engine's own words, without the transport details bollard puts around them.
 fn said(e: DockerError) -> anyhow::Error {
     match e {
@@ -82,19 +84,11 @@ fn container_body(req: &m::ContainerCreate) -> Result<bm::ContainerCreateBody> {
         })
         .collect();
 
-    let restart_policy = match req.restart.as_str() {
-        "always" => Some(bm::RestartPolicyNameEnum::ALWAYS),
-        "unless-stopped" => Some(bm::RestartPolicyNameEnum::UNLESS_STOPPED),
-        "on-failure" => Some(bm::RestartPolicyNameEnum::ON_FAILURE),
-        _ => None,
-    }
-    .map(|name| bm::RestartPolicy { name: Some(name), maximum_retry_count: None });
-
     let host_config = bm::HostConfig {
         port_bindings: (!bindings.is_empty()).then_some(bindings),
         mounts: (!mounts.is_empty()).then_some(mounts),
         network_mode: opt(&req.network),
-        restart_policy,
+        restart_policy: (!matches!(req.restart.as_str(), "" | "no")).then(|| restart_policy(&req.restart)),
         auto_remove: req.auto_remove.then_some(true),
         memory: (req.memory_mb > 0).then(|| i64::try_from(req.memory_mb).unwrap_or(i64::MAX).saturating_mul(1 << 20)),
         nano_cpus: (req.cpus > 0.0).then(|| (req.cpus * 1e9).round() as i64),
@@ -115,6 +109,16 @@ fn container_body(req: &m::ContainerCreate) -> Result<bm::ContainerCreateBody> {
         host_config: Some(host_config),
         ..Default::default()
     })
+}
+
+fn restart_policy(value: &str) -> bm::RestartPolicy {
+    let name = match value {
+        "always" => bm::RestartPolicyNameEnum::ALWAYS,
+        "unless-stopped" => bm::RestartPolicyNameEnum::UNLESS_STOPPED,
+        "on-failure" => bm::RestartPolicyNameEnum::ON_FAILURE,
+        _ => bm::RestartPolicyNameEnum::NO,
+    };
+    bm::RestartPolicy { name: Some(name), maximum_retry_count: None }
 }
 
 /// How far one layer of a pull has come.
@@ -248,17 +252,8 @@ impl Engine {
             }
         }
         let image = req.image.trim();
+        let pulled = self.ensure_image(image, req.pull_always, &report).await?;
         let docker = self.docker();
-
-        let missing = match docker.inspect_image(image).await {
-            Ok(_) => false,
-            Err(DockerError::DockerResponseServerError { status_code: 404, .. }) => true,
-            Err(e) => return Err(said(e)),
-        };
-        let pulled = missing || req.pull_always;
-        if pulled {
-            self.registry_pull(image, &report).await?;
-        }
 
         let options = opt(&req.name).map(|name| qp::CreateContainerOptionsBuilder::default().name(&name).build());
         let created = docker.create_container(options, body).await.map_err(said)?;
@@ -277,6 +272,19 @@ impl Engine {
             .map(|n| n.trim_start_matches('/').to_string())
             .unwrap_or_else(|| m::short_id(&created.id));
         Ok(m::ContainerCreated { id: created.id, name, started: req.start, pulled })
+    }
+
+    async fn ensure_image(&self, image: &str, always: bool, report: &(impl Fn(m::PullProgress) + Send + Sync)) -> Result<bool> {
+        let missing = match self.docker().inspect_image(image).await {
+            Ok(_) => false,
+            Err(DockerError::DockerResponseServerError { status_code: 404, .. }) => true,
+            Err(e) => return Err(said(e)),
+        };
+        let pulled = missing || always;
+        if pulled {
+            self.registry_pull(image, report).await?;
+        }
+        Ok(pulled)
     }
 }
 

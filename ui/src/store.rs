@@ -264,6 +264,13 @@ pub struct VolumeTarget {
     pub on_created: Option<Callback<String>>,
 }
 
+#[derive(Clone)]
+pub enum ContainerDialog {
+    New(String),
+    Menu { container: ContainerSummary, x: i32, y: i32 },
+    Edit { source: ContainerTemplate, duplicate: bool },
+}
+
 #[derive(Clone, Copy)]
 pub struct Store {
     pub page: RwSignal<Page>,
@@ -315,8 +322,7 @@ pub struct Store {
     /// The network whose topology dialog is open.
     pub network_topology: RwSignal<Option<String>>,
     pub network_create: RwSignal<bool>,
-    /// The New container dialog, holding the image it starts from (empty for none).
-    pub container_create: RwSignal<Option<String>>,
+    pub container_create: RwSignal<Option<ContainerDialog>>,
     pub volume_create: RwSignal<Option<VolumeTarget>>,
     /// How far the image pull of the container being created has come.
     pub pull: RwSignal<Option<PullProgress>>,
@@ -520,7 +526,7 @@ impl Store {
     /// Closes the New container dialog. A request that is still pulling its image goes on without it.
     pub fn close_container_dialog(&self) {
         if self.pull.with_untracked(|p| p.as_ref().is_some_and(|p| !p.done)) {
-            self.toast(ToastKind::Info, "Still pulling the image. The container is created when it is done.");
+            self.toast(ToastKind::Info, "Still pulling the image. The operation continues in the background.");
         }
         self.container_create.set(None);
     }

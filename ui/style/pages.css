@@ -58,6 +58,15 @@
 .topology-panel .resource-graph { flex: 1 1 0; min-height: 240px; }
 .modal-body.topology-panel { padding: 16px 22px 22px; }
 .topology-scope { margin: 0 0 12px; }
+.container-config-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.container-menu-wrap { position: fixed; inset: 0; z-index: 80; }
+.container-menu {
+  position: absolute; display: grid; gap: 4px; width: 228px; padding: 10px;
+  max-height: calc(100vh - 16px); overflow: auto; background: var(--panel);
+  border: 1px solid var(--border-strong); border-radius: var(--radius); box-shadow: var(--shadow);
+}
+.container-menu strong { padding: 4px 10px; font-size: 12px; }
+.container-menu .btn { justify-content: flex-start; }
 /* Containers list: open incoming and outgoing connections. */
 .conn-cell { display: inline-flex; align-items: center; gap: 10px; padding: 3px 8px; border: 1px solid transparent; border-radius: var(--radius-sm); background: none; color: var(--text); font: inherit; font-variant-numeric: tabular-nums; cursor: pointer; }
 .conn-cell:hover { border-color: var(--border); background: var(--hover); }

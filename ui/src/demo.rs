@@ -12,6 +12,7 @@ type Listener = Box<dyn FnMut(&str)>;
 
 pub(crate) struct Demo {
     pub(crate) containers: Vec<ContainerSummary>,
+    pub(crate) configs: HashMap<String, ContainerCreate>,
     paused: HashSet<String>,
     pub(crate) images: Vec<ImageSummary>,
     pub(crate) volumes: Vec<VolumeSummary>,
@@ -171,7 +172,7 @@ impl Demo {
                 shared: i % 3 == 0,
             })
             .collect();
-        Demo { containers, paused: HashSet::new(), images, volumes, networks, cache, phase: 0.0 }
+        Demo { containers, configs: HashMap::new(), paused: HashSet::new(), images, volumes, networks, cache, phase: 0.0 }
     }
 }
 
@@ -333,8 +334,8 @@ fn disk() -> DiskUsage {
     })
 }
 
-fn detail(id: &str) -> Result<ContainerDetail, String> {
-    let c = with(|d| d.containers.iter().find(|c| c.id == id).cloned()).ok_or("No such container")?;
+pub(crate) fn detail(engine: DemoEngine, id: &str) -> Result<ContainerDetail, String> {
+    let c = engine.with(|d| d.containers.iter().find(|c| c.id == id).cloned()).ok_or("No such container")?;
     let mut labels = std::collections::BTreeMap::new();
     if let (Some(p), Some(s)) = (&c.compose_project, &c.compose_service) {
         labels.insert("com.docker.compose.project".to_string(), p.clone());
@@ -344,7 +345,7 @@ fn detail(id: &str) -> Result<ContainerDetail, String> {
     if c.is_devcontainer {
         labels.insert("devcontainer.local_folder".to_string(), "C:\\src\\ledger-service".to_string());
     }
-    Ok(ContainerDetail {
+    let mut detail = ContainerDetail {
         id: c.id.clone(),
         name: c.name.clone(),
         image: c.image.clone(),
@@ -365,7 +366,26 @@ fn detail(id: &str) -> Result<ContainerDetail, String> {
         labels,
         memory_limit: 0,
         nano_cpus: 0,
-    })
+    };
+    if let Some(config) = engine.with(|d| d.configs.get(id).cloned()) {
+        detail.command = config.command;
+        detail.entrypoint = config.entrypoint;
+        detail.working_dir = config.working_dir;
+        detail.user = config.user;
+        detail.labels = config.labels;
+        detail.env = config.env.iter().map(|e| format!("{}={}", e.name, e.value)).collect();
+        detail.restart_policy = if config.restart.is_empty() { "no".into() } else { config.restart };
+        detail.memory_limit = config.memory_mb.saturating_mul(1 << 20);
+        detail.nano_cpus = (config.cpus * 1e9) as i64;
+        detail.mounts = config.mounts.into_iter().map(|m| MountInfo {
+            kind: if m.kind == MountKind::Volume { "volume" } else { "bind" }.into(),
+            source: m.source, destination: m.target, read_write: !m.read_only,
+        }).collect();
+        detail.networks = vec![NetworkAttachment {
+            network: if config.network.is_empty() { "bridge".into() } else { config.network }, ..Default::default()
+        }];
+    }
+    Ok(detail)
 }
 
 pub(crate) fn action(engine: DemoEngine, id: &str, act: ContainerAction) -> Result<(), String> {
@@ -376,6 +396,9 @@ pub(crate) fn action(engine: DemoEngine, id: &str, act: ContainerAction) -> Resu
         match act {
             ContainerAction::Start | ContainerAction::Restart => {
                 d.paused.remove(&cid);
+                if let Some(config) = d.configs.get(&cid) {
+                    d.containers[idx].ports = crate::demo_create::mappings(config);
+                }
                 d.containers[idx].state = "running".into();
                 d.containers[idx].status = "Up Less than a second".into();
             }
@@ -394,7 +417,7 @@ pub(crate) fn action(engine: DemoEngine, id: &str, act: ContainerAction) -> Resu
                 d.containers[idx].status = "Up 42 minutes".into();
             }
             ContainerAction::Remove => {
-                d.containers.remove(idx);
+                crate::demo_create::remove(d, idx);
             }
         }
         Some(name)
@@ -429,10 +452,10 @@ pub(crate) fn arg_str(args: &Value, key: &str) -> String {
 }
 
 pub async fn handle_async(cmd: &str, args_json: &str) -> Result<String, String> {
-    if cmd == "create_container" {
+    if matches!(cmd, "create_container" | "edit_container") {
         start_ticker();
         let args: Value = serde_json::from_str(args_json).unwrap_or(Value::Null);
-        return crate::demo_create::create_container(&args).await;
+        return crate::demo_create::create_container(&args, cmd == "edit_container").await;
     }
     if cmd == "tool_install" {
         let args: Value = serde_json::from_str(args_json).unwrap_or(Value::Null);
@@ -466,7 +489,8 @@ pub fn handle(cmd: &str, args_json: &str) -> Result<String, String> {
         "selected_context" => SELECTED.with(|s| ok(&*s.borrow())),
         "select_context" => select_context(arg_str(&args, "name")),
         "list_containers" => ok(with(|d| d.containers.clone())),
-        "inspect_container" => detail(&arg_str(&args, "id")).and_then(ok),
+        "inspect_container" => detail(DemoEngine::current(), &arg_str(&args, "id")).and_then(ok),
+        "container_template" | "commit_container" | "export_container" => crate::demo_create::lifecycle(cmd, &args),
         "container_connections" => ok(crate::demo_conns::container(&arg_str(&args, "id"))),
         "container_action" => {
             let act: ContainerAction = serde_json::from_value(args.get("action").cloned().unwrap_or(Value::Null)).map_err(|e| e.to_string())?;

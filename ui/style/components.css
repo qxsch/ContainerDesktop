@@ -678,7 +678,7 @@ table.table.cols {
   justify-content: flex-end;
 }
 tr.row:hover .row-actions,
-.row-actions:focus-within,
+tr.row:focus-within .row-actions,
 .row-actions.pinned {
   opacity: 1;
 }

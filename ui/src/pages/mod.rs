@@ -11,6 +11,7 @@ pub mod files;
 pub mod image_drawer;
 pub mod images;
 pub mod kubernetes;
+pub mod lifecycle;
 pub mod logs;
 pub mod mcp;
 pub mod net_dialogs;
