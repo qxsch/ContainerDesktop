@@ -46,6 +46,7 @@ fn confirm_delete(store: Store, point: SavePoint) {
                 match api::volume_savepoint_delete(&id).await {
                     Ok(()) => {
                         store.toast(ToastKind::Ok, "Save point deleted");
+                        store.volume_rev.update(|n| *n += 1);
                         refresh_savepoints(store).await;
                         store.reload();
                     }
@@ -61,7 +62,7 @@ pub fn SavePointsTab(volume: String) -> impl IntoView {
     let store = expect_context::<Store>();
     leptos::task::spawn_local(refresh_savepoints(store));
     let name = volume.clone();
-    let rows = Memo::new(move |_| store.volume_savepoints.with(|p| p.as_ref().map(|p| points_of(p, &name))));
+    let rows = Memo::new(move |_| store.volume_savepoints.with(|p| p.as_ref().map(|r| r.as_ref().map(|p| points_of(p, &name)).map_err(Clone::clone))));
     let busy = {
         let volume = volume.clone();
         move || store.volume_jobs.with(|jobs| busy_volume(jobs, &volume))
@@ -76,14 +77,15 @@ pub fn SavePointsTab(volume: String) -> impl IntoView {
         </div>
         {move || match rows.get() {
             None => view! { <Spinner label="Loading save points…"/> }.into_any(),
-            Some(list) if list.is_empty() => view! {
+            Some(Err(e)) => note("warn", "alert", format!("Cannot list save points: {e}")).into_any(),
+            Some(Ok(list)) if list.is_empty() => view! {
                 <div class="drawer-empty">
                     <Icon name="history" size=26/>
                     <strong>"No save points yet"</strong>
                     <span class="muted">"Take one before a risky change, or let a schedule take them for you."</span>
                 </div>
             }.into_any(),
-            Some(list) => view! { <SavePointTable points=list show_source=false/> }.into_any(),
+            Some(Ok(list)) => view! { <SavePointTable points=list show_source=false/> }.into_any(),
         }}
     }
 }
@@ -137,15 +139,16 @@ pub fn SavePointTable(points: Vec<SavePoint>, show_source: bool) -> impl IntoVie
 pub fn OrphanDialog() -> impl IntoView {
     let store = expect_context::<Store>();
     leptos::task::spawn_local(refresh_savepoints(store));
-    let rows = Memo::new(move |_| store.volume_savepoints.with(|p| p.as_ref().map(|p| orphans(p))));
+    let rows = Memo::new(move |_| store.volume_savepoints.with(|p| p.as_ref().map(|r| r.as_ref().map(|p| orphans(p)).map_err(Clone::clone))));
     view! {
         <DialogFrame title="Save points of deleted volumes".to_string()>
             <div class="modal-body pad">
                 <p class="muted">"These save points were taken from volumes that no longer exist. Clone one to get the volume back under a new name."</p>
                 {move || match rows.get() {
                     None => view! { <Spinner label="Loading save points…"/> }.into_any(),
-                    Some(list) if list.is_empty() => view! { <div class="drawer-empty"><Icon name="history" size=26/><strong>"No save points of deleted volumes"</strong></div> }.into_any(),
-                    Some(list) => view! { <SavePointTable points=list show_source=true/> }.into_any(),
+                    Some(Err(e)) => note("warn", "alert", format!("Cannot list save points: {e}")).into_any(),
+                    Some(Ok(list)) if list.is_empty() => view! { <div class="drawer-empty"><Icon name="history" size=26/><strong>"No save points of deleted volumes"</strong></div> }.into_any(),
+                    Some(Ok(list)) => view! { <SavePointTable points=list show_source=true/> }.into_any(),
                 }}
             </div>
             <div class="modal-actions pad"><button class="btn" on:click=move |_| close_dialog(store)>"Close"</button></div>

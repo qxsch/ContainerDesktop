@@ -17,6 +17,7 @@ pub(crate) struct Demo {
     pub(crate) images: Vec<ImageSummary>,
     pub(crate) image_pins: Vec<ImagePin>,
     pub(crate) volumes: Vec<VolumeSummary>,
+    pub(crate) recovery: crate::demo_volumes::State,
     pub(crate) networks: Vec<NetworkSummary>,
     cache: Vec<BuildCacheEntry>,
     phase: f64,
@@ -32,8 +33,8 @@ struct Runtime {
 
 thread_local! {
     static RUNTIME: RefCell<Runtime> = RefCell::default();
-    static DEFAULT: RefCell<Demo> = RefCell::new(Demo::new());
-    static DESKTOP: RefCell<Demo> = RefCell::new(Demo::new());
+    static DEFAULT: RefCell<Demo> = RefCell::new(Demo::new(DemoEngine::Default));
+    static DESKTOP: RefCell<Demo> = RefCell::new(Demo::new(DemoEngine::Desktop));
     static SELECTED: RefCell<String> = RefCell::new("auto".into());
 }
 
@@ -128,7 +129,7 @@ fn vol(name: &str, mb: u64, refs: i64, project: Option<&str>) -> VolumeSummary {
 }
 
 impl Demo {
-    fn new() -> Self {
+    fn new(engine: DemoEngine) -> Self {
         let containers = vec![
             ctr("a4bf91", "cd-s2s-vnet-hub", "container-desktop/s2s", "running", "Up 3 hours", &[], None, false, 197),
             ctr("a1f3c9", "shop-web-1", "ghcr.io/acme/shop-web:2.4.1", "running", "Up 42 minutes", &[(8080, 3000)], Some(("shop", "web")), false, 42),
@@ -164,7 +165,8 @@ impl Demo {
             vol("monitoring_grafana", 38, 1, Some("monitoring")),
             vol("old_experiment", 77, 0, None),
         ];
-        volumes.extend(crate::demo_volumes::seed_volumes());
+        let recovery = crate::demo_volumes::State::seed(engine);
+        volumes.extend(recovery.seed_volumes());
         let networks = vec![
             net("11", "bridge", "bridge", "172.17.0.0/16", "172.17.0.1", 1, true, None),
             net("22", "host", "host", "", "", 0, true, None),
@@ -186,7 +188,7 @@ impl Demo {
             .collect();
         let image_pins = images.iter().filter(|i| i.repo_tags.iter().any(|t| t == "node:22-alpine"))
             .map(|i| ImagePin { id: i.id.clone(), label: i.repo_tags[0].clone(), pinned: i.created }).collect();
-        Demo { containers, configs: HashMap::new(), paused: HashSet::new(), images, image_pins, volumes, networks, cache, phase: 0.0 }
+        Demo { containers, configs: HashMap::new(), paused: HashSet::new(), images, image_pins, volumes, recovery, networks, cache, phase: 0.0 }
     }
 }
 
@@ -544,18 +546,18 @@ pub fn handle(cmd: &str, args_json: &str) -> Result<String, String> {
         "create_volume" => crate::demo_create::create_volume(&args),
         "remove_volume" => {
             let name = arg_str(&args, "name");
-            crate::demo_volumes::before_delete(&name);
-            with(|d| d.volumes.retain(|v| v.name != name));
+            crate::demo_volumes::remove(&name)?;
             emit(events::CHANGED, &());
             ok(())
         }
         "prune_volumes" => {
-            let unused = |v: &VolumeSummary| v.ref_count == Some(0) && !v.managed;
-            let (reclaimed, deleted) = with(|d| {
-                let sizes: Vec<u64> = d.volumes.iter().filter(|v| unused(v)).filter_map(|v| v.size).collect();
-                d.volumes.retain(|v| !unused(v));
-                (sizes.iter().sum::<u64>(), sizes.len() as u32)
-            });
+            let unused = with(|d| d.volumes.iter().filter(|v| v.ref_count == Some(0) && !v.managed).cloned().collect::<Vec<_>>());
+            let deleted = unused.len() as u32;
+            let mut reclaimed = 0;
+            for v in unused {
+                crate::demo_volumes::remove(&v.name)?;
+                reclaimed += v.size.unwrap_or(0);
+            }
             emit(events::CHANGED, &());
             ok(PruneResult { reclaimed, deleted })
         }

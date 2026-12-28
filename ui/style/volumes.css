@@ -1,7 +1,10 @@
 /* ---------- Volume recovery and backups: jobs, volume drawer, dialogs, schedules ---------- */
 
 /* Jobs: one card per running or recently finished volume operation. */
-.job-list { display: grid; gap: 8px; margin: 0 0 14px; }
+.vd-tools { margin-bottom: 14px; }
+.vd-tools .input-wrap { flex: 1; }
+.vd-tools .input { width: 100%; }
+.job-list { display: grid; gap: 8px; margin: 0 0 14px; max-height: 25vh; overflow-y: auto; overscroll-behavior: contain; }
 .vd-jobs { flex: none; padding: 0 20px; }
 .vd-jobs .job-list { margin: 12px 0; }
 .vd-jobs .job-list:empty { display: none; }

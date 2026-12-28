@@ -211,7 +211,7 @@ fn CreateContainerDialog(initial: ContainerCreate, source: Option<ContainerTempl
             match available {
                 Ok(list) => {
                     let mut names = volumes.get_untracked();
-                    names.extend(list.into_iter().map(|v| v.name));
+                    names.extend(list.into_iter().filter(|v| !v.managed).map(|v| v.name));
                     names.sort();
                     names.dedup();
                     volumes.set(names);

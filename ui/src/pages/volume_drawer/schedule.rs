@@ -154,6 +154,7 @@ fn PolicyEditor(volume: String, initial: PolicyView) -> impl IntoView {
         saving.set(true);
         error.set(None);
         let volume = run_volume.clone();
+        let scope = store.engine_scope();
         leptos::task::spawn_local(async move {
             match api::volume_policy_set(&policy).await {
                 Ok(view) => {
@@ -161,6 +162,7 @@ fn PolicyEditor(volume: String, initial: PolicyView) -> impl IntoView {
                     bk_status.try_set(view.backups);
                     match then {
                         None => store.toast(ToastKind::Ok, "Schedule saved"),
+                        Some(_) if store.engine_scope() != scope => store.toast(ToastKind::Info, "Schedule saved. Run skipped because the engine changed."),
                         Some(plan) => {
                             if let Err(e) = api::volume_policy_run(&volume, plan).await {
                                 error.try_set(Some(e));

@@ -32,7 +32,7 @@ pub fn restore_needs(intent: &RestoreIntent, mode: RestoreMode, writers: usize) 
     } else {
         match &intent.source {
             RestoreSource::File { path } if is_age_file(path) => SecretNeed::Required,
-            RestoreSource::File { .. } => SecretNeed::Optional,
+            RestoreSource::File { .. } | RestoreSource::Registry { .. } => SecretNeed::Optional,
             _ => SecretNeed::No,
         }
     };
@@ -123,10 +123,11 @@ pub fn overwrite_text(mode: RestoreMode, target: &str) -> String {
 
 /// Picks a file and opens the Import dialog for it.
 pub fn start_import(store: Store) {
+    let scope = store.engine_scope();
     leptos::task::spawn_local(async move {
         let filters = [("Volume archives", "*.tar;*.tar.gz;*.tgz;*.age"), ("All files", "*.*")];
         match api::pick_path(false, "Choose a volume archive to import", None, &filters).await {
-            Ok(Some(path)) => {
+            Ok(Some(path)) if store.engine_scope() == scope && store.volume_dialog.with_untracked(Option::is_none) => {
                 let encrypted = is_age_file(&path);
                 store.volume_dialog.set(Some(VolumeDialog::Restore(RestoreIntent {
                     label: file_name(&path),
@@ -137,7 +138,7 @@ pub fn start_import(store: Store) {
                     only_new: false,
                 })));
             }
-            Ok(None) => {}
+            Ok(_) => {}
             Err(e) => store.toast(ToastKind::Bad, e),
         }
     });
@@ -164,10 +165,14 @@ pub fn RestoreDialog(intent: RestoreIntent) -> impl IntoView {
     let users: RwSignal<Option<(String, Result<Vec<VolumeUser>, String>)>> = RwSignal::new(None);
     Effect::new(move |_| {
         let name = existing.get();
+        users.set(None);
+        stop_users.set(false);
         if mode.get().overwrites() && !name.is_empty() {
             leptos::task::spawn_local(async move {
                 let result = api::volume_users(&name).await;
-                users.try_set(Some((name, result)));
+                if existing.try_get_untracked().as_ref() == Some(&name) {
+                    users.try_set(Some((name, result)));
+                }
             });
         }
     });
@@ -204,6 +209,13 @@ pub fn RestoreDialog(intent: RestoreIntent) -> impl IntoView {
     let intent_for_submit = intent.clone();
     let submit = Callback::new(move |_: ()| {
         let m = mode.get_untracked();
+        if m.overwrites() {
+            match users.get_untracked() {
+                Some((name, Ok(_))) if name == existing.get_untracked() => {}
+                Some((_, Err(e))) => return error.set(Some(format!("Cannot check volume users: {e}"))),
+                _ => return error.set(Some("Wait for the writer check to finish.".into())),
+            }
+        }
         let request = target_now().and_then(|target| {
             build_restore(&intent_for_submit, m, target, stop_users.get_untracked(), confirming.get_untracked(), &secret.get_untracked(), writer_names.with_untracked(Vec::len))
         });

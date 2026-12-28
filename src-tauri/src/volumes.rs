@@ -31,9 +31,9 @@ pub fn setup(app: &AppHandle) {
             let handle = app.clone();
             let emit: cd_engine::volumes::jobs::Emit = Arc::new(move |scope, job| {
                 // Only the selected engine's jobs reach the window; the list is reloaded when the engine changes.
-                let current = handle.state::<AppState>().manager.engine().map(|e| util::scope_of(&e));
-                if current.as_deref() == Some(scope) {
-                    let _ = handle.emit(events::VOLUME_JOB, job);
+                let current = handle.state::<AppState>().manager.engine();
+                if let Some(engine) = current.filter(|e| util::scope_of(e) == scope) {
+                    let _ = handle.emit(events::VOLUME_JOB, (&engine.endpoint, job));
                 }
             });
             let volumes = Volumes::new(dir.join("volumes"), emit);

@@ -305,6 +305,22 @@ fn target_key(target: &FsTarget) -> String {
     }
 }
 
+pub(crate) fn copy_volume_tree(engine: DemoEngine, source: &str, target: &str, merge: bool) {
+    extra_on(engine, |e| {
+        let mut copy = e.trees.get(&format!("v:{source}")).cloned().unwrap_or_else(data_tree);
+        if merge {
+            let old = e.trees.remove(&format!("v:{target}")).unwrap_or_else(data_tree);
+            let kept: Vec<_> = old.into_iter().filter(|n| !copy.iter().any(|c| c.path == n.path)).collect();
+            copy.extend(kept);
+        }
+        e.trees.insert(format!("v:{target}"), copy);
+    });
+}
+
+pub(crate) fn drop_volume_tree(engine: DemoEngine, name: &str) {
+    extra_on(engine, |e| e.trees.remove(&format!("v:{name}")));
+}
+
 fn with_tree<R>(target: &FsTarget, f: impl FnOnce(&mut Vec<Node>) -> R) -> R {
     let key = target_key(target);
     x(|e| {
@@ -418,6 +434,11 @@ fn hex_dump(text: &str) -> String {
 
 fn fs_command(cmd: &str, args: &Value) -> Result<String, String> {
     let target: FsTarget = serde_json::from_value(args.get("target").cloned().unwrap_or(Value::Null)).map_err(|e| e.to_string())?;
+    if let FsTarget::Volume { name } = &target {
+        if matches!(cmd, "fs_write" | "fs_upload" | "fs_mkdir" | "fs_delete" | "fs_rename") {
+            crate::demo_volumes::before_edit(name)?;
+        }
+    }
     let writable = target.is_writable_kind();
     let layer = match &target {
         FsTarget::Image { layer, .. } => *layer,

@@ -1,7 +1,7 @@
 //! The demo job runner: a job walks through its phases a few times a second, then applies its effect to the demo state.
 
-use super::{hex, now_ms, state};
-use crate::demo::emit;
+use super::{hex, now_ms, state, State};
+use crate::demo::{emit, Demo, DemoEngine};
 use cd_models::*;
 
 const STEP_MS: i32 = 350;
@@ -13,8 +13,8 @@ struct Done {
     warnings: Vec<String>,
 }
 
-type Finish = Box<dyn FnOnce() -> Result<String, String>>;
-type OnEnd = Box<dyn FnOnce(&Result<String, String>)>;
+type Finish = Box<dyn FnOnce(&mut Demo) -> Result<String, String>>;
+type OnEnd = Box<dyn FnOnce(&mut State, &Result<String, String>)>;
 
 pub(super) struct Job {
     kind: VolumeJobKind,
@@ -36,28 +36,22 @@ impl Job {
     }
 
     /// Runs after the job ended, whichever way, before its final state is published.
-    pub fn on_end(mut self, f: impl FnOnce(&Result<String, String>) + 'static) -> Job {
+    pub fn on_end(mut self, f: impl FnOnce(&mut State, &Result<String, String>) + 'static) -> Job {
         self.on_end = Some(Box::new(f));
         self
     }
 
     /// Starts the job: the quiesce steps around `work`, then `finish`, which applies the effect and returns what the job
     /// produced. A flush command that fails ends the job early without calling `finish`.
-    pub fn run(self, q: Quiesce, work: Vec<String>, finish: impl FnOnce() -> Result<String, String> + 'static) -> String {
+    pub fn run(self, q: Quiesce, work: Vec<String>, finish: impl FnOnce(&mut Demo) -> Result<String, String> + 'static) -> String {
         let Quiesce { before, after, warnings, doomed } = q;
         let phases = if doomed.is_some() { before } else { [before, work, after].concat() };
         let on_end = self.on_end;
-        let finish: Finish = Box::new(move || {
-            let result = match doomed {
-                Some(why) => Err(why),
-                None => finish(),
-            };
-            if let Some(end) = on_end {
-                end(&result);
-            }
-            result
+        let finish: Finish = Box::new(move |demo| match doomed {
+            Some(why) => Err(why),
+            None => finish(demo),
         });
-        start(Plan { kind: self.kind, volume: self.volume, title: self.title, total: self.total, scheduled: self.scheduled, phases, warnings, finish })
+        start(Plan { kind: self.kind, volume: self.volume, title: self.title, total: self.total, scheduled: self.scheduled, phases, warnings, finish, on_end })
     }
 }
 
@@ -70,6 +64,7 @@ struct Plan {
     phases: Vec<String>,
     warnings: Vec<String>,
     finish: Finish,
+    on_end: Option<OnEnd>,
 }
 
 fn start(plan: Plan) -> String {
@@ -86,16 +81,17 @@ fn start(plan: Plan) -> String {
         cancellable: true,
         ..Default::default()
     };
+    let engine = DemoEngine::current();
     state(|s| s.jobs.push(job.clone()));
-    emit(events::VOLUME_JOB, &job);
-    leptos::task::spawn_local(run(id.clone(), plan));
+    emit(events::VOLUME_JOB, &(engine.context().endpoint, &job));
+    leptos::task::spawn_local(run(engine, id.clone(), plan));
     id
 }
 
 /// Changes a job and tells the UI. The state borrow ends before anything listens.
-fn update(id: &str, change: impl FnOnce(&mut VolumeJob)) {
-    let job = state(|s| {
-        let job = s.jobs.iter_mut().find(|j| j.id == id)?;
+fn update(engine: DemoEngine, id: &str, change: impl FnOnce(&mut VolumeJob)) {
+    let job = engine.with(|d| {
+        let job = d.recovery.jobs.iter_mut().find(|j| j.id == id)?;
         change(job);
         if job.log.len() > LOG_LIMIT {
             let extra = job.log.len() - LOG_LIMIT;
@@ -104,17 +100,20 @@ fn update(id: &str, change: impl FnOnce(&mut VolumeJob)) {
         Some(job.clone())
     });
     if let Some(job) = job {
-        emit(events::VOLUME_JOB, &job);
+        emit(events::VOLUME_JOB, &(engine.context().endpoint, &job));
     }
 }
 
-async fn run(id: String, plan: Plan) {
-    let Plan { total, phases, warnings, finish, .. } = plan;
+async fn run(engine: DemoEngine, id: String, plan: Plan) {
+    let Plan { total, phases, warnings, finish, on_end, .. } = plan;
     let steps = phases.len().max(1) as u64;
     for (i, phase) in phases.iter().enumerate() {
         crate::demo_create::sleep(STEP_MS).await;
-        if state(|s| s.cancelled.remove(&id)) {
-            update(&id, |j| {
+        if engine.with(|d| d.recovery.cancelled.remove(&id)) {
+            if let Some(end) = on_end {
+                engine.with(|d| end(&mut d.recovery, &Err("Cancelled".into())));
+            }
+            update(engine, &id, |j| {
                 j.state = VolumeJobState::Cancelled;
                 j.cancellable = false;
                 j.phase = "Cancelled".to_string();
@@ -125,15 +124,21 @@ async fn run(id: String, plan: Plan) {
         }
         let next = phases.get(i + 1).cloned().unwrap_or_else(|| "Finishing".to_string());
         let phase = phase.clone();
-        update(&id, |j| {
+        update(engine, &id, |j| {
             j.bytes = total * (i as u64 + 1) / steps;
             j.phase = next;
             j.log.push(phase);
         });
     }
-    update(&id, |j| j.cancellable = false);
-    let outcome = finish().map(|result| Done { result, warnings });
-    update(&id, |j| {
+    update(engine, &id, |j| j.cancellable = false);
+    let outcome = engine.with(|d| {
+        let result = finish(d);
+        if let Some(end) = on_end {
+            end(&mut d.recovery, &result);
+        }
+        result.map(|result| Done { result, warnings })
+    });
+    update(engine, &id, |j| {
         j.finished_ms = Some(now_ms());
         match outcome {
             Ok(done) => {
@@ -152,7 +157,9 @@ async fn run(id: String, plan: Plan) {
             }
         }
     });
-    emit(events::CHANGED, &());
+    if engine == DemoEngine::current() {
+        emit(events::CHANGED, &());
+    }
 }
 
 // ---------------------------------------------------------------- quiesce steps

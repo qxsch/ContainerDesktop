@@ -47,6 +47,7 @@ pub fn VolumeDialogs() -> impl IntoView {
             VolumeDialog::Backup(volume) => view! { <dialogs::BackupDialog volume=volume/> }.into_any(),
             VolumeDialog::Restore(intent) => view! { <restore::RestoreDialog intent=intent/> }.into_any(),
             VolumeDialog::Orphans => view! { <savepoints::OrphanDialog/> }.into_any(),
+            VolumeDialog::Backups => view! { <backups::BackupCatalog/> }.into_any(),
         })
     }
 }
@@ -97,7 +98,7 @@ fn VolumeDrawerBody(name: String) -> impl IntoView {
     };
     let point_count = {
         let name = name.clone();
-        Memo::new(move |_| store.volume_savepoints.with(|p| p.as_ref().map(|p| p.iter().filter(|p| p.source == name).count())))
+        Memo::new(move |_| store.volume_savepoints.with(|p| p.as_ref()?.as_ref().ok().map(|p| p.iter().filter(|p| p.source == name).count())))
     };
 
     let (title, files_name, points_name, backups_name, schedule_name, jobs_name) = (name.clone(), name.clone(), name.clone(), name.clone(), name.clone(), name.clone());
@@ -131,7 +132,7 @@ fn VolumeDrawerBody(name: String) -> impl IntoView {
                     <h2 title=title.clone()>{title.clone()}</h2>
                     <div class="sub">{sub}</div>
                 </div>
-                <span style="display:inline-flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">
+                <span class="drawer-actions">
                     <button class="btn sm" disabled=busy title="Take a save point" on:click=save_action><Icon name="save" size=14/>"Save point"</button>
                     <button class="btn sm" disabled=busy title="Copy into a new volume" on:click=clone_action><Icon name="copy" size=14/>"Clone"</button>
                     <button class="btn sm" disabled=busy title="Write the volume to a file" on:click=export_action><Icon name="download" size=14/>"Export"</button>

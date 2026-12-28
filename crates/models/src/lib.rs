@@ -349,7 +349,7 @@ pub mod events {
     pub const TOOL_INSTALL: &str = "cd://tool-install";
     /// An `OperationOutput` while a Compose or build command runs.
     pub const OPERATION: &str = "cd://operation";
-    /// A `VolumeJob` whenever a volume operation (clone, save point, backup, restore …) starts, moves on or ends.
+    /// An `(endpoint, VolumeJob)` when a volume operation starts, progresses or ends.
     pub const VOLUME_JOB: &str = "cd://volume-job";
 }
 

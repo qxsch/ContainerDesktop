@@ -263,7 +263,11 @@ pub fn init(store: Store) {
         }
     });
     api::listen::<(u32, PullProgress)>(events::PULL, |(id, progress)| route_pull(id, progress));
-    api::listen::<VolumeJob>(events::VOLUME_JOB, move |job| on_job(store, job));
+    api::listen::<(String, VolumeJob)>(events::VOLUME_JOB, move |(endpoint, job)| {
+        if store.status.with_untracked(|s| s.connected && s.endpoint == endpoint) {
+            on_job(store, job);
+        }
+    });
     api::listen::<ToolInstallProgress>(events::TOOL_INSTALL, move |progress| {
         store.tool_installs.update(|m| {
             if matches!(progress.phase.as_str(), "done" | "failed") {
@@ -339,8 +343,6 @@ pub fn init(store: Store) {
             store.rd.set(rd);
         }
         store.soft_reload();
-        // Jobs outlive the window: pick up the ones that were already running.
-        load_jobs(store).await;
     });
 }
 
@@ -368,10 +370,10 @@ pub async fn load_security(store: Store, overview: bool) {
 }
 
 fn engine_status(store: Store, status: EngineStatus) {
-    let switched = store.status.with_untracked(|old| {
-        !old.context.is_empty() && (old.context != status.context || old.endpoint != status.endpoint)
+    let (switched, was_connected) = store.status.with_untracked(|old| {
+        (!old.context.is_empty() && (old.context != status.context || old.endpoint != status.endpoint), old.connected)
     });
-    if switched {
+    if switched || (was_connected && !status.connected) {
         // Drop only the old engine's reads. A transfer already started on it must run to completion.
         REFRESH.with(|q| q.borrow_mut().cancel());
         store.clear_engine_views();
@@ -379,7 +381,11 @@ fn engine_status(store: Store, status: EngineStatus) {
     if switched || !status.connected {
         crate::gpu::sync_engine(false, "");
     }
+    let load = status.connected && (switched || !was_connected);
     store.status.set(status);
+    if load {
+        leptos::task::spawn_local(load_jobs(store));
+    }
 }
 
 #[derive(Default)]

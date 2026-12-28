@@ -103,6 +103,7 @@ pub enum VolumeDialog {
     Restore(RestoreIntent),
     /// The save points of volumes that were deleted.
     Orphans,
+    Backups,
 }
 
 /// An SBOM or a vulnerability scan that runs for an image. It goes on when the image drawer closes.
@@ -342,7 +343,7 @@ pub struct Store {
     /// Counts the volume jobs that finished, so lists of save points and backups know when to load again.
     pub volume_rev: RwSignal<u64>,
     /// Every save point, once loaded.
-    pub volume_savepoints: RwSignal<Option<Vec<SavePoint>>>,
+    pub volume_savepoints: RwSignal<Option<Result<Vec<SavePoint>, String>>>,
     /// The image whose drawer is open.
     pub image_drawer: RwSignal<Option<String>>,
     /// Tab the image drawer should open on ("files", "packages", "vulnerabilities"), consumed when it opens.
@@ -720,6 +721,11 @@ impl Store {
             ops.clear_engine_views();
         }
         self.files.set(None);
+        self.volume_dialog.set(None);
+        self.volume_drawer_tab.set(None);
+        self.volume_jobs.set(Vec::new());
+        self.volume_savepoints.set(None);
+        self.volume_rev.update(|n| *n += 1);
         self.container_create.set(None);
         self.pull.set((0, None));
         self.volume_create.set(None);

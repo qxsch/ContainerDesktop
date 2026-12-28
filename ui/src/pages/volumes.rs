@@ -61,7 +61,7 @@ pub fn Volumes() -> impl IntoView {
         store.disk.with(|d| match d {
             Some(d) => {
                 let mut text = format!("{} volumes · {} · {} reclaimable", d.volumes.count, fmt::bytes_si(d.volumes.size as f64), fmt::bytes_si(d.volumes.reclaimable as f64));
-                if let Some(points) = store.volume_savepoints.with(|p| p.as_ref().map(Vec::len)).filter(|n| *n > 0) {
+                if let Some(points) = store.volume_savepoints.with(|p| p.as_ref()?.as_ref().ok().map(Vec::len)).filter(|n| *n > 0) {
                     text.push_str(&format!(" · {}", fmt::count(points as u64, "save point")));
                 }
                 text
@@ -69,12 +69,12 @@ pub fn Volumes() -> impl IntoView {
             None => "Loading…".to_string(),
         })
     };
-    let orphan_count = Memo::new(move |_| store.volume_savepoints.with(|p| p.as_ref().map(|p| orphans(p).len()).unwrap_or(0)));
+    let orphan_count = Memo::new(move |_| store.volume_savepoints.with(|p| p.as_ref().and_then(|r| r.as_ref().ok()).map_or(0, |p| orphans(p).len())));
     // Memos, so the table (and a column drag) is only rebuilt when it switches between loading, empty and filled.
     let loading = Memo::new(move |_| store.disk.with(|d| d.is_none()) && store.connected());
     let no_rows = Memo::new(move |_| rows.with(|r| r.is_empty()));
     // Preferred and minimum widths: name (also takes any spare room), driver, size, status, created, actions.
-    let cols = ColumnSizes::new(&[(360.0, 160.0), (100.0, 80.0), (100.0, 80.0), (140.0, 112.0), (130.0, 100.0), (136.0, 136.0)]);
+    let cols = ColumnSizes::new(&[(360.0, 160.0), (100.0, 80.0), (100.0, 80.0), (140.0, 112.0), (130.0, 100.0), (154.0, 154.0)]);
     let selection = Selection::new(move || rows.with(|r| r.iter().map(|v| v.name.clone()).collect()));
     let delete_selected = move || {
         let names = selection.keys();
@@ -84,7 +84,7 @@ pub fn Volumes() -> impl IntoView {
     let prune = move |_| {
         store.confirm(
             "Remove all unused volumes?",
-            "Volumes that no container references are deleted together with their data. This cannot be undone. Save points are kept.",
+            "Unused local volumes and their data are deleted. Save points are kept, and volumes with before-delete protection are copied first. Other deletions cannot be undone.",
             "Remove unused",
             true,
             move || {
@@ -101,19 +101,22 @@ pub fn Volumes() -> impl IntoView {
                 "Volumes",
                 summary,
                 view! {
-                    <div class="input-wrap">
-                        <Icon name="search" size=16/>
-                        <input class="input" placeholder="Search volumes…" prop:value=move || query.get() on:input=move |ev| query.set(event_target_value(&ev))/>
-                    </div>
                     <button class="btn" title="Bring a volume archive in as a volume" on:click=move |_| start_import(store)><Icon name="upload" size=15/>"Import"</button>
                     <button class="btn" title="Save points of volumes that are gone" on:click=move |_| store.volume_dialog.set(Some(VolumeDialog::Orphans))>
                         <Icon name="history" size=15/>"Save points"
                         {move || (orphan_count.get() > 0).then(|| view! { <span class="tab-count">{orphan_count.get()}</span> })}
                     </button>
-                    <button class="btn danger" on:click=prune><Icon name="trash" size=15/>"Prune unused"</button>
+                    <button class="btn" title="All backups, including those of deleted volumes" on:click=move |_| store.volume_dialog.set(Some(VolumeDialog::Backups))><Icon name="database" size=15/>"Backups"</button>
                     <button class="btn primary" on:click=move |_| store.volume_create.set(Some(VolumeTarget::default()))><Icon name="plus" size=15/>"New volume"</button>
                 },
             )}
+            <div class="page-actions vd-tools">
+                <div class="input-wrap">
+                    <Icon name="search" size=16/>
+                    <input class="input" placeholder="Search volumes…" prop:value=move || query.get() on:input=move |ev| query.set(event_target_value(&ev))/>
+                </div>
+                <button class="btn danger" on:click=prune disabled=move || store.volume_jobs.with(|jobs| jobs.iter().any(|j| j.running()))><Icon name="trash" size=15/>"Prune unused"</button>
+            </div>
             <JobList/>
             <div class="table-wrap" node_ref=cols.wrap()>
                 {move || {

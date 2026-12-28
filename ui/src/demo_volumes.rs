@@ -4,11 +4,11 @@
 mod jobs;
 mod starts;
 
-use crate::demo::{arg_str, emit, ok, rnd, with};
+use crate::demo::{arg_str, emit, ok, rnd, with, Demo, DemoEngine};
+use crate::demo_extra::{copy_volume_tree, drop_volume_tree};
 use cd_models::*;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use wasm_bindgen::JsValue;
 
@@ -17,9 +17,10 @@ const HOUR: i64 = 3600;
 const DAY: i64 = 24 * HOUR;
 /// Opens the encrypted demo backup; any other passphrase makes the restore fail, which shows a failed job.
 const DEMO_PASSPHRASE: &str = "demo-passphrase";
-const REGISTRY_DENIED: &str = "The registry refused the upload: denied: requested access to the resource is denied. Run docker login for the registry and try again.";
+const REGISTRY_DENIED: &str = "The registry refused the upload. Check login and write access in Images → Registries.";
 
-struct State {
+pub(crate) struct State {
+    engine: DemoEngine,
     points: Vec<SavePoint>,
     backups: Vec<BackupRecord>,
     /// Passphrases of backups made in this demo session, so a wrong one can fail. Never leaves this module.
@@ -27,15 +28,11 @@ struct State {
     policies: HashMap<String, PolicyView>,
     jobs: Vec<VolumeJob>,
     cancelled: HashSet<String>,
+    last_edit: HashMap<String, i64>,
 }
 
-thread_local! {
-    static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
-}
-
-/// Never call `crate::demo::with` from inside: it may create the demo, which reads the seed through this.
 fn state<R>(f: impl FnOnce(&mut State) -> R) -> R {
-    STATE.with(|s| f(s.borrow_mut().get_or_insert_with(State::seed)))
+    with(|d| f(&mut d.recovery))
 }
 
 // ---------------------------------------------------------------- time and ids
@@ -77,7 +74,7 @@ fn seed_point(id: &str, source: &str, kind: SavePointKind, age: i64, note: &str,
 }
 
 impl State {
-    fn seed() -> State {
+    pub(crate) fn seed(engine: DemoEngine) -> State {
         let now = now_secs();
         let points = vec![
             seed_point("b81d02e4a6c97f35", "shop_pgdata", SavePointKind::Scheduled, 2 * HOUR, "", capture(Consistency::Paused, true, &["shop-db-1"]), 609),
@@ -106,7 +103,7 @@ impl State {
                 sha256: "5d2e".repeat(16),
                 local: false,
                 registry: "ghcr.io/acme/volume-backups:shop_pgdata-20261001-0200".into(),
-                context: "default".into(),
+                context: engine.context().name,
                 ..Default::default()
             },
             BackupRecord {
@@ -121,7 +118,7 @@ impl State {
                 raw_bytes: 612 * MB,
                 sha256: "3a91".repeat(16),
                 local: true,
-                context: "default".into(),
+                context: engine.context().name,
                 ..Default::default()
             },
         ];
@@ -147,19 +144,20 @@ impl State {
             backups: PlanStatus { last_run: Some(now - HOUR), last_ok: Some(now - 4 * DAY), last_error: REGISTRY_DENIED.into(), next_run: Some(now + 23 * HOUR), running: false, failures: 3 },
         };
         State {
+            engine,
             points,
             backups,
             secrets: HashMap::from([("bk-3a91c0e7".to_string(), DEMO_PASSPHRASE.to_string())]),
             policies: HashMap::from([("shop_pgdata".to_string(), view)]),
             jobs: Vec::new(),
             cancelled: HashSet::new(),
+            last_edit: HashMap::new(),
         }
     }
-}
 
-/// The hidden volumes behind the seeded save points, so the volume list has something to filter out.
-pub(crate) fn seed_volumes() -> Vec<VolumeSummary> {
-    state(|s| s.points.iter().map(|p| managed_volume(&p.volume, p.size.unwrap_or(0), p.created)).collect())
+    pub(crate) fn seed_volumes(&self) -> Vec<VolumeSummary> {
+        self.points.iter().map(|p| managed_volume(&p.volume, p.size.unwrap_or(0), p.created)).collect()
+    }
 }
 
 fn managed_volume(name: &str, size: u64, created: i64) -> VolumeSummary {
@@ -185,12 +183,13 @@ fn volume_size(name: &str) -> u64 {
     with(|d| d.volumes.iter().find(|v| v.name == name).and_then(|v| v.size).unwrap_or(0))
 }
 
-fn add_volume(name: &str, size: u64, managed: bool) {
+fn add_volume(d: &mut Demo, name: &str, size: u64, managed: bool) -> Result<(), String> {
+    if d.volumes.iter().any(|v| v.name == name) {
+        return Err(format!("A volume named {name} already exists. Nothing was overwritten."));
+    }
     let volume = VolumeSummary { managed, ..managed_volume(name, size, now_secs()) };
-    with(|d| {
-        d.volumes.retain(|v| v.name != name);
-        d.volumes.push(volume);
-    });
+    d.volumes.push(volume);
+    Ok(())
 }
 
 /// Containers that mount a demo volume, and whether read-only.
@@ -224,7 +223,7 @@ fn capture_of(spec: &QuiesceSpec, writers: &[String]) -> CaptureInfo {
     if writers.is_empty() {
         return CaptureInfo { consistency: Consistency::Idle, ..Default::default() };
     }
-    let flushed = spec.hooks.iter().any(|h| !h.before.trim().is_empty());
+    let flushed = writers.iter().all(|name| spec.hooks.iter().any(|h| h.container == *name && !h.before.trim().is_empty()));
     let consistency = match spec.mode {
         QuiesceMode::None => return CaptureInfo::default(),
         QuiesceMode::Pause => Consistency::Paused,
@@ -238,24 +237,61 @@ fn new_point(volume: &str, kind: SavePointKind, note: &str, capture: CaptureInfo
     SavePoint { volume: format!("cdsp-{id}"), id, source: volume.into(), kind, created: now_secs(), note: note.into(), capture, source_exists: true, size: Some(size) }
 }
 
-fn store_point(point: SavePoint) {
-    add_volume(&point.volume, point.size.unwrap_or(0), true);
-    state(|s| s.points.insert(0, point));
+fn store_point(d: &mut Demo, point: SavePoint) -> Result<(), String> {
+    add_volume(d, &point.volume, point.size.unwrap_or(0), true)?;
+    copy_volume_tree(d.recovery.engine, &point.source, &point.volume, false);
+    d.recovery.points.insert(0, point);
+    Ok(())
 }
 
-fn remove_point(id: &str) -> Option<SavePoint> {
-    let point = state(|s| s.points.iter().position(|p| p.id == id).map(|i| s.points.remove(i)))?;
-    with(|d| d.volumes.retain(|v| v.name != point.volume));
+fn remove_point(d: &mut Demo, id: &str) -> Option<SavePoint> {
+    let at = d.recovery.points.iter().position(|p| p.id == id)?;
+    let point = d.recovery.points.remove(at);
+    d.volumes.retain(|v| v.name != point.volume);
+    drop_volume_tree(d.recovery.engine, &point.volume);
     Some(point)
 }
 
-/// What the engine does for a volume whose policy asks for a save point before the volume is deleted.
-pub(crate) fn before_delete(name: &str) {
-    let wanted = state(|s| s.policies.get(name).is_some_and(|p| p.policy.before_change.enabled));
-    if wanted && volume_exists(name) {
-        let capture = capture_of(&QuiesceSpec::default(), &writer_names(name));
-        store_point(new_point(name, SavePointKind::BeforeDelete, "Taken before the volume was deleted", capture, volume_size(name)));
+fn automatic(d: &mut Demo, name: &str, kind: SavePointKind, capture: CaptureInfo) -> Result<(), String> {
+    let size = d.volumes.iter().find(|v| v.name == name && !v.managed).ok_or("That volume no longer exists.")?.size.unwrap_or(0);
+    store_point(d, new_point(name, kind, "", capture, size))?;
+    let keep = d.recovery.policies.get(name).map_or(5, |p| p.policy.before_change.keep.max(1));
+    let remove: Vec<_> = d.recovery.points.iter().filter(|p| p.source == name && p.kind.automatic()).skip(keep as usize).map(|p| p.id.clone()).collect();
+    for id in remove {
+        remove_point(d, &id);
     }
+    Ok(())
+}
+
+pub(crate) fn before_edit(name: &str) -> Result<(), String> {
+    let capture = capture_of(&QuiesceSpec::default(), &writer_names(name));
+    with(|d| {
+        let s = &d.recovery;
+        if s.jobs.iter().any(|j| j.running() && j.volume == name) {
+            return Err(format!("{name} is busy; wait for the volume operation to finish."));
+        }
+        if s.policies.get(name).is_some_and(|p| p.policy.before_change.enabled) && !s.last_edit.get(name).is_some_and(|t| now_secs() - t < 600) {
+            automatic(d, name, SavePointKind::BeforeEdit, capture)?;
+            d.recovery.last_edit.insert(name.into(), now_secs());
+        }
+        Ok(())
+    })
+}
+
+pub(crate) fn remove(name: &str) -> Result<(), String> {
+    with(|d| {
+        let volume = d.volumes.iter().find(|v| v.name == name && !v.managed).ok_or("That volume does not exist.")?;
+        if volume.ref_count.unwrap_or(0) > 0 || d.recovery.jobs.iter().any(|j| j.running() && j.volume == name) {
+            return Err(format!("{name} is in use."));
+        }
+        if d.recovery.policies.get(name).is_some_and(|p| p.policy.before_change.enabled) {
+            automatic(d, name, SavePointKind::BeforeDelete, capture(Consistency::Idle, false, &[]))?;
+        }
+        d.volumes.retain(|v| v.name != name);
+        d.recovery.last_edit.remove(name);
+        drop_volume_tree(d.recovery.engine, name);
+        Ok(())
+    })
 }
 
 /// The ids retention removes from `items` (created, id), newest first: the newest `keep_last` stay, older ones go once
@@ -354,7 +390,7 @@ pub fn handle(cmd: &str, args: &Value) -> Result<String, String> {
                 points
             }))
         }
-        "volume_savepoint_delete" => match remove_point(&arg_str(args, "id")) {
+        "volume_savepoint_delete" => match with(|d| remove_point(d, &arg_str(args, "id"))) {
             Some(_) => {
                 emit(cd_models::events::CHANGED, &());
                 ok(())
@@ -368,7 +404,11 @@ pub fn handle(cmd: &str, args: &Value) -> Result<String, String> {
         })),
         "volume_backup_delete" => {
             let id = arg_str(args, "id");
-            match state(|s| s.backups.iter().position(|b| b.id == id).map(|i| s.backups.remove(i))) {
+            match state(|s| s.backups.iter().position(|b| b.id == id).map(|i| {
+                s.secrets.remove(&id);
+                drop_volume_tree(s.engine, &format!("backup:{id}"));
+                s.backups.remove(i)
+            })) {
                 Some(_) => ok(()),
                 None => Err("That backup no longer exists.".to_string()),
             }

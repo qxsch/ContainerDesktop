@@ -38,7 +38,7 @@ fn restore_intent(backup: &BackupRecord) -> RestoreIntent {
     }
 }
 
-fn confirm_delete(store: Store, backup: BackupRecord, reload: Callback<()>) {
+fn confirm_delete(store: Store, backup: BackupRecord) {
     let id = backup.id.clone();
     let message = if backup.registry.trim().is_empty() {
         format!("The backup of {} from {} is deleted for good.", backup.volume, datetime(backup.created))
@@ -54,7 +54,7 @@ fn confirm_delete(store: Store, backup: BackupRecord, reload: Callback<()>) {
             match api::volume_backup_delete(&id).await {
                 Ok(()) => {
                     store.toast(ToastKind::Ok, "Backup deleted");
-                    reload.run(());
+                    store.volume_rev.update(|n| *n += 1);
                 }
                 Err(e) => store.toast(ToastKind::Bad, e),
             }
@@ -77,20 +77,6 @@ fn reveal_folder(store: Store) {
 #[component]
 pub fn BackupsTab(volume: String) -> impl IntoView {
     let store = expect_context::<Store>();
-    let backups: RwSignal<Option<Result<Vec<BackupRecord>, String>>> = RwSignal::new(None);
-    let load = Callback::new(move |_: ()| {
-        leptos::task::spawn_local(async move {
-            backups.try_set(Some(api::volume_backups().await));
-        });
-    });
-    // Runs once, and again whenever a job finishes (a backup, a deletion, a scheduled run).
-    Effect::new(move |_| {
-        store.volume_rev.track();
-        load.run(());
-    });
-
-    let name = volume.clone();
-    let rows = Memo::new(move |_| backups.get().map(|r| r.map(|list| backups_of(list, &name))));
     let busy = {
         let volume = volume.clone();
         move || store.volume_jobs.with(|jobs| busy_volume(jobs, &volume))
@@ -98,7 +84,7 @@ pub fn BackupsTab(volume: String) -> impl IntoView {
     let create_for = volume.clone();
     view! {
         <div class="vd-toolbar">
-            <p class="muted">"A backup is an archive file kept outside the engine, so it survives a reset or reinstall. It can be compressed, encrypted and copied to a registry."</p>
+            <p class="muted">"Keep a compressed or encrypted archive outside the engine, locally or in a registry."</p>
             <div class="vd-toolbar-actions">
                 <button class="btn" title="Show the backup folder" on:click=move |_| reveal_folder(store)><Icon name="folder" size=15/>"Backup folder"</button>
                 <button class="btn primary" disabled=busy on:click=move |_| store.volume_dialog.set(Some(VolumeDialog::Backup(create_for.clone())))>
@@ -106,6 +92,72 @@ pub fn BackupsTab(volume: String) -> impl IntoView {
                 </button>
             </div>
         </div>
+        <BackupList volume=volume/>
+    }
+}
+
+#[component]
+pub fn BackupCatalog() -> impl IntoView {
+    let store = expect_context::<Store>();
+    let reference = RwSignal::new(String::new());
+    let error = RwSignal::new(None);
+    let from_registry = move |_| {
+        let reference = reference.get_untracked().trim().to_string();
+        match parse_reference(&reference) {
+            Ok(parsed) if parsed.tag.is_some() || parsed.digest.is_some() => {
+                store.volume_dialog.set(Some(VolumeDialog::Restore(RestoreIntent {
+                    label: reference.clone(),
+                    source: RestoreSource::Registry { reference },
+                    volume: String::new(),
+                    encrypted: false,
+                    import: false,
+                    only_new: false,
+                })));
+            }
+            Ok(_) => error.set(Some("Include the backup tag or digest.".into())),
+            Err(e) => error.set(Some(e)),
+        }
+    };
+    view! {
+        <DialogFrame title="Volume backups".to_string()>
+            <div class="modal-body pad">
+                <div class="field">
+                    <label class="field-label">"Restore a registry copy by tag or digest"</label>
+                    <div class="vd-inline">
+                        <input class="input mono" placeholder="ghcr.io/team/backups:volume-tag" spellcheck="false" on:input=move |ev| reference.set(event_target_value(&ev))/>
+                        <button class="btn" on:click=from_registry>"From registry"</button>
+                    </div>
+                    <FormError error=error/>
+                </div>
+                <BackupList/>
+            </div>
+            <div class="modal-actions pad">
+                <button class="btn" on:click=move |_| reveal_folder(store)>"Backup folder"</button>
+                <button class="btn" on:click=move |_| close_dialog(store)>"Close"</button>
+            </div>
+        </DialogFrame>
+    }
+}
+
+#[component]
+fn BackupList(#[prop(optional)] volume: Option<String>) -> impl IntoView {
+    let store = expect_context::<Store>();
+    let rows = RwSignal::new(None::<Result<Vec<BackupRecord>, String>>);
+    let show_source = volume.is_none();
+    Effect::new(move |_| {
+        let rev = store.volume_rev.get();
+        let volume = volume.clone();
+        leptos::task::spawn_local(async move {
+            let result = api::volume_backups().await;
+            if store.volume_rev.get_untracked() == rev {
+                rows.try_set(Some(result.map(|list| match volume {
+                    Some(name) => backups_of(list, &name),
+                    None => list,
+                })));
+            }
+        });
+    });
+    view! {
         {move || match rows.get() {
             None => view! { <Spinner label="Loading backups…"/> }.into_any(),
             Some(Err(e)) => note("warn", "alert", format!("Cannot list the backups: {e}")).into_any(),
@@ -113,16 +165,16 @@ pub fn BackupsTab(volume: String) -> impl IntoView {
                 <div class="drawer-empty">
                     <Icon name="database" size=26/>
                     <strong>"No backups yet"</strong>
-                    <span class="muted">"Create one now, or turn on a schedule."</span>
+                    <span class="muted">"Open a volume to create a backup or turn on a schedule."</span>
                 </div>
             }.into_any(),
-            Some(Ok(list)) => view! { <BackupTable backups=list reload=load/> }.into_any(),
+            Some(Ok(list)) => view! { <BackupTable backups=list show_source=show_source/> }.into_any(),
         }}
     }
 }
 
 #[component]
-fn BackupTable(backups: Vec<BackupRecord>, reload: Callback<()>) -> impl IntoView {
+fn BackupTable(backups: Vec<BackupRecord>, show_source: bool) -> impl IntoView {
     let store = expect_context::<Store>();
     view! {
         <div class="vd-list">
@@ -137,14 +189,14 @@ fn BackupTable(backups: Vec<BackupRecord>, reload: Callback<()>) -> impl IntoVie
                     <div class="vd-item">
                         <div class="vd-item-head">
                             <div class="vd-item-title">
-                                <strong>{when(b.created)}</strong>
+                                <strong>{show_source.then(|| format!("{} · ", b.volume))}{when(b.created)}</strong>
                                 <span class="faint">{origin_label(b.origin)}{(!b.note.is_empty()).then(|| format!(" · {}", b.note))}</span>
                             </div>
                             <div class="row-actions">
                                 <button class="btn sm" disabled=busy title=if only_registry { "Pull the archive from the registry and restore it" } else { "Restore this backup" } on:click=move |_| store.volume_dialog.set(Some(VolumeDialog::Restore(restore_intent(&restore))))>
                                     <Icon name="history" size=14/>"Restore"
                                 </button>
-                                <button class="btn sm ghost icon-only" title="Delete backup" on:click=move |_| confirm_delete(store, delete.clone(), reload)>
+                                <button class="btn sm ghost icon-only" disabled=busy title="Delete backup" on:click=move |_| confirm_delete(store, delete.clone())>
                                     <Icon name="trash" size=14/>
                                 </button>
                             </div>

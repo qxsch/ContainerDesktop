@@ -82,9 +82,9 @@ pub fn capture_note(capture: &CaptureInfo) -> String {
     match capture.consistency {
         Consistency::Live => "Live copy: files may be half written.".to_string(),
         Consistency::Paused if capture.flushed => format!("Containers were paused after their flush commands ran{who}"),
-        Consistency::Paused => format!("Containers were paused, but nothing asked them to write out what they hold in memory{who}"),
+        Consistency::Paused => format!("Containers were paused without a successful flush command for every writer{who}"),
         Consistency::Stopped => format!("Containers were stopped for the copy and started again{who}"),
-        Consistency::Idle => "Nothing was using the volume.".to_string(),
+        Consistency::Idle => "No running container had a writable mount.".to_string(),
     }
 }
 
@@ -180,16 +180,23 @@ pub fn close_dialog(store: Store) {
 pub fn submit_job(store: Store, busy: RwSignal<bool>, error: RwSignal<Option<String>>, start: impl Future<Output = Result<String, String>> + 'static) {
     busy.set(true);
     error.set(None);
-    let shown = store.volume_dialog.get_untracked();
+    let scope = store.engine_scope();
     leptos::task::spawn_local(async move {
+        if store.engine_scope() != scope {
+            return;
+        }
         match start.await {
             Ok(_) => {
-                if store.volume_dialog.get_untracked() == shown {
+                if !busy.is_disposed() && store.engine_scope() == scope {
                     store.volume_dialog.set(None);
                 }
             }
             Err(e) => {
-                error.try_set(Some(e));
+                if error.is_disposed() {
+                    store.toast(ToastKind::Bad, format!("Cannot start volume operation: {e}"));
+                } else {
+                    error.set(Some(e));
+                }
                 busy.try_set(false);
             }
         }
@@ -527,7 +534,7 @@ pub fn TargetPicker(state: TargetState) -> impl IntoView {
                 </label>
             </div>
             <input class="input mono" placeholder="Registry repository, for example ghcr.io/me/volume-backups (optional)" spellcheck="false" prop:value=move || state.registry.get() on:input=move |ev| state.registry.set(event_target_value(&ev))/>
-            <p class="field-hint">"A registry copy uses the credentials stored by docker login. Container Desktop never reads them. Retention never deletes from the registry."</p>
+            <p class="field-hint">"Uses access configured in Images → Registries. Retention never deletes registry copies."</p>
         </div>
     }
 }

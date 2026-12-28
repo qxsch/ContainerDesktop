@@ -14,7 +14,9 @@ const MAX_JOBS: usize = 60;
 pub fn merge_job(list: &mut Vec<VolumeJob>, job: VolumeJob) -> Option<VolumeJobState> {
     if let Some(slot) = list.iter_mut().find(|j| j.id == job.id) {
         let before = slot.state;
-        *slot = job;
+        if slot.running() {
+            *slot = job;
+        }
         return Some(before);
     }
     let at = list.iter().position(|j| j.started_ms < job.started_ms).unwrap_or(list.len());
@@ -83,16 +85,22 @@ pub fn on_job(store: Store, job: VolumeJob) {
 
 /// Reads the jobs the backend still knows, such as those that ran while the window was closed.
 pub async fn load_jobs(store: Store) {
-    if let Ok(list) = api::volume_jobs().await {
-        store.volume_jobs.update(|jobs| merge_loaded(jobs, list));
+    let scope = store.engine_scope();
+    let result = api::volume_jobs().await;
+    if store.engine_scope() == scope && store.status.with_untracked(|s| s.connected) {
+        match result {
+            Ok(list) => store.volume_jobs.update(|jobs| merge_loaded(jobs, list)),
+            Err(e) => store.toast(ToastKind::Bad, format!("Cannot load volume jobs: {e}")),
+        }
     }
 }
 
 pub async fn refresh_savepoints(store: Store) {
-    if let Ok(list) = api::volume_savepoints().await {
-        if store.volume_savepoints.with_untracked(|s| s.as_ref() != Some(&list)) {
-            store.volume_savepoints.set(Some(list));
-        }
+    let scope = store.engine_scope();
+    let rev = store.volume_rev.get_untracked();
+    let result = api::volume_savepoints().await;
+    if store.engine_scope() == scope && store.volume_rev.get_untracked() == rev && store.volume_savepoints.with_untracked(|s| s.as_ref() != Some(&result)) {
+        store.volume_savepoints.set(Some(result));
     }
 }
 
@@ -272,6 +280,8 @@ mod tests {
         assert_eq!(merge_job(&mut list, done), Some(VolumeJobState::Running));
         assert_eq!(ids(&list), ["b", "a"]);
         assert_eq!(list[1].error, "disk full");
+        merge_job(&mut list, job("a", 100, VolumeJobState::Running));
+        assert!(!list[1].running(), "late progress must not reopen a failed job");
     }
 
     #[test]

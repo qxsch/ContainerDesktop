@@ -8,7 +8,7 @@ fn check_name(name: &str) -> Result<String, String> {
     if name.is_empty() {
         return Err("Give the new volume a name.".to_string());
     }
-    let valid = name.len() <= 128 && name.starts_with(|c: char| c.is_ascii_alphanumeric()) && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
+    let valid = name.len() <= 200 && valid_object_name(name) && !is_save_point_volume(name);
     if !valid {
         return Err(format!("“{name}” is not a valid volume name. Use letters, digits, _ . and -, starting with a letter or digit."));
     }
@@ -33,8 +33,9 @@ pub(super) fn clone(req: CloneRequest) -> Result<String, String> {
     let q = quiesce(&req.quiesce, &writer_names(&req.source));
     let size = volume_size(&req.source);
     let title = format!("Clone {} to {name}", req.source);
-    Ok(Job::new(VolumeJobKind::Clone, &req.source, title, size).run(q, steps("Copying files", 4), move || {
-        add_volume(&name, size, false);
+    Ok(Job::new(VolumeJobKind::Clone, &req.source, title, size).run(q, steps("Copying files", 4), move |d| {
+        add_volume(d, &name, size, false)?;
+        copy_volume_tree(d.recovery.engine, &req.source, &name, false);
         Ok(format!("Created the volume {name}"))
     }))
 }
@@ -48,10 +49,10 @@ pub(super) fn savepoint(req: SavePointRequest) -> Result<String, String> {
     let size = volume_size(&req.volume);
     let volume = req.volume.clone();
     let note = req.note.trim().to_string();
-    Ok(Job::new(VolumeJobKind::SavePoint, &volume, format!("Save point of {volume}"), size).run(q, steps("Copying files", 4), move || {
+    Ok(Job::new(VolumeJobKind::SavePoint, &volume, format!("Save point of {volume}"), size).run(q, steps("Copying files", 4), move |d| {
         let point = new_point(&volume, SavePointKind::Manual, &note, capture, size);
         let result = format!("Save point {} created", short(&point.id));
-        store_point(point);
+        store_point(d, point)?;
         Ok(result)
     }))
 }
@@ -108,17 +109,17 @@ fn backup_record(volume: &str, origin: BackupOrigin, note: &str, compression: Ba
         sha256: hex(64),
         local: target.local,
         registry: if registry.is_empty() { String::new() } else { registry_reference(registry, volume, &stamp()) },
-        context: "default".to_string(),
+        context: String::new(),
     }
 }
 
-fn store_backup(record: BackupRecord, encryption: &EncryptionSpec) {
-    state(|s| {
-        if let EncryptionSpec::Passphrase { passphrase } = encryption {
-            s.secrets.insert(record.id.clone(), passphrase.expose().to_string());
-        }
-        s.backups.insert(0, record);
-    });
+fn store_backup(s: &mut State, mut record: BackupRecord, encryption: &EncryptionSpec) {
+    if let EncryptionSpec::Passphrase { passphrase } = encryption {
+        s.secrets.insert(record.id.clone(), passphrase.expose().to_string());
+    }
+    record.context = s.engine.context().name;
+    copy_volume_tree(s.engine, &record.volume, &format!("backup:{}", record.id), false);
+    s.backups.insert(0, record);
 }
 
 fn where_saved(record: &BackupRecord) -> String {
@@ -140,10 +141,10 @@ pub(super) fn backup(req: BackupRequest) -> Result<String, String> {
     let raw = volume_size(&req.volume);
     let work = backup_work(req.compression, req.encryption.kind(), &req.target);
     let volume = req.volume.clone();
-    Ok(Job::new(VolumeJobKind::Backup, &volume, format!("Back up {volume}"), raw).run(q, work, move || {
+    Ok(Job::new(VolumeJobKind::Backup, &volume, format!("Back up {volume}"), raw).run(q, work, move |d| {
         let record = backup_record(&volume, BackupOrigin::Manual, req.note.trim(), req.compression, &req.encryption, &req.target, capture, raw);
         let result = where_saved(&record);
-        store_backup(record, &req.encryption);
+        store_backup(&mut d.recovery, record, &req.encryption);
         Ok(result)
     }))
 }
@@ -168,7 +169,7 @@ pub(super) fn export(req: ExportRequest) -> Result<String, String> {
         work.push("Encrypting".to_string());
     }
     work.push("Writing the file".to_string());
-    Ok(Job::new(VolumeJobKind::Export, &req.volume, format!("Export {}", req.volume), size).run(q, work, move || Ok(path)))
+    Ok(Job::new(VolumeJobKind::Export, &req.volume, format!("Export {}", req.volume), size).run(q, work, move |_| Ok(path)))
 }
 
 // ---------------------------------------------------------------- restore and import
@@ -294,21 +295,27 @@ pub(super) fn restore(req: RestoreRequest) -> Result<String, String> {
 
     let mode = req.mode;
     let size = source.size;
-    Ok(Job::new(source.kind, &target, title, size).run(q, work, move || {
+    let tree = match req.source {
+        RestoreSource::SavePoint { id } => format!("cdsp-{id}"),
+        RestoreSource::Backup { id } => format!("backup:{id}"),
+        RestoreSource::Registry { reference } => state(|s| s.backups.iter().find(|b| b.registry == reference).map(|b| format!("backup:{}", b.id))).unwrap_or_default(),
+        RestoreSource::File { .. } => String::new(),
+    };
+    Ok(Job::new(source.kind, &target, title, size).run(q, work, move |d| {
         if wrong {
             return Err("Cannot decrypt the archive: wrong passphrase or secret key.".to_string());
         }
         if mode.overwrites() {
             let kind = if imported { SavePointKind::BeforeImport } else { SavePointKind::BeforeRestore };
-            let note = if imported { "Taken before importing an archive" } else { "Taken before restoring" };
-            let capture = capture_of(&QuiesceSpec::default(), &writers);
-            store_point(new_point(&target, kind, note, capture, volume_size(&target)));
-            let merged = volume_size(&target).max(size);
-            let new_size = if mode == RestoreMode::Merge { merged } else { size };
-            with(|d| d.volumes.iter_mut().filter(|v| v.name == target).for_each(|v| v.size = Some(new_size)));
+            let consistency = if writers.is_empty() { Consistency::Idle } else { Consistency::Stopped };
+            automatic(d, &target, kind, CaptureInfo { consistency, containers: writers, flushed: false })?;
+            let volume = d.volumes.iter_mut().find(|v| v.name == target).ok_or("The volume no longer exists.")?;
+            volume.size = Some(if mode == RestoreMode::Merge { volume.size.unwrap_or(0).max(size) } else { size });
+            d.recovery.last_edit.remove(&target);
         } else {
-            add_volume(&target, size, false);
+            add_volume(d, &target, size, false)?;
         }
+        copy_volume_tree(d.recovery.engine, &tree, &target, mode == RestoreMode::Merge);
         Ok(format!("Restored into {target}"))
     }))
 }
@@ -331,46 +338,47 @@ fn mark_running(volume: &str, plan: PlanKind) -> Result<(), String> {
     })
 }
 
-fn finish_status(volume: &str, plan: PlanKind, result: &Result<String, String>) {
+fn finish_status(s: &mut State, volume: &str, plan: PlanKind, result: &Result<String, String>) {
     let now = now_secs();
-    state(|s| {
-        let Some(PolicyView { policy, savepoints, backups }) = s.policies.get_mut(volume) else { return };
-        let (status, enabled, hours) = match plan {
-            PlanKind::SavePoints => (savepoints, policy.savepoints.enabled, policy.savepoints.every_hours),
-            PlanKind::Backups => (backups, policy.backups.enabled, policy.backups.every_hours),
-        };
-        status.running = false;
-        status.last_run = Some(now);
-        match result {
-            Ok(_) => {
-                status.last_ok = Some(now);
-                status.last_error.clear();
-                status.failures = 0;
-            }
-            Err(why) => {
-                status.last_error = why.clone();
-                status.failures += 1;
-            }
+    let Some(PolicyView { policy, savepoints, backups }) = s.policies.get_mut(volume) else { return };
+    let (status, enabled, hours) = match plan {
+        PlanKind::SavePoints => (savepoints, policy.savepoints.enabled, policy.savepoints.every_hours),
+        PlanKind::Backups => (backups, policy.backups.enabled, policy.backups.every_hours),
+    };
+    status.running = false;
+    status.last_run = Some(now);
+    match result {
+        Ok(_) => {
+            status.last_ok = Some(now);
+            status.last_error.clear();
+            status.failures = 0;
         }
-        status.next_run = enabled.then(|| now + i64::from(hours) * HOUR);
-    });
+        Err(why) => {
+            status.last_error = why.clone();
+            status.failures += 1;
+        }
+    }
+    status.next_run = enabled.then(|| now + i64::from(hours) * HOUR);
 }
 
-fn prune_points(volume: &str, retention: Retention) -> usize {
-    let mut items: Vec<(i64, String)> = state(|s| s.points.iter().filter(|p| p.source == volume && p.kind == SavePointKind::Scheduled).map(|p| (p.created, p.id.clone())).collect());
+fn prune_points(d: &mut Demo, volume: &str, retention: Retention) -> usize {
+    let mut items: Vec<(i64, String)> = d.recovery.points.iter().filter(|p| p.source == volume && p.kind == SavePointKind::Scheduled).map(|p| (p.created, p.id.clone())).collect();
     items.sort_by(|a, b| b.0.cmp(&a.0));
     let gone = expired(&items, retention, now_secs());
     gone.iter().for_each(|id| {
-        remove_point(id);
+        remove_point(d, id);
     });
     gone.len()
 }
 
-fn prune_backups(volume: &str, retention: Retention) -> usize {
-    let mut items: Vec<(i64, String)> = state(|s| s.backups.iter().filter(|b| b.volume == volume && b.origin == BackupOrigin::Schedule).map(|b| (b.created, b.id.clone())).collect());
+fn prune_backups(s: &mut State, volume: &str, retention: Retention) -> usize {
+    let mut items: Vec<(i64, String)> = s.backups.iter().filter(|b| b.volume == volume && b.origin == BackupOrigin::Schedule).map(|b| (b.created, b.id.clone())).collect();
     items.sort_by(|a, b| b.0.cmp(&a.0));
     let gone = expired(&items, retention, now_secs());
-    state(|s| s.backups.retain(|b| !gone.contains(&b.id)));
+    for id in &gone {
+        drop_volume_tree(s.engine, &format!("backup:{id}"));
+    }
+    s.backups.retain(|b| !gone.contains(&b.id));
     gone.len()
 }
 
@@ -392,7 +400,7 @@ pub(super) fn run_plan(volume: &str, plan: PlanKind) -> Result<String, String> {
     let q = quiesce(&policy.quiesce, &writers);
     let raw = volume_size(volume);
     let owner = volume.to_string();
-    let end = move |result: &Result<String, String>| finish_status(&owner, plan, result);
+    let end = move |s: &mut State, result: &Result<String, String>| finish_status(s, &owner, plan, result);
     let volume = volume.to_string();
     Ok(match plan {
         PlanKind::SavePoints => {
@@ -400,11 +408,11 @@ pub(super) fn run_plan(volume: &str, plan: PlanKind) -> Result<String, String> {
             Job::new(VolumeJobKind::SavePoint, &volume, format!("Scheduled save point of {volume}"), raw)
                 .scheduled()
                 .on_end(end)
-                .run(q, steps("Copying files", 4), move || {
+                .run(q, steps("Copying files", 4), move |d| {
                     let point = new_point(&volume, SavePointKind::Scheduled, "", capture, raw);
                     let result = format!("Save point {} created", short(&point.id));
-                    store_point(point);
-                    Ok(format!("{result}{}", removed(prune_points(&volume, retention), "save point")))
+                    store_point(d, point)?;
+                    Ok(format!("{result}{}", removed(prune_points(d, &volume, retention), "save point")))
                 })
         }
         PlanKind::Backups => {
@@ -417,15 +425,15 @@ pub(super) fn run_plan(volume: &str, plan: PlanKind) -> Result<String, String> {
             Job::new(VolumeJobKind::Backup, &volume, format!("Scheduled backup of {volume}"), raw)
                 .scheduled()
                 .on_end(end)
-                .run(q, work, move || {
+                .run(q, work, move |d| {
                     let registry = plan.target.registry.trim();
                     if !registry.is_empty() && !registry.starts_with("localhost") {
                         return Err(REGISTRY_DENIED.to_string());
                     }
                     let record = backup_record(&volume, BackupOrigin::Schedule, "", plan.compression, &encryption, &plan.target, capture, raw);
                     let result = where_saved(&record);
-                    store_backup(record, &encryption);
-                    Ok(format!("{result}{}", removed(prune_backups(&volume, plan.retention), "backup")))
+                    store_backup(&mut d.recovery, record, &encryption);
+                    Ok(format!("{result}{}", removed(prune_backups(&mut d.recovery, &volume, plan.retention), "backup")))
                 })
         }
     })
