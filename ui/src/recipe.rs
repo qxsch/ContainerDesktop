@@ -26,6 +26,9 @@ pub enum Net {
     Offline,
     Allowlist,
     Denylist,
+    /// Every public destination: a firewall that allows by default, with DNS. Only for the build
+    /// network; private networks stay blocked.
+    Open,
     /// A policy with rules, kept in [`Recipe::policy`]; only for the runtime network.
     Policy(policy::Mode),
     /// Another mode, or a policy the editor cannot keep losslessly. The text is the mode.
@@ -143,6 +146,22 @@ fn net(value: Option<&Value>) -> (Net, Vec<String>) {
     }
 }
 
+/// The build network, which may also allow every public destination.
+fn build_net(value: Option<&Value>) -> (Net, Vec<String>) {
+    match value.and_then(Value::as_mapping) {
+        Some(map) if *map == open_policy() => (Net::Open, Vec::new()),
+        _ => net(value),
+    }
+}
+
+fn open_policy() -> Mapping {
+    let mut map = Mapping::new();
+    map.insert("mode".into(), "firewall".into());
+    map.insert("default".into(), "allow".into());
+    map.insert("dns".into(), true.into());
+    map
+}
+
 /// The runtime network, which may also be a policy with rules.
 fn runtime_net(value: Option<&Value>) -> (Net, Vec<String>, Policy) {
     let rules = value.and_then(Value::as_mapping).and_then(|map| {
@@ -161,6 +180,7 @@ fn net_value(net: &Net, domains: &[String], rules: &Policy) -> Option<Value> {
         Net::Offline => "none",
         Net::Allowlist => "allowlist",
         Net::Denylist => "denylist",
+        Net::Open => return Some(Value::Mapping(open_policy())),
         Net::Policy(mode) => return Some(rules.to_value(*mode, domains)),
         Net::Inherit | Net::Advanced(_) => return None,
     };
@@ -254,7 +274,7 @@ impl Recipe {
         if let Some(build) = mapping(raw.get("build"), "build")? {
             r.packages = list(build.get("packages"), "build.packages")?;
             r.npm = list(build.get("npm"), "build.npm")?;
-            (r.build_network, r.build_domains) = net(build.get("network"));
+            (r.build_network, r.build_domains) = build_net(build.get("network"));
             r.build_env = pairs(build.get("environment"), "build.environment")?;
         }
         r.environment = pairs(raw.get("environment"), "environment")?;
@@ -488,7 +508,7 @@ impl Recipe {
                 self.agent = "GitHub Copilot CLI".into();
                 merge(&mut self.packages, &["nodejs", "npm", "git"]);
                 merge(&mut self.npm, &["@github/copilot"]);
-                if !matches!(self.build_network, Net::Advanced(_)) {
+                if !matches!(self.build_network, Net::Advanced(_) | Net::Open) {
                     self.build_network = Net::Allowlist;
                     merge(&mut self.build_domains, &[ALPINE_MIRROR, NPM_REGISTRY]);
                 }
@@ -508,7 +528,7 @@ pub const NPM_REGISTRY: &str = "registry.npmjs.org";
 
 /// Build hosts that the chosen packages need but the build network does not allow yet.
 pub fn build_suggestions(r: &Recipe) -> Vec<&'static str> {
-    if matches!(r.build_network, Net::Advanced(_)) {
+    if matches!(r.build_network, Net::Advanced(_) | Net::Open) {
         return Vec::new();
     }
     let allowed = |host: &str| r.build_network == Net::Allowlist && r.build_domains.iter().any(|d| d == host);
@@ -824,6 +844,20 @@ custom: kept
         recipe.preset(Preset::Shell);
         assert_eq!((recipe.agent.as_str(), recipe.command.len()), ("Shell", 2));
         assert!(recipe.to_yaml().contains("  network:\n    mode: allowlist\n    domains: [dl-cdn.alpinelinux.org, registry.npmjs.org]"));
+    }
+
+    #[test]
+    fn build_network_can_allow_everything() {
+        let mut recipe = Recipe::parse("build:\n  packages: [git]\n  network: {dns: true, default: allow, mode: firewall}").unwrap();
+        assert_eq!(recipe.build_network, Net::Open);
+        assert!(build_suggestions(&recipe).is_empty() && recipe.preserved().is_empty() && recipe.check().is_ok());
+        recipe.preset(Preset::Copilot);
+        assert_eq!(recipe.build_network, Net::Open);
+        let yaml = recipe.to_yaml();
+        assert!(yaml.contains("  network:\n    mode: firewall\n    default: allow\n    dns: true"), "{yaml}");
+        assert_eq!(Recipe::parse(&yaml).unwrap().build_network, Net::Open);
+        let narrower = Recipe::parse("build:\n  network: {mode: firewall, default: allow}").unwrap();
+        assert_eq!(narrower.build_network, Net::Advanced("firewall".into()));
     }
 
     #[test]
