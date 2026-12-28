@@ -849,7 +849,7 @@ pub(super) fn visual(draft: RwSignal<Draft>, visual: RwSignal<bool>, check: RwSi
                 <span class="field-label">"Presets"</span>
                 <button type="button" class="btn sm" title="An interactive shell as the agent" on:click=move |_| preset(Preset::Shell)>
                     <Icon name="terminal" size=14/>"Shell"</button>
-                <button type="button" class="btn sm" title="Installs GitHub Copilot CLI with Node.js and Git while building" on:click=move |_| preset(Preset::Copilot)>
+                <button type="button" class="btn sm" title="Installs GitHub Copilot CLI with Node.js and Git while building, and requires HTTPS to GitHub's sign-in and Copilot API hosts at runtime" on:click=move |_| preset(Preset::Copilot)>
                     <Icon name="rocket" size=14/>"GitHub Copilot CLI"</button>
             </div>
             {move || { let keys = kept.get(); (!keys.is_empty()).then(|| view! {

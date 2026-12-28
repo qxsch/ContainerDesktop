@@ -58,6 +58,9 @@ requiredHttps:
   - github.com
   - api.github.com
   - api.githubcopilot.com
+  - api.individual.githubcopilot.com
+  - api.business.githubcopilot.com
+  - api.enterprise.githubcopilot.com
 ```
 
 ```powershell
@@ -73,7 +76,7 @@ cdsbx attach assistant
 
 The first build is **docker → ghcp**. It keeps the private engine and Docker's resource defaults. The second is **dev → ghcp-dev**: the very same recipe, without Docker. `--extends` can also name an installed custom profile. Omit `extends` from the file to require the person building it to select a parent. `--name` controls the registered name, not the executable. Building a different recipe under an existing name replaces that registration after approval; it never upgrades a running sandbox in place.
 
-**Do not treat the example host list as a universal vendor allowlist.** `github.com` covers GitHub's OAuth login host, `api.github.com` covers account APIs and `api.githubcopilot.com` is an example inference destination. Your plan, enterprise routing, login redirects, update checks and package installation can require other hosts. Check [GitHub's allowlist](https://docs.github.com/en/copilot/reference/copilot-allowlist-reference) and [Linux prerequisites](https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/install-copilot-cli) first. Review denials, then add just the destinations you need to the correct section. For a company registry, use its hostname and set `build.environment.NPM_CONFIG_REGISTRY` to its HTTPS URL. Do not put credentials in URLs or environment variables.
+**Do not treat the example host list as a universal vendor allowlist.** `github.com` hosts GitHub's device-flow sign-in (`/login/*`), `api.github.com` the account and Copilot token APIs (`/user`, `/copilot_internal/*`), and `api.githubcopilot.com` plus `api.{individual,business,enterprise}.githubcopilot.com` serve inference for each plan. This is the same list the editor's **GitHub Copilot CLI** preset adds to `requiredHttps`, and it also opens an offline or allowlist runtime network to them. Telemetry (`collector.github.com`, `copilot-telemetry.githubusercontent.com`) and experimentation (`default.exp-tas.com`) are left out and are denied. GHE.com data residency uses `SUBDOMAIN.ghe.com` and its subdomains instead. Enterprise routing, login redirects, update checks and package installation can require other hosts. Check [GitHub's allowlist](https://docs.github.com/en/copilot/reference/copilot-allowlist-reference) and [Linux prerequisites](https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/install-copilot-cli) first. Review denials, then add just the destinations you need to the correct section. For a company registry, use its hostname and set `build.environment.NPM_CONFIG_REGISTRY` to its HTTPS URL. Do not put credentials in URLs or environment variables.
 
 For a different agent, change the install instructions, command and required hosts. For example, this separate user recipe illustrates an npm-based Claude Code environment. Confirm current [installation](https://code.claude.com/docs/en/setup) and [network requirements](https://code.claude.com/docs/en/network-config) for your provider and authentication method. Nothing in `cdsbx` interprets the tool name.
 

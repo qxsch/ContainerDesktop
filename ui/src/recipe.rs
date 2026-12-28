@@ -529,6 +529,20 @@ impl Recipe {
                     self.build_network = Net::Allowlist;
                     merge(&mut self.build_domains, &[ALPINE_MIRROR, NPM_REGISTRY]);
                 }
+                // Lockdown forbids networking; every other mode must reach the required hosts.
+                if !self.lockdown {
+                    merge(&mut self.required_https, &COPILOT_HOSTS);
+                    match self.network {
+                        Net::Offline => {
+                            self.network = Net::Allowlist;
+                            merge(&mut self.domains, &COPILOT_HOSTS);
+                        }
+                        Net::Allowlist | Net::Policy(policy::Mode::Hybrid | policy::Mode::Brokered) => {
+                            merge(&mut self.domains, &COPILOT_HOSTS)
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
     }
@@ -542,6 +556,17 @@ pub enum Preset {
 
 pub const ALPINE_MIRROR: &str = "dl-cdn.alpinelinux.org";
 pub const NPM_REGISTRY: &str = "registry.npmjs.org";
+/// What GitHub Copilot CLI needs at runtime, per GitHub's Copilot allowlist: device-flow sign-in on
+/// github.com, account and token APIs on api.github.com, and inference on the Copilot API host for
+/// each plan. Telemetry hosts are left out.
+pub const COPILOT_HOSTS: [&str; 6] = [
+    "github.com",
+    "api.github.com",
+    "api.githubcopilot.com",
+    "api.individual.githubcopilot.com",
+    "api.business.githubcopilot.com",
+    "api.enterprise.githubcopilot.com",
+];
 
 /// Build hosts that the chosen packages need but the build network does not allow yet.
 pub fn build_suggestions(r: &Recipe) -> Vec<&'static str> {
@@ -861,6 +886,26 @@ custom: kept
         recipe.preset(Preset::Shell);
         assert_eq!((recipe.agent.as_str(), recipe.command.len()), ("Shell", 2));
         assert!(recipe.to_yaml().contains("  network:\n    mode: allowlist\n    domains: [dl-cdn.alpinelinux.org, registry.npmjs.org]"));
+        assert_eq!(recipe.required_https, COPILOT_HOSTS);
+        assert_eq!(recipe.network, Net::Inherit);
+    }
+
+    #[test]
+    fn the_copilot_preset_opens_the_runtime_network_to_its_hosts() {
+        let copilot = |yaml: &str| {
+            let mut recipe = Recipe::parse(yaml).unwrap();
+            recipe.preset(Preset::Copilot);
+            assert!(recipe.check().is_ok(), "{yaml}");
+            recipe
+        };
+        let offline = copilot("network: {mode: none}");
+        assert_eq!((offline.network, offline.domains), (Net::Allowlist, COPILOT_HOSTS.map(String::from).to_vec()));
+        let listed = copilot("network: {mode: allowlist, domains: [example.org]}");
+        assert_eq!(listed.domains.len(), 1 + COPILOT_HOSTS.len());
+        let hybrid = copilot("network: {mode: hybrid, default: deny}");
+        assert_eq!(hybrid.domains, COPILOT_HOSTS);
+        let locked = copilot("lockdown: true");
+        assert!(locked.required_https.is_empty() && locked.network == Net::Inherit);
     }
 
     #[test]
