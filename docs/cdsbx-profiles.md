@@ -125,8 +125,8 @@ mcpServers:
 | Workflow | Profile or sandbox requirements |
 |---|---|
 | ① Agent inside | `runtime.agent` and `runtime.command`. Not available for temporary job VMs. Live host mounts need `runtime.liveMounts`. |
-| ② Disposable jobs | A profile without live mounts, published ports or a workspace. Any base works, including `base`, `dev` and `docker`. |
-| ③ Tools inside | A persistent sandbox. Any profile works; `mcpServers` adds forwarded guest tools. Live host mounts need `runtime.liveMounts`. |
+| ② Disposable jobs | A profile without live mounts, published ports or a workspace. Any base works, including `base`, `dev` and `docker`. Turn it off with `runtime.disposableJobs: false`. |
+| ③ Tools inside | A persistent sandbox. Any profile works; `mcpServers` adds forwarded guest tools. Live host mounts need `runtime.liveMounts`. Turn it off with `runtime.toolsInside: false`; the profile then cannot declare `mcpServers`. |
 
 The **Profiles** page shows ①②③ per profile and explains why a workflow is unavailable. The editor validates the recipe while you type.
 
@@ -209,6 +209,7 @@ The two allow rules above are **independent**. Putting `domains` and `destinatio
 | `runtime.command` | Default argument list for `run` and `attach`. `start` boots a VM; `attach` starts the configured command, not a replay of a previous terminal. |
 | `runtime.agent` | Display name (up to 64 characters) of the agent that `runtime.command` launches. Marks the profile for ① Agent inside. Requires an effective `runtime.command`. Inherited by children. |
 | `runtime.liveMounts` | Profiles only. `deny` (default), `read-only` or `read-write`: whether agents (① and ③) may use sandboxes from this profile that have live host mounts. Rejected with `lockdown`. |
+| `runtime.disposableJobs`, `runtime.toolsInside` | Profiles only. `false` turns off ② Disposable jobs or ③ Tools inside; omitted values are inherited and a child can set `true` again. Jobs from a profile with ② off are refused, including previously granted ones. ③ is copied into each sandbox when it is created, so recreate a sandbox after changing it. With ③ off, `mcpServers` is rejected. |
 | `mcpServers` | Up to 16 stdio MCP servers by name (1–24 lowercase letters, digits or `-`), each with `command` and optional `args`, `env`, absolute `cwd` and `description`. Merged by name across parents. Not started during builds. |
 | `runtime.user`, `runtime.workdir` | Guest `user` or `root`, and an absolute Linux directory. Default directory `/workspace`. Docker access is effectively guest root. |
 | `environment` | Non-secret guest environment values, merged by key. Quote strings like `"1"`. Plans, records and inspection output are not secret stores. |

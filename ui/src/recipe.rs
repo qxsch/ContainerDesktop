@@ -12,10 +12,12 @@ pub mod policy;
 pub const FORM_KEYS: [&str; 5] = ["version", "kind", "name", "extends", "resources"];
 const KEYS: [&str; 8] =
     ["description", "runtime", "network", "requiredHttps", "lockdown", "build", "environment", "mcpServers"];
-const RUNTIME_KEYS: [&str; 5] = ["command", "agent", "user", "workdir", "liveMounts"];
+const RUNTIME_KEYS: [&str; 7] = ["command", "agent", "user", "workdir", "liveMounts", "disposableJobs", "toolsInside"];
 const BUILD_KEYS: [&str; 4] = ["packages", "npm", "network", "environment"];
 const SERVER_KEYS: [&str; 5] = ["description", "command", "args", "env", "cwd"];
 pub const MAX_SERVERS: usize = 16;
+/// The backend's error for MCP servers in a profile with ③ Tools inside turned off.
+pub const TOOLS_OFF_SERVERS: &str = "mcpServers need Tools inside; remove them or runtime.toolsInside: false";
 
 /// A network block that the visual editor can show; anything else stays as written.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -72,6 +74,10 @@ pub struct Recipe {
     pub workdir: String,
     /// `None` keeps the parent's level.
     pub live_mounts: Option<LiveMounts>,
+    /// `runtime.disposableJobs` for ② Disposable jobs; `None` keeps the parent's setting.
+    pub disposable_jobs: Option<bool>,
+    /// `runtime.toolsInside` for ③ Tools inside; `None` keeps the parent's setting.
+    pub tools_inside: Option<bool>,
     pub network: Net,
     /// The listed names, or for hybrid and brokered the `domains` HTTPS shorthand.
     pub domains: Vec<String>,
@@ -123,6 +129,14 @@ fn mapping<'a>(value: Option<&'a Value>, path: &str) -> Result<Option<&'a Mappin
         None | Some(Value::Null) => Ok(None),
         Some(Value::Mapping(map)) => Ok(Some(map)),
         Some(_) => Err(format!("{path} must be a mapping")),
+    }
+}
+
+fn flag(value: Option<&Value>, path: &str) -> Result<Option<bool>, String> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(on)) => Ok(Some(*on)),
+        Some(_) => Err(format!("{path} must be true or false")),
     }
 }
 
@@ -263,14 +277,12 @@ impl Recipe {
                     _ => return Err("runtime.liveMounts must be deny, read-only or read-write".into()),
                 }),
             };
+            r.disposable_jobs = flag(runtime.get("disposableJobs"), "runtime.disposableJobs")?;
+            r.tools_inside = flag(runtime.get("toolsInside"), "runtime.toolsInside")?;
         }
         (r.network, r.domains, r.policy) = runtime_net(raw.get("network"));
         r.required_https = list(raw.get("requiredHttps"), "requiredHttps")?;
-        r.lockdown = match raw.get("lockdown") {
-            None | Some(Value::Null) => false,
-            Some(Value::Bool(on)) => *on,
-            Some(_) => return Err("lockdown must be true or false".into()),
-        };
+        r.lockdown = flag(raw.get("lockdown"), "lockdown")?.unwrap_or(false);
         if let Some(build) = mapping(raw.get("build"), "build")? {
             r.packages = list(build.get("packages"), "build.packages")?;
             r.npm = list(build.get("npm"), "build.npm")?;
@@ -306,6 +318,8 @@ impl Recipe {
         put(&mut runtime, "user", some_text(&self.user));
         put(&mut runtime, "workdir", some_text(&self.workdir));
         put(&mut runtime, "liveMounts", self.live_mounts.map(|level| live_name(level).into()));
+        put(&mut runtime, "disposableJobs", self.disposable_jobs.map(Value::Bool));
+        put(&mut runtime, "toolsInside", self.tools_inside.map(Value::Bool));
         put(&mut out, "runtime", filled(runtime));
         if !matches!(self.network, Net::Advanced(_)) {
             put(&mut out, "network", net_value(&self.network, &self.domains, &self.policy));
@@ -431,6 +445,9 @@ impl Recipe {
         }
         if self.servers.len() > MAX_SERVERS {
             return Err(format!("Declare at most {MAX_SERVERS} MCP servers"));
+        }
+        if self.tools_inside == Some(false) && !self.servers.is_empty() {
+            return Err(TOOLS_OFF_SERVERS.into());
         }
         for server in &self.servers {
             server.spec().validate().map_err(|e| format!("mcpServers.{}: {e}", server.name))?;
@@ -844,6 +861,19 @@ custom: kept
         recipe.preset(Preset::Shell);
         assert_eq!((recipe.agent.as_str(), recipe.command.len()), ("Shell", 2));
         assert!(recipe.to_yaml().contains("  network:\n    mode: allowlist\n    domains: [dl-cdn.alpinelinux.org, registry.npmjs.org]"));
+    }
+
+    #[test]
+    fn workflow_opt_outs_round_trip_and_block_servers() {
+        let mut recipe = Recipe::parse("runtime:\n  disposableJobs: false\n  toolsInside: false").unwrap();
+        assert_eq!((recipe.disposable_jobs, recipe.tools_inside), (Some(false), Some(false)));
+        assert!(recipe.preserved().is_empty() && recipe.check().is_ok());
+        assert_eq!(recipe.to_yaml(), "runtime:\n  disposableJobs: false\n  toolsInside: false");
+        recipe.servers.push(Server { name: "repo".into(), command: "repo-mcp".into(), ..Server::default() });
+        assert_eq!(recipe.check().unwrap_err(), TOOLS_OFF_SERVERS);
+        recipe.tools_inside = None;
+        assert!(recipe.check().is_ok());
+        assert_eq!(Recipe::parse("runtime:\n  toolsInside: no").unwrap_err(), "runtime.toolsInside must be true or false");
     }
 
     #[test]

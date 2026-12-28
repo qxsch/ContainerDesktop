@@ -180,6 +180,10 @@ struct Runtime {
     agent: Option<String>,
     /// Profiles only: whether agents may use sandboxes with live host mounts.
     live_mounts: Option<crate::LiveMounts>,
+    /// Profiles only: whether a paired agent may start disposable jobs from this profile.
+    disposable_jobs: Option<bool>,
+    /// Profiles only: whether this profile's sandboxes may be handed to an outside agent.
+    tools_inside: Option<bool>,
 }
 
 impl Runtime {
@@ -214,6 +218,12 @@ impl Runtime {
         }
         if let Some(level) = self.live_mounts {
             config.live_mounts = level;
+        }
+        if let Some(on) = self.disposable_jobs {
+            config.disposable_jobs_off = !on;
+        }
+        if let Some(on) = self.tools_inside {
+            config.tools_inside_off = !on;
         }
         ensure!(
             config.agent.is_none() || !config.command.is_empty(),
@@ -636,6 +646,10 @@ impl Host {
         config.resources.overlay(recipe.resources);
         config.env.extend(recipe.environment);
         recipe.runtime.apply(&mut config)?;
+        ensure!(
+            recipe.mcp_servers.is_empty() || !config.tools_inside_off,
+            "mcpServers need Tools inside; remove them or runtime.toolsInside: false"
+        );
         for (name, server) in recipe.mcp_servers {
             server.validate(&name)?;
             config.mcp_servers.insert(name, server);
@@ -757,6 +771,10 @@ impl Host {
         ensure!(
             project.runtime.live_mounts.is_none(),
             "runtime.liveMounts can only be set in a profile"
+        );
+        ensure!(
+            project.runtime.disposable_jobs.is_none() && project.runtime.tools_inside.is_none(),
+            "runtime.disposableJobs and runtime.toolsInside can only be set in a profile"
         );
         let mut config = self.profile(&project.profile)?;
         config.project = Some(path);

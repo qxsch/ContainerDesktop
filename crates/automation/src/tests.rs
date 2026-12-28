@@ -412,6 +412,38 @@ verification:
         Ok(())
     }
 
+    #[test]
+    fn profiles_can_turn_off_jobs_and_tools_inside() -> Result<()> {
+        use cd_models::sandbox::{AgentGrant, Capability::*, TOOLS_OFF};
+        let tmp = tempfile::tempdir()?;
+        let b = setup(tmp.path(), tmp.path().into())?;
+        let host = b.host()?;
+        let mut config = host.profile("base")?;
+        assert!(recipe::job_eligible(&config));
+        config.disposable_jobs_off = true;
+        config.tools_inside_off = true;
+        assert!(!recipe::job_eligible(&config));
+        host.create("quiet", config)?;
+        let row = &b.inventory()?.sandboxes[0];
+        assert_eq!(row.workflows.tools_inside.reason, TOOLS_OFF);
+        assert!(row.tools_off && row.details.contains("Tools inside turned off"));
+        let export = b.sandbox_agent(
+            AgentAction::Export {
+                name: "quiet".into(),
+                execution_id: host.execution_id("quiet")?,
+                client: AgentClient::VsCode,
+                grant: AgentGrant {
+                    tools: [SandboxExec].into(),
+                    ..Default::default()
+                },
+            },
+            tmp.path(),
+            &std::env::current_exe()?,
+        );
+        assert!(export.unwrap_err().to_string().contains("Tools inside is turned off"));
+        Ok(())
+    }
+
     #[tokio::test]
     async fn handover_survives_restart_but_not_rotation_revocation_or_disable() -> Result<()> {
         use cd_models::sandbox::{AgentGrant, Capability::*};
