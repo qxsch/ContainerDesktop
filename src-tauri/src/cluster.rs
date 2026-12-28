@@ -2,7 +2,8 @@
 
 use crate::{err, AppState};
 use cd_engine::Engine;
-use cd_models::{events, KubeOverview, KubeReleases, KubeStatus, NetworkCreate, NetworkDetail, PruneResult};
+use cd_models::*;
+use std::sync::{atomic::Ordering, Arc};
 use tauri::Emitter as _;
 use tauri::Manager as _;
 use tauri::{AppHandle, State};
@@ -76,6 +77,7 @@ pub async fn kube_upgrade(app: AppHandle, state: State<'_, AppState>, version: S
         return Err("the cluster is busy, try again in a moment".to_string());
     }
     cd_models::kube_check_upgrade(&status.version, &version)?;
+    state.forwards.clear();
     tauri::async_runtime::spawn(async move {
         let (progress_app, progress_engine) = (app.clone(), engine.clone());
         let _ = engine
@@ -120,6 +122,7 @@ pub async fn kube_start(app: AppHandle, state: State<'_, AppState>) -> Result<()
 #[tauri::command(rename_all = "snake_case")]
 pub async fn kube_stop(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let engine = state.engine()?;
+    state.forwards.clear();
     let result = engine.kube_stop().await.map_err(err);
     publish(&app, &engine).await;
     result
@@ -129,6 +132,7 @@ pub async fn kube_stop(app: AppHandle, state: State<'_, AppState>) -> Result<(),
 #[tauri::command(rename_all = "snake_case")]
 pub async fn kube_disable(app: AppHandle, state: State<'_, AppState>, remove_images: bool) -> Result<(), String> {
     let engine = state.engine()?;
+    state.forwards.clear();
     let result = engine.kube_disable(remove_images).await.map_err(err);
     publish(&app, &engine).await;
     result
@@ -160,8 +164,73 @@ pub async fn kube_pod_logs(state: State<'_, AppState>, namespace: String, pod: S
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn kube_apply(state: State<'_, AppState>, yaml: String) -> Result<String, String> {
-    state.engine()?.kube_apply(&yaml).await.map_err(err)
+pub async fn kube_apply(state: State<'_, AppState>, target: Option<KubeObject>, yaml: String, preview: bool) -> Result<String, String> {
+    state.engine()?.kube_manifest(target.as_ref(), &yaml, preview).await.map_err(err)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn kube_discover(state: State<'_, AppState>) -> Result<Vec<KubeResource>, String> {
+    state.engine()?.kube_discover().await.map_err(err)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn kube_browse(state: State<'_, AppState>, resource: String, namespace: String) -> Result<Vec<KubeRow>, String> {
+    state.engine()?.kube_browse(&resource, &namespace).await.map_err(err)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn kube_inspect(state: State<'_, AppState>, target: KubeObject, view: KubeView) -> Result<String, String> {
+    state.engine()?.kube_inspect(&target, view).await.map_err(err)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn kube_metrics(state: State<'_, AppState>) -> Result<Vec<KubeUsage>, String> {
+    state.engine()?.kube_metrics().await.map_err(err)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn kube_terminal(app: AppHandle, state: State<'_, AppState>, target: PodShell, cols: u16, rows: u16) -> Result<String, String> {
+    let session = format!("pod-{}", state.next_stream.fetch_add(1, Ordering::Relaxed));
+    let terminal = state.engine()?.kube_terminal(&target, session.clone(), cols, rows, move |output| {
+        let _ = app.emit(events::EXEC, output);
+    }).await.map_err(err)?;
+    state.terminals.lock().unwrap().insert(session.clone(), Arc::new(terminal));
+    Ok(session)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn kube_forward_start(state: State<'_, AppState>, request: KubeForward) -> Result<(), String> {
+    state.forwards.start(&state.engine()?, request).await.map_err(err)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn kube_forward_list(state: State<'_, AppState>) -> Result<Vec<ForwardStatus>, String> {
+    state.forwards.list().map_err(err)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn kube_forward_stop(state: State<'_, AppState>, local: u16) -> Result<(), String> {
+    state.forwards.stop(local).map_err(err)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn helm_repos() -> Result<Vec<HelmRepo>, String> {
+    cd_engine::kube::helm::repos().await.map_err(err)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn helm_search(query: String) -> Result<Vec<HelmChart>, String> {
+    cd_engine::kube::helm::search(&query).await.map_err(err)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn helm_repo_change(change: HelmRepoChange) -> Result<(), String> {
+    cd_engine::kube::helm::change_repo(&change).await.map_err(err)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn helm_change(state: State<'_, AppState>, name: String, namespace: String, change: HelmChange) -> Result<(), String> {
+    state.engine()?.helm_change(&name, &namespace, &change).await.map_err(err)
 }
 
 #[tauri::command(rename_all = "snake_case")]

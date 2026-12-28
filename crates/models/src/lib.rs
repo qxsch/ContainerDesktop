@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 
 mod insights;
 pub use insights::*;
+mod kube;
+pub use kube::*;
 mod security;
 pub use security::*;
 mod image_analysis;

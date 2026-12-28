@@ -65,22 +65,23 @@ pub async fn kube_graph(state: State<'_, AppState>) -> Result<ResourceGraph, Str
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn helm_tool_status() -> HelmToolStatus {
-    cd_engine::insights::helm_status().await
+    cd_engine::kube::helm::status().await
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn helm_list(namespace: Option<String>) -> Result<Vec<HelmRelease>, String> {
-    cd_engine::insights::helm_list(namespace.as_deref())
+pub async fn helm_list(state: State<'_, AppState>, namespace: Option<String>) -> Result<Vec<HelmRelease>, String> {
+    state.engine()?.helm_list(namespace.as_deref())
         .await
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn helm_history(
+    state: State<'_, AppState>,
     name: String,
     namespace: String,
 ) -> Result<Vec<HelmReleaseRevision>, String> {
-    cd_engine::insights::helm_history(&name, &namespace)
+    state.engine()?.helm_history(&name, &namespace)
         .await
         .map_err(|e| e.to_string())
 }

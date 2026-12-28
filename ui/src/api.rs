@@ -439,8 +439,44 @@ pub async fn kube_scale(namespace: &str, name: &str, replicas: u32) -> Result<()
 pub async fn kube_pod_logs(namespace: &str, pod: &str, tail: u32) -> Result<String, String> {
     call("kube_pod_logs", &serde_json::json!({ "namespace": namespace, "pod": pod, "tail": tail })).await
 }
-pub async fn kube_apply(yaml: &str) -> Result<String, String> {
-    call("kube_apply", &serde_json::json!({ "yaml": yaml })).await
+pub async fn kube_apply(target: Option<&KubeObject>, yaml: &str, preview: bool) -> Result<String, String> {
+    call("kube_apply", &serde_json::json!({ "target": target, "yaml": yaml, "preview": preview })).await
+}
+pub async fn kube_discover() -> Result<Vec<KubeResource>, String> {
+    call("kube_discover", &NoArgs {}).await
+}
+pub async fn kube_browse(resource: &str, namespace: &str) -> Result<Vec<KubeRow>, String> {
+    call("kube_browse", &serde_json::json!({ "resource": resource, "namespace": namespace })).await
+}
+pub async fn kube_inspect(target: &KubeObject, view: KubeView) -> Result<String, String> {
+    call("kube_inspect", &serde_json::json!({ "target": target, "view": view })).await
+}
+pub async fn kube_metrics() -> Result<Vec<KubeUsage>, String> {
+    call("kube_metrics", &NoArgs {}).await
+}
+pub async fn kube_terminal(target: &PodShell, cols: u32, rows: u32) -> Result<String, String> {
+    call("kube_terminal", &serde_json::json!({ "target": target, "cols": cols, "rows": rows })).await
+}
+pub async fn kube_forward_start(request: &KubeForward) -> Result<(), String> {
+    call("kube_forward_start", &serde_json::json!({ "request": request })).await
+}
+pub async fn kube_forward_list() -> Result<Vec<ForwardStatus>, String> {
+    call("kube_forward_list", &NoArgs {}).await
+}
+pub async fn kube_forward_stop(local: u16) -> Result<(), String> {
+    call("kube_forward_stop", &serde_json::json!({ "local": local })).await
+}
+pub async fn helm_repos() -> Result<Vec<HelmRepo>, String> {
+    call("helm_repos", &NoArgs {}).await
+}
+pub async fn helm_search(query: &str) -> Result<Vec<HelmChart>, String> {
+    call("helm_search", &serde_json::json!({ "query": query })).await
+}
+pub async fn helm_repo_change(change: &HelmRepoChange) -> Result<(), String> {
+    call("helm_repo_change", &serde_json::json!({ "change": change })).await
+}
+pub async fn helm_change(name: &str, namespace: &str, change: &HelmChange) -> Result<(), String> {
+    call("helm_change", &serde_json::json!({ "name": name, "namespace": namespace, "change": change })).await
 }
 pub async fn kube_load_image(image: &str) -> Result<String, String> {
     call("kube_load_image", &serde_json::json!({ "image": image })).await

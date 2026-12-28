@@ -9,6 +9,8 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
+mod cluster;
+
 fn now_ms() -> f64 {
     js_sys::Date::now()
 }
@@ -146,6 +148,7 @@ struct Extra {
     terms: HashMap<String, Term>,
     term_seq: u32,
     kube: KubeStatus,
+    cluster: cluster::DemoCluster,
     releases_checked: i64,
     deps: Vec<Dep>,
     svcs: Vec<Svc>,
@@ -205,6 +208,7 @@ impl Extra {
             terms: HashMap::new(),
             term_seq: 0,
             kube: fresh_kube(),
+            cluster: Default::default(),
             releases_checked: now_s() - 7 * 60,
             deps: Vec::new(),
             svcs: Vec::new(),
@@ -779,47 +783,6 @@ fn kube_boot(e: &mut Extra) {
     }
 }
 
-fn parse_manifests(yaml: &str) -> (Vec<Dep>, Vec<Svc>, Vec<String>) {
-    let mut deps = Vec::new();
-    let mut svcs = Vec::new();
-    let mut applied = Vec::new();
-    for doc in yaml.split("\n---") {
-        let value = |key: &str| doc.lines().find_map(|l| l.trim().strip_prefix(key).map(|v| v.trim().trim_matches('"').to_string()));
-        let kind = value("kind:").unwrap_or_default();
-        let name = value("name:").unwrap_or_default();
-        if name.is_empty() {
-            continue;
-        }
-        let ns = value("namespace:").unwrap_or_else(|| "default".into());
-        let created = now_s();
-        match kind.as_str() {
-            "Deployment" => {
-                let replicas = value("replicas:").and_then(|v| v.parse().ok()).unwrap_or(1);
-                let image = value("- image:").or_else(|| value("image:")).unwrap_or_else(|| "nginx:alpine".into());
-                applied.push(format!("deployment.apps/{name} created"));
-                deps.push(Dep { ns, name: name.clone(), replicas, image, created, salt: created as u64 % 997 });
-            }
-            "Service" => {
-                let node_port = value("nodePort:").and_then(|v| v.parse::<u16>().ok());
-                let port = value("- port:").or_else(|| value("port:")).unwrap_or_else(|| "80".into());
-                applied.push(format!("service/{name} created"));
-                svcs.push(Svc {
-                    ns,
-                    name: name.clone(),
-                    kind: if node_port.is_some() { "NodePort".into() } else { "ClusterIP".into() },
-                    ip: format!("10.43.{}.{}", 20 + created % 200, 1 + created % 250),
-                    ports: node_port.map(|np| format!("{port}:{np}/TCP")).unwrap_or_else(|| format!("{port}/TCP")),
-                    node_ports: node_port.into_iter().collect(),
-                    created,
-                });
-            }
-            other if !other.is_empty() => applied.push(format!("{} {name} created", other.to_lowercase())),
-            _ => {}
-        }
-    }
-    (deps, svcs, applied)
-}
-
 fn kube_command(cmd: &str, args: &Value) -> Result<String, String> {
     match cmd {
         "kube_status" => ok(x(|e| e.kube.clone())),
@@ -848,6 +811,7 @@ fn kube_command(cmd: &str, args: &Value) -> Result<String, String> {
             let image = format!("rancher/k3s:{version}");
             let pulling = format!("Upgrading to {to}: pulling {image}");
             kube_publish(move |e| {
+                e.cluster.forwards.clear();
                 e.kube.state = KubeState::Starting;
                 e.kube.node_ready = false;
                 e.kube.error = None;
@@ -890,6 +854,7 @@ fn kube_command(cmd: &str, args: &Value) -> Result<String, String> {
         }
         "kube_stop" => {
             kube_publish(|e| {
+                e.cluster.forwards.clear();
                 e.kube.state = KubeState::Stopped;
                 e.kube.node_ready = false;
             });
@@ -897,6 +862,7 @@ fn kube_command(cmd: &str, args: &Value) -> Result<String, String> {
         }
         "kube_disable" => {
             kube_publish(|e| {
+                e.cluster = Default::default();
                 e.kube = fresh_kube();
                 e.deps.clear();
                 e.svcs.clear();
@@ -944,30 +910,13 @@ fn kube_command(cmd: &str, args: &Value) -> Result<String, String> {
             let pod = arg_str(args, "pod");
             ok(format!("[{}] starting {pod}\n[{}] listening on :80\n[{}] GET / 200 2ms\n[{}] GET /health 200 1ms\n", iso_ago(40), iso_ago(32), iso_ago(8), iso_ago(2)))
         }
-        "kube_apply" => {
-            let (deps, svcs, applied) = parse_manifests(&arg_str(args, "yaml"));
-            if applied.is_empty() {
-                return Err("error: no objects passed to apply".into());
-            }
-            x(|e| {
-                for d in deps {
-                    e.deps.retain(|x| !(x.ns == d.ns && x.name == d.name));
-                    e.deps.push(d);
-                }
-                for s in svcs {
-                    e.svcs.retain(|x| !(x.ns == s.ns && x.name == s.name));
-                    e.svcs.push(s);
-                }
-            });
-            ok(applied.join("\n"))
-        }
         "kube_load_image" => ok(format!("{} imported into the cluster", arg_str(args, "image"))),
         "kube_kubeconfig" => {
             let merge = args.get("merge").and_then(|v| v.as_bool()).unwrap_or(false);
             kube_publish(|e| e.kube.kubeconfig_merged = merge);
             ok(())
         }
-        _ => unreachable!(),
+        _ => cluster::handle(cmd, args),
     }
 }
 
@@ -1386,29 +1335,9 @@ pub fn handle(cmd: &str, args: &Value) -> Result<String, String> {
             ],
             summary: "DNS, TCP and HTTP probes succeeded.".into(),
         }),
-        "kube_graph" => ok(ResourceGraph {
-            nodes: vec![
-                GraphNode { id: "namespace:default".into(), kind: "namespace".into(), title: "default".into(), detail: "Namespace".into(), state: "ready".into() },
-                GraphNode { id: "service:default/hello".into(), kind: "service".into(), title: "hello".into(), detail: "NodePort".into(), state: "published".into() },
-                GraphNode { id: "workload:default/hello".into(), kind: "workload".into(), title: "hello".into(), detail: "2 replicas".into(), state: "running".into() },
-                GraphNode { id: "pod:default/hello-1".into(), kind: "pod".into(), title: "hello-1".into(), detail: "nginx:alpine".into(), state: "running".into() },
-            ],
-            edges: vec![
-                GraphEdge { source: "namespace:default".into(), target: "service:default/hello".into(), label: "contains".into(), kind: "namespace".into() },
-                GraphEdge { source: "service:default/hello".into(), target: "workload:default/hello".into(), label: "selects".into(), kind: "selector".into() },
-                GraphEdge { source: "workload:default/hello".into(), target: "pod:default/hello-1".into(), label: "owns".into(), kind: "owner".into() },
-            ],
-            warnings: vec![],
-        }),
+        "kube_graph" => ok(cluster::graph()),
         "helm_tool_status" => ok(HelmToolStatus { installed: true, version: "v3.17.1".into(), error: String::new() }),
-        "helm_list" => ok(vec![HelmRelease {
-            name: "hello".into(), namespace: "default".into(), revision: 2, updated: "5 minutes ago".into(),
-            status: "deployed".into(), chart: "hello-1.2.0".into(), app_version: "2.4.1".into(),
-        }]),
-        "helm_history" => ok(vec![HelmReleaseRevision {
-            revision: 2, updated: "5 minutes ago".into(), status: "deployed".into(), chart: "hello-1.2.0".into(),
-            app_version: "2.4.1".into(), description: "Upgrade complete".into(),
-        }]),
+        c if c.starts_with("helm_") => cluster::handle(c, args),
         "diagnostics_overview" => ok(DiagnosticsOverview {
             app_version: env!("CARGO_PKG_VERSION").into(), engine_connected: true,
             engine_version: "29.1.0".into(), backend_status: "Demo engine".into(),
@@ -1456,8 +1385,8 @@ pub fn handle(cmd: &str, args: &Value) -> Result<String, String> {
             _ => Err("Unsupported image analysis tool.".into()),
         },
         "reveal_path" | "window_theme" => ok(()),
-        "exec_start" => {
-            let id = arg_str(args, "id");
+        "exec_start" | "kube_terminal" => {
+            let id = if cmd == "kube_terminal" { arg_str(&args["target"], "pod") } else { arg_str(args, "id") };
             let session = x(|e| {
                 e.term_seq += 1;
                 let session = format!("demo-term-{}", e.term_seq);
@@ -1481,8 +1410,7 @@ pub fn handle(cmd: &str, args: &Value) -> Result<String, String> {
             ok(())
         }
         "create_network" | "inspect_network" | "connect_network" | "disconnect_network" | "prune_networks" => network_command(cmd, args),
-        "kube_status" | "kube_releases" | "kube_upgrade" | "kube_enable" | "kube_start" | "kube_stop" | "kube_disable" | "kube_overview" | "kube_delete" | "kube_restart" | "kube_scale"
-        | "kube_pod_logs" | "kube_apply" | "kube_load_image" | "kube_kubeconfig" => kube_command(cmd, args),
+        c if c.starts_with("kube_") => kube_command(c, args),
         "rd_status" => ok(x(|e| e.rd.clone())),
         "rd_start" => {
             rd_publish(|r| {

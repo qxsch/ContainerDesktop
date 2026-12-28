@@ -13,7 +13,13 @@ use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+pub mod helm;
+mod forward;
+mod resources;
+pub use forward::Forwards;
+
 pub const CONTAINER: &str = "cd-k3s";
+const K3S_CONFIG: &str = "/etc/rancher/k3s/k3s.yaml";
 /// The old cluster container is parked under this name during an upgrade, for rollback.
 const PREVIOUS: &str = "cd-k3s-previous";
 const DATA_VOLUME: &str = "cd-k3s-data";
@@ -88,7 +94,18 @@ fn name_of(v: &serde_yaml::Value) -> Option<&str> {
 
 /// Rewrites the k3s kubeconfig so it names things `container-desktop` and points at localhost.
 pub fn rewrite_k3s_kubeconfig(raw: &str, port: u16) -> Result<serde_yaml::Value> {
-    let mut doc: serde_yaml::Value = serde_yaml::from_str(raw)?;
+    let mut doc: serde_yaml::Value = serde_yaml::from_str(raw).map_err(|_| anyhow!("Invalid k3s kubeconfig."))?;
+    for (list, key) in [("clusters", "cluster"), ("contexts", "context"), ("users", "user")] {
+        if !doc.get(list).and_then(|v| v.as_sequence()).is_some_and(|items| {
+            items.len() == 1 && items[0].get(key).is_some_and(|v| v.is_mapping())
+        }) {
+            return Err(anyhow!("Expected one k3s {key} in the managed kubeconfig."));
+        }
+    }
+    let user = &doc["users"][0]["user"];
+    if user.get("exec").is_some() || user.get("auth-provider").is_some() {
+        return Err(anyhow!("The managed k3s kubeconfig must not use credential plugins."));
+    }
     for cluster in seq_mut(&mut doc, "clusters") {
         cluster["name"] = yaml_str(CONTEXT_NAME);
         cluster["cluster"]["server"] = yaml_str(&format!("https://127.0.0.1:{port}"));
@@ -313,7 +330,7 @@ fn node_line_ready(line: &str, version: Option<K3sVersion>) -> bool {
 
 impl Engine {
     pub(crate) async fn kubectl(&self, args: &[&str], stdin: Option<Vec<u8>>) -> Result<String> {
-        let mut cmd = vec!["kubectl"];
+        let mut cmd = vec!["kubectl", "--kubeconfig", K3S_CONFIG];
         cmd.extend_from_slice(args);
         let out = self.exec_capture(CONTAINER, &cmd, stdin).await?.ok()?;
         Ok(out.stdout_text())
@@ -610,9 +627,31 @@ impl Engine {
 
     // ---- kubeconfig ----
 
+    async fn cluster_config(&self) -> Result<serde_yaml::Value> {
+        let info = self.docker().inspect_container(CONTAINER, None::<qp::InspectContainerOptions>).await?;
+        let labels = info.config.and_then(|c| c.labels).unwrap_or_default();
+        if !labels.get(KUBE_LABEL).is_some_and(|v| v == "k3s") {
+            return Err(anyhow!("The selected container is not a Container Desktop k3s cluster."));
+        }
+        let id = info.id.ok_or_else(|| anyhow!("Missing cluster container ID."))?;
+        let raw = self.exec_capture(&id, &["cat", K3S_CONFIG], None).await?.ok()?.stdout_text();
+        rewrite_k3s_kubeconfig(&raw, API_PORT)
+    }
+
+    /// Host tools must not accidentally talk to a different engine's cluster on localhost.
+    async fn check_host_config(&self) -> Result<()> {
+        let path = own_kubeconfig_path();
+        let saved = tokio::fs::read_to_string(&path).await
+            .map_err(|e| anyhow!("Could not read {}: {e}", path.display()))?;
+        let doc: serde_yaml::Value = serde_yaml::from_str(&saved).map_err(|_| anyhow!("Invalid Container Desktop kubeconfig"))?;
+        if doc != self.cluster_config().await? {
+            return Err(anyhow!("The Container Desktop kubeconfig does not match the running k3s cluster. Check your engine context."));
+        }
+        Ok(())
+    }
+
     pub async fn kube_write_kubeconfig(&self) -> Result<()> {
-        let raw = self.exec_capture(CONTAINER, &["cat", "/etc/rancher/k3s/k3s.yaml"], None).await?.ok()?.stdout_text();
-        let doc = rewrite_k3s_kubeconfig(&raw, API_PORT)?;
+        let doc = self.cluster_config().await?;
         std::fs::create_dir_all(kube_dir())?;
         std::fs::write(own_kubeconfig_path(), serde_yaml::to_string(&doc)?)?;
         Ok(())
@@ -648,6 +687,7 @@ impl Engine {
     }
 
     pub async fn kube_delete(&self, kind: &str, namespace: &str, name: &str) -> Result<()> {
+        resources::validate_target(namespace, name)?;
         if !matches!(kind, "pod" | "deployment" | "service") {
             return Err(anyhow!("unsupported resource kind"));
         }
@@ -656,22 +696,25 @@ impl Engine {
     }
 
     pub async fn kube_restart_deployment(&self, namespace: &str, name: &str) -> Result<()> {
+        resources::validate_target(namespace, name)?;
         self.kubectl(&["rollout", "restart", "deployment", name, "-n", namespace], None).await?;
         Ok(())
     }
 
     pub async fn kube_scale(&self, namespace: &str, name: &str, replicas: u32) -> Result<()> {
+        resources::validate_target(namespace, name)?;
         self.kubectl(&["scale", "deployment", name, "-n", namespace, &format!("--replicas={replicas}")], None).await?;
         Ok(())
     }
 
     pub async fn kube_pod_logs(&self, namespace: &str, pod: &str, tail: u32) -> Result<String> {
+        resources::validate_target(namespace, pod)?;
         let tail = format!("--tail={tail}");
         self.kubectl(&["logs", pod, "-n", namespace, &tail, "--all-containers=true", "--timestamps=true"], None).await
     }
 
     pub async fn kube_apply(&self, yaml: &str) -> Result<String> {
-        self.kubectl(&["apply", "-f", "-"], Some(yaml.as_bytes().to_vec())).await
+        self.kube_manifest(None, yaml, false).await
     }
 
     /// Copies an image from the Docker engine into the cluster's own containerd (like `kind load`).
@@ -720,6 +763,12 @@ mod tests {
 
     const K3S: &str = "apiVersion: v1\nclusters:\n- cluster:\n    certificate-authority-data: AAA\n    server: https://127.0.0.1:6443\n  name: default\ncontexts:\n- context:\n    cluster: default\n    user: default\n  name: default\ncurrent-context: default\nkind: Config\npreferences: {}\nusers:\n- name: default\n  user:\n    client-certificate-data: BBB\n";
     const MINE: &str = "apiVersion: v1\nkind: Config\nclusters:\n- name: prod\n  cluster:\n    server: https://prod\ncontexts:\n- name: prod\n  context:\n    cluster: prod\n    user: me\ncurrent-context: prod\nusers:\n- name: me\n  user:\n    token: t\n";
+
+    #[test]
+    fn refuses_invalid_or_plugin_based_cluster_configs() {
+        assert!(rewrite_k3s_kubeconfig("incomplete", 6443).is_err());
+        assert!(rewrite_k3s_kubeconfig(&K3S.replace("client-certificate-data: BBB", "exec: {}"), 6443).is_err());
+    }
 
     #[test]
     fn merges_and_unmerges_kubeconfig() {

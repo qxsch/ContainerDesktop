@@ -68,7 +68,7 @@ fn teardown(state: State) {
     state.try_update_value(|s| s.keep_alive.clear());
 }
 
-async fn connect(state: State, id: String, sandbox_id: Option<String>, el: web_sys::Element, conn: RwSignal<Conn>) {
+async fn connect(state: State, id: String, sandbox_id: Option<String>, pod: Option<PodShell>, el: web_sys::Element, conn: RwSignal<Conn>) {
     if !term_available() {
         conn.set(Conn::Failed("The terminal component could not be loaded.".to_string()));
         return;
@@ -103,7 +103,10 @@ async fn connect(state: State, id: String, sandbox_id: Option<String>, el: web_s
     let cols = size.get(0).as_f64().unwrap_or(80.0) as u32;
     let rows = size.get(1).as_f64().unwrap_or(24.0) as u32;
 
-    let result = api::exec_start(&id, sandbox_id, cols, rows).await;
+    let result = match pod {
+        Some(target) => api::kube_terminal(&target, cols, rows).await,
+        None => api::exec_start(&id, sandbox_id, cols, rows).await,
+    };
     let stale = state.try_with_value(|s| s.generation != generation).unwrap_or(true);
     match result {
         Ok(session) if stale => {
@@ -143,8 +146,9 @@ async fn connect(state: State, id: String, sandbox_id: Option<String>, el: web_s
 }
 
 #[component]
-pub fn TerminalView(id: String, #[prop(optional)] sandbox_id: Option<String>, #[prop(into)] running: Signal<bool>) -> impl IntoView {
+pub fn TerminalView(id: String, #[prop(optional)] sandbox_id: Option<String>, #[prop(optional)] pod: Option<PodShell>, #[prop(into)] running: Signal<bool>) -> impl IntoView {
     let agent = sandbox_id.is_some();
+    let pod_shell = pod.is_some();
     let host = NodeRef::<leptos::html::Div>::new();
     let state: State = StoredValue::new_local(TermState::default());
     let conn = RwSignal::new(Conn::Connecting);
@@ -162,9 +166,10 @@ pub fn TerminalView(id: String, #[prop(optional)] sandbox_id: Option<String>, #[
         let el: web_sys::Element = el.unchecked_into();
         let id = id.clone();
         let sandbox_id = sandbox_id.clone();
+        let pod = pod.clone();
         // wait one frame so the host has its final size before xterm measures it
         request_animation_frame(move || {
-            leptos::task::spawn_local(connect(state, id, sandbox_id, el, conn));
+            leptos::task::spawn_local(connect(state, id, sandbox_id, pod, el, conn));
         });
     });
 
@@ -184,7 +189,7 @@ pub fn TerminalView(id: String, #[prop(optional)] sandbox_id: Option<String>, #[
     view! {
         <div class="log-toolbar">
             {status}
-            <span class="faint" style="font-size:12px">{if agent {"Profile command · Close to end this session"} else {"bash if available, otherwise sh"}}</span>
+            <span class="faint" style="font-size:12px">{if pod_shell { "kubectl exec · /bin/sh" } else if agent {"Profile command · Close to end this session"} else {"bash if available, otherwise sh"}}</span>
             <span style="flex:1"></span>
             <button class="btn sm" on:click=move |_| {
                 if let Some(handle) = state.with_value(|s| s.handle) {

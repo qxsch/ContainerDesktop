@@ -8,6 +8,10 @@ use cd_models::*;
 use leptos::prelude::*;
 use std::time::Duration;
 
+mod helm;
+mod resources;
+use resources::*;
+
 const EXAMPLE_YAML: &str = "apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -47,6 +51,8 @@ enum KTab {
     Deployments,
     Services,
     Nodes,
+    Resources,
+    Metrics,
     Graph,
     Helm,
 }
@@ -481,29 +487,14 @@ fn RunningView(busy: RwSignal<bool>, apply_open: RwSignal<bool>) -> impl IntoVie
     let tab = RwSignal::new(KTab::Pods);
     let namespace = RwSignal::new(String::new());
     let logs: RwSignal<Option<(String, Result<String, String>)>> = RwSignal::new(None);
-    let helm_status: RwSignal<Option<HelmToolStatus>> = RwSignal::new(None);
-    let helm_releases: RwSignal<Vec<HelmRelease>> = RwSignal::new(Vec::new());
-    let helm_error = RwSignal::new(String::new());
-    let helm_history: RwSignal<Option<(String, Vec<HelmReleaseRevision>)>> = RwSignal::new(None);
+    let tools = ClusterTools::new();
+    provide_context(tools);
 
     let overview = move || store.kube_overview.get().unwrap_or_default();
 
     let pods_total = move || store.kube_overview.with(|o| o.as_ref().map(|o| o.pods.len()).unwrap_or(0));
     let pods_running = move || store.kube_overview.with(|o| o.as_ref().map(|o| o.pods.iter().filter(|p| p.phase == "Running").count()).unwrap_or(0));
     let matches_ns = move |ns: &str| namespace.with(|f| f.is_empty() || f == ns);
-    Effect::new(move |_| {
-        leptos::task::spawn_local(async move {
-            if let Ok(status) = api::helm_tool_status().await {
-                helm_status.set(Some(status.clone()));
-                if status.installed {
-                    match api::helm_list(None).await {
-                        Ok(releases) => helm_releases.set(releases),
-                        Err(message) => helm_error.set(message),
-                    }
-                }
-            }
-        });
-    });
 
     view! {
         <LastError/>
@@ -515,16 +506,18 @@ fn RunningView(busy: RwSignal<bool>, apply_open: RwSignal<bool>) -> impl IntoVie
             {stat("cpu", "Node", move || store.kube_overview.with(|o| o.as_ref().and_then(|o| o.nodes.first().map(|n| if n.ready { "Ready".to_string() } else { "Not ready".to_string() }))).unwrap_or_else(|| "…".to_string()), move || store.kube_overview.with(|o| o.as_ref().and_then(|o| o.nodes.first().map(|n| format!("{} CPU · {}", n.cpu, n.memory)))).unwrap_or_default())}
         </div>
 
-        <div class="card" style="padding:0">
+        <ForwardList/>
+        <div class="card" style="padding:0;min-width:0">
             <div class="kube-toolbar">
                 <div class="seg">
-                    {[(KTab::Pods, "Pods", "box"), (KTab::Deployments, "Deployments", "layers"), (KTab::Services, "Services", "globe"), (KTab::Nodes, "Nodes", "cpu"), (KTab::Graph, "Graph", "network"), (KTab::Helm, "Helm", "layers")].into_iter().map(|(t, label, icon)| view! {
+                    {[(KTab::Pods, "Pods", "box"), (KTab::Deployments, "Deployments", "layers"), (KTab::Services, "Services", "globe"), (KTab::Nodes, "Nodes", "cpu"),
+                      (KTab::Resources, "Resources", "file"), (KTab::Metrics, "Metrics", "cpu"), (KTab::Graph, "Graph", "network"), (KTab::Helm, "Helm", "layers")].into_iter().map(|(t, label, icon)| view! {
                         <button class=move || if tab.get() == t { "on" } else { "" } on:click=move |_| tab.set(t)><Icon name=icon size=14/>{label}</button>
                     }).collect_view()}
                 </div>
                 <select class="input" style="height:32px;max-width:220px" prop:value=move || namespace.get() on:change=move |ev| namespace.set(event_target_value(&ev))>
                     <option value="">"All namespaces"</option>
-                    {move || overview().namespaces.into_iter().map(|n| view! { <option value=n.clone()>{n.clone()}</option> }).collect_view()}
+                    {move || overview().namespaces.into_iter().map(|n| view! { <option value=n.clone() prop:selected=namespace.get() == n>{n.clone()}</option> }).collect_view()}
                 </select>
             </div>
             <div class="table-wrap" style="border:0;border-radius:0">
@@ -551,6 +544,9 @@ fn RunningView(busy: RwSignal<bool>, apply_open: RwSignal<bool>) -> impl IntoVie
                                                 <td class="mono" style="font-size:12px">{if p.ip.is_empty() { "—".to_string() } else { p.ip.clone() }}</td>
                                                 <td class="muted">{fmt::ago_iso(&p.created)}</td>
                                                 <td class="right"><span class="row-actions">
+                                                    <ResourceActions resource="pods" namespace=p.namespace.clone() name=p.name.clone()/>
+                                                    <button class="btn ghost icon-only sm" title="Pod terminal" disabled=p.containers.is_empty()
+                                                        on:click=move |_| tools.shell.set(Some(p.clone()))><Icon name="terminal" size=15/></button>
                                                     <button class="btn ghost icon-only sm" title="Logs" on:click=move |_| {
                                                         let (ns, name) = (ns_logs.clone(), name_logs.clone());
                                                         logs.set(Some((format!("{ns}/{name}"), Ok("Loading…".to_string()))));
@@ -595,6 +591,7 @@ fn RunningView(busy: RwSignal<bool>, apply_open: RwSignal<bool>) -> impl IntoVie
                                                 <td class="mono" style="font-size:12px">{d.images.join(", ")}</td>
                                                 <td class="muted">{fmt::ago_iso(&d.created)}</td>
                                                 <td class="right"><span class="row-actions">
+                                                    <ResourceActions resource="deployments.apps" namespace=d.namespace name=d.name/>
                                                     <button class="btn ghost icon-only sm" title="Scale" on:click=move |_| {
                                                         let (ns, name) = (ns_scale.clone(), name_scale.clone());
                                                         store.prompt(format!("Scale {name}"), "Replicas", desired.to_string(), "Scale", move |value| {
@@ -659,6 +656,7 @@ fn RunningView(busy: RwSignal<bool>, apply_open: RwSignal<bool>) -> impl IntoVie
                                                     </span>
                                                 </td>
                                                 <td class="right"><span class="row-actions">
+                                                    <ResourceActions resource="services" namespace=s.namespace name=s.name/>
                                                     {(!protected).then(|| view! {
                                                         <button class="btn ghost icon-only sm" title="Delete" on:click=move |_| {
                                                             let (ns, name) = (ns_del.clone(), name_del.clone());
@@ -683,7 +681,7 @@ fn RunningView(busy: RwSignal<bool>, apply_open: RwSignal<bool>) -> impl IntoVie
                         }
                         view! {
                             <table class="table">
-                                <thead><tr><th>"Node"</th><th>"Status"</th><th>"Roles"</th><th>"Version"</th><th>"CPU"</th><th>"Memory"</th><th>"IP"</th></tr></thead>
+                                <thead><tr><th>"Node"</th><th>"Status"</th><th>"Roles"</th><th>"Version"</th><th>"CPU"</th><th>"Memory"</th><th>"IP"</th><th></th></tr></thead>
                                 <tbody>
                                     {nodes.into_iter().map(|n| view! {
                                         <tr class="row">
@@ -694,6 +692,7 @@ fn RunningView(busy: RwSignal<bool>, apply_open: RwSignal<bool>) -> impl IntoVie
                                             <td class="num">{n.cpu.clone()}</td>
                                             <td class="num">{n.memory.clone()}</td>
                                             <td class="mono" style="font-size:12px">{n.internal_ip.clone()}</td>
+                                            <td class="right"><ResourceActions resource="nodes" namespace=String::new() name=n.name/></td>
                                         </tr>
                                     }).collect_view()}
                                 </tbody>
@@ -701,66 +700,9 @@ fn RunningView(busy: RwSignal<bool>, apply_open: RwSignal<bool>) -> impl IntoVie
                         }.into_any()
                     }
                     KTab::Graph => view! { <KubeGraph/> }.into_any(),
-                    KTab::Helm => {
-                        let releases = helm_releases.with(|items| items.iter().filter(|release| matches_ns(&release.namespace)).cloned().collect::<Vec<_>>());
-                        let status = helm_status.get();
-                        if status.as_ref().is_some_and(|tool| !tool.installed) {
-                            let help = status.map(|tool| tool.error).unwrap_or_else(|| "Install Helm locally to browse releases.".into());
-                            return view! {
-                                <div class="diagnostic-empty">
-                                    <p>{help}</p>
-                                    <a class="btn sm" href="https://helm.sh/docs/intro/install/" target="_blank" rel="noreferrer">"Helm install guide"</a>
-                                </div>
-                            }.into_any();
-                        }
-                        if !helm_error.get().is_empty() {
-                            return view! { <div class="diagnostic-error">{helm_error.get()}</div> }.into_any();
-                        }
-                        if releases.is_empty() {
-                            return empty_state("layers", "No Helm releases", "No releases were found in the selected namespace.").into_any();
-                        }
-                        view! {
-                            <div class="helm-view">
-                                <table class="table">
-                                    <thead><tr><th>"Release"</th><th>"Namespace"</th><th>"Revision"</th><th>"Status"</th><th>"Chart"</th><th>"App version"</th><th>"Updated"</th><th></th></tr></thead>
-                                    <tbody>{releases.into_iter().map(|release| {
-                                        let name = release.name.clone();
-                                        let ns = release.namespace.clone();
-                                        view! {
-                                            <tr class="row">
-                                                <td><strong>{release.name.clone()}</strong></td>
-                                                <td>{release.namespace.clone()}</td>
-                                                <td class="num">{release.revision}</td>
-                                                <td><span class=if release.status == "deployed" { "badge ok" } else { "badge warn" }>{release.status.clone()}</span></td>
-                                                <td class="mono">{release.chart.clone()}</td>
-                                                <td class="mono">{release.app_version.clone()}</td>
-                                                <td class="muted">{release.updated.clone()}</td>
-                                                <td><button class="btn sm" on:click=move |_| {
-                                                    let name = name.clone();
-                                                    let ns = ns.clone();
-                                                    leptos::task::spawn_local(async move {
-                                                        match api::helm_history(&name, &ns).await {
-                                                            Ok(history) => helm_history.set(Some((format!("{ns}/{name}"), history))),
-                                                            Err(message) => helm_error.set(message),
-                                                        }
-                                                    });
-                                                }>"History"</button></td>
-                                            </tr>
-                                        }
-                                    }).collect_view()}</tbody>
-                                </table>
-                                {move || helm_history.get().map(|(release, history)| view! {
-                                    <div class="helm-history">
-                                        <div class="card-head"><h4>{format!("History · {release}")}</h4></div>
-                                        <table class="table"><thead><tr><th>"Revision"</th><th>"Status"</th><th>"Chart"</th><th>"App version"</th><th>"Updated"</th><th>"Description"</th></tr></thead>
-                                        <tbody>{history.into_iter().map(|item| view! {
-                                            <tr class="row"><td class="num">{item.revision}</td><td>{item.status}</td><td>{item.chart}</td><td>{item.app_version}</td><td>{item.updated}</td><td>{item.description}</td></tr>
-                                        }).collect_view()}</tbody></table>
-                                    </div>
-                                })}
-                            </div>
-                        }.into_any()
-                    }
+                    KTab::Resources => view! { <ResourceBrowser namespace=namespace/> }.into_any(),
+                    KTab::Metrics => view! { <Metrics namespace=namespace/> }.into_any(),
+                    KTab::Helm => view! { <helm::HelmView namespace=namespace/> }.into_any(),
                 }}
             </div>
         </div>
@@ -784,6 +726,8 @@ fn RunningView(busy: RwSignal<bool>, apply_open: RwSignal<bool>) -> impl IntoVie
         })}
 
         {move || apply_open.get().then(|| view! { <ApplyDialog open=apply_open/> })}
+        {move || tools.selected.get().map(|target| view! { <Inspector target=target/> })}
+        {move || tools.shell.get().map(|pod| view! { <PodTerminal pod=pod/> })}
     }
 }
 
@@ -804,38 +748,11 @@ fn KubeGraph() -> impl IntoView {
 
 #[component]
 fn ApplyDialog(open: RwSignal<bool>) -> impl IntoView {
-    let store = expect_context::<Store>();
-    let yaml = RwSignal::new(String::new());
-    let busy = RwSignal::new(false);
-    let result: RwSignal<Option<Result<String, String>>> = RwSignal::new(None);
-
     view! {
         <div class="modal-wrap" on:click=move |_| open.set(false)>
             <div class="modal wide" on:click=|ev| ev.stop_propagation()>
                 <div class="modal-head"><h3>"Apply YAML"</h3><button class="btn ghost icon-only" title="Close (Esc)" on:click=move |_| open.set(false)><Icon name="x" size=18/></button></div>
-                <div class="modal-body pad">
-                    <textarea class="input area yaml" rows="16" spellcheck="false" placeholder="Paste Kubernetes manifests here (kubectl apply -f -)"
-                        prop:value=move || yaml.get() on:input=move |ev| yaml.set(event_target_value(&ev))></textarea>
-                    {move || result.get().map(|r| match r {
-                        Ok(text) => view! { <pre class="pre kube-result ok">{text}</pre> }.into_any(),
-                        Err(e) => view! { <pre class="pre kube-result bad">{e}</pre> }.into_any(),
-                    })}
-                </div>
-                <div class="modal-actions pad">
-                    <button class="btn" on:click=move |_| yaml.set(EXAMPLE_YAML.to_string())>"Load example"</button>
-                    <button class="btn primary" disabled=move || busy.get() || yaml.with(|y| y.trim().is_empty()) on:click=move |_| {
-                        busy.set(true);
-                        let text = yaml.get_untracked();
-                        leptos::task::spawn_local(async move {
-                            let outcome = api::kube_apply(&text).await;
-                            if outcome.is_ok() {
-                                store.reload();
-                            }
-                            result.set(Some(outcome));
-                            busy.set(false);
-                        });
-                    }><Icon name="upload" size=15/>{move || if busy.get() { "Applying…" } else { "Apply" }}</button>
-                </div>
+                <ManifestEditor initial=String::new()/>
             </div>
         </div>
     }

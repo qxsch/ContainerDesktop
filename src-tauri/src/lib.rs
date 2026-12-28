@@ -36,6 +36,7 @@ use tokio::task::JoinHandle;
 struct AppState {
     manager: Arc<EngineManager>,
     log_streams: Mutex<HashMap<String, JoinHandle<()>>>,
+    forwards: cd_engine::kube::Forwards,
     next_stream: AtomicU64,
     terminals: Mutex<HashMap<String, Arc<Terminal>>>,
     #[cfg(feature = "sandbox")]
@@ -62,6 +63,9 @@ struct TauriEmitter(AppHandle);
 
 impl cd_engine::Emitter for TauriEmitter {
     fn status(&self, status: &EngineStatus) {
+        if !status.connected {
+            self.0.state::<AppState>().forwards.clear();
+        }
         let _ = self.0.emit(events::STATUS, status);
         host::tray_for_status(&self.0, status);
     }
@@ -100,6 +104,7 @@ fn selected_context(state: State<'_, AppState>) -> String {
 
 #[tauri::command(rename_all = "snake_case")]
 fn select_context(state: State<'_, AppState>, name: String) {
+    state.forwards.clear();
     state.manager.select(name);
 }
 
@@ -253,6 +258,7 @@ fn cleanup(app: &AppHandle) {
         broker.shutdown();
     }
     let state = app.state::<AppState>();
+    state.forwards.clear();
     state.terminals.lock().unwrap().clear();
     #[cfg(feature = "sandbox")]
     state.agent_terminals.lock().unwrap().clear();
@@ -305,6 +311,7 @@ pub fn run() {
             app.manage(AppState {
                 manager: manager.clone(),
                 log_streams: Mutex::new(HashMap::new()),
+                forwards: Default::default(),
                 next_stream: AtomicU64::new(1),
                 terminals: Mutex::new(HashMap::new()),
                 #[cfg(feature = "sandbox")]
@@ -454,10 +461,22 @@ pub fn run() {
             cluster::kube_stop,
             cluster::kube_disable,
             cluster::kube_overview,
+            cluster::kube_discover,
+            cluster::kube_browse,
+            cluster::kube_inspect,
+            cluster::kube_metrics,
+            cluster::kube_terminal,
+            cluster::kube_forward_start,
+            cluster::kube_forward_list,
+            cluster::kube_forward_stop,
             insights::kube_graph,
             insights::helm_tool_status,
             insights::helm_list,
             insights::helm_history,
+            cluster::helm_repos,
+            cluster::helm_search,
+            cluster::helm_repo_change,
+            cluster::helm_change,
             cluster::kube_delete,
             cluster::kube_restart,
             cluster::kube_scale,

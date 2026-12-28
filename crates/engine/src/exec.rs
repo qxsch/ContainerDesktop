@@ -162,6 +162,18 @@ impl Terminal {
     where
         F: Fn(ExecOutput) + Send + Sync + 'static,
     {
+        Self::start_command(engine, container, session, cols, rows, &["sh", "-c", SHELL_SCRIPT], emit).await
+    }
+
+    pub(crate) async fn start_command(
+        engine: &Engine,
+        container: &str,
+        session: String,
+        cols: u16,
+        rows: u16,
+        command: &[&str],
+        emit: impl Fn(ExecOutput) + Send + Sync + 'static,
+    ) -> Result<Terminal> {
         let docker = engine.docker().clone();
         let options = CreateExecOptions {
             attach_stdin: Some(true),
@@ -169,7 +181,7 @@ impl Terminal {
             attach_stderr: Some(true),
             tty: Some(true),
             env: Some(vec!["TERM=xterm-256color".to_string(), "COLORTERM=truecolor".to_string()]),
-            cmd: Some(vec!["sh".to_string(), "-c".to_string(), SHELL_SCRIPT.to_string()]),
+            cmd: Some(command.iter().map(|s| s.to_string()).collect()),
             ..Default::default()
         };
         let created = docker.create_exec(container, options).await?;
