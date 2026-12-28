@@ -284,6 +284,12 @@ pub struct Store {
     pub builders: RwSignal<Option<BuildersReport>>,
     pub contexts: RwSignal<Vec<ContextInfo>>,
     pub stats: RwSignal<HashMap<String, ContainerStats>>,
+    /// Connection counts of the latest connections sample, by container id.
+    pub connections: RwSignal<HashMap<String, ConnectionCounts>>,
+    /// Why connections cannot be sampled at the moment.
+    pub connections_error: RwSignal<Option<String>>,
+    /// When connections were sampled last, so open views can refresh their details.
+    pub connections_at: RwSignal<i64>,
     pub history: RwSignal<History>,
     pub events: RwSignal<Vec<EngineEvent>>,
     pub toasts: RwSignal<Vec<Toast>>,
@@ -408,6 +414,9 @@ impl Store {
             builders: RwSignal::new(None),
             contexts: RwSignal::new(Vec::new()),
             stats: RwSignal::new(HashMap::new()),
+            connections: RwSignal::new(HashMap::new()),
+            connections_error: RwSignal::new(None),
+            connections_at: RwSignal::new(0),
             history: RwSignal::new(History::default()),
             events: RwSignal::new(Vec::new()),
             toasts: RwSignal::new(Vec::new()),

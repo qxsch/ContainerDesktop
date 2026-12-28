@@ -16,9 +16,9 @@ mod update;
 use cd_engine::exec::Terminal;
 use cd_engine::{backend, builders, contexts, logs, Engine, EngineManager};
 use cd_models::{
-    events, AppPrefs, BuildersReport, ContainerAction, ContainerDetail, ContainerSummary, ContextInfo,
-    DiskUsage, EngineEvent, EngineInfo, EngineStatus, ImageDetail, ImageSummary, LogBatch, LogTarget, NetworkSummary,
-    PruneResult, StatsSnapshot,
+    events, AppPrefs, BuildersReport, ConnectionsSnapshot, ContainerAction, ContainerConnections, ContainerDetail,
+    ContainerSummary, ContextInfo, DiskUsage, EngineEvent, EngineInfo, EngineStatus, ImageDetail, ImageSummary, LogBatch,
+    LogTarget, NetworkSummary, PruneResult, StatsSnapshot,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -66,6 +66,9 @@ impl cd_engine::Emitter for TauriEmitter {
         let _ = self.0.emit(events::STATS, snapshot);
         host::tray_for_stats(&self.0, snapshot);
     }
+    fn connections(&self, snapshot: &ConnectionsSnapshot) {
+        let _ = self.0.emit(events::CONNECTIONS, snapshot);
+    }
     fn event(&self, event: &EngineEvent) {
         if let Ok(broker) = &self.0.state::<automation::Automation>().0 {
             broker.event(event);
@@ -110,6 +113,12 @@ async fn list_containers(state: State<'_, AppState>) -> Result<Vec<ContainerSumm
 #[tauri::command(rename_all = "snake_case")]
 async fn inspect_container(state: State<'_, AppState>, id: String) -> Result<ContainerDetail, String> {
     state.engine()?.inspect(&id).await.map_err(err)
+}
+
+/// The TCP connections seen in a container during the last 48 hours; also known while the engine is away.
+#[tauri::command(rename_all = "snake_case")]
+fn container_connections(state: State<'_, AppState>, id: String) -> ContainerConnections {
+    state.manager.connections().container(&id)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -241,6 +250,7 @@ fn cleanup(app: &AppHandle) {
     #[cfg(feature = "sandbox")]
     state.agent_terminals.lock().unwrap().clear();
     cd_engine::fs::clear_image_cache();
+    state.manager.connections().save();
     if let Some(engine) = state.manager.engine() {
         tauri::async_runtime::block_on(async {
             let _ = tokio::time::timeout(Duration::from_secs(4), cd_engine::fs::sweep_helpers(&engine, Duration::ZERO)).await;
@@ -280,6 +290,9 @@ pub fn run() {
                 contexts::AUTO.to_string()
             };
             let manager = EngineManager::new(initial_context);
+            if let Ok(dir) = app.path().app_local_data_dir() {
+                manager.connections().load(dir.join("connections.json"));
+            }
             automation::setup(app.handle(), manager.clone());
             let prefs = host::load_prefs(app.handle());
             app.manage(AppState {
@@ -342,6 +355,7 @@ pub fn run() {
             engine_info,
             list_containers,
             inspect_container,
+            container_connections,
             inspect_image,
             container_action,
             list_images,

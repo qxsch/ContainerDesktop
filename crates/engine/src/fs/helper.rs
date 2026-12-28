@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 pub const HELPER_LABEL: &str = "dev.containerdesktop.helper";
 const VOLUME_LABEL: &str = "dev.containerdesktop.volume";
 pub const MOUNT: &str = "/vol";
-const IMAGE: &str = "busybox:latest";
+pub(crate) const IMAGE: &str = "busybox:latest";
 
 fn last_used() -> &'static Mutex<HashMap<String, Instant>> {
     static MAP: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
@@ -30,7 +30,7 @@ fn helper_name(volume: &str) -> String {
     format!("cd-fs-{safe}")
 }
 
-async fn ensure_image(engine: &Engine) -> Result<()> {
+pub(crate) async fn ensure_image(engine: &Engine) -> Result<()> {
     let docker = engine.docker();
     if docker.inspect_image(IMAGE).await.is_ok() {
         return Ok(());
@@ -96,7 +96,7 @@ pub async fn drop_volume(engine: &Engine, volume: &str) {
     last_used().lock().unwrap().remove(volume);
 }
 
-/// Removes helpers nobody used for `idle` (everything when `idle` is zero).
+/// Removes volume helpers nobody used for `idle`; with `idle` zero every helper goes, also the connections reader.
 pub async fn sweep(engine: &Engine, idle: Duration) {
     let docker = engine.docker();
     let mut filters: HashMap<String, Vec<String>> = HashMap::new();
@@ -104,7 +104,11 @@ pub async fn sweep(engine: &Engine, idle: Duration) {
     let opts = qp::ListContainersOptionsBuilder::default().all(true).filters(&filters).build();
     let Ok(list) = docker.list_containers(Some(opts)).await else { return };
     for c in list {
-        let volume = c.labels.as_ref().and_then(|l| l.get(VOLUME_LABEL)).cloned().unwrap_or_default();
+        let labels = c.labels.clone().unwrap_or_default();
+        if !idle.is_zero() && labels.get(HELPER_LABEL).map(String::as_str) != Some("fs") {
+            continue;
+        }
+        let volume = labels.get(VOLUME_LABEL).cloned().unwrap_or_default();
         let stale = if idle.is_zero() {
             true
         } else {

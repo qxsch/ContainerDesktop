@@ -4,16 +4,26 @@
 use crate::api;
 use crate::components::*;
 use crate::store::Store;
-use cd_models::{GraphEdge, GraphNode, ResourceGraph};
+use cd_models::{
+    group_services, ConnDirection, ConnectionRecord, ContainerConnections, ContainerSummary, GraphEdge, GraphNode, PeerKind, ResourceGraph,
+};
 use leptos::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use wasm_bindgen::JsCast;
 
 const NODE_WIDTH: f64 = 216.0;
 const NODE_HEIGHT: f64 = 56.0;
 /// Room between two columns for the label of the edge that crosses it, such as an IPv4 address.
-const COLUMN: f64 = NODE_WIDTH + 88.0;
+const COLUMN_GAP: f64 = 88.0;
+#[cfg(test)]
+const COLUMN: f64 = NODE_WIDTH + COLUMN_GAP;
 const ROW: f64 = 88.0;
+/// Vertical room per edge where edges meet the side of a node, so their arrowheads stay apart.
+const PORT_GAP: f64 = 16.0;
+/// Vertical room per label of the edges that run between the same two nodes.
+const LABEL_GAP: f64 = 18.0;
+/// How far an edge leaves a node horizontally before it bends.
+const BEND: f64 = 40.0;
 /// Space kept free around a fitted graph.
 const FIT_MARGIN: f64 = 24.0;
 const MIN_ZOOM: f64 = 0.1;
@@ -33,6 +43,25 @@ struct Viewport {
     k: f64,
 }
 
+/// How [`ResourceGraphView`] places its nodes.
+#[derive(Clone, Copy)]
+pub struct GraphLayout {
+    /// The column a node goes into, from left to right.
+    pub column: fn(&GraphNode) -> usize,
+    /// Room between two columns for edge labels.
+    pub gap: f64,
+    /// Every column is centred on the tallest one, instead of starting at the top.
+    pub centered: bool,
+    /// Longest edge label shown in full; longer ones are cut, their tooltip has all of it.
+    pub label_chars: usize,
+}
+
+impl Default for GraphLayout {
+    fn default() -> Self {
+        Self { column: layer, gap: COLUMN_GAP, centered: false, label_chars: 15 }
+    }
+}
+
 fn layer(node: &GraphNode) -> usize {
     match node.kind.as_str() {
         "port" => 0,
@@ -48,44 +77,156 @@ fn layer(node: &GraphNode) -> usize {
     }
 }
 
-fn positions(graph: &ResourceGraph) -> HashMap<String, Position> {
-    let mut nodes: Vec<_> = graph.nodes.iter().collect();
-    nodes.sort_by(|a, b| (layer(a), &a.id).cmp(&(layer(b), &b.id)));
-    let mut rows = HashMap::<usize, f64>::new();
-    nodes
-        .into_iter()
-        .map(|node| {
-            let row = rows.entry(layer(node)).or_default();
-            let position = Position { x: layer(node) as f64 * COLUMN, y: *row * ROW };
-            *row += 1.0;
-            (node.id.clone(), position)
+/// Edges between the same two nodes, whichever way they point.
+fn pair(edge: &GraphEdge) -> (&str, &str) {
+    if edge.source <= edge.target {
+        (&edge.source, &edge.target)
+    } else {
+        (&edge.target, &edge.source)
+    }
+}
+
+/// How tall each node is drawn: tall enough that the edges meeting one of its sides keep [`PORT_GAP`] apart. Edges
+/// to a node of a column further right meet its right side, the others its left side.
+fn heights(graph: &ResourceGraph, arrange: &GraphLayout) -> HashMap<String, f64> {
+    let column: HashMap<&str, usize> = graph.nodes.iter().map(|n| (n.id.as_str(), (arrange.column)(n))).collect();
+    let mut sides: HashMap<(&str, bool), usize> = HashMap::new();
+    for e in graph.edges.iter().filter(|e| e.source != e.target) {
+        let (Some(&a), Some(&b)) = (column.get(e.source.as_str()), column.get(e.target.as_str())) else { continue };
+        *sides.entry((e.source.as_str(), b >= a)).or_default() += 1;
+        *sides.entry((e.target.as_str(), a > b)).or_default() += 1;
+    }
+    graph
+        .nodes
+        .iter()
+        .map(|n| {
+            let busiest = sides.get(&(n.id.as_str(), false)).copied().unwrap_or(0).max(sides.get(&(n.id.as_str(), true)).copied().unwrap_or(0));
+            (n.id.clone(), NODE_HEIGHT.max((busiest + 1) as f64 * PORT_GAP))
         })
         .collect()
 }
 
+/// Columns by [`GraphLayout::column`], nodes in each by id. Nodes keep room for their height, and nodes with many
+/// edges to one other node keep room for those edges' labels.
+fn positions(graph: &ResourceGraph, arrange: &GraphLayout) -> HashMap<String, Position> {
+    let heights = heights(graph, arrange);
+    let mut parallel: HashMap<(&str, &str), usize> = HashMap::new();
+    for e in graph.edges.iter().filter(|e| e.source != e.target) {
+        *parallel.entry(pair(e)).or_default() += 1;
+    }
+    let mut lanes: HashMap<&str, usize> = HashMap::new();
+    for (&(a, b), &n) in &parallel {
+        for id in [a, b] {
+            let lane = lanes.entry(id).or_insert(1);
+            *lane = (*lane).max(n);
+        }
+    }
+    let mut columns: BTreeMap<usize, Vec<&GraphNode>> = BTreeMap::new();
+    for node in &graph.nodes {
+        columns.entry((arrange.column)(node)).or_default().push(node);
+    }
+    let mut out = HashMap::new();
+    let mut extents: HashMap<usize, f64> = HashMap::new();
+    for (&col, nodes) in columns.iter_mut() {
+        nodes.sort_by(|a, b| a.id.cmp(&b.id));
+        let mut y = 0.0;
+        let mut previous: Option<&str> = None;
+        for node in nodes.iter() {
+            if let Some(prev) = previous {
+                let room = heights[prev] + ROW - NODE_HEIGHT;
+                let labels = (lanes.get(prev).copied().unwrap_or(1) + lanes.get(node.id.as_str()).copied().unwrap_or(1)) as f64 * LABEL_GAP;
+                y += room.max(labels);
+            }
+            out.insert(node.id.clone(), Position { x: col as f64 * (NODE_WIDTH + arrange.gap), y });
+            previous = Some(&node.id);
+        }
+        extents.insert(col, y + previous.map(|p| heights[p]).unwrap_or(0.0));
+    }
+    if arrange.centered {
+        let tallest = extents.values().copied().fold(0.0, f64::max);
+        for node in &graph.nodes {
+            let shift = (tallest - extents[&(arrange.column)(node)]) / 2.0;
+            if let Some(p) = out.get_mut(&node.id) {
+                p.y += shift;
+            }
+        }
+    }
+    out
+}
+
 /// Shows the whole layout centred in a `width` × `height` box, never enlarged beyond its natural size.
-fn fit(layout: &HashMap<String, Position>, width: f64, height: f64) -> Viewport {
+fn fit(layout: &HashMap<String, Position>, heights: &HashMap<String, f64>, width: f64, height: f64) -> Viewport {
     if layout.is_empty() || width <= 0.0 || height <= 0.0 {
         return Viewport { x: FIT_MARGIN, y: FIT_MARGIN, k: 1.0 };
     }
     let (mut min_x, mut min_y, mut max_x, mut max_y) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
-    for p in layout.values() {
+    for (id, p) in layout {
         min_x = min_x.min(p.x);
         min_y = min_y.min(p.y);
         max_x = max_x.max(p.x + NODE_WIDTH);
-        max_y = max_y.max(p.y + NODE_HEIGHT);
+        max_y = max_y.max(p.y + heights.get(id).copied().unwrap_or(NODE_HEIGHT));
     }
     let (w, h) = (max_x - min_x, max_y - min_y);
     let k = ((width - 2.0 * FIT_MARGIN) / w).min((height - 2.0 * FIT_MARGIN) / h).clamp(MIN_ZOOM, 1.0);
     Viewport { x: (width - w * k) / 2.0 - min_x * k, y: (height - h * k) / 2.0 - min_y * k, k }
 }
 
-/// The curve from `from` to `to`, leaving and entering on the sides that face each other, and the
-/// point for its label.
-fn edge_path(from: Position, to: Position) -> (String, f64, f64) {
-    let (x1, x2, bend) = if to.x >= from.x { (from.x + NODE_WIDTH, to.x, 40.0) } else { (from.x, to.x + NODE_WIDTH, -40.0) };
-    let (y1, y2) = (from.y + NODE_HEIGHT / 2.0, to.y + NODE_HEIGHT / 2.0);
-    (format!("M {x1} {y1} C {} {y1}, {} {y2}, {x2} {y2}", x1 + bend, x2 - bend), (x1 + x2) / 2.0, (y1 + y2) / 2.0 - 5.0)
+/// The curve of an edge and the point for its label.
+#[derive(Debug, Clone, PartialEq)]
+struct Route {
+    path: String,
+    label_x: f64,
+    label_y: f64,
+}
+
+/// Every edge's curve, leaving and entering on the sides of its nodes that face each other. Edges that meet the same
+/// side of a node are spread along it, ordered by where they come from so they do not cross. Edges between the same
+/// two nodes fan out in the middle, [`LABEL_GAP`] apart, so their labels do not overlap.
+fn routes(graph: &ResourceGraph, layout: &HashMap<String, Position>, heights: &HashMap<String, f64>) -> Vec<Option<Route>> {
+    let height = |id: &str| heights.get(id).copied().unwrap_or(NODE_HEIGHT);
+    let middle = |id: &str| layout.get(id).map(|p| p.y + height(id) / 2.0).unwrap_or_default();
+    let drawn = |e: &GraphEdge| e.source != e.target && layout.contains_key(&e.source) && layout.contains_key(&e.target);
+    let forward = |e: &GraphEdge| layout[&e.target].x >= layout[&e.source].x;
+
+    let mut sides: HashMap<(&str, bool), Vec<(f64, usize)>> = HashMap::new();
+    for (i, e) in graph.edges.iter().enumerate().filter(|(_, e)| drawn(e)) {
+        let f = forward(e);
+        sides.entry((e.source.as_str(), f)).or_default().push((middle(&e.target), i));
+        sides.entry((e.target.as_str(), !f)).or_default().push((middle(&e.source), i));
+    }
+    // The y where each edge leaves its source and enters its target.
+    let mut ends: HashMap<(usize, bool), f64> = HashMap::new();
+    for ((node, _), mut list) in sides {
+        list.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        let (top, k) = (layout[node].y, list.len() as f64 + 1.0);
+        for (j, &(_, i)) in list.iter().enumerate() {
+            ends.insert((i, graph.edges[i].source == node), top + height(node) * (j as f64 + 1.0) / k);
+        }
+    }
+    let mut groups: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
+    for (i, e) in graph.edges.iter().enumerate().filter(|(_, e)| drawn(e)) {
+        groups.entry(pair(e)).or_default().push(i);
+    }
+    let mut out = vec![None; graph.edges.len()];
+    for members in groups.values() {
+        let mids: Vec<f64> = members.iter().map(|&i| (ends[&(i, true)] + ends[&(i, false)]) / 2.0).collect();
+        let base = mids.iter().sum::<f64>() / mids.len() as f64;
+        for (rank, &i) in members.iter().enumerate() {
+            let e = &graph.edges[i];
+            let (from, to) = (layout[&e.source], layout[&e.target]);
+            let (x1, x2, bend) = if forward(e) { (from.x + NODE_WIDTH, to.x, BEND) } else { (from.x, to.x + NODE_WIDTH, -BEND) };
+            let (y1, y2) = (ends[&(i, true)], ends[&(i, false)]);
+            let label_y = if members.len() == 1 { mids[0] } else { base + (rank as f64 - (members.len() - 1) as f64 / 2.0) * LABEL_GAP };
+            // Moving both control points by `lift` moves the curve's middle by three quarters of it.
+            let lift = (label_y - (y1 + y2) / 2.0) * 4.0 / 3.0;
+            out[i] = Some(Route {
+                path: format!("M {x1} {y1} C {} {}, {} {}, {x2} {y2}", x1 + bend, y1 + lift, x2 - bend, y2 + lift),
+                label_x: (x1 + x2) / 2.0,
+                label_y: label_y - 5.0,
+            });
+        }
+    }
+    out
 }
 
 /// Keeps `edges` and every node they touch, plus the `seeds` even when nothing connects them.
@@ -111,6 +252,111 @@ pub fn network_view(graph: &ResourceGraph, network_id: &str) -> ResourceGraph {
     let attached: HashSet<&str> = graph.edges.iter().filter(|e| e.target == network).map(|e| e.source.as_str()).collect();
     let seeds: HashSet<String> = graph.nodes.iter().filter(|n| n.id == network).map(|n| n.id.clone()).collect();
     subgraph(graph, &seeds, |e| e.target == network || attached.contains(e.target.as_str()))
+}
+
+/// Most peers a connection graph shows; the lists below it name every one.
+pub const MAX_PEERS: usize = 24;
+
+/// Peers that connected to the container go left, the container in the middle, peers it connected to right. A peer
+/// with connections both ways stays left.
+fn connection_column(node: &GraphNode) -> usize {
+    match node.id.split(':').next() {
+        Some("in") => 0,
+        Some("self") => 1,
+        _ => 2,
+    }
+}
+
+/// Places [`connection_graph`]s: the container centred and wide gaps for labels like `{smtp, smtps, submission}`.
+pub fn connection_layout() -> GraphLayout {
+    GraphLayout { column: connection_column, gap: 170.0, centered: true, label_chars: 28 }
+}
+
+/// What a peer is called in the graph and the lists.
+pub fn peer_title(r: &ConnectionRecord) -> String {
+    match r.peer_kind {
+        PeerKind::Container => r.peer.clone(),
+        PeerKind::Host => "Docker host".to_string(),
+        PeerKind::Local => "this container".to_string(),
+        PeerKind::External => r.remote_ip.clone(),
+    }
+}
+
+fn peer_key(r: &ConnectionRecord) -> String {
+    match r.peer_kind {
+        PeerKind::Container => format!("container:{}", r.peer),
+        PeerKind::Host => "host".to_string(),
+        _ => format!("address:{}", r.remote_ip),
+    }
+}
+
+/// The container `me` and its peers, with one edge per direction, peer and group of related protocols (see
+/// [`group_services`]), so many protocols between two containers become several labelled edges. Edges with a
+/// connection open now are solid, edges seen only earlier are dashed (kinds `conn-open` and `conn-seen`). Connections within the
+/// container are left out, and only the [`MAX_PEERS`] busiest peers are shown; the second value says how many more
+/// there are.
+pub fn connection_graph(conns: &ContainerConnections, me: &ContainerSummary, containers: &[ContainerSummary]) -> (ResourceGraph, usize) {
+    struct Peer {
+        kind: PeerKind,
+        title: String,
+        ips: Vec<String>,
+        incoming: bool,
+        open: u32,
+        last: i64,
+    }
+    let shown = || conns.connections.iter().filter(|r| r.peer_kind != PeerKind::Local);
+    let mut peers: HashMap<String, Peer> = HashMap::new();
+    for r in shown() {
+        let p = peers.entry(peer_key(r)).or_insert_with(|| Peer { kind: r.peer_kind, title: peer_title(r), ips: Vec::new(), incoming: false, open: 0, last: 0 });
+        if !p.ips.contains(&r.remote_ip) {
+            p.ips.push(r.remote_ip.clone());
+        }
+        p.incoming |= r.direction == ConnDirection::Incoming;
+        p.open += r.open;
+        p.last = p.last.max(r.last_seen_ms);
+    }
+    let mut ranked: Vec<(String, Peer)> = peers.into_iter().collect();
+    ranked.sort_by(|a, b| (b.1.open > 0).cmp(&(a.1.open > 0)).then(b.1.last.cmp(&a.1.last)).then(a.0.cmp(&b.0)));
+    let hidden = ranked.len().saturating_sub(MAX_PEERS);
+    ranked.truncate(MAX_PEERS);
+    // By key, so the graph only changes when its peers do.
+    ranked.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let me_id = format!("self:{}", me.id);
+    let mut graph = ResourceGraph::default();
+    graph.nodes.push(GraphNode { id: me_id.clone(), kind: "container".into(), title: me.name.clone(), detail: me.image.clone(), state: me.state.clone() });
+    let mut node_of: HashMap<String, String> = HashMap::new();
+    for (key, p) in &ranked {
+        let id = format!("{}:{key}", if p.incoming { "in" } else { "out" });
+        let (kind, detail, state) = match p.kind {
+            PeerKind::Container => match containers.iter().find(|c| c.name == p.title) {
+                Some(c) => ("container", c.image.clone(), c.state.clone()),
+                None => ("container", p.ips.join(", "), "removed".to_string()),
+            },
+            PeerKind::Host => ("host", p.ips.join(", "), String::new()),
+            _ => ("address", "external".to_string(), String::new()),
+        };
+        graph.nodes.push(GraphNode { id: id.clone(), kind: kind.into(), title: p.title.clone(), detail, state });
+        node_of.insert(key.clone(), id);
+    }
+    let mut flows: BTreeMap<(String, ConnDirection), Vec<&ConnectionRecord>> = BTreeMap::new();
+    for r in shown() {
+        if let Some(node) = node_of.get(&peer_key(r)) {
+            flows.entry((node.clone(), r.direction)).or_default().push(r);
+        }
+    }
+    for ((node, direction), records) in flows {
+        let ports: Vec<u16> = records.iter().map(|r| r.service_port()).collect();
+        for group in group_services(&ports) {
+            let open = records.iter().any(|r| r.open > 0 && group.ports.contains(&r.service_port()));
+            let (source, target) = match direction {
+                ConnDirection::Incoming => (node.clone(), me_id.clone()),
+                ConnDirection::Outgoing => (me_id.clone(), node.clone()),
+            };
+            graph.edges.push(GraphEdge { source, target, label: group.label, kind: if open { "conn-open" } else { "conn-seen" }.into() });
+        }
+    }
+    (graph, hidden)
 }
 
 /// The engine's network topology, reloaded with the page data while the caller is shown.
@@ -163,6 +409,7 @@ pub fn TopologyView(
     graph: Memo<Option<Result<ResourceGraph, String>>>,
     #[prop(optional, into)] focus: Option<String>,
     #[prop(optional)] height: u32,
+    #[prop(optional)] arrange: GraphLayout,
     empty_title: &'static str,
     empty_text: &'static str,
 ) -> impl IntoView {
@@ -179,7 +426,7 @@ pub fn TopologyView(
         Shown::Loading => skeleton_rows(4).into_any(),
         Shown::Failed => empty_state("alert", "Topology unavailable", graph.with_untracked(|g| g.as_ref().and_then(|r| r.as_ref().err()).cloned().unwrap_or_default())).into_any(),
         Shown::Empty => empty_state("network", empty_title, empty_text).into_any(),
-        Shown::Graph => view! { <ResourceGraphView graph=current height=height focus=focus.clone()/> }.into_any(),
+        Shown::Graph => view! { <ResourceGraphView graph=current height=height focus=focus.clone() arrange=arrange/> }.into_any(),
     }
 }
 
@@ -197,12 +444,19 @@ enum Drag {
 /// Draws `graph` fitted into its box. Scrolling zooms around the pointer, dragging the background pans and
 /// dragging a node moves it until the view is reset; nothing is stored. Hovering a node or an edge draws
 /// the edges involved bold and on top. `focus` is the id of a node to emphasise, such as the container
-/// whose topology is shown.
+/// whose topology is shown. `arrange` places the nodes ([`GraphLayout::default`] when not given).
 #[component]
-pub fn ResourceGraphView(#[prop(into)] graph: Signal<ResourceGraph>, #[prop(optional)] height: u32, #[prop(default = None)] focus: Option<String>) -> impl IntoView {
+pub fn ResourceGraphView(
+    #[prop(into)] graph: Signal<ResourceGraph>,
+    #[prop(optional)] height: u32,
+    #[prop(default = None)] focus: Option<String>,
+    #[prop(optional)] arrange: GraphLayout,
+) -> impl IntoView {
     use wasm_bindgen::closure::Closure;
     let height = if height == 0 { 500 } else { height };
-    let layout = RwSignal::new(graph.with_untracked(positions));
+    let layout = RwSignal::new(graph.with_untracked(|g| positions(g, &arrange)));
+    let node_heights = Memo::new(move |_| graph.with(|g| heights(g, &arrange)));
+    let curves = Memo::new(move |_| graph.with(|g| layout.with(|l| node_heights.with(|h| routes(g, l, h)))));
     let moved = RwSignal::new(false);
     let viewport = RwSignal::new(Viewport { x: FIT_MARGIN, y: FIT_MARGIN, k: 1.0 });
     // Fitted until the user pans or zooms; then it stays where they put it.
@@ -216,12 +470,12 @@ pub fn ResourceGraphView(#[prop(into)] graph: Signal<ResourceGraph>, #[prop(opti
 
     let refit = move || {
         let (w, h) = size.get_untracked();
-        viewport.set(layout.with_untracked(|l| fit(l, w, h)));
+        viewport.set(layout.with_untracked(|l| node_heights.with_untracked(|hs| fit(l, hs, w, h))));
     };
 
     // New data keeps the nodes the user moved where they are; new nodes get their default place.
     Effect::new(move |previous: Option<()>| {
-        let defaults = graph.with(positions);
+        let defaults = graph.with(|g| positions(g, &arrange));
         if previous.is_some() {
             layout.update(|l| {
                 l.retain(|id, _| defaults.contains_key(id));
@@ -353,20 +607,20 @@ pub fn ResourceGraphView(#[prop(into)] graph: Signal<ResourceGraph>, #[prop(opti
     });
 
     let edge_view = move |i: usize, edge: GraphEdge, on_top: bool| {
-        let (source, target) = (edge.source.clone(), edge.target.clone());
-        let geometry = move || layout.with(|l| Some(edge_path(*l.get(&source)?, *l.get(&target)?)));
-        let path = geometry.clone();
-        let (label_x, label_y) = (geometry.clone(), geometry.clone());
+        let route = move || curves.with(|r| r.get(i).cloned().flatten());
+        let (path, label_x, label_y) = (route.clone(), route.clone(), route.clone());
         let marker = if on_top { "url(#graph-arrow-hot)" } else { "url(#graph-arrow)" };
+        let class = if edge.kind.is_empty() { "graph-edge".to_string() } else { format!("graph-edge {}", edge.kind) };
         view! {
-            <g class="graph-edge" on:pointerenter=move |_| hover.set(Some(Hover::Edge(i))) on:pointerleave=move |_| hover.set(None)>
+            <g class=class on:pointerenter=move |_| hover.set(Some(Hover::Edge(i))) on:pointerleave=move |_| hover.set(None)>
+                {(!edge.label.is_empty()).then(|| view! { <title>{edge.label.clone()}</title> })}
                 {(!on_top).then(|| {
-                    let hit = geometry.clone();
-                    view! { <path class="graph-edge-hit" d=move || hit().map(|g| g.0).unwrap_or_default()/> }
+                    let hit = route.clone();
+                    view! { <path class="graph-edge-hit" d=move || hit().map(|r| r.path).unwrap_or_default()/> }
                 })}
-                <path class="graph-edge-line" d=move || path().map(|g| g.0).unwrap_or_default() fill="none" stroke="var(--graph-edge)" stroke-width="2" marker-end=marker/>
+                <path class="graph-edge-line" d=move || path().map(|r| r.path).unwrap_or_default() fill="none" stroke="var(--graph-edge)" stroke-width="2" marker-end=marker/>
                 {(!edge.label.is_empty()).then(|| view! {
-                    <text class="graph-edge-label" x=move || label_x().map(|g| g.1).unwrap_or_default() y=move || label_y().map(|g| g.2).unwrap_or_default()>{clip(&edge.label, 15)}</text>
+                    <text class="graph-edge-label" x=move || label_x().map(|r| r.label_x).unwrap_or_default() y=move || label_y().map(|r| r.label_y).unwrap_or_default()>{clip(&edge.label, arrange.label_chars)}</text>
                 })}
             </g>
         }
@@ -374,6 +628,7 @@ pub fn ResourceGraphView(#[prop(into)] graph: Signal<ResourceGraph>, #[prop(opti
 
     let base = move || {
         let g = graph.get();
+        let sizes = node_heights.get();
         let focus = focus.clone();
         view! {
             <g class="graph-edges">{g.edges.iter().cloned().enumerate().map(|(i, e)| edge_view(i, e, false)).collect_view()}</g>
@@ -391,15 +646,16 @@ pub fn ResourceGraphView(#[prop(into)] graph: Signal<ResourceGraph>, #[prop(opti
                         class
                     };
                     let enter = id.clone();
+                    let node_height = sizes.get(&id).copied().unwrap_or(NODE_HEIGHT);
                     view! {
                         <g class=class data-node=id.clone()
                             transform=move || layout.with(|l| l.get(&at).map(|p| format!("translate({} {})", p.x, p.y)).unwrap_or_default())
                             on:pointerenter=move |_| hover.set(Some(Hover::Node(enter.clone())))
                             on:pointerleave=move |_| hover.set(None)>
                             <title>{title}</title>
-                            <rect width=NODE_WIDTH height=NODE_HEIGHT rx="10" fill="var(--graph-card)" stroke=node_color(&node.state) stroke-width="2"/>
-                            <text x="12" y="23" class="graph-title">{clip(&node.title, 26)}</text>
-                            <text x="12" y="42" class="graph-detail">{clip(&format!("{} · {}", node.kind, node.detail), 32)}</text>
+                            <rect width=NODE_WIDTH height=node_height rx="10" fill="var(--graph-card)" stroke=node_color(&node.state) stroke-width="2"/>
+                            <text x="12" y=23.0 + (node_height - NODE_HEIGHT) / 2.0 class="graph-title">{clip(&node.title, 26)}</text>
+                            <text x="12" y=42.0 + (node_height - NODE_HEIGHT) / 2.0 class="graph-detail">{clip(&format!("{} · {}", node.kind, node.detail), 32)}</text>
                         </g>
                     }
                 }).collect_view()}
@@ -441,7 +697,7 @@ pub fn ResourceGraphView(#[prop(into)] graph: Signal<ResourceGraph>, #[prop(opti
                 <button class="btn ghost icon-only sm" title="Fit to view (or double-click the background)" on:click=move |_| { auto_fit.set(true); refit(); }><Icon name="fit" size=15/></button>
                 {move || moved.get().then(|| view! {
                     <button class="btn ghost icon-only sm" title="Reset layout" on:click=move |_| {
-                        layout.set(graph.with_untracked(positions));
+                        layout.set(graph.with_untracked(|g| positions(g, &arrange)));
                         moved.set(false);
                         auto_fit.set(true);
                         refit();
@@ -485,10 +741,10 @@ mod tests {
             }],
             ..Default::default()
         };
-        let layout = positions(&graph);
+        let layout = positions(&graph, &GraphLayout::default());
         assert!(layout["port:p"].x < layout["container:c"].x);
         assert!(layout["container:c"].x < layout["network:n"].x);
-        assert_eq!(layout, positions(&graph));
+        assert_eq!(layout, positions(&graph, &GraphLayout::default()));
     }
 
     fn node(id: &str) -> GraphNode {
@@ -526,14 +782,107 @@ mod tests {
     fn fit_shrinks_large_graphs_and_centres_small_ones_without_enlarging() {
         let layout: HashMap<String, Position> = [("a", 0.0, 0.0), ("b", 2.0 * COLUMN, 10.0 * ROW)].into_iter().map(|(id, x, y)| (id.to_string(), Position { x, y })).collect();
         let (w, h) = (2.0 * COLUMN + NODE_WIDTH, 10.0 * ROW + NODE_HEIGHT);
-        let v = fit(&layout, 400.0, 300.0);
+        let v = fit(&layout, &HashMap::new(), 400.0, 300.0);
         assert!(v.k < 1.0);
         assert!(w * v.k <= 400.0 - 2.0 * FIT_MARGIN + 1e-9 && h * v.k <= 300.0 - 2.0 * FIT_MARGIN + 1e-9);
         assert!((v.x + w * v.k / 2.0 - 200.0).abs() < 1e-9 && (v.y + h * v.k / 2.0 - 150.0).abs() < 1e-9);
 
-        let v = fit(&layout, 4000.0, 3000.0);
+        let v = fit(&layout, &HashMap::new(), 4000.0, 3000.0);
         assert_eq!(v.k, 1.0);
         assert!((v.x + w / 2.0 - 2000.0).abs() < 1e-9 && (v.y + h / 2.0 - 1500.0).abs() < 1e-9);
+    }
+
+    /// Where a route starts and ends: `(y1, y2)`.
+    fn ends(route: &Route) -> (f64, f64) {
+        let numbers: Vec<f64> = route.path.split(|c: char| c == ' ' || c == ',').filter_map(|t| t.parse().ok()).collect();
+        (numbers[1], numbers[numbers.len() - 1])
+    }
+
+    fn connection(direction: ConnDirection, port: u16, peer: &str, open: u32) -> ConnectionRecord {
+        let (local_port, remote_port) = match direction {
+            ConnDirection::Incoming => (port, 0),
+            ConnDirection::Outgoing => (0, port),
+        };
+        let peer_kind = match peer {
+            "" => PeerKind::External,
+            "host" => PeerKind::Host,
+            "lo" => PeerKind::Local,
+            _ => PeerKind::Container,
+        };
+        ConnectionRecord { direction, local_port, remote_port, remote_ip: format!("10.0.0.{}", peer.len()), peer_kind, peer: peer.into(), open, ..Default::default() }
+    }
+
+    #[test]
+    fn many_edges_between_two_nodes_fan_out_and_meet_their_nodes_apart() {
+        let mut graph = connection_graph(
+            &ContainerConnections {
+                connections: [22, 21, 80, 443, 5432].into_iter().map(|p| connection(ConnDirection::Outgoing, p, "db", 1)).collect(),
+                ..Default::default()
+            },
+            &ContainerSummary { id: "a".into(), name: "a".into(), ..Default::default() },
+            &[],
+        )
+        .0;
+        // A second peer below, so edges to both share the container's side.
+        graph.nodes.push(GraphNode { id: "out:zz".into(), ..Default::default() });
+        graph.edges.push(GraphEdge { source: "self:a".into(), target: "out:zz".into(), label: "redis".into(), ..Default::default() });
+        let arrange = connection_layout();
+        let sizes = heights(&graph, &arrange);
+        let layout = positions(&graph, &arrange);
+        let all = routes(&graph, &layout, &sizes);
+        let to_db: Vec<&Route> = graph.edges.iter().zip(&all).filter(|(e, _)| e.target == "out:container:db").map(|(_, r)| r.as_ref().unwrap()).collect();
+        assert_eq!(to_db.len(), 4, "ftp, ssh, {{http, https}} and pgsql");
+
+        let mut labels: Vec<f64> = to_db.iter().map(|r| r.label_y).collect();
+        labels.sort_by(f64::total_cmp);
+        assert!(labels.windows(2).all(|w| w[1] - w[0] >= LABEL_GAP - 1e-9), "labels overlap: {labels:?}");
+
+        // Every edge leaves the container and enters its peers at a different height, inside the node.
+        let mut starts: Vec<f64> = all.iter().map(|r| ends(r.as_ref().unwrap()).0).collect();
+        starts.sort_by(f64::total_cmp);
+        assert!(starts.windows(2).all(|w| w[1] - w[0] >= PORT_GAP - 1e-9), "arrows overlap: {starts:?}");
+        let me = layout["self:a"].y;
+        assert!(starts.iter().all(|&y| y > me && y < me + sizes["self:a"]));
+        let mut arrivals: Vec<f64> = to_db.iter().map(|r| ends(r).1).collect();
+        arrivals.sort_by(f64::total_cmp);
+        assert!(arrivals.windows(2).all(|w| w[1] - w[0] >= PORT_GAP - 1e-9), "arrows overlap: {arrivals:?}");
+        // Edges to the lower peer start below the ones to the upper peer, so they do not cross.
+        let redis = ends(all.last().unwrap().as_ref().unwrap()).0;
+        assert!(to_db.iter().all(|r| ends(r).0 < redis));
+    }
+
+    #[test]
+    fn connection_graphs_put_callers_left_and_callees_right() {
+        let conns = ContainerConnections {
+            connections: vec![
+                connection(ConnDirection::Incoming, 80, "host", 1),
+                connection(ConnDirection::Incoming, 443, "host", 0),
+                connection(ConnDirection::Outgoing, 5432, "db", 2),
+                connection(ConnDirection::Outgoing, 9999, "", 0),
+                connection(ConnDirection::Outgoing, 8080, "lo", 1),
+            ],
+            ..Default::default()
+        };
+        let me = ContainerSummary { id: "web".into(), name: "web".into(), state: "running".into(), ..Default::default() };
+        let db = ContainerSummary { id: "db".into(), name: "db".into(), image: "postgres:16".into(), state: "running".into(), ..Default::default() };
+        let (graph, hidden) = connection_graph(&conns, &me, &[me.clone(), db]);
+        assert_eq!(hidden, 0);
+        assert_eq!(ids(&graph), ["in:host", "out:address:10.0.0.0", "out:container:db", "self:web"]);
+        assert_eq!(graph.nodes.iter().find(|n| n.id == "out:container:db").unwrap().detail, "postgres:16");
+        let edges: Vec<(&str, &str, &str, &str)> = graph.edges.iter().map(|e| (e.source.as_str(), e.target.as_str(), e.label.as_str(), e.kind.as_str())).collect();
+        assert!(edges.contains(&("in:host", "self:web", "{http, https}", "conn-open")));
+        assert!(edges.contains(&("self:web", "out:container:db", "pgsql", "conn-open")));
+        assert!(edges.contains(&("self:web", "out:address:10.0.0.0", "9999", "conn-seen")));
+        assert_eq!(edges.len(), 3, "connections within the container are left out");
+        let columns: Vec<usize> = ["in:host", "self:web", "out:container:db"].iter().map(|id| connection_column(graph.nodes.iter().find(|n| n.id == *id).unwrap())).collect();
+        assert_eq!(columns, [0, 1, 2]);
+
+        let many = ContainerConnections {
+            connections: (0..MAX_PEERS + 3).map(|i| connection(ConnDirection::Outgoing, 443, &format!("peer{i}"), 0)).collect(),
+            ..Default::default()
+        };
+        let (graph, hidden) = connection_graph(&many, &me, &[]);
+        assert_eq!((graph.nodes.len(), hidden), (MAX_PEERS + 1, 3));
     }
 
     #[test]

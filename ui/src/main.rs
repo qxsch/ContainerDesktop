@@ -5,6 +5,7 @@ mod components;
 mod data;
 mod demo;
 mod demo_azure;
+mod demo_conns;
 mod demo_create;
 mod demo_extra;
 mod demo_images;
