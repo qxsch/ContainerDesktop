@@ -1,5 +1,5 @@
 use anyhow::Result;
-use cdsbx::{plan_id, Config, Host, LiveMounts, Mount, Policy, Profile};
+use cdsbx::{plan_id, policy::Action, Config, Host, LiveMounts, Mount, Policy, Profile};
 use std::fs;
 
 fn host(dir: &tempfile::TempDir) -> Result<Host> {
@@ -90,6 +90,18 @@ fn deny_wins_over_required_endpoints_and_no_implicit_build_access() -> Result<()
         ["/sbin/apk", "add", "--no-cache", "nodejs", "npm"]
     );
     assert!(matches!(plan.builder.network, Policy::None));
+    assert!(plan.config.network.allows_https("login.example.org"));
+
+    // The profile editor's "Allow all" build network.
+    fs::write(
+        &path,
+        format!("{header}build:\n  packages: [git]\n  network:\n    mode: firewall\n    default: allow\n    dns: true\n"),
+    )?;
+    let plan = host.plan_profile(&path, None, None)?;
+    assert!(matches!(
+        &plan.builder.network,
+        Policy::Firewall(f) if f.default == Action::Allow && f.dns && f.rules.is_empty()
+    ));
     assert!(plan.config.network.allows_https("login.example.org"));
     Ok(())
 }

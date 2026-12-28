@@ -34,6 +34,7 @@ enum Mode {
     Offline,
     Allowlist,
     Denylist,
+    Open,
     Hybrid,
     Brokered,
     Firewall,
@@ -46,6 +47,7 @@ fn mode(net: &Net) -> Mode {
         Net::Offline => Mode::Offline,
         Net::Allowlist => Mode::Allowlist,
         Net::Denylist => Mode::Denylist,
+        Net::Open => Mode::Open,
         Net::Policy(rp::Mode::Hybrid) => Mode::Hybrid,
         Net::Policy(rp::Mode::Brokered) => Mode::Brokered,
         Net::Policy(rp::Mode::Firewall) => Mode::Firewall,
@@ -58,6 +60,7 @@ fn net(mode: Mode) -> Net {
         Mode::Offline => Net::Offline,
         Mode::Allowlist => Net::Allowlist,
         Mode::Denylist => Net::Denylist,
+        Mode::Open => Net::Open,
         Mode::Hybrid => Net::Policy(rp::Mode::Hybrid),
         Mode::Brokered => Net::Policy(rp::Mode::Brokered),
         Mode::Firewall => Net::Policy(rp::Mode::Firewall),
@@ -76,9 +79,10 @@ const NETWORK: [Choice<Mode>; 7] = [
     (Mode::Brokered, "Brokered", "Domain rules through the broker"),
     (Mode::Firewall, "Firewall", "IP rules through the native firewall"),
 ];
-const BUILD_NETWORK: [Choice<Mode>; 2] = [
+const BUILD_NETWORK: [Choice<Mode>; 3] = [
     (Mode::Inherit, "Offline", "The image builds without network access"),
     (Mode::Allowlist, "Allowlist", "HTTPS only to the listed domains while building"),
+    (Mode::Open, "Allow all", "Any public address and protocol while building, with unfiltered DNS; private networks stay blocked"),
 ];
 const USERS: [Choice<&str>; 3] = [
     ("", "Default", "Use the parent profile's user"),
@@ -549,6 +553,7 @@ fn network(ed: Ed, visual: RwSignal<bool>, error: Memo<String>) -> impl IntoView
                 Net::Offline => "Offline".into(),
                 Net::Allowlist => format!("Allowlist · {}", fmt::count(r.domains.len() as u64, "domain")),
                 Net::Denylist => format!("Denylist · {}", fmt::count(r.domains.len() as u64, "domain")),
+                Net::Open => "Allow all".into(),
                 Net::Policy(m) => format!("{} · {}", mode_label(mode(&Net::Policy(*m))), fmt::count(r.policy.rules.len() as u64, "rule")),
                 Net::Advanced(mode) => mode.clone(),
             }];
@@ -638,6 +643,9 @@ fn build(ed: Ed, visual: RwSignal<bool>) -> impl IntoView {
             }
             if r.build_network == Net::Allowlist {
                 parts.push(fmt::count(r.build_domains.len() as u64, "build host"));
+            }
+            if r.build_network == Net::Open {
+                parts.push("any build host".into());
             }
             if parts.is_empty() { "Nothing to install".into() } else { parts.join(" · ") }
         })

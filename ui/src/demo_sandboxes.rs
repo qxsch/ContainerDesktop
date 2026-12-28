@@ -184,6 +184,7 @@ fn effective(options: &str, base: &Item) -> Result<Effective, String> {
         Net::Offline => "Offline".into(),
         Net::Allowlist => "Allowlist".into(),
         Net::Denylist => "Denylist".into(),
+        Net::Open => "Allow all".into(),
         Net::Advanced(mode) => mode.chars().take(1).flat_map(char::to_uppercase).chain(mode.chars().skip(1)).collect(),
         Net::Policy(mode) => match mode {
             crate::recipe::policy::Mode::Hybrid => "Hybrid",
