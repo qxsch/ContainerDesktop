@@ -140,3 +140,8 @@
   font-size: 12.5px;
 }
 .pin-error { margin-bottom: 14px; }
+.cell-main > .iop-pinmark {
+  flex: none;
+  margin-left: -6px;
+  padding: 2px 5px;
+}

@@ -230,7 +230,7 @@ pub fn Images() -> impl IntoView {
                                                         </span>
                                                         {image.dangling.then(|| view! { <span class="badge warn">"dangling"</span> })}
                                                         {move || ops.is_pinned(&pin_id).then(|| view! {
-                                                            <span class="badge accent" title="Pinned: the app's prune leaves this image alone"><Icon name="pin" size=12/>"pinned"</span>
+                                                            <span class="badge accent iop-pinmark" title="Pinned: the app's prune leaves this image alone" aria-label="Pinned"><Icon name="pin" size=12/></span>
                                                         })}
                                                     </div>
                                                 </td>
