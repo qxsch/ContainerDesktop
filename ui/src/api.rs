@@ -94,6 +94,9 @@ pub async fn engine_info() -> Result<EngineInfo, String> {
 pub async fn list_contexts() -> Result<Vec<ContextInfo>, String> {
     call("list_contexts", &NoArgs {}).await
 }
+pub async fn selected_context() -> Result<String, String> {
+    call("selected_context", &NoArgs {}).await
+}
 pub async fn select_context(name: &str) -> Result<(), String> {
     #[derive(Serialize)]
     struct A<'a> {

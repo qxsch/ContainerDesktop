@@ -142,8 +142,13 @@ impl EngineManager {
 
     pub async fn run(self: Arc<Self>, emitter: Arc<dyn Emitter>) {
         let mut selection = self.selected.subscribe();
+        let mut previous = selection.borrow().clone();
         loop {
             let wanted = selection.borrow_and_update().clone();
+            if wanted != previous {
+                self.publish(&emitter, EngineStatus { context: wanted.clone(), ..Default::default() });
+                previous.clone_from(&wanted);
+            }
             let (context, endpoint, connected) = tokio::select! {
                 result = Self::connect_first(&wanted) => result,
                 _ = selection.changed() => continue,

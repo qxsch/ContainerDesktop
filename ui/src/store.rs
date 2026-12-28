@@ -459,7 +459,7 @@ impl Store {
             busy: RwSignal::new(HashSet::new()),
             refresh_tick: RwSignal::new(0),
             force: RwSignal::new(false),
-            context_pref: RwSignal::new(load_pref("cd.context").unwrap_or_else(|| "auto".to_string())),
+            context_pref: RwSignal::new(load_pref("cd.context").unwrap_or_default()),
             update: RwSignal::new(UpdateStatus::default()),
             update_open: RwSignal::new(false),
             update_later: RwSignal::new(None),

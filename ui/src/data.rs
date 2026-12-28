@@ -287,6 +287,17 @@ pub fn init(store: Store) {
     );
 
     leptos::task::spawn_local(async move {
+        // No preference means the edition's default. Explicit Automatic must also survive a restart.
+        let pref = store.context_pref.get_untracked();
+        if pref.is_empty() {
+            match api::selected_context().await {
+                Ok(name) if store.context_pref.with_untracked(String::is_empty) => store.context_pref.set(name),
+                Ok(_) => {}
+                Err(e) => store.toast(ToastKind::Bad, e),
+            }
+        } else if let Err(e) = api::select_context(&pref).await {
+            store.toast(ToastKind::Bad, e);
+        }
         if let Ok(status) = api::engine_status().await {
             engine_status(store, status);
         }
@@ -295,12 +306,6 @@ pub fn init(store: Store) {
         }
         if let Ok(rd) = api::rd_status().await {
             store.rd.set(rd);
-        }
-        let pref = store.context_pref.get_untracked();
-        if pref != "auto" {
-            if let Err(e) = api::select_context(&pref).await {
-                store.toast(ToastKind::Bad, e);
-            }
         }
         store.soft_reload();
     });
