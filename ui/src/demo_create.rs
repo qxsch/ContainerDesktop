@@ -1,6 +1,6 @@
 //! Demo backend for creating containers and volumes, including a simulated image pull.
 
-use crate::demo::{emit, ok, with};
+use crate::demo::{emit, ok, with, DemoEngine};
 use cd_models::*;
 use serde_json::Value;
 
@@ -78,6 +78,7 @@ async fn pull(image: &str) {
 }
 
 pub async fn create_container(args: &Value) -> Result<String, String> {
+    let engine = DemoEngine::current();
     let request: ContainerCreate = request(args)?;
     request.validate()?;
     let image = request.image.trim().to_string();
@@ -87,12 +88,12 @@ pub async fn create_container(args: &Value) -> Result<String, String> {
         sleep(500).await;
         return Err(format!("pull access denied for {repository}, repository does not exist or may require 'docker login'"));
     }
-    let local = with(|d| d.images.iter().any(|i| i.repo_tags.iter().any(|t| canonical_image(t) == wanted)));
+    let local = engine.with(|d| d.images.iter().any(|i| i.repo_tags.iter().any(|t| canonical_image(t) == wanted)));
     let pulled = request.pull_always || !local;
     if pulled {
         pull(&image).await;
         if !local {
-            with(|d| {
+            engine.with(|d| {
                 d.images.insert(
                     0,
                     ImageSummary { id: format!("sha256:{}", hex(64)), repo_tags: vec![format!("{repository}:{tag}")], size: 20_000_000 + (rnd() * 90_000_000.0) as u64, created: now() - 86_400 * 3, in_use: 0, dangling: false },
@@ -109,11 +110,11 @@ pub async fn create_container(args: &Value) -> Result<String, String> {
     } else {
         request.name.trim().to_string()
     };
-    if let Some(existing) = with(|d| d.containers.iter().find(|c| c.name == name).map(|c| c.id.clone())) {
+    if let Some(existing) = engine.with(|d| d.containers.iter().find(|c| c.name == name).map(|c| c.id.clone())) {
         return Err(format!("Conflict. The container name \"/{name}\" is already in use by container \"{existing}\". You have to remove (or rename) that container to be able to reuse that name."));
     }
     if request.start {
-        let taken = with(|d| {
+        let taken = engine.with(|d| {
             request.ports.iter().find(|p| p.host_port != 0 && d.containers.iter().any(|c| c.is_running() && c.ports.iter().any(|m| m.public_port == Some(p.host_port) && m.proto == p.proto())))
                 .map(|p| (if p.host_ip.trim().is_empty() { "0.0.0.0".to_string() } else { p.host_ip.trim().to_string() }, p.host_port))
         });
@@ -149,7 +150,7 @@ pub async fn create_container(args: &Value) -> Result<String, String> {
         is_devcontainer: false,
         is_s2s: false,
     };
-    with(|d| {
+    engine.with(|d| {
         for mount in request.mounts.iter().filter(|m| m.kind == MountKind::Volume) {
             if let Some(volume) = d.volumes.iter_mut().find(|v| v.name == mount.source) {
                 volume.ref_count = Some(volume.ref_count.unwrap_or(0) + 1);
@@ -160,7 +161,9 @@ pub async fn create_container(args: &Value) -> Result<String, String> {
         }
         d.containers.insert(0, summary);
     });
-    emit(events::ENGINE_EVENT, &EngineEvent { ts: now(), kind: "container".into(), action: "create".into(), id: id.clone(), name: name.clone(), detail: image });
-    emit(events::CHANGED, &());
+    if engine == DemoEngine::current() {
+        emit(events::ENGINE_EVENT, &EngineEvent { ts: now(), kind: "container".into(), action: "create".into(), id: id.clone(), name: name.clone(), detail: image });
+        emit(events::CHANGED, &());
+    }
     ok(ContainerCreated { id, name, started: request.start, pulled })
 }

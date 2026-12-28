@@ -18,6 +18,10 @@ pub(crate) struct Demo {
     pub(crate) networks: Vec<NetworkSummary>,
     cache: Vec<BuildCacheEntry>,
     phase: f64,
+}
+
+#[derive(Default)]
+struct Runtime {
     stream_seq: u64,
     streams: HashSet<String>,
     listeners: HashMap<&'static str, Vec<Listener>>,
@@ -25,17 +29,34 @@ pub(crate) struct Demo {
 }
 
 thread_local! {
-    static DEMO: RefCell<Option<Demo>> = const { RefCell::new(None) };
-    static OTHER_ENGINE: RefCell<Option<Demo>> = const { RefCell::new(None) };
+    static RUNTIME: RefCell<Runtime> = RefCell::default();
+    static DEFAULT: RefCell<Demo> = RefCell::new(Demo::new());
+    static DESKTOP: RefCell<Demo> = RefCell::new(Demo::new());
     static SELECTED: RefCell<String> = RefCell::new("auto".into());
 }
 
+/// Capture this before an await to finish a job on its original inventory.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum DemoEngine {
+    Default,
+    Desktop,
+}
+
+impl DemoEngine {
+    pub(crate) fn current() -> Self {
+        SELECTED.with_borrow(|s| if s == "desktop-linux" { Self::Desktop } else { Self::Default })
+    }
+
+    pub(crate) fn with<R>(self, f: impl FnOnce(&mut Demo) -> R) -> R {
+        match self {
+            Self::Default => DEFAULT.with_borrow_mut(f),
+            Self::Desktop => DESKTOP.with_borrow_mut(f),
+        }
+    }
+}
+
 pub(crate) fn with<R>(f: impl FnOnce(&mut Demo) -> R) -> R {
-    DEMO.with(|d| {
-        let mut d = d.borrow_mut();
-        let demo = d.get_or_insert_with(Demo::new);
-        f(demo)
-    })
+    DemoEngine::current().with(f)
 }
 
 fn ctr(id: &str, name: &str, image: &str, state: &str, status: &str, ports: &[(u16, u16)], project: Option<(&str, &str)>, dev: bool, age_min: i64) -> ContainerSummary {
@@ -150,18 +171,18 @@ impl Demo {
                 shared: i % 3 == 0,
             })
             .collect();
-        Demo { containers, paused: HashSet::new(), images, volumes, networks, cache, phase: 0.0, stream_seq: 1, streams: HashSet::new(), listeners: HashMap::new(), started: false }
+        Demo { containers, paused: HashSet::new(), images, volumes, networks, cache, phase: 0.0 }
     }
 }
 
 pub(crate) fn emit<T: Serialize>(event: &'static str, payload: &T) {
     let json = serde_json::to_string(payload).unwrap_or_else(|_| "null".into());
     // Listeners may re-enter the demo, so run them outside the borrow.
-    let mut taken = with(|d| d.listeners.remove(event)).unwrap_or_default();
+    let mut taken = RUNTIME.with_borrow_mut(|d| d.listeners.remove(event)).unwrap_or_default();
     for l in taken.iter_mut() {
         l(&json);
     }
-    with(|d| d.listeners.entry(event).or_default().append(&mut taken));
+    RUNTIME.with_borrow_mut(|d| d.listeners.entry(event).or_default().append(&mut taken));
 }
 
 pub fn listen<T: DeserializeOwned + 'static>(event: &'static str, mut handler: impl FnMut(T) + 'static) {
@@ -170,11 +191,11 @@ pub fn listen<T: DeserializeOwned + 'static>(event: &'static str, mut handler: i
             handler(v);
         }
     });
-    with(|d| d.listeners.entry(event).or_default().push(boxed));
+    RUNTIME.with_borrow_mut(|d| d.listeners.entry(event).or_default().push(boxed));
 }
 
 fn start_ticker() {
-    let first = with(|d| !std::mem::replace(&mut d.started, true));
+    let first = RUNTIME.with_borrow_mut(|d| !std::mem::replace(&mut d.started, true));
     if !first {
         return;
     }
@@ -256,26 +277,13 @@ fn select_context(name: String) -> Result<String, String> {
     }
     let previous = SELECTED.with(|s| s.replace(name));
     if desktop != (previous == "desktop-linux") {
-        // Keep event subscriptions, streams and the ticker alive when switching inventories.
-        OTHER_ENGINE.with(|other| {
-            let mut other = other.borrow_mut();
-            let other = other.get_or_insert_with(Demo::new);
-            with(|current| {
-                std::mem::swap(&mut current.containers, &mut other.containers);
-                std::mem::swap(&mut current.paused, &mut other.paused);
-                std::mem::swap(&mut current.images, &mut other.images);
-                std::mem::swap(&mut current.volumes, &mut other.volumes);
-                std::mem::swap(&mut current.networks, &mut other.networks);
-                std::mem::swap(&mut current.cache, &mut other.cache);
-            });
-        });
         emit(events::STATUS, &status());
     }
     ok(())
 }
 
 fn info() -> EngineInfo {
-    let desktop = SELECTED.with(|s| *s.borrow() == "desktop-linux");
+    let desktop = DemoEngine::current() == DemoEngine::Desktop;
     let [default, docker] = contexts();
     let context = if desktop { docker } else { default };
     let (running, total) = with(|d| (d.containers.iter().filter(|c| c.state == "running").count() as u32, d.containers.len() as u32));
@@ -360,13 +368,10 @@ fn detail(id: &str) -> Result<ContainerDetail, String> {
     })
 }
 
-fn find_index(id: &str) -> Option<usize> {
-    with(|d| d.containers.iter().position(|c| c.id == id))
-}
-
-pub(crate) fn action(id: &str, act: ContainerAction) -> Result<(), String> {
-    let idx = find_index(id).ok_or("No such container")?;
-    with(|d| {
+pub(crate) fn action(engine: DemoEngine, id: &str, act: ContainerAction) -> Result<(), String> {
+    let name = engine.with(|d| {
+        let idx = d.containers.iter().position(|c| c.id == id)?;
+        let name = d.containers[idx].name.clone();
         let cid = d.containers[idx].id.clone();
         match act {
             ContainerAction::Start | ContainerAction::Restart => {
@@ -392,25 +397,27 @@ pub(crate) fn action(id: &str, act: ContainerAction) -> Result<(), String> {
                 d.containers.remove(idx);
             }
         }
-    });
-    let name = with(|d| d.containers.get(idx).map(|c| c.name.clone())).unwrap_or_default();
-    emit(events::ENGINE_EVENT, &EngineEvent { ts: (js_sys::Date::now() / 1000.0) as i64, kind: "container".into(), action: format!("{act:?}").to_lowercase(), id: id.into(), name, detail: String::new() });
-    emit(events::CHANGED, &());
+        Some(name)
+    }).ok_or("No such container")?;
+    if engine == DemoEngine::current() {
+        emit(events::ENGINE_EVENT, &EngineEvent { ts: (js_sys::Date::now() / 1000.0) as i64, kind: "container".into(), action: format!("{act:?}").to_lowercase(), id: id.into(), name, detail: String::new() });
+        emit(events::CHANGED, &());
+    }
     Ok(())
 }
 
 /// Opens a demo stream; it stays open until `stop_logs` closes it.
 pub(crate) fn open_stream() -> String {
-    with(|d| {
-        let id = format!("demo-log-{}", d.stream_seq);
+    RUNTIME.with_borrow_mut(|d| {
         d.stream_seq += 1;
+        let id = format!("demo-log-{}", d.stream_seq);
         d.streams.insert(id.clone());
         id
     })
 }
 
 pub(crate) fn stream_open(id: &str) -> bool {
-    with(|d| d.streams.contains(id))
+    RUNTIME.with_borrow(|d| d.streams.contains(id))
 }
 
 pub(crate) fn ok<T: Serialize>(v: T) -> Result<String, String> {
@@ -462,7 +469,7 @@ pub fn handle(cmd: &str, args_json: &str) -> Result<String, String> {
         "container_connections" => ok(crate::demo_conns::container(&arg_str(&args, "id"))),
         "container_action" => {
             let act: ContainerAction = serde_json::from_value(args.get("action").cloned().unwrap_or(Value::Null)).map_err(|e| e.to_string())?;
-            action(&arg_str(&args, "id"), act).and_then(|_| ok(()))
+            action(DemoEngine::current(), &arg_str(&args, "id"), act).and_then(|_| ok(()))
         }
         "list_images" => ok(with(|d| d.images.clone())),
         "remove_image" => {
@@ -540,7 +547,7 @@ pub fn handle(cmd: &str, args_json: &str) -> Result<String, String> {
         }
         "stop_logs" => {
             let id = arg_str(&args, "stream_id");
-            with(|d| d.streams.remove(&id));
+            RUNTIME.with_borrow_mut(|d| d.streams.remove(&id));
             ok(())
         }
         "open_url" => {
