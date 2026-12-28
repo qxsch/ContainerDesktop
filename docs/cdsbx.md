@@ -19,9 +19,12 @@ The x64 full MSI installs `cdsbx.exe` in `<install>\bin` (usually `C:\Program Fi
 Then, in a new console:
 
 ```powershell
+cdsbx --help
 cdsbx doctor --boot
 cdsbx run -- /bin/echo hello
 ```
+
+Use `--help` after a command or subcommand, for example `cdsbx network --help` or `cdsbx network apply --help`.
 
 Each user's sandboxes, templates and pool state live in `%LOCALAPPDATA%\cdsbx`. Stop named sandboxes and `cdsbx pool serve` before upgrading or uninstalling, because the installer cannot replace a running `openvmm.exe`. An update changes the runtime, so the next `--launch auto` cold boots and `cdsbx prepare` captures new templates. Before uninstalling, use the full reset to remove all sandboxes, active guests, Docker images and volumes, templates, snapshots and pool state:
 
@@ -98,6 +101,8 @@ For the lowest first-command latency, run `& $sbx pool serve` in a separate term
 `pause` freezes the workload cgroup, including an active command, the private engine and its normal containers. The kernel, control agent and assigned RAM remain live. `resume` continues those processes; it cannot prevent network timeouts. This is a resource control, not a security boundary against guest root. `stop` releases the VM and RAM, retaining the disk but not processes, `/tmp` or `/run`. `rm --yes` permanently deletes the stopped sandbox and its unexported work.
 
 `start` launches an on-demand supervisor for the named sandbox, including its network gateway and [published ports](cdsbx-ports.md). It returns after startup; no permanent Windows service is installed. Use `exec`, `shell`, `pause`, `resume` or `stop` from another console. After abrupt termination, `inspect` checks the saved worker identity; `stop` or the next `start` reconciles an exited worker.
+
+`shell NAME` opens an interactive `/bin/sh` in the running sandbox. Type `exit` to leave the shell without stopping the sandbox.
 
 `exec` allocates a guest terminal when both its stdin and stdout are consoles, so full-screen programs such as `top`, `htop` or `vi` work and follow window resizes. Redirect or pipe either stream to get plain pipes with separate stdout and stderr instead.
 
