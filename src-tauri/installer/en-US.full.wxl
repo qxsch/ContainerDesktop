@@ -7,7 +7,7 @@
 
   <String Id="WelcomeDlgTitle">{\WixUI_Font_Bigger}Welcome to Container Desktop</String>
   <!-- WelcomeDlg's text box holds about 7 lines, ExitDialog's about 5, InstallDirDlg's 1. -->
-  <String Id="WelcomeDlgDescription">Setup installs Container Desktop [ProductVersion] and its Docker engine. If needed, it enables Virtual Machine Platform and Windows Hypervisor Platform and downloads WSL 2 from Microsoft.&#13;&#10;&#13;&#10;You may need to restart Windows.</String>
+  <String Id="WelcomeDlgDescription">Setup installs Container Desktop [ProductVersion] and its Docker engine. If needed, it enables Virtual Machine Platform (also Windows Hypervisor Platform on x64) and downloads WSL 2 from Microsoft.&#13;&#10;&#13;&#10;You may need to restart Windows.</String>
 
   <String Id="InstallDirDlgDescription">Click Next to install to this folder, or Change to pick another.</String>
 
@@ -15,7 +15,7 @@
   <String Id="VerifyReadyDlgInstallText">Click Install to begin. If Container Desktop is running, it is closed first, and you can start it again when setup finishes. The docker command is added to the PATH for new console windows.&#13;&#10;&#13;&#10;Click Back to review the install folder, or Cancel to exit.</String>
 
   <String Id="ProgressDlgTextInstalling">Please wait while Container Desktop and its engine are installed.</String>
-  <String Id="CdEnableFeaturesProgress">Checking Windows features for WSL 2 and cdsbx...</String>
+  <String Id="CdEnableFeaturesProgress">Checking Windows virtualization features...</String>
 
   <String Id="ExitDialogTitle">{\WixUI_Font_Bigger}[CDEXITTITLE]</String>
   <String Id="ExitDialogDescription">[CDEXITTEXT]</String>

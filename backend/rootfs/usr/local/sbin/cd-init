@@ -179,7 +179,7 @@ platforms=""
 for emulator in /usr/bin/qemu-*; do
   [ -e "$emulator" ] || continue
   arch=${emulator#/usr/bin/qemu-}
-  case $arch in aarch64) arch=arm64 ;; i386) arch=386 ;; esac
+  case $arch in aarch64) arch=arm64 ;; x86_64) arch=amd64 ;; i386) arch=386 ;; esac
   platforms="$platforms${platforms:+,}$arch"
 done
 if [ -n "$platforms" ] && [ -x /usr/local/libexec/container-desktop/binfmt ]; then

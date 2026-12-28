@@ -48,6 +48,8 @@ const FORMAT: u32 = 2;
 #[derive(Debug, Clone, Deserialize)]
 pub struct Manifest {
     pub format: u32,
+    /// Older format 2 installers only shipped x64.
+    pub arch: Option<String>,
     /// The system disk: an ext4 VHDX, compressed with gzip.
     pub system: String,
     pub sha256: String,
@@ -74,6 +76,15 @@ impl Package {
 
     pub fn system(&self) -> PathBuf {
         self.dir.join(&self.manifest.system)
+    }
+
+    fn check_arch(&self) -> Result<()> {
+        let disk = self.manifest.arch.as_deref().unwrap_or("x64");
+        let app = if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" };
+        if disk != app {
+            return Err(anyhow!("This {app} app cannot start an {disk} WSL system disk. Install the matching full edition."));
+        }
+        Ok(())
     }
 }
 
@@ -464,6 +475,7 @@ async fn prepare_distro(pkg: &Package) -> Result<()> {
 }
 
 async fn start_inner(pkg: &Package) -> Result<()> {
+    pkg.check_arch()?;
     {
         let mut active = ACTIVE.lock().unwrap();
         match active.as_ref() {
@@ -764,6 +776,10 @@ mod tests {
         let pkg = Package::load(&dir).unwrap();
         assert_eq!(pkg.manifest.docker, "29.10.2");
         assert_eq!(pkg.system(), dir.join("container-desktop-system.vhdx.gz"));
+        assert_eq!(pkg.check_arch().is_ok(), !cfg!(target_arch = "aarch64"));
+
+        write(r#"{"format":2,"arch":"arm64","system":"container-desktop-system.vhdx.gz","sha256":"ab"}"#);
+        assert_eq!(Package::load(&dir).unwrap().check_arch().is_ok(), cfg!(target_arch = "aarch64"));
 
         write("{\"format\":2,\"system\":\"..\\\\evil.vhdx.gz\",\"sha256\":\"ab\"}");
         assert!(Package::load(&dir).is_none());

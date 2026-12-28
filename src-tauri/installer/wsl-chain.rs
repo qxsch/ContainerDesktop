@@ -62,18 +62,24 @@ mod setup {
         }
     }
 
-    fn install_wsl() -> Result<()> {
+    fn wsl_package(arch: &str) -> Result<(String, String)> {
         let pins: serde_json::Value =
             serde_json::from_str(include_str!("../../backend/versions.json"))?;
         let version = pins["wsl"]["version"]
             .as_str()
             .context("Missing WSL version")?;
-        let hash = pins["wsl"]["x64MsiSha256"]
+        let hash = pins["wsl"][format!("{arch}MsiSha256")]
             .as_str()
             .context("Missing WSL checksum")?;
         let url = format!(
-            "https://github.com/microsoft/WSL/releases/download/{version}/wsl.{version}.0.x64.msi"
+            "https://github.com/microsoft/WSL/releases/download/{version}/wsl.{version}.0.{arch}.msi"
         );
+        Ok((url, hash.to_string()))
+    }
+
+    fn install_wsl() -> Result<()> {
+        let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" };
+        let (url, hash) = wsl_package(arch)?;
         let mut package = tempfile::Builder::new().suffix(".msi").tempfile()?;
         reqwest::blocking::Client::builder()
             .https_only(true)
@@ -84,7 +90,7 @@ mod setup {
             .error_for_status()?
             .copy_to(&mut package)?;
         let path = package.into_temp_path();
-        install_verified(&path, hash)
+        install_verified(&path, &hash)
     }
 
     fn install_verified(package: &Path, expected: &str) -> Result<()> {
@@ -152,8 +158,13 @@ mod setup {
         use super::*;
 
         fn provision(vmp: &str, whp: &str, enable: &str) -> Result<bool> {
+            provision_for("AMD64", vmp, whp, enable)
+        }
+
+        fn provision_for(arch: &str, vmp: &str, whp: &str, enable: &str) -> Result<bool> {
             let script = format!(
                 r#"
+                $env:PROCESSOR_ARCHITECTURE = '{arch}'
                 $states = @{{ VirtualMachinePlatform = '{vmp}'; HypervisorPlatform = '{whp}' }}
                 function Get-WindowsOptionalFeature([switch]$Online, $FeatureName) {{ @{{ State = $states[$FeatureName] }} }}
                 function Enable-WindowsOptionalFeature([switch]$Online, [string[]]$FeatureName, [switch]$All, [switch]$NoRestart) {{
@@ -169,6 +180,16 @@ mod setup {
                 include_str!("enable-features.ps1")
             );
             platform_status(&script)
+        }
+
+        #[test]
+        fn arm64_provisions_only_wsl_and_uses_a_distinct_pinned_installer() {
+            let (url, hash) = wsl_package("arm64").unwrap();
+            assert!(url.ends_with(".arm64.msi"));
+            assert_eq!(hash.len(), 64);
+            assert_ne!(hash, wsl_package("x64").unwrap().1);
+            assert!(!provision_for("ARM64", "Enabled", "Disabled", "throw 'No WHP'").unwrap());
+            assert!(provision_for("ARM64", "Disabled", "DisablePending", "@{ RestartNeeded = $true }").unwrap());
         }
 
         #[test]
