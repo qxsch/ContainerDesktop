@@ -123,7 +123,7 @@ fn DebugShell(id: String, #[prop(into)] running: Signal<bool>, no_shell: bool, o
                 <div class="log-toolbar">
                     {if no_shell { view! { <span class="badge warn" title=HELPER_NOTE>"No shell in this container"</span> }.into_any() } else { view! { <span class="badge info" title=HELPER_NOTE>"Debug shell"</span> }.into_any() }}
                     <span style="flex:1"></span>
-                    <button class="btn sm" title="Back to the container's own shell" on:click=move |_| on_normal.run(false)><Icon name="terminal" size=14/>"Normal shell"</button>
+                    <button class="btn sm" on:click=move |_| on_normal.run(false)><Icon name="terminal" size=14/>"Normal shell"</button>
                 </div>
                 <div class="debug-intro">
                     {move || (!running.get()).then(|| view! { <div class="form-error">"The container is not running. Start it to open a debug shell."</div> })}

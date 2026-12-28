@@ -249,7 +249,7 @@ pub fn TerminalView(
             }><Icon name="trash" size=14/>"Clear"</button>
             <button class="btn sm" disabled=move || matches!(conn.get(), Conn::Connecting) || (agent && matches!(conn.get(), Conn::Live)) on:click=move |_| attempt.update(|a| *a += 1)><Icon name="refresh" size=14/>"New session"</button>
             {on_debug.map(|switch| view! {
-                <button class="btn sm" title=if debug { "Back to the container's own shell" } else { "Open a shell in a temporary helper next to the container, for containers without a shell" } on:click=move |_| switch.run(false)>
+                <button class="btn sm" on:click=move |_| switch.run(false)>
                     <Icon name="terminal" size=14/>{if debug { "Normal shell" } else { "Debug" }}
                 </button>
             })}
