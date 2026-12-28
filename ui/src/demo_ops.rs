@@ -556,6 +556,7 @@ fn deploy_with(spec: &ComposeDeploy, yaml: String, file: String, dir: String) ->
                     size: Some(0),
                     ref_count: Some(1),
                     compose_project: Some(project.clone()),
+                    managed: false,
                 });
             }
         });
@@ -758,10 +759,12 @@ fn pick_path(args: &Value) -> Result<String, String> {
     let folder = args.get("folder").and_then(Value::as_bool).unwrap_or(false);
     let path = if folder && title.contains("upload base") {
         if crate::platform::is_mac() { "/Users/demo/Projects/shop/input".into() } else { r"C:\Users\demo\Projects\shop\input".into() }
-    } else if folder && title.contains("download base") {
+    } else if folder && (title.contains("download base") || title.contains("save the export")) {
         if crate::platform::is_mac() { "/Users/demo/Downloads/shop".into() } else { r"C:\Users\demo\Downloads\shop".into() }
     } else if folder {
         format!(r"{SHOP}\web")
+    } else if title.contains("volume archive") {
+        if crate::platform::is_mac() { "/Users/demo/Downloads/shop_pgdata.tar.gz".into() } else { r"C:\Users\demo\Downloads\shop_pgdata.tar.gz".into() }
     } else if title.contains("compose") {
         r"C:\Users\demo\src\todo\compose.yaml".to_string()
     } else if title.contains("environment") {

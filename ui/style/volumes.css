@@ -1,0 +1,161 @@
+/* ---------- Volume recovery and backups: jobs, volume drawer, dialogs, schedules ---------- */
+
+/* Jobs: one card per running or recently finished volume operation. */
+.job-list { display: grid; gap: 8px; margin: 0 0 14px; }
+.vd-jobs { flex: none; padding: 0 20px; }
+.vd-jobs .job-list { margin: 12px 0; }
+.vd-jobs .job-list:empty { display: none; }
+.job {
+  --job: var(--accent-rgb);
+  display: grid;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid rgba(var(--job), 0.28);
+  border-radius: var(--radius-md);
+  background: linear-gradient(180deg, rgba(var(--job), 0.08), rgba(var(--job), 0.03));
+}
+.job.ok { --job: 52, 211, 153; }
+.job.warn { --job: 251, 191, 36; }
+.job.bad { --job: 248, 113, 113; }
+.job.muted { --job: 148, 163, 184; }
+.job-head { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.job-icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 22px;
+  height: 22px;
+  color: rgb(var(--job));
+}
+.job-title { display: grid; gap: 1px; min-width: 0; flex: 1; }
+.job-title strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.job-title .faint { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.job-actions { display: flex; align-items: center; gap: 6px; flex: none; }
+.job-progress { display: grid; gap: 6px; }
+.job-phase { display: flex; justify-content: space-between; gap: 12px; font-size: 12.5px; color: var(--text-2); }
+.job-warnings {
+  margin: 0;
+  padding: 8px 12px 8px 28px;
+  border-radius: var(--radius-sm);
+  background: rgba(251, 191, 36, 0.1);
+  color: var(--warn);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.job-result { font-size: 12.5px; overflow-wrap: anywhere; }
+.job-log summary { cursor: pointer; font-size: 12px; color: var(--text-3); }
+.job-log summary:hover { color: var(--text-2); }
+.job-log pre {
+  margin: 8px 0 0;
+  padding: 10px 12px;
+  max-height: 160px;
+  overflow: auto;
+  border-radius: var(--radius-sm);
+  background: var(--code-bg);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+}
+
+/* The Volumes page marks a row whose volume is being worked on. */
+.vd-working { gap: 5px; }
+.vd-working .icon { animation: spin 1s linear infinite; }
+
+/* Notes, loading states and small stacks shared by the dialogs. */
+.vd-note {
+  --note: 96, 165, 250;
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  margin: 10px 0;
+  padding: 9px 12px;
+  border: 1px solid rgba(var(--note), 0.28);
+  border-radius: var(--radius-sm);
+  background: rgba(var(--note), 0.09);
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-2);
+}
+.vd-note .icon { flex: none; margin-top: 2px; color: rgb(var(--note)); }
+.vd-note > span { min-width: 0; overflow-wrap: anywhere; }
+.vd-note.warn { --note: 251, 191, 36; }
+.vd-note.bad { --note: 248, 113, 113; }
+.vd-loading { display: inline-flex; align-items: center; gap: 10px; padding: 8px 0; color: var(--text-3); font-size: 13px; }
+.vd-stack { display: grid; gap: 4px; }
+.vd-inline { display: flex; align-items: center; gap: 8px; }
+.vd-inline .input { flex: 1; min-width: 0; }
+.vd-inline .btn { flex: none; }
+.vd-users { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 10px 0 4px; }
+.vd-users .field-hint { flex-basis: 100%; margin: 2px 0 0; }
+.vd-quiesce .choice-list { margin: 0 0 14px; }
+.vd-hook { display: grid; grid-template-columns: minmax(110px, .8fr) minmax(0, 1.4fr) minmax(0, 1fr) auto; gap: 8px; margin: 0 0 8px; }
+.vd-hook .input { width: 100%; min-width: 0; }
+
+/* A key pair is shown once; make that obvious. */
+.vd-secret {
+  display: grid;
+  gap: 10px;
+  margin: 12px 0 4px;
+  padding: 12px 14px;
+  border: 1px solid rgba(251, 191, 36, 0.4);
+  border-radius: var(--radius-md);
+  background: rgba(251, 191, 36, 0.08);
+}
+.vd-secret-head { display: flex; align-items: center; gap: 8px; color: var(--warn); }
+.vd-secret code {
+  display: block;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--code-bg);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+.vd-secret-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.vd-secret .field-hint { margin: 0; }
+
+/* Restore dialog. */
+.vd-source { display: flex; align-items: center; gap: 12px; margin: 0 0 18px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--panel-2); }
+.vd-source > .icon { flex: none; color: var(--accent); }
+.vd-source div { display: grid; gap: 1px; min-width: 0; }
+.vd-source strong { overflow-wrap: anywhere; font-weight: 600; }
+.vd-source .faint { font-size: 12px; }
+.vd-confirm-text { margin: 0 0 14px; line-height: 1.55; color: var(--text-2); }
+
+/* Save points and backups tabs. */
+.drawer-body > .drawer-empty { padding-top: 12px; }
+.vd-toolbar { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin: 0 0 14px; }
+.vd-toolbar > p { margin: 0; max-width: 520px; font-size: 12.5px; line-height: 1.5; }
+.vd-toolbar > .btn, .vd-toolbar-actions { flex: none; }
+.vd-toolbar-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+.vd-list { display: grid; gap: 10px; }
+.vd-item { display: grid; gap: 8px; padding: 12px 14px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--panel-2); }
+.vd-item-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.vd-item-title { display: grid; gap: 2px; min-width: 0; }
+.vd-item-title .faint { font-size: 12px; overflow-wrap: anywhere; }
+.vd-item .row-actions { flex: none; opacity: 1; }
+.vd-item-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; font-size: 12.5px; color: var(--text-2); }
+.vd-enc { display: inline-flex; align-items: center; gap: 5px; color: var(--ok); }
+.vd-where { font-size: 12.5px; color: var(--text-3); overflow-wrap: anywhere; }
+.vd-where.registry { color: var(--info); }
+
+/* Schedule tab. */
+.vd-schedule { display: grid; gap: 14px; }
+.vd-schedule > .vd-note { margin: 0; }
+.vd-plan { display: grid; gap: 12px; padding: 14px 16px; transition: opacity 0.15s; }
+.vd-plan > * { margin: 0; }
+.vd-plan.off > :not(.card-head) { opacity: 0.55; }
+.vd-plan .card-head { padding: 0; margin: 0; border: 0; }
+.vd-plan .card-head h3 { display: inline-flex; align-items: center; gap: 4px; }
+.vd-fields { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
+.vd-number { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: var(--text-2); }
+.vd-number .input { width: 84px; }
+.vd-number select.input { width: auto; min-width: 130px; }
+.vd-status { display: grid; gap: 6px; padding: 10px 12px; border-radius: var(--radius-sm); background: var(--panel-2); font-size: 12.5px; }
+.vd-status .vd-note { margin: 0; }
+.vd-status-line { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.vd-status-line > span:last-child { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; text-align: right; }
+.vd-plan-run { display: flex; justify-content: flex-end; }
+.vd-save { display: flex; justify-content: flex-end; position: sticky; bottom: 0; padding: 10px 0 2px; background: linear-gradient(180deg, transparent, var(--panel) 40%); }

@@ -24,6 +24,7 @@ pub mod rancher;
 pub mod registry;
 pub mod s2s;
 pub mod stats;
+pub mod volumes;
 pub mod wsl;
 
 pub use client::Engine;

@@ -307,6 +307,64 @@ pub async fn list_volumes() -> Result<Vec<VolumeSummary>, String> {
 pub async fn create_volume(request: &VolumeCreate) -> Result<String, String> {
     call("create_volume", &serde_json::json!({ "request": request })).await
 }
+// ----- volume recovery and backups; the starting commands return a job id, the progress arrives on `events::VOLUME_JOB` -----
+
+pub async fn volume_users(volume: &str) -> Result<Vec<VolumeUser>, String> {
+    call("volume_users", &serde_json::json!({ "volume": volume })).await
+}
+pub async fn volume_jobs() -> Result<Vec<VolumeJob>, String> {
+    call("volume_jobs", &NoArgs {}).await
+}
+pub async fn volume_job_cancel(id: &str) -> Result<(), String> {
+    call("volume_job_cancel", &Id { id }).await
+}
+pub async fn volume_job_dismiss(id: &str) -> Result<(), String> {
+    call("volume_job_dismiss", &Id { id }).await
+}
+pub async fn volume_clone(request: &CloneRequest) -> Result<String, String> {
+    call("volume_clone", &serde_json::json!({ "request": request })).await
+}
+pub async fn volume_savepoint_create(request: &SavePointRequest) -> Result<String, String> {
+    call("volume_savepoint_create", &serde_json::json!({ "request": request })).await
+}
+pub async fn volume_savepoints() -> Result<Vec<SavePoint>, String> {
+    call("volume_savepoints", &NoArgs {}).await
+}
+pub async fn volume_savepoint_delete(id: &str) -> Result<(), String> {
+    call("volume_savepoint_delete", &Id { id }).await
+}
+/// Restores a save point, a backup or a file into a volume. Also imports files.
+pub async fn volume_restore(request: &RestoreRequest) -> Result<String, String> {
+    call("volume_restore", &serde_json::json!({ "request": request })).await
+}
+pub async fn volume_export(request: &ExportRequest) -> Result<String, String> {
+    call("volume_export", &serde_json::json!({ "request": request })).await
+}
+pub async fn volume_backup_create(request: &BackupRequest) -> Result<String, String> {
+    call("volume_backup_create", &serde_json::json!({ "request": request })).await
+}
+pub async fn volume_backups() -> Result<Vec<BackupRecord>, String> {
+    call("volume_backups", &NoArgs {}).await
+}
+pub async fn volume_backup_delete(id: &str) -> Result<(), String> {
+    call("volume_backup_delete", &Id { id }).await
+}
+pub async fn volume_backup_dir() -> Result<String, String> {
+    call("volume_backup_dir", &NoArgs {}).await
+}
+pub async fn volume_policy_get(volume: &str) -> Result<PolicyView, String> {
+    call("volume_policy_get", &serde_json::json!({ "volume": volume })).await
+}
+pub async fn volume_policy_set(policy: &VolumePolicy) -> Result<PolicyView, String> {
+    call("volume_policy_set", &serde_json::json!({ "policy": policy })).await
+}
+pub async fn volume_policy_run(volume: &str, plan: PlanKind) -> Result<String, String> {
+    call("volume_policy_run", &serde_json::json!({ "volume": volume, "plan": plan })).await
+}
+pub async fn volume_keypair() -> Result<KeyPair, String> {
+    call("volume_keypair", &NoArgs {}).await
+}
+
 /// Pulls the image first when the engine does not have it; `events::PULL` tells how far that is.
 pub async fn create_container(request: &ContainerCreate, request_id: u32) -> Result<ContainerCreated, String> {
     call("create_container", &serde_json::json!({ "request": request, "request_id": request_id })).await

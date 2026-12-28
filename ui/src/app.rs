@@ -1,8 +1,8 @@
 use crate::components::*;
 use crate::data;
 use crate::pages::{
-    build_run::BuildDialog, builds::Builds, compose::{Compose, DeployDialog}, containers::Containers, create_dialogs::CreateDialogs, dialogs::FilesDialog, drawer::ContainerDrawer, images::Images, kubernetes::Kubernetes,
-    net_dialogs::NetworkDialogs, networks::Networks, overview::Overview, resources::{DataDiskBanner, GrowDiskDialog, Resources}, settings::Settings, update::{UpdateBanner, UpdateDialog}, volumes::Volumes,
+    build_run::BuildDialog, builds::Builds, compose::{Compose, DeployDialog}, containers::Containers, create_dialogs::CreateDialogs, drawer::ContainerDrawer, images::Images, kubernetes::Kubernetes,
+    net_dialogs::NetworkDialogs, networks::Networks, overview::Overview, resources::{DataDiskBanner, GrowDiskDialog, Resources}, settings::Settings, update::{UpdateBanner, UpdateDialog}, volume_drawer::{VolumeDialogs, VolumeDrawer}, volumes::Volumes,
 };
 use crate::store::*;
 use cd_models::WindowTheme;
@@ -113,6 +113,8 @@ pub fn App() -> impl IntoView {
             store.compose_deploy.set(false);
         } else if store.disk_grow.get_untracked() {
             store.disk_grow.set(false);
+        } else if store.volume_dialog.get_untracked().is_some() {
+            store.volume_dialog.set(None);
         } else if store.volume_create.get_untracked().is_some() {
             store.volume_create.set(None);
         } else if store.container_create.get_untracked().is_some() {
@@ -163,7 +165,8 @@ pub fn App() -> impl IntoView {
             <StatusBar/>
             <ContainerDrawer/>
             <crate::pages::image_drawer::ImageDrawer/>
-            <FilesDialog/>
+            <VolumeDrawer/>
+            <VolumeDialogs/>
             <NetworkDialogs/>
             <CreateDialogs/>
             <crate::pages::image_dialogs::ImageOpsHost/>

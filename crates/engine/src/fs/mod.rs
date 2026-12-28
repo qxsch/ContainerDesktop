@@ -192,27 +192,40 @@ impl Engine {
         }
     }
 
+    /// Volume edits wait for a running volume operation and may take a save point first (see `volumes::guard_edit`).
+    async fn edit_guard(&self, target: &FsTarget) -> Result<()> {
+        match target {
+            FsTarget::Volume { name } => crate::volumes::guard_edit(self, name).await,
+            _ => Ok(()),
+        }
+    }
+
     pub async fn fs_write(&self, target: &FsTarget, path: &str, text: &str) -> Result<()> {
+        self.edit_guard(target).await?;
         let root = self.live_root(target).await?;
         live::write(self, &root, &util::normalize(path), text).await
     }
 
     pub async fn fs_upload(&self, target: &FsTarget, dir: &str, name: &str, data: &[u8]) -> Result<()> {
+        self.edit_guard(target).await?;
         let root = self.live_root(target).await?;
         live::upload(self, &root, &util::normalize(dir), name, data).await
     }
 
     pub async fn fs_mkdir(&self, target: &FsTarget, path: &str) -> Result<()> {
+        self.edit_guard(target).await?;
         let root = self.live_root(target).await?;
         live::mkdir(self, &root, &util::normalize(path)).await
     }
 
     pub async fn fs_delete(&self, target: &FsTarget, path: &str) -> Result<()> {
+        self.edit_guard(target).await?;
         let root = self.live_root(target).await?;
         live::delete(self, &root, &util::normalize(path)).await
     }
 
     pub async fn fs_rename(&self, target: &FsTarget, from: &str, to: &str) -> Result<()> {
+        self.edit_guard(target).await?;
         let root = self.live_root(target).await?;
         live::rename(self, &root, &util::normalize(from), &util::normalize(to)).await
     }

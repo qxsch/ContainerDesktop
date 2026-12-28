@@ -17,6 +17,7 @@ mod demo_registry;
 mod demo_sandboxes;
 mod demo_ops;
 mod demo_tools;
+mod demo_volumes;
 mod fmt;
 mod gpu;
 mod graph;

@@ -17,6 +17,7 @@ mod telemetry;
 mod toast;
 mod tools;
 mod update;
+mod volumes;
 
 use cd_engine::exec::Terminal;
 use cd_engine::{backend, builders, contexts, logs, Engine, EngineManager};
@@ -256,6 +257,8 @@ fn open_url(app: AppHandle, url: String) -> Result<(), String> {
 }
 
 fn cleanup(app: &AppHandle) {
+    // First: running volume jobs stop and the containers they paused or stopped are started again.
+    volumes::shutdown(app);
     if let Ok(broker) = &app.state::<automation::Automation>().0 {
         broker.shutdown();
     }
@@ -327,6 +330,8 @@ pub fn run() {
             let installer_result = update::result_from_args(&std::env::args().collect::<Vec<_>>());
             app.manage(update::Updater::new(app.package_info().version.clone(), installer_result));
             host::setup_tray(app.handle())?;
+            volumes::setup(app.handle());
+            volumes::schedule(app.handle());
             if let (Some(window), Some(theme)) = (app.get_webview_window("main"), host::load_window_theme(app.handle())) {
                 host::apply_window_theme(&window, &theme);
             }
@@ -446,6 +451,26 @@ pub fn run() {
             create::edit_container,
             create::commit_container,
             create::export_container,
+            volumes::volume_users,
+            volumes::volume_jobs,
+            volumes::volume_job_cancel,
+            volumes::volume_job_dismiss,
+            volumes::volume_clone,
+            volumes::volume_savepoint_create,
+            volumes::volume_savepoints,
+            volumes::volume_savepoint_delete,
+            volumes::volume_restore,
+            volumes::volume_export,
+            volumes::volume_backup_create,
+            volumes::volume_backups,
+            volumes::volume_backup_delete,
+            volumes::volume_backup_dir,
+            volumes::volume_policies,
+            volumes::volume_policy_get,
+            volumes::volume_policy_set,
+            volumes::volume_policy_delete,
+            volumes::volume_policy_run,
+            volumes::volume_keypair,
             cluster::create_network,
             cluster::inspect_network,
             cluster::connect_network,

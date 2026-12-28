@@ -49,6 +49,7 @@ pub fn create_volume(args: &Value) -> Result<String, String> {
             size: Some(0),
             ref_count: Some(0),
             compose_project: None,
+            managed: false,
         });
     });
     emit(events::ENGINE_EVENT, &EngineEvent { ts: now(), kind: "volume".into(), action: "create".into(), id: String::new(), name: name.clone(), detail: String::new() });

@@ -123,6 +123,7 @@ fn vol(name: &str, mb: u64, refs: i64, project: Option<&str>) -> VolumeSummary {
         size: Some(mb * 1_000_000),
         ref_count: Some(refs),
         compose_project: project.map(String::from),
+        managed: false,
     }
 }
 
@@ -156,13 +157,14 @@ impl Demo {
             img("8f3b2a", &["python:3.13-slim"], 126, 33, 0),
             img("3da062", &["gcr.io/distroless/static-debian12:nonroot"], 2, 12, 1),
         ];
-        let volumes = vec![
+        let mut volumes = vec![
             vol("shop_pgdata", 640, 1, Some("shop")),
             vol("shop_redis", 12, 1, Some("shop")),
             vol("monitoring_prometheus", 224, 1, Some("monitoring")),
             vol("monitoring_grafana", 38, 1, Some("monitoring")),
             vol("old_experiment", 77, 0, None),
         ];
+        volumes.extend(crate::demo_volumes::seed_volumes());
         let networks = vec![
             net("11", "bridge", "bridge", "172.17.0.0/16", "172.17.0.1", 1, true, None),
             net("22", "host", "host", "", "", 0, true, None),
@@ -334,12 +336,13 @@ fn disk() -> DiskUsage {
         let images_size: u64 = d.images.iter().map(|i| i.size).sum();
         let unused: u64 = d.images.iter().filter(|i| i.in_use == 0).map(|i| i.size).sum();
         let vol_size: u64 = d.volumes.iter().filter_map(|v| v.size).sum();
-        let vol_unused: u64 = d.volumes.iter().filter(|v| v.ref_count == Some(0)).filter_map(|v| v.size).sum();
+        let listed = || d.volumes.iter().filter(|v| !v.managed);
+        let vol_unused: u64 = listed().filter(|v| v.ref_count == Some(0)).filter_map(|v| v.size).sum();
         let cache_size: u64 = d.cache.iter().map(|c| c.size).sum();
         DiskUsage {
             images: sec(d.images.len(), d.images.iter().filter(|i| i.in_use > 0).count(), images_size, unused),
             containers: sec(d.containers.len(), d.containers.iter().filter(|c| c.state == "running").count(), 38_000_000, 4_000_000),
-            volumes: sec(d.volumes.len(), d.volumes.iter().filter(|v| v.ref_count != Some(0)).count(), vol_size, vol_unused),
+            volumes: sec(listed().count(), listed().filter(|v| v.ref_count != Some(0)).count(), vol_size, vol_unused),
             build_cache: sec(d.cache.len(), 0, cache_size, cache_size),
             volume_list: d.volumes.clone(),
             build_cache_entries: d.cache.clone(),
@@ -541,14 +544,16 @@ pub fn handle(cmd: &str, args_json: &str) -> Result<String, String> {
         "create_volume" => crate::demo_create::create_volume(&args),
         "remove_volume" => {
             let name = arg_str(&args, "name");
+            crate::demo_volumes::before_delete(&name);
             with(|d| d.volumes.retain(|v| v.name != name));
             emit(events::CHANGED, &());
             ok(())
         }
         "prune_volumes" => {
+            let unused = |v: &VolumeSummary| v.ref_count == Some(0) && !v.managed;
             let (reclaimed, deleted) = with(|d| {
-                let sizes: Vec<u64> = d.volumes.iter().filter(|v| v.ref_count == Some(0)).filter_map(|v| v.size).collect();
-                d.volumes.retain(|v| v.ref_count != Some(0));
+                let sizes: Vec<u64> = d.volumes.iter().filter(|v| unused(v)).filter_map(|v| v.size).collect();
+                d.volumes.retain(|v| !unused(v));
                 (sizes.iter().sum::<u64>(), sizes.len() as u32)
             });
             emit(events::CHANGED, &());
@@ -597,6 +602,7 @@ pub fn handle(cmd: &str, args_json: &str) -> Result<String, String> {
             }
             ok(())
         }
+        c if c.starts_with("volume_") => crate::demo_volumes::handle(c, &args),
         other => crate::demo_extra::handle(other, &args),
     }
 }

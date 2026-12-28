@@ -77,6 +77,34 @@ pub enum FilesSubject {
     Volume(String),
 }
 
+/// What a restore starts from. The dialog also serves imports, where the file may or may not be encrypted.
+#[derive(Clone, PartialEq, Debug)]
+pub struct RestoreIntent {
+    pub source: RestoreSource,
+    /// How the dialog names the source, such as "Save point of shop_pgdata".
+    pub label: String,
+    /// The volume the source came from; it is the suggested target.
+    pub volume: String,
+    /// The archive is age encrypted, so the dialog asks for the passphrase or secret key.
+    pub encrypted: bool,
+    /// A file picked on the Volumes page. Whether it is encrypted shows only when it is read.
+    pub import: bool,
+    /// The dialog offers a new volume only (cloning a save point), not Replace or Merge.
+    pub only_new: bool,
+}
+
+/// The dialogs of volume recovery. One is open at a time, and Escape closes it.
+#[derive(Clone, PartialEq, Debug)]
+pub enum VolumeDialog {
+    Clone(String),
+    SavePoint(String),
+    Export(String),
+    Backup(String),
+    Restore(RestoreIntent),
+    /// The save points of volumes that were deleted.
+    Orphans,
+}
+
 /// An SBOM or a vulnerability scan that runs for an image. It goes on when the image drawer closes.
 #[derive(Clone, PartialEq, Debug)]
 pub struct ScanJob {
@@ -194,7 +222,7 @@ impl History {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ToastKind {
     Ok,
     Bad,
@@ -306,6 +334,15 @@ pub struct Store {
     pub drawer_tab: RwSignal<Option<&'static str>>,
     pub drawer_width: RwSignal<f64>,
     pub files: RwSignal<Option<FilesSubject>>,
+    /// Tab the volume drawer should open on ("files", "savepoints", "backups", "schedule"), consumed when it opens.
+    pub volume_drawer_tab: RwSignal<Option<&'static str>>,
+    pub volume_dialog: RwSignal<Option<VolumeDialog>>,
+    /// Volume jobs the backend knows, newest first. They go on when the window is elsewhere.
+    pub volume_jobs: RwSignal<Vec<VolumeJob>>,
+    /// Counts the volume jobs that finished, so lists of save points and backups know when to load again.
+    pub volume_rev: RwSignal<u64>,
+    /// Every save point, once loaded.
+    pub volume_savepoints: RwSignal<Option<Vec<SavePoint>>>,
     /// The image whose drawer is open.
     pub image_drawer: RwSignal<Option<String>>,
     /// Tab the image drawer should open on ("files", "packages", "vulnerabilities"), consumed when it opens.
@@ -432,6 +469,11 @@ impl Store {
             drawer_tab: RwSignal::new(None),
             drawer_width: RwSignal::new(load_pref("cd.drawer_w").and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_DRAWER_WIDTH)),
             files: RwSignal::new(None),
+            volume_drawer_tab: RwSignal::new(None),
+            volume_dialog: RwSignal::new(None),
+            volume_jobs: RwSignal::new(Vec::new()),
+            volume_rev: RwSignal::new(0),
+            volume_savepoints: RwSignal::new(None),
             image_drawer: RwSignal::new(None),
             image_drawer_tab: RwSignal::new(None),
             image_compare_with: RwSignal::new(String::new()),
@@ -497,6 +539,12 @@ impl Store {
             Page::Settings => "settings",
         };
         save_pref("cd.page", key);
+    }
+
+    /// Opens the volume drawer, optionally on a specific tab.
+    pub fn open_volume(&self, name: String, tab: Option<&'static str>) {
+        self.volume_drawer_tab.set(tab);
+        self.files.set(Some(FilesSubject::Volume(name)));
     }
 
     /// Opens the container drawer, optionally on a specific tab.

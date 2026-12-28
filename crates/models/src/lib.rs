@@ -204,6 +204,9 @@ pub struct VolumeSummary {
     pub size: Option<u64>,
     pub ref_count: Option<i64>,
     pub compose_project: Option<String>,
+    /// A save point the app keeps (see [`SavePoint`]); the volume list hides these.
+    #[serde(default)]
+    pub managed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -346,6 +349,8 @@ pub mod events {
     pub const TOOL_INSTALL: &str = "cd://tool-install";
     /// An `OperationOutput` while a Compose or build command runs.
     pub const OPERATION: &str = "cd://operation";
+    /// A `VolumeJob` whenever a volume operation (clone, save point, backup, restore …) starts, moves on or ends.
+    pub const VOLUME_JOB: &str = "cd://volume-job";
 }
 
 mod azure;
@@ -360,6 +365,7 @@ mod net;
 mod ops;
 mod system;
 mod update;
+mod volumes;
 pub use azure::*;
 pub use conn::*;
 pub use create::*;
@@ -372,6 +378,7 @@ pub use net::*;
 pub use ops::*;
 pub use system::*;
 pub use update::*;
+pub use volumes::*;
 
 pub fn short_id(id: &str) -> String {
     id.trim_start_matches("sha256:").chars().take(12).collect()

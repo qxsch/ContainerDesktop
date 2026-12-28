@@ -2,6 +2,7 @@
 
 use crate::api;
 use crate::fmt;
+use crate::pages::volume_drawer::jobs::{load_jobs, on_job, refresh_savepoints};
 use crate::store::{OpKind, Operation, Page, Store, ToastKind};
 use cd_models::*;
 use futures_util::future::{AbortHandle, AbortRegistration, Abortable};
@@ -262,6 +263,7 @@ pub fn init(store: Store) {
         }
     });
     api::listen::<(u32, PullProgress)>(events::PULL, |(id, progress)| route_pull(id, progress));
+    api::listen::<VolumeJob>(events::VOLUME_JOB, move |job| on_job(store, job));
     api::listen::<ToolInstallProgress>(events::TOOL_INSTALL, move |progress| {
         store.tool_installs.update(|m| {
             if matches!(progress.phase.as_str(), "done" | "failed") {
@@ -337,6 +339,8 @@ pub fn init(store: Store) {
             store.rd.set(rd);
         }
         store.soft_reload();
+        // Jobs outlive the window: pick up the ones that were already running.
+        load_jobs(store).await;
     });
 }
 
@@ -543,6 +547,7 @@ async fn refresh(store: Store, page: Page, force: bool) {
                 store.images.set(l);
             }
         }
+        Page::Volumes => refresh_savepoints(store).await,
         _ => {}
     }
 }
