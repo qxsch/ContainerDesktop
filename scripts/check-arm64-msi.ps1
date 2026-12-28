@@ -33,6 +33,15 @@ try {
     if ($Edition -eq 'full') {
         $expected += 'docker.exe', 'docker-compose.exe', 'docker-buildx.exe', 'docker-credential-wincred.exe'
         Test-Arm64Binary (Join-Path $work 'Binary\CdWslSetup') 'cd-wsl-setup.exe'
+        $metadata = @($files | Where-Object Name -EQ 'manifest.json')
+        if ($metadata.Count -ne 1) { throw 'Expected a single backend manifest' }
+        $manifest = Get-Content -Raw -LiteralPath (Join-Path $work "File\$($metadata[0].Id)") | ConvertFrom-Json
+        $disk = @($files | Where-Object Name -EQ 'container-desktop-system.vhdx.gz')
+        if ($manifest.arch -ne 'arm64' -or $manifest.format -ne 2 -or $disk.Count -ne 1 -or $disk[0].Name -ne $manifest.system) {
+            throw 'Expected the ARM64 WSL system disk and manifest'
+        }
+        $hash = Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $work "File\$($disk[0].Id)")
+        if ($hash.Hash -ne $manifest.sha256) { throw 'The WSL disk does not match the packaged manifest' }
     } elseif (Test-Path -LiteralPath (Join-Path $work 'Binary\CdWslSetup')) {
         throw 'Unexpected WSL installer in the UI edition'
     }
