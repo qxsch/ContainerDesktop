@@ -254,10 +254,6 @@ fn assess(container: &ContainerSummary, image: &str) -> DebugShellCheck {
         "restarting" => check.blockers.push("The container is restarting. Try again when it is up.".into()),
         _ => check.blockers.push("The container is not running. Start it first.".into()),
     }
-    if !check.image_present {
-        check.notes.push(format!("{image} is not on this machine yet. It is pulled first, which needs network access to its registry."));
-    }
-    check.notes.push("The helper runs as root with SYS_PTRACE inside the container's process namespace and shares its network. It is removed when you close the shell.".into());
     check.ok = check.blockers.is_empty();
     check
 }

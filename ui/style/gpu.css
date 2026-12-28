@@ -123,46 +123,19 @@
   font-size: 12.5px;
 }
 
-/* Debug tab */
+/* Debug shell */
 .debug-intro {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 18px 20px 24px;
+  padding: 16px 16px 24px;
   display: grid;
   align-content: start;
-  gap: 14px;
+  gap: 12px;
 }
-.debug-hero {
-  display: flex;
-  gap: 14px;
-  align-items: flex-start;
-}
-.debug-hero > svg { flex: none; margin-top: 3px; color: var(--accent); }
-.debug-hero h3 { margin: 0 0 4px; font-size: 15px; }
-.debug-hero p { margin: 0; font-size: 12.5px; line-height: 1.55; }
-.debug-notes {
-  margin: 0;
-  padding-left: 18px;
-  display: grid;
-  gap: 6px;
-  font-size: 12.5px;
-  line-height: 1.5;
-  color: var(--text-2);
-}
-.debug-actions { display: flex; gap: 10px; }
-.debug-checking { font-size: 12.5px; }
-.debug-strip { gap: 10px; }
+.debug-row { display: flex; gap: 10px; }
+.debug-row .input { flex: 1; min-width: 0; }
 .debug-pull { margin: 10px 14px 0; }
-.term-hint {
-  margin-top: 10px;
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 10px;
-  font-size: 12.5px;
-  color: var(--text-2);
-}
 
 @media (max-width: 900px) {
   .gpu-charts { grid-template-columns: minmax(0, 1fr); }

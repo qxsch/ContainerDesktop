@@ -1,4 +1,4 @@
-//! The Debug tab of a container: a shell for containers that have none (distroless, scratch).
+//! The debug shell of a container: a shell for containers that have none (distroless, scratch).
 //!
 //! The helper supplies the tools without rebuilding the image. It can modify the running workload and its mounts.
 
@@ -53,8 +53,25 @@ pub fn session_lacks_shell(exit_code: Option<i64>, output: &str) -> bool {
     matches!(exit_code, Some(126 | 127)) && is_missing_shell(output)
 }
 
+/// What opening the debug shell does, for the tooltip of its badge.
+pub(super) const HELPER_NOTE: &str = "Use a trusted image. The helper runs as root with SYS_PTRACE and can change the workload and its mounts, including shared folders. Closing the shell removes the helper, not those changes.";
+
+/// The Terminal tab of a container: its own shell, or the debug shell when it has none. The shell button of the
+/// toolbar switches between the two, and a container whose shell cannot start leads on to the debug shell by itself.
 #[component]
-pub fn DebugTab(id: String, #[prop(into)] running: Signal<bool>) -> impl IntoView {
+pub fn ContainerTerminal(id: String, #[prop(into)] running: Signal<bool>) -> impl IntoView {
+    // None is the container's own shell. Some(true) is the debug shell reached because no shell could start.
+    let debug: RwSignal<Option<bool>> = RwSignal::new(None);
+    let to_debug = Callback::new(move |no_shell: bool| debug.set(Some(no_shell)));
+    let to_normal = Callback::new(move |_: bool| debug.set(None));
+    move || match debug.get() {
+        None => view! { <TerminalView target=TerminalTarget::Container(id.clone()) running=running on_debug=to_debug/> }.into_any(),
+        Some(no_shell) => view! { <DebugShell id=id.clone() running=running no_shell=no_shell on_normal=to_normal/> }.into_any(),
+    }
+}
+
+#[component]
+fn DebugShell(id: String, #[prop(into)] running: Signal<bool>, no_shell: bool, on_normal: Callback<bool>) -> impl IntoView {
     let image = RwSignal::new(DEFAULT_DEBUG_IMAGE.to_string());
     let verdict: RwSignal<Option<Result<DebugShellCheck, String>>> = RwSignal::new(None);
     // The helper image of the open session; the shell is open while this is set.
@@ -88,11 +105,11 @@ pub fn DebugTab(id: String, #[prop(into)] running: Signal<bool>) -> impl IntoVie
         move || {
             let can_open = move || running.get() && verdict.with(|v| matches!(v, Some(Ok(c)) if c.ok));
             let verdict_view = move || match verdict.get() {
-                None => view! { <div class="debug-checking faint">"Checking what a debug shell would do…"</div> }.into_any(),
+                None => view! { <div class="gpu-note">"Checking the container…"</div> }.into_any(),
                 Some(Err(e)) => view! { <div class="form-error">{e}</div> }.into_any(),
                 Some(Ok(c)) => view! {
                     {c.blockers.iter().map(|b| view! { <div class="form-error">{b.clone()}</div> }).collect_view()}
-                    <ul class="debug-notes">{c.notes.iter().map(|n| view! { <li>{n.clone()}</li> }).collect_view()}</ul>
+                    {c.notes.iter().map(|n| view! { <div class="gpu-note">{n.clone()}</div> }).collect_view()}
                 }
                 .into_any(),
             };
@@ -103,31 +120,28 @@ pub fn DebugTab(id: String, #[prop(into)] running: Signal<bool>) -> impl IntoVie
             });
             let recheck = recheck.clone();
             view! {
+                <div class="log-toolbar">
+                    {if no_shell { view! { <span class="badge warn" title=HELPER_NOTE>"No shell in this container"</span> }.into_any() } else { view! { <span class="badge info" title=HELPER_NOTE>"Debug shell"</span> }.into_any() }}
+                    <span style="flex:1"></span>
+                    <button class="btn sm" title="Back to the container's own shell" on:click=move |_| on_normal.run(false)><Icon name="terminal" size=14/>"Normal shell"</button>
+                </div>
                 <div class="debug-intro">
-                    <div class="debug-hero">
-                        <Icon name="terminal" size=22/>
-                        <div>
-                            <h3>"Debug a container that has no shell"</h3>
-                            <p class="muted">"For images without a shell, start a temporary helper alongside this container. It can access the container's processes and files under /proc/1/root. Use a trusted image: changes made from the shell can affect the running workload and mounted data."</p>
-                        </div>
-                    </div>
                     {move || (!running.get()).then(|| view! { <div class="form-error">"The container is not running. Start it to open a debug shell."</div> })}
                     {verdict_view}
                     <div class="field">
                         <label class="field-label field-label-row"><span>"Helper image"</span>{present}</label>
-                        <input class="input mono" prop:value=move || image.get() placeholder=DEFAULT_DEBUG_IMAGE
-                            on:input=move |ev| { verdict.set(None); image.set(event_target_value(&ev)); }
-                            on:change=move |_| recheck()/>
-                        <p class="gpu-note">"Needs sh and sleep. busybox is small; alpine or a toolbox image give more tools."</p>
-                    </div>
-                    <div class="debug-actions">
-                        <button class="btn primary" disabled=move || !can_open() on:click=move |_| {
-                            if let Some(Ok(check)) = verdict.get_untracked() {
-                                open.set(Some(check.image));
-                            }
-                        }>
-                            <Icon name="terminal" size=15/>"Open debug shell"
-                        </button>
+                        <div class="debug-row">
+                            <input class="input mono" aria-label="Helper image" prop:value=move || image.get() placeholder=DEFAULT_DEBUG_IMAGE title="Choose a trusted image with sh and sleep."
+                                on:input=move |ev| { verdict.set(None); image.set(event_target_value(&ev)); }
+                                on:change=move |_| recheck()/>
+                            <button class="btn primary" disabled=move || !can_open() on:click=move |_| {
+                                if let Some(Ok(check)) = verdict.get_untracked() {
+                                    open.set(Some(check.image));
+                                }
+                            }>
+                                <Icon name="terminal" size=15/>"Open debug shell"
+                            </button>
+                        </div>
                     </div>
                 </div>
             }
@@ -142,14 +156,8 @@ pub fn DebugTab(id: String, #[prop(into)] running: Signal<bool>) -> impl IntoVie
                 <div class="debug-pull">{super::create_dialogs::pull_progress(p)}</div>
             });
             view! {
-                <div class="log-toolbar debug-strip">
-                    <span class="badge accent">"Debug shell"</span>
-                    <span class="faint" style="font-size:12px">{format!("helper {helper} · removed when closed")}</span>
-                    <span style="flex:1"></span>
-                    <button class="btn sm" on:click=move |_| open.set(None)><Icon name="x" size=14/>"Close debug shell"</button>
-                </div>
                 {pulling}
-                <TerminalView target=TerminalTarget::Debug { id: id.clone(), image: helper, pull } running=running/>
+                <TerminalView target=TerminalTarget::Debug { id: id.clone(), image: helper, pull } running=running on_debug=on_normal/>
             }
         }
     };

@@ -36,7 +36,7 @@ extern "C" {
 enum Conn {
     Connecting,
     Live,
-    Ended { missing_shell: bool },
+    Ended,
     Failed(String),
 }
 
@@ -77,7 +77,7 @@ pub enum TerminalTarget {
     Debug { id: String, image: String, pull: data::PullSignal },
 }
 
-async fn connect(state: State, generation: u32, target: TerminalTarget, el: web_sys::Element, conn: RwSignal<Conn>) {
+async fn connect(state: State, generation: u32, target: TerminalTarget, el: web_sys::Element, conn: RwSignal<Conn>, on_debug: Option<Callback<bool>>) {
     if state.try_with_value(|s| s.generation) != Some(generation) {
         return;
     }
@@ -127,6 +127,8 @@ async fn connect(state: State, generation: u32, target: TerminalTarget, el: web_
         TerminalTarget::Debug { id, image, pull } => super::debug_shell::start(&id, &image, cols, rows, pull).await,
     };
     let stale = state.try_with_value(|s| s.generation != generation).unwrap_or(true);
+    // Only an ordinary shell can lead to the debug shell; the debug shell's own failures are shown as they are.
+    let offer_debug = on_debug.filter(|_| ordinary_shell);
     match result {
         Ok(session) if stale => {
             data::unsubscribe_exec(&session);
@@ -153,8 +155,15 @@ async fn connect(state: State, generation: u32, target: TerminalTarget, el: web_
                     if out.ended {
                         let code = out.exit_code;
                         term_write_text(handle, &format!("\r\n\x1b[2m[session ended{}]\x1b[0m\r\n", code.map(|c| format!(" · exit code {c}")).unwrap_or_default()));
-                        let missing_shell = super::debug_shell::session_lacks_shell(code, &String::from_utf8_lossy(&prefix.take()));
-                        conn.set(Conn::Ended { missing_shell });
+                        conn.set(Conn::Ended);
+                        if let Some(switch) = offer_debug.filter(|_| super::debug_shell::session_lacks_shell(code, &String::from_utf8_lossy(&prefix.take()))) {
+                            // Buffered output can be replayed before subscribe_exec returns.
+                            leptos::task::spawn_local(async move {
+                                if state.try_with_value(|s| s.generation) == Some(generation) {
+                                    switch.run(true);
+                                }
+                            });
+                        }
                     }
                 }),
             );
@@ -162,9 +171,13 @@ async fn connect(state: State, generation: u32, target: TerminalTarget, el: web_
             term_focus(handle);
         }
         Err(e) => {
-            if !stale {
-                teardown(state);
-                conn.set(Conn::Failed(e));
+            if stale {
+                return;
+            }
+            teardown(state);
+            match offer_debug.filter(|_| super::debug_shell::is_missing_shell(&e)) {
+                Some(switch) => switch.run(true),
+                None => conn.set(Conn::Failed(e)),
             }
         }
     }
@@ -174,16 +187,17 @@ async fn connect(state: State, generation: u32, target: TerminalTarget, el: web_
 pub fn TerminalView(
     target: TerminalTarget,
     #[prop(into)] running: Signal<bool>,
+    /// `true` for an automatic missing-shell fallback, `false` for a toolbar switch.
     #[prop(optional, into)]
-    on_debug: Option<Callback<()>>,
+    on_debug: Option<Callback<bool>>,
 ) -> impl IntoView {
     let agent = matches!(target, TerminalTarget::Agent { .. });
-    let hint = match &target {
-        TerminalTarget::Container(_) => "bash if available, otherwise sh",
-        TerminalTarget::Agent { .. } => "Profile command · Close to end this session",
-        TerminalTarget::Pod(_) => "kubectl exec · /bin/sh",
-        TerminalTarget::Debug { .. } => "Helper shell · closing removes the helper",
+    let hint = agent.then_some("Profile command · Close to end this session");
+    let status_title = match &target {
+        TerminalTarget::Debug { image, .. } => Some(format!("{image}: {}", super::debug_shell::HELPER_NOTE)),
+        _ => None,
     };
+    let debug = status_title.is_some();
     let host = NodeRef::<leptos::html::Div>::new();
     let state: State = StoredValue::new_local(TermState::default());
     let conn = RwSignal::new(Conn::Connecting);
@@ -203,28 +217,30 @@ pub fn TerminalView(
         let generation = state.with_value(|s| s.generation);
         // wait one frame so the host has its final size before xterm measures it
         request_animation_frame(move || {
-            leptos::task::spawn_local(connect(state, generation, target, el, conn));
+            leptos::task::spawn_local(connect(state, generation, target, el, conn, on_debug));
         });
     });
 
     on_cleanup(move || teardown(state));
 
-    let status = move || match conn.get() {
-        Conn::Connecting => view! { <span class="badge info">"Connecting…"</span> }.into_any(),
-        Conn::Live => view! { <span class="badge ok">"Connected"</span> }.into_any(),
-        Conn::Ended { .. } => view! { <span class="badge warn">"Session ended"</span> }.into_any(),
-        Conn::Failed(_) => view! { <span class="badge bad">"Failed"</span> }.into_any(),
+    let status = move || {
+        let title = status_title.clone();
+        match conn.get() {
+            Conn::Connecting => view! { <span class="badge info" title=title>"Connecting…"</span> }.into_any(),
+            Conn::Live => view! { <span class="badge ok" title=title>{if debug { "Debug shell" } else { "Connected" }}</span> }.into_any(),
+            Conn::Ended => view! { <span class="badge warn" title=title>"Session ended"</span> }.into_any(),
+            Conn::Failed(_) => view! { <span class="badge bad" title=title>"Failed"</span> }.into_any(),
+        }
     };
     let failure = move || match conn.get() {
-        Conn::Failed(e) => Some((super::debug_shell::is_missing_shell(&e), e)),
-        Conn::Ended { missing_shell: true } => Some((true, String::new())),
+        Conn::Failed(e) => Some(e),
         _ => None,
     };
 
     view! {
         <div class="log-toolbar">
             {status}
-            <span class="faint" style="font-size:12px">{hint}</span>
+            {hint.map(|h| view! { <span class="faint ellipsis" style="font-size:12px">{h}</span> })}
             <span style="flex:1"></span>
             <button class="btn sm" on:click=move |_| {
                 if let Some(handle) = state.with_value(|s| s.handle) {
@@ -232,21 +248,13 @@ pub fn TerminalView(
                 }
             }><Icon name="trash" size=14/>"Clear"</button>
             <button class="btn sm" disabled=move || matches!(conn.get(), Conn::Connecting) || (agent && matches!(conn.get(), Conn::Live)) on:click=move |_| attempt.update(|a| *a += 1)><Icon name="refresh" size=14/>"New session"</button>
+            {on_debug.map(|switch| view! {
+                <button class="btn sm" title=if debug { "Back to the container's own shell" } else { "Open a shell in a temporary helper next to the container, for containers without a shell" } on:click=move |_| switch.run(false)>
+                    <Icon name="terminal" size=14/>{if debug { "Normal shell" } else { "Debug" }}
+                </button>
+            })}
         </div>
-        {move || failure().map(|(missing_shell, e)| {
-            let offer = on_debug.filter(|_| missing_shell);
-            view! {
-                <div class="term-error">
-                    {e}
-                    {offer.map(|open| view! {
-                        <div class="term-hint">
-                            "This container has no shell. A temporary debug helper can access its processes and files. "
-                            <button class="btn sm" on:click=move |_| open.run(())><Icon name="terminal" size=14/>"Open a debug shell"</button>
-                        </div>
-                    })}
-                </div>
-            }
-        })}
+        {move || failure().map(|e| view! { <div class="term-error">{e}</div> })}
         {move || (!running.get()).then(|| empty_state("terminal", "Container is not running", "Start the container to open a terminal."))}
         <div class="term-host" class:hidden=move || !running.get() node_ref=host></div>
     }

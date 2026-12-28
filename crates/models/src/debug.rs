@@ -19,7 +19,7 @@ pub struct DebugShellCheck {
     pub ok: bool,
     /// Why no shell can start, empty when `ok`.
     pub blockers: Vec<String>,
-    /// Things the user should know before opening the shell.
+    /// Things about this container that change what the shell shows, such as the engine host's network.
     pub notes: Vec<String>,
     /// The helper shares the container's network namespace. False when the container uses the engine host's network.
     pub shares_network: bool,

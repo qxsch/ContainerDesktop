@@ -77,13 +77,10 @@ fn assess(target: &bm::ContainerInspectResponse, engine_os: &str) -> Assessment 
     if network == "host" || network.starts_with("container:") {
         out.shares_network = false;
         out.notes.push("The container uses the engine host's network or another container's network. The helper will use an isolated network instead.".to_string());
-    } else {
-        out.notes.push("The helper shares the container's network.".into());
     }
     if host.and_then(|h| h.privileged) == Some(true) {
         out.blockers.push("Debug shells are not supported on privileged containers.".to_string());
     }
-    out.notes.push("The helper runs as root with SYS_PTRACE in the container's process namespace. It has access to the workload and its mounts, including any shared folders. Closing the shell removes the helper, not changes made to the workload.".to_string());
     out
 }
 
@@ -150,11 +147,8 @@ pub async fn check(engine: &Engine, container: &str, image: &str) -> Result<Debu
     let image = helper_image(image);
     let target = inspect(engine, container).await?;
     let os = engine.info().await?.os;
-    let mut assessment = assess(&target, &os);
+    let assessment = assess(&target, &os);
     let present = image_present(engine, &image).await?;
-    if !present {
-        assessment.notes.insert(0, format!("{image} is not on this machine yet. It is pulled first, which needs network access to its registry."));
-    }
     Ok(DebugShellCheck {
         container: target.id.unwrap_or_else(|| container.to_string()),
         image,
@@ -282,7 +276,7 @@ mod tests {
         let a = assess(&target(true, "", "bridge"), "linux");
         assert!(a.blockers.is_empty(), "{:?}", a.blockers);
         assert!(a.shares_network);
-        assert!(a.notes.iter().any(|n| n.contains("SYS_PTRACE")), "the user is told what power the helper has");
+        assert!(a.notes.is_empty(), "an ordinary container has nothing special to say: {:?}", a.notes);
     }
 
     #[test]
