@@ -2,9 +2,11 @@ use crate::api;
 use crate::charts::{self, Series};
 use crate::components::*;
 use crate::fmt;
+use crate::pages::debug_shell::DebugTab;
 use crate::pages::files::FileBrowser;
+use crate::pages::gpu::GpuStatsSection;
 use crate::pages::logs::{LogSource, LogViewer};
-use crate::pages::terminal::TerminalView;
+use crate::pages::terminal::{TerminalTarget, TerminalView};
 use crate::store::*;
 use cd_models::*;
 use leptos::prelude::*;
@@ -15,6 +17,7 @@ enum Tab {
     Overview,
     Logs,
     Terminal,
+    Debug,
     Files,
     Stats,
     Connections,
@@ -33,6 +36,7 @@ fn DrawerBody(id: String) -> impl IntoView {
     let store = expect_context::<Store>();
     let initial = match store.drawer_tab.get_untracked() {
         Some("terminal") => Tab::Terminal,
+        Some("debug") => Tab::Debug,
         Some("files") => Tab::Files,
         Some("logs") => Tab::Logs,
         Some("connections") => Tab::Connections,
@@ -101,6 +105,7 @@ fn DrawerBody(id: String) -> impl IntoView {
         (Tab::Overview, "Overview"),
         (Tab::Logs, "Logs"),
         (Tab::Terminal, "Terminal"),
+        (Tab::Debug, "Debug"),
         (Tab::Files, "Files"),
         (Tab::Stats, "Stats"),
         (Tab::Connections, "Connections"),
@@ -108,6 +113,7 @@ fn DrawerBody(id: String) -> impl IntoView {
         (Tab::Config, "Config"),
     ];
     let (id_overview, id_logs, id_stats, id_term, id_files, id_topology) = (id.clone(), id.clone(), id.clone(), id.clone(), id.clone(), id.clone());
+    let id_debug = id.clone();
     let id_conns = id.clone();
     let running = Signal::derive(move || summary.get().map(|c| c.state == "running").unwrap_or(false));
 
@@ -132,14 +138,15 @@ fn DrawerBody(id: String) -> impl IntoView {
                 }).collect_view()}
             </div>
             <div class=move || match tab.get() {
-                Tab::Logs | Tab::Terminal | Tab::Files => "drawer-body flush",
+                Tab::Logs | Tab::Terminal | Tab::Debug | Tab::Files => "drawer-body flush",
                 Tab::Topology => "drawer-body topology-panel",
                 _ => "drawer-body",
             }>
                 {move || match tab.get() {
                     Tab::Overview => view! { <OverviewTab id=id_overview.clone() summary=summary detail=detail/> }.into_any(),
                     Tab::Logs => view! { <LogViewer source=LogSource::Container(id_logs.clone())/> }.into_any(),
-                    Tab::Terminal => view! { <TerminalView id=id_term.clone() running=running/> }.into_any(),
+                    Tab::Terminal => view! { <TerminalView target=TerminalTarget::Container(id_term.clone()) running=running on_debug=Callback::new(move |_| tab.set(Tab::Debug))/> }.into_any(),
+                    Tab::Debug => view! { <DebugTab id=id_debug.clone() running=running/> }.into_any(),
                     Tab::Files => view! { <FileBrowser base=FsTarget::Container { id: id_files.clone() }/> }.into_any(),
                     Tab::Stats => view! { <StatsTab id=id_stats.clone()/> }.into_any(),
                     Tab::Connections => view! { <ConnectionsTab id=id_conns.clone() summary=summary/> }.into_any(),
@@ -539,6 +546,7 @@ fn mini_chart(title: &'static str, current: String, series: Vec<(String, Vec<f64
 #[component]
 fn StatsTab(id: String) -> impl IntoView {
     let store = expect_context::<Store>();
+    let gpu_id = id.clone();
     let ncpu = move || store.status.with(|s| s.info.as_ref().map(|i| i.ncpu).unwrap_or(1)).max(1) as f64;
     view! {
         {move || {
@@ -562,5 +570,6 @@ fn StatsTab(id: String) -> impl IntoView {
                 </div>
             }.into_any()
         }}
+        <div class="gpu-stats"><GpuStatsSection id=gpu_id/></div>
     }
 }

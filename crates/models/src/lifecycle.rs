@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 pub struct ContainerTemplate {
     pub id: String,
     pub config: ContainerCreate,
+    /// Preserve device configurations the GPU picker cannot round-trip.
+    #[serde(default)]
+    pub gpu_locked: bool,
     /// Settings we can't safely transfer. In-place changes can still be made.
     pub recreate_blocker: Option<String>,
 }
@@ -71,6 +74,9 @@ impl ContainerEdit {
         if !self.duplicate && old.start != new.start {
             return Err("Start or stop the container separately.".into());
         }
+        if self.source.gpu_locked && old.gpus != new.gpus {
+            return Err("This container uses custom device settings. Keep its existing GPUs.".into());
+        }
         let mut changes = ContainerChanges::default();
         for (changed, field, live) in [
             (old.name != new.name, "Name", true),
@@ -84,6 +90,7 @@ impl ContainerEdit {
             (old.mounts != new.mounts, "Volumes and folders", false),
             (old.env != new.env, "Environment variables", false),
             (old.network != new.network, "Network", false),
+            (old.gpus != new.gpus, "GPU devices", false),
             (old.working_dir != new.working_dir, "Working directory", false),
             (old.user != new.user, "User", false),
             (old.interactive != new.interactive, "Terminal", false),
@@ -177,7 +184,7 @@ mod tests {
             ports: vec![PortSpec { host_port: 8080, container_port: 80, ..Default::default() }],
             ..Default::default()
         };
-        ContainerTemplate { id: "a".into(), config, recreate_blocker: None }
+        ContainerTemplate { id: "a".into(), config, ..Default::default() }
     }
 
     #[test]

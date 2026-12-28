@@ -4,7 +4,9 @@ mod automation;
 mod azure;
 mod cluster;
 mod create;
+mod debug;
 mod files;
+mod gpu;
 mod host;
 mod image_ops;
 mod insights;
@@ -428,6 +430,12 @@ pub fn run() {
             files::exec_write,
             files::exec_resize,
             files::exec_stop,
+            debug::debug_shell_check,
+            debug::debug_shell_start,
+            gpu::gpu_report,
+            gpu::gpu_watch,
+            gpu::gpu_snapshot,
+            gpu::container_gpu,
             create::list_volumes,
             create::create_volume,
             create::create_container,

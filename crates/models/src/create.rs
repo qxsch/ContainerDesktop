@@ -186,6 +186,9 @@ pub struct ContainerCreate {
     /// Pull the image even when it is on this machine already.
     pub pull_always: bool,
     pub labels: BTreeMap<String, String>,
+    /// GPUs for the container; none by default.
+    #[serde(default)]
+    pub gpus: crate::GpuRequest,
 }
 
 impl ContainerCreate {
@@ -280,6 +283,7 @@ impl ContainerCreate {
         if self.labels.keys().any(|k| k.trim().is_empty()) {
             return Err("A label needs a key.".to_string());
         }
+        self.gpus.validate()?;
         Ok(())
     }
 }
@@ -422,6 +426,18 @@ mod tests {
         c.command.clear();
         c.entrypoint = "sh -c 'x".into();
         assert!(c.validate().unwrap_err().contains("entrypoint"));
+    }
+
+    #[test]
+    fn a_gpu_request_is_part_of_the_check() {
+        let mut c = run("nvidia/cuda");
+        c.gpus = crate::GpuRequest { selection: crate::GpuSelection::All, ..Default::default() };
+        assert!(c.validate().is_ok());
+        c.gpus.selection = crate::GpuSelection::Count(0);
+        assert!(c.validate().unwrap_err().contains("at least one GPU"));
+        // A request from before GPUs existed has no field for them.
+        let old: ContainerCreate = serde_json::from_str(&serde_json::to_string(&run("nginx")).unwrap().replace(r#","gpus":{"selection":{"kind":"none"},"capabilities":[],"path":"runtime"}"#, "")).unwrap();
+        assert!(!old.gpus.is_requested());
     }
 
     #[test]

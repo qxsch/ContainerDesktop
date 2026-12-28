@@ -68,7 +68,13 @@ impl Engine {
 
         edit.check_conflicts(&self.containers().await?).map_err(|e| anyhow!(e))?;
         let old = &edit.source.config;
+        if old.gpus != new.gpus {
+            if let Some(report) = crate::gpu::cached_report(self).filter(|r| r.ready()) {
+                new.gpus.check_against(&report).map_err(|e| anyhow!(e))?;
+            }
+        }
         let mut body = body(&original, edit)?;
+        let expected_gpus = crate::gpu::request_from_container(body.host_config.as_ref(), body.env.as_deref().unwrap_or_default());
         if old.network != new.network && !matches!(new.network.as_str(), "" | "none" | "bridge" | "host" | "default") {
             if let Some(dns) = self.s2s_dns(&new.network).await? {
                 let host = body.host_config.as_mut().context("Missing host configuration")?;
@@ -90,7 +96,7 @@ impl Engine {
         }
         let docker = self.docker();
         let options = (edit.duplicate || old.name != new.name).then(|| qp::CreateContainerOptionsBuilder::default().name(&new.name).build());
-        let staged = docker.create_container(options, body).await.map_err(said)?;
+        let staged = docker.create_container(options, body).await.map_err(said).map_err(|e| gpu_error(new, e))?;
         ensure!(
             staged.id != *id && !staged.id.is_empty() && staged.id.bytes().all(|b| b.is_ascii_hexdigit()),
             "Docker returned an invalid replacement ID."
@@ -112,11 +118,15 @@ impl Engine {
                 }
                 ensure!(configured.config.mounts.contains(&expected), "Docker did not attach {} as requested.", mount.target);
             }
-            ensure!(
-                candidate.host_config.as_ref().and_then(|h| h.device_requests.as_ref())
-                    == original.host_config.as_ref().and_then(|h| h.device_requests.as_ref()),
-                "Device requests were not preserved."
-            );
+            if old.gpus == new.gpus {
+                ensure!(
+                    candidate.host_config.as_ref().and_then(|h| h.device_requests.as_ref())
+                        == original.host_config.as_ref().and_then(|h| h.device_requests.as_ref()),
+                    "Device requests were not preserved."
+                );
+            } else {
+                ensure!(configured.config.gpus == expected_gpus, "Docker did not apply the requested GPU settings.");
+            }
             if !edit.duplicate {
                 ensure!(self.container_template(id).await? == edit.source, "The original changed during preparation. Reopen the editor.");
                 if old.start {
@@ -132,7 +142,7 @@ impl Engine {
                 }
             }
             if new.start {
-                docker.start_container(&result.id, None::<qp::StartContainerOptions>).await.map_err(said)?;
+                docker.start_container(&result.id, None::<qp::StartContainerOptions>).await.map_err(said).map_err(|e| gpu_error(new, e))?;
                 if !edit.duplicate {
                     self.wait_for_replacement(&result.id).await?;
                 }

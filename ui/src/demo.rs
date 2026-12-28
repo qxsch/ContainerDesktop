@@ -139,6 +139,7 @@ impl Demo {
             ctr("0a7d3f", "vsc-ledger-service-7c1e92", "vsc-ledger-service-7c1e92-uid", "running", "Up 9 minutes", &[], None, true, 9),
             ctr("1b8e40", "nginx-scratch", "nginx:1.27", "exited", "Exited (0) 2 days ago", &[], None, false, 2900),
             ctr("2c9f51", "migration-job", "ghcr.io/acme/shop-api:2.4.0", "exited", "Exited (137) 5 hours ago", &[], None, false, 310),
+            ctr("3da062", "distroless-api", "gcr.io/distroless/static-debian12:nonroot", "running", "Up 20 minutes", &[(8090, 8080)], None, false, 20),
         ];
         let images = vec![
             img("a1f3c9", &["ghcr.io/acme/shop-web:2.4.1"], 312, 1, 1),
@@ -153,6 +154,7 @@ impl Demo {
             img("3dafe2", &[], 184, 9, 0),
             img("7e2a19", &["node:22-alpine"], 142, 12, 0),
             img("8f3b2a", &["python:3.13-slim"], 126, 33, 0),
+            img("3da062", &["gcr.io/distroless/static-debian12:nonroot"], 2, 12, 1),
         ];
         let volumes = vec![
             vol("shop_pgdata", 640, 1, Some("shop")),
@@ -243,6 +245,7 @@ fn tick() {
             .filter(|c| c.state == "running" && !d.paused.contains(&c.id))
             .map(|c| {
                 let (cpu, mem, net, io, pids) = match c.compose_service.as_deref() {
+                    _ if c.image.contains("distroless") => (1.5, 18.0, 40.0, 2.0, 8),
                     Some("web") => (6.0, 180.0, 220.0, 10.0, 18),
                     Some("api") => (14.0, 410.0, 340.0, 60.0, 31),
                     Some("db") => (9.0, 620.0, 90.0, 900.0, 12),
@@ -364,10 +367,10 @@ pub(crate) fn detail(engine: DemoEngine, id: &str) -> Result<ContainerDetail, St
         state: c.state.clone(),
         restart_count: 0,
         restart_policy: if c.compose_project.is_some() { "unless-stopped" } else { "no" }.into(),
-        entrypoint: "docker-entrypoint.sh".into(),
-        command: "node server.js".into(),
+        entrypoint: if c.image.contains("distroless") { "/server" } else { "docker-entrypoint.sh" }.into(),
+        command: if c.image.contains("distroless") { "--port=8080" } else { "node server.js" }.into(),
         working_dir: "/app".into(),
-        user: "node".into(),
+        user: if c.image.contains("distroless") { "65532:65532" } else { "node" }.into(),
         hostname: c.id.chars().take(12).collect(),
         env: vec!["NODE_ENV=production".into(), "PORT=3000".into(), "DATABASE_URL=postgres://shop:***@db:5432/shop".into(), "TZ=Europe/Berlin".into()],
         ports: c.ports.clone(),
@@ -467,6 +470,11 @@ pub async fn handle_async(cmd: &str, args_json: &str) -> Result<String, String> 
         let args: Value = serde_json::from_str(args_json).unwrap_or(Value::Null);
         return crate::demo_create::create_container(&args, cmd == "edit_container").await;
     }
+    if cmd == "debug_shell_start" {
+        start_ticker();
+        let args: Value = serde_json::from_str(args_json).map_err(|e| e.to_string())?;
+        return crate::demo_gpu::debug_start(&args).await;
+    }
     if cmd == "tool_install" {
         let args: Value = serde_json::from_str(args_json).unwrap_or(Value::Null);
         return crate::demo_tools::install(&args).await;
@@ -493,6 +501,9 @@ pub fn handle(cmd: &str, args_json: &str) -> Result<String, String> {
         "inspect_image" | "image_reports" | "image_security" | "image_security_overview" | "image_scan" | "image_sbom_generate" => crate::demo_images::handle(cmd, &args),
         "compose_projects" | "compose_files" | "compose_action" | "compose_forget" | "compose_preview" | "compose_deploy" | "operation_cancel" | "dockerfile_info" | "build_start"
         | "build_history" | "build_history_remove" | "pick_path" => crate::demo_ops::handle(cmd, &args),
+        "gpu_report" | "container_gpu" | "gpu_snapshot" | "gpu_watch" | "debug_shell_check" => crate::demo_gpu::handle(cmd, &args).unwrap_or_else(|| Err(format!("Unknown command {cmd}"))),
+        "exec_write" | "exec_resize" | "exec_stop" if crate::demo_gpu::owns(&arg_str(&args, "session")) => crate::demo_gpu::exec(cmd, &args),
+        "exec_start" if crate::demo_gpu::exec_refused(&args).is_some() => Err(crate::demo_gpu::exec_refused(&args).unwrap_or_default()),
         "engine_status" => ok(status()),
         "engine_info" => ok(info()),
         "list_contexts" => ok(contexts()),

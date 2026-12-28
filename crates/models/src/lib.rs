@@ -326,6 +326,8 @@ pub mod events {
     pub const CHANGED: &str = "cd://changed";
     pub const LOGS: &str = "cd://logs";
     pub const EXEC: &str = "cd://exec";
+    /// A `GpuSnapshot` every few seconds while a GPU view is open.
+    pub const GPU: &str = "cd://gpu";
     pub const KUBE: &str = "cd://kube";
     pub const RD: &str = "cd://rd";
     /// `true` while live statistics are paused because the window is in the tray.
@@ -336,7 +338,7 @@ pub mod events {
     pub const UPDATE_PROMPT: &str = "cd://update-prompt";
     /// An `S2sStatus` while an Azure connection is being set up, changed or removed.
     pub const S2S: &str = "cd://s2s";
-    /// A `(request_id, PullProgress)` while an image is pulled for a container dialog.
+    /// A `(request_id, PullProgress)` for a container dialog or debug helper.
     pub const PULL: &str = "cd://pull";
     /// An `ImageJob` snapshot whenever a pull, a save or a load of images moves on.
     pub const IMAGE_JOB: &str = "cd://image-job";
@@ -349,7 +351,9 @@ pub mod events {
 mod azure;
 mod conn;
 mod create;
+mod debug;
 mod fs;
+mod gpu;
 mod image_ops;
 mod lifecycle;
 mod net;
@@ -359,7 +363,9 @@ mod update;
 pub use azure::*;
 pub use conn::*;
 pub use create::*;
+pub use debug::*;
 pub use fs::*;
+pub use gpu::*;
 pub use image_ops::*;
 pub use lifecycle::*;
 pub use net::*;

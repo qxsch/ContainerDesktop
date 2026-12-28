@@ -77,12 +77,38 @@ async fn pull(image: &str, request_id: u32) {
     emit(events::PULL, &progress("Finishing", total, layers, true));
 }
 
+pub(crate) async fn ensure_image(engine: DemoEngine, image: &str, always: bool, args: &Value) -> Result<bool, String> {
+    let wanted = canonical_image(image);
+    let local = engine.with(|d| d.images.iter().any(|i| i.repo_tags.iter().any(|t| canonical_image(t) == wanted)));
+    if local && !always {
+        return Ok(false);
+    }
+    let (repository, tag) = split_image(image);
+    crate::demo_image_ops::check_pull(&repository, &tag)?;
+    let request_id = serde_json::from_value(args["request_id"].clone()).map_err(|e| e.to_string())?;
+    pull(image, request_id).await;
+    engine.with(|d| {
+        if !d.images.iter().any(|i| i.repo_tags.iter().any(|t| canonical_image(t) == wanted)) {
+            let name = if image.contains('@') { image.to_string() } else { format!("{repository}:{tag}") };
+            d.images.insert(0, ImageSummary {
+                id: format!("sha256:{}", hex(64)), repo_tags: vec![name], size: 20_000_000 + (rnd() * 90_000_000.0) as u64,
+                created: now() - 86_400 * 3, ..Default::default()
+            });
+        }
+    });
+    if engine == DemoEngine::current() {
+        emit(events::CHANGED, &());
+    }
+    Ok(true)
+}
+
 fn template(engine: DemoEngine, id: &str) -> Result<ContainerTemplate, String> {
     let d = detail(engine, id)?;
     if managed_container_name(&d.name) {
         return Err("This infrastructure container is managed by its service.".into());
     }
     let mut config = engine.with(|db| db.configs.get(id).cloned()).unwrap_or_else(|| ContainerCreate {
+        gpus: crate::demo_gpu::seeded(&d.name),
         image: d.image, command: d.command, entrypoint: d.entrypoint, user: d.user, working_dir: d.working_dir,
         labels: d.labels, restart: if d.restart_policy == "no" { String::new() } else { d.restart_policy },
         network: d.networks.first().map(|n| n.network.clone()).unwrap_or_default(),
@@ -98,7 +124,7 @@ fn template(engine: DemoEngine, id: &str) -> Result<ContainerTemplate, String> {
     config.start = matches!(d.state.as_str(), "running" | "paused" | "restarting");
     config.pull_always = false;
     let recreate_blocker = matches!(d.state.as_str(), "paused" | "restarting").then(|| "Wait for the container to be running or stopped.".into());
-    Ok(ContainerTemplate { id: id.into(), config, recreate_blocker })
+    Ok(ContainerTemplate { id: id.into(), config, gpu_locked: false, recreate_blocker })
 }
 
 pub fn lifecycle(cmd: &str, args: &Value) -> Result<String, String> {
@@ -169,27 +195,11 @@ pub async fn create_container(args: &Value, editing: bool) -> Result<String, Str
         edit.config.clone()
     } else { request(args)? };
     request.validate()?;
+    crate::demo_gpu::preflight(&request.gpus)?;
     let image = request.image.trim().to_string();
-    let (repository, tag) = split_image(&image);
     let wanted = canonical_image(&image);
-    if repository.contains("no-such") || repository.contains("nonexistent") {
-        sleep(500).await;
-        return Err(format!("pull access denied for {repository}, repository does not exist or may require 'docker login'"));
-    }
-    let local = engine.with(|d| d.images.iter().any(|i| i.repo_tags.iter().any(|t| canonical_image(t) == wanted)));
-    let pulled = request.pull_always || !local;
-    if pulled {
-        let request_id = serde_json::from_value(args["request_id"].clone()).map_err(|e| e.to_string())?;
-        pull(&image, request_id).await;
-        if !local {
-            engine.with(|d| {
-                d.images.insert(
-                    0,
-                    ImageSummary { id: format!("sha256:{}", hex(64)), repo_tags: vec![format!("{repository}:{tag}")], size: 20_000_000 + (rnd() * 90_000_000.0) as u64, created: now() - 86_400 * 3, in_use: 0, dangling: false },
-                );
-            });
-        }
-    } else {
+    let pulled = ensure_image(engine, &image, request.pull_always, args).await?;
+    if !pulled {
         sleep(450).await;
     }
 

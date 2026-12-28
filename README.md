@@ -81,6 +81,7 @@ And a few more things:
 - **Launch at login.** Turn this on or off in **Settings > Desktop app** for your account. It is off by default and independent of the tray and update settings. Windows **Apps > Startup** and macOS **General > Login Items** can override it. On macOS use the signed app in Applications.
 - **Engine selection.** Choose a Docker context in **Settings** or use **Automatic** to try the CLI context first and fall back to another reachable engine. A missing explicit context never falls back to a different daemon. Switching engines clears open resource views and selections, not a transfer already running on the old engine.
 - **[Container actions](#creating-containers-and-volumes).** Rename, change restart policy, edit configuration with a preview, duplicate, commit as an image or export the filesystem. Compose services link back to their project for editing.
+- **[Debug shells and GPUs](#debug-shells-and-gpus).** Open a temporary shell alongside a running Linux container, including distroless images. Check NVIDIA compatibility, select devices for containers and chart utilization and memory.
 - **[Local images](#local-images).** Pull, retag, save or load TAR archives, pin images against pruning, compare two images and follow a file across layers.
 - **[Registries and publishing](docs/registries.md).** In **Images > Registries**, browse Docker Hub, GHCR, Microsoft Artifact Registry, Quay.io or private registries. Inspect tags, platforms, files and OCI artifacts without importing the image. Publish from **Images > Local**. Use session credentials or configured Docker and cloud credential helpers, and manage mirrors for the built-in engine in Settings.
 - **Container connections.** The Containers list counts the TCP connections each container has open right now, incoming and outgoing. Click the count (or open the drawer's **Connections** tab) to see who connected to the container and whom it connected to: a graph with callers on the left and callees on the right, and lists with the protocol (named by its well-known port, otherwise the port number), state, how often and when it was last seen. Related protocols share one arrow, up to three per arrow, such as `{http, https}`; many arrows between the same two containers fan out so their arrowheads and labels never overlap. Connections are read from each container's `/proc/<pid>/net/tcp` and `tcp6` every 2 seconds, together with the live statistics and paused with them, by a small helper container (`cd-connections`: busybox in the engine's PID namespace, running as `nobody` with no network, no capabilities and a read-only file system). Connections not seen again for 48 hours are forgotten; the rest are kept in `connections.json` in the app's data folder across restarts. Very short connections that open and close between two samples can be missed, and containers on the host network are not tracked.
@@ -208,7 +209,7 @@ cd ui
 trunk serve
 ```
 
-Open http://127.0.0.1:1420 in a browser. Without the Tauri bridge the UI uses the mock backend in `ui/src/demo.rs`: nine containers in two Compose projects, a dev container, images, volumes, networks, builders and live-looking metrics. A "Demo data" badge in the status bar tells you it is mock data. Use `?edition=full` for the built-in engine and Sandboxes demo or `?edition=full&disk=full` to try the disk warning.
+Open http://127.0.0.1:1420 in a browser. Without the Tauri bridge the UI uses the mock backend in `ui/src/demo.rs`, with separate inventories for two engine contexts. A "Demo data" badge in the status bar tells you it is mock data. Use `?edition=full` for the built-in engine and Sandboxes demo or `?edition=full&disk=full` to try the disk warning. The demo has a `distroless-api` container and two simulated GPUs; try `?gpu=none`, `?gpu=noruntime` or `?gpu=nodevice` for compatibility failures. Registry, archive and cluster operations in a browser are simulations; never enter real credentials in the demo.
 
 ### Installer
 
@@ -336,7 +337,7 @@ The Containers page has a **New container** button (it is also in the empty stat
 - The image field suggests the images on this machine and says whether the image is already here or has to be pulled first. A missing image is pulled before the container is created, with a progress bar for bytes and layers. If you close the dialog meanwhile, the container is still created when the pull is done.
 - Ports, volumes and folders, and environment variables are rows you add. Leave the host port empty for a random one; a host address such as `127.0.0.1` keeps the port to this machine.
 - A **Folder** mount takes a Windows path such as `C:\Users\you\project` and mounts it through `/mnt/c/...`, the view of the disk that the Rancher Desktop engine has. A **Volume** mount picks an existing volume, or creates one on the spot with "+ New volume…".
-- "More options" holds the entrypoint, working directory, user, memory and CPU limits, labels and "Pull the newest image first". The command is split like a shell does, so `sh -c 'echo hello'` works.
+- "More options" holds the entrypoint, working directory, user, memory and CPU limits, labels, GPU access and "Pull the newest image first". The command is split like a shell does, so `sh -c 'echo hello'` works.
 - "Keep a terminal open" is `docker run -it`, and "Remove it when it stops" is `--rm` (it cannot be combined with a restart policy).
 - When the container is created but cannot start (for example because the host port is taken), it is removed again, so the next try can use the same name. Untick "Start it right after creating it" to only create it.
 
@@ -347,6 +348,14 @@ Open **More actions** on a container or use its **Config** tab. Rename, restart 
 Use **Commit as image** with a new tag before recreating if you need to keep writable files and configuration. Docker briefly pauses a running container during commit. **Export filesystem** saves a flattened TAR to Downloads without overwriting an existing file. Neither action backs up mounted volumes. Both may include sensitive files; an exported filesystem is not an image archive for **Load TAR**.
 
 The New volume dialog takes an optional name (the engine picks one when it is empty), a driver, driver options and labels.
+
+### Debug shells and GPUs
+
+Use the **Debug** tab for a running Linux container that has no shell. The app starts a temporary helper (`busybox:latest` by default, or a trusted image with `sh` and `sleep`) and pulls it first if necessary. The helper shares the target's process namespace and normally its network. It does not join the host network. Privileged containers and containers using a shared or host PID namespace are not supported. The helper runs as root with `SYS_PTRACE`; it can affect the target and its mounts, including shared host folders. Closing the shell removes the helper, not changes you made.
+
+**Overview** checks the connected Linux engine for NVIDIA support. The engine needs a compatible GPU, driver and NVIDIA Container Toolkit or CDI configuration; none of these are installed by the app. Support is not guaranteed on the built-in Alpine engine. If a runtime is detected, or you choose **Check for a GPU**, the app tests `nvidia-smi` in a temporary BusyBox container. **More options > GPU** defaults to none. Select all devices, a count or specific GPUs. Changes require recreation; custom device configurations are retained rather than overwritten.
+
+GPU utilization and memory are **whole-device readings**, including other applications such as those running on the Windows host under WSL 2. A hidden helper samples every two seconds while a GPU view is active. A container's **Stats** tab only shows a device chart for an unambiguous, exclusive container assignment; shared devices are explained rather than counted more than once.
 
 ## Azure site-to-site networks (experimental)
 

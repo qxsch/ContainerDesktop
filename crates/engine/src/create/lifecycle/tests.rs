@@ -61,6 +61,28 @@ fn edit_preserves_argument_boundaries_and_non_form_settings() {
 }
 
 #[test]
+fn gpu_changes_require_replacement_without_losing_other_devices() {
+    let mut r: bm::ContainerInspectResponse = serde_json::from_value(inspect()).unwrap();
+    let mut change = edit(&r);
+    change.config = change.source.config.clone();
+    assert_eq!(change.config.gpus.selection, m::GpuSelection::All);
+    change.config.gpus.selection = m::GpuSelection::Devices(vec!["1".into()]);
+    assert_eq!(change.changes().unwrap().recreate, ["GPU devices"]);
+    let devices = body(&r, &change).unwrap().host_config.unwrap().device_requests.unwrap();
+    assert_eq!(devices[0].device_ids.as_deref().unwrap(), ["1"]);
+
+    r.host_config.as_mut().unwrap().device_requests.as_mut().unwrap().push(bm::DeviceRequest {
+        driver: Some("other".into()),
+        ..Default::default()
+    });
+    let mut custom = edit(&r);
+    assert!(custom.source.gpu_locked);
+    assert_eq!(body(&r, &custom).unwrap().host_config.unwrap().device_requests, r.host_config.unwrap().device_requests);
+    custom.config.gpus = Default::default();
+    assert!(custom.changes().unwrap_err().contains("custom device"));
+}
+
+#[test]
 fn unsupported_replacements_never_fall_back_to_a_partial_clone() {
     let mut raw = inspect();
     raw["NetworkSettings"]["Networks"]["other"] = json!({});

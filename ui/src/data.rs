@@ -18,11 +18,40 @@ thread_local! {
     static LOG_PENDING: RefCell<HashMap<String, Vec<LogBatch>>> = RefCell::new(HashMap::new());
     static EXEC_SINKS: RefCell<HashMap<String, Rc<dyn Fn(ExecOutput)>>> = RefCell::new(HashMap::new());
     static EXEC_PENDING: RefCell<HashMap<String, Vec<ExecOutput>>> = RefCell::new(HashMap::new());
+    static PULLS: RefCell<HashMap<u32, PullSignal>> = RefCell::default();
+    static PULL_ID: Cell<u32> = const { Cell::new(0) };
     static OP_PENDING: RefCell<HashMap<String, Vec<OperationOutput>>> = RefCell::new(HashMap::new());
 }
 
 const OP_LINES: usize = 20_000;
 const KEEP_OPS: usize = 30;
+
+pub type PullSignal = RwSignal<(u32, Option<PullProgress>)>;
+
+/// A container dialog and a debug terminal can both pull images at the same time.
+pub fn begin_pull(signal: PullSignal) -> u32 {
+    let id = PULL_ID.get().wrapping_add(1).max(1);
+    PULL_ID.set(id);
+    signal.set((id, None));
+    PULLS.with_borrow_mut(|pulls| pulls.insert(id, signal));
+    id
+}
+
+pub fn finish_pull(id: u32) {
+    if let Some(signal) = PULLS.with_borrow_mut(|pulls| pulls.remove(&id)) {
+        if signal.try_with_untracked(|(active, _)| *active) == Some(id) {
+            signal.set((0, None));
+        }
+    }
+}
+
+fn route_pull(id: u32, progress: PullProgress) {
+    if let Some(signal) = PULLS.with_borrow(|pulls| pulls.get(&id).copied()) {
+        if signal.try_with_untracked(|(active, _)| *active) == Some(id) {
+            signal.set((id, Some(progress)));
+        }
+    }
+}
 
 /// Follows an operation the backend started, replaying output that arrived before the id came back.
 pub fn track(store: Store, id: String, kind: OpKind, subject: &str, title: impl Into<String>) -> Operation {
@@ -232,11 +261,7 @@ pub fn init(store: Store) {
             store.soft_reload();
         }
     });
-    api::listen::<(u32, PullProgress)>(events::PULL, move |(id, progress)| {
-        if id != 0 && store.pull.with_untracked(|(active, _)| *active == id) {
-            store.pull.set((id, Some(progress)));
-        }
-    });
+    api::listen::<(u32, PullProgress)>(events::PULL, |(id, progress)| route_pull(id, progress));
     api::listen::<ToolInstallProgress>(events::TOOL_INSTALL, move |progress| {
         store.tool_installs.update(|m| {
             if matches!(progress.phase.as_str(), "done" | "failed") {
@@ -522,6 +547,28 @@ async fn refresh(store: Store, page: Page, force: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn helper_and_container_pulls_ignore_closed_or_superseded_requests() {
+        let owner = Owner::new();
+        owner.with(|| {
+            let dialog = RwSignal::new((0, None));
+            let helper = RwSignal::new((0, None));
+            let old = begin_pull(dialog);
+            let debug = begin_pull(helper);
+            let new = begin_pull(dialog);
+            route_pull(new, PullProgress { current: 10, ..Default::default() });
+            route_pull(debug, PullProgress { current: 7, ..Default::default() });
+            route_pull(old, PullProgress { current: 55, ..Default::default() });
+            finish_pull(old);
+            assert_eq!(dialog.get_untracked().1.unwrap().current, 10);
+            assert_eq!(helper.get_untracked().1.unwrap().current, 7);
+            finish_pull(debug);
+            finish_pull(new);
+            route_pull(new, PullProgress::default());
+            assert!(dialog.get_untracked().1.is_none());
+        });
+    }
 
     #[test]
     fn navigation_during_a_transfer_refreshes_the_visible_page() {

@@ -1,5 +1,5 @@
 use super::{Engine, CONTAINER, K3S_CONFIG};
-use crate::exec::Terminal;
+use crate::exec::{Terminal, TerminalCommand};
 use anyhow::{anyhow, bail, ensure, Result};
 use cd_models::*;
 use serde_json::Value;
@@ -298,7 +298,8 @@ impl Engine {
             "--",
             "/bin/sh",
         ];
-        Terminal::start_command(self, CONTAINER, session, cols, rows, &cmd, emit).await
+        let command = TerminalCommand { cmd: cmd.into_iter().map(str::to_owned).collect(), ..Default::default() };
+        Terminal::start_with(self, CONTAINER, session, cols, rows, command, None, emit).await
     }
 }
 

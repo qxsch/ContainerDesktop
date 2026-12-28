@@ -46,6 +46,9 @@ pub fn clear_image_cache() {
 /// Removes volume helpers nobody has used for a while.
 pub async fn sweep_helpers(engine: &Engine, idle: Duration) {
     helper::sweep(engine, idle).await;
+    if idle.is_zero() {
+        crate::debug::sweep(engine).await;
+    }
 }
 
 pub async fn drop_volume_helper(engine: &Engine, volume: &str) {

@@ -1,5 +1,5 @@
 use super::*;
-use crate::pages::terminal::TerminalView;
+use crate::pages::terminal::{TerminalTarget, TerminalView};
 use std::collections::{BTreeMap, HashMap};
 
 /// A late response must not replace a newer namespace, type or object selection.
@@ -317,7 +317,7 @@ pub(super) fn PodTerminal(pod: KubePod) -> impl IntoView {
                 </div>
                 {move || {
                     let target = PodShell { namespace: pod.namespace.clone(), pod: pod.name.clone(), container: container.get() };
-                    view! { <TerminalView id=pod.name.clone() pod=target running=Signal::derive(|| true)/> }
+                    view! { <TerminalView target=TerminalTarget::Pod(target) running=Signal::derive(|| true)/> }
                 }}
             </div>
         </div>

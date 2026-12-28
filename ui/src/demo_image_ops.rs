@@ -163,24 +163,30 @@ fn pull(reference: &str) -> Result<String, String> {
     ok(job)
 }
 
+pub(crate) fn check_pull(repository: &str, tag: &str) -> Result<(), String> {
+    if let Some((host, path)) = repository.split_once('/') {
+        if host.starts_with("private.") && !crate::demo_registry::logged_in(host) {
+            return Err(format!("Head \"https://{host}/v2/{path}/manifests/{tag}\": unauthorized: authentication required"));
+        }
+    }
+    if repository.contains("no-such") || repository.contains("nonexistent") {
+        return Err(format!("pull access denied for {repository}, repository does not exist or may require 'docker login'"));
+    }
+    if tag.contains("missing") {
+        return Err(format!("manifest for {repository}:{tag} not found: manifest unknown"));
+    }
+    Ok(())
+}
+
 async fn run_pull(engine: DemoEngine, id: String, reference: String) {
     let (repository, tag) = split_image(&reference);
-    let private = repository.split_once('/').is_some_and(|(host, _)| host.starts_with("private.") && !crate::demo_registry::logged_in(host));
+    let access = check_pull(&repository, &tag);
     sleep(450).await;
     if cancelled(&id) {
         return finish(&id, ImageJobState::Cancelled, "", "");
     }
-    if repository.contains("no-such") || repository.contains("nonexistent") || private {
-        sleep(300).await;
-        let why = if private {
-            format!("Head \"https://{}/v2/{}/manifests/{tag}\": unauthorized: authentication required", repository.split('/').next().unwrap_or_default(), repository.split_once('/').map_or("", |(_, rest)| rest))
-        } else {
-            format!("pull access denied for {repository}, repository does not exist or may require 'docker login'")
-        };
+    if let Err(why) = access {
         return finish(&id, ImageJobState::Failed, &why, "");
-    }
-    if tag.contains("missing") {
-        return finish(&id, ImageJobState::Failed, &format!("manifest for {repository}:{tag} not found: manifest unknown: manifest unknown"), "");
     }
     let wanted = canonical_image(&reference);
     let local = engine.with(|d| d.images.iter().find(|i| i.repo_tags.iter().any(|t| canonical_image(t) == wanted)).map(|i| i.id.clone()));

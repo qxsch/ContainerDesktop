@@ -41,6 +41,9 @@ pub fn preview(store: Store, edit: &ContainerEdit, changes: ContainerChanges, ap
         }
     };
     if edit.duplicate || !changes.recreate.is_empty() {
+        if old.gpus != edit.config.gpus || (edit.duplicate && old.gpus.is_requested()) {
+            items.push(format!("GPU assignment: {}", edit.config.gpus.describe()));
+        }
         if old.image != edit.config.image || edit.config.pull_always {
             items.push(format!("Image: {}. Existing commands and environment are carried over.", edit.config.image));
         }

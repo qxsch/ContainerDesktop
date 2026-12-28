@@ -16,7 +16,7 @@ fn command_line(args: Option<&Vec<String>>) -> String {
 
 pub(super) fn check_managed<'a>(name: &str, mut labels: impl Iterator<Item = &'a String>) -> Result<()> {
     let managed = labels.any(|k| {
-        matches!(k.as_str(), crate::fs::HELPER_LABEL | crate::kube::KUBE_LABEL | "dev.containerdesktop.s2s")
+        matches!(k.as_str(), crate::fs::HELPER_LABEL | m::DEBUG_LABEL | crate::kube::KUBE_LABEL | "dev.containerdesktop.s2s")
             || k.starts_with("com.docker.swarm.")
             || k.starts_with("io.kubernetes.")
             || k.starts_with("com.docker.buildx.")
@@ -115,6 +115,8 @@ pub(super) fn template(r: &bm::ContainerInspectResponse) -> Result<m::ContainerT
     check_managed(&name, config.labels.iter().flat_map(|l| l.keys()))?;
     let restart = host.restart_policy.as_ref().and_then(|p| p.name.as_ref()).map(ToString::to_string).unwrap_or_default();
     let network = host.network_mode.as_deref().unwrap_or_default();
+    let gpus = crate::gpu::request_from_container(Some(host), config.env.as_deref().unwrap_or_default());
+    let gpu_locked = !crate::gpu::editable(host, &gpus);
     let mut req = m::ContainerCreate {
         name,
         image: config.image.clone().context("Missing image")?,
@@ -129,6 +131,7 @@ pub(super) fn template(r: &bm::ContainerInspectResponse) -> Result<m::ContainerT
         interactive: config.tty == Some(true) && config.open_stdin == Some(true),
         auto_remove: host.auto_remove.unwrap_or_default(),
         start: state.running == Some(true),
+        gpus,
         labels: config.labels.clone().unwrap_or_default().into_iter().collect(),
         ..Default::default()
     };
@@ -150,7 +153,7 @@ pub(super) fn template(r: &bm::ContainerInspectResponse) -> Result<m::ContainerT
         transferable(r, host, &req)
     };
     let recreate_blocker = inspect().err().map(|e| e.to_string());
-    Ok(m::ContainerTemplate { id, config: req, recreate_blocker })
+    Ok(m::ContainerTemplate { id, config: req, gpu_locked, recreate_blocker })
 }
 
 /// Preserve the exact original options of --mount and -v, including subpaths, propagation,
@@ -271,6 +274,9 @@ pub(super) fn body(r: &bm::ContainerInspectResponse, edit: &m::ContainerEdit) ->
     }
     if old.network != new.network {
         host.network_mode = changes.network_mode;
+    }
+    if old.gpus != new.gpus {
+        host.device_requests = changes.device_requests;
     }
     let update = limits(&host, old, new)?;
     host.memory = update.memory.or(host.memory);

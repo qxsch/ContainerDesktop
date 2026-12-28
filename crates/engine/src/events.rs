@@ -21,6 +21,10 @@ fn map(msg: EventMessage) -> Option<EngineEvent> {
     let actor = msg.actor.unwrap_or_default();
     let attrs = actor.attributes.unwrap_or_default();
     let id = actor.id.unwrap_or_default();
+    // The GPU meter's hidden helper comes and goes on its own; it is no activity.
+    if attrs.get(crate::fs::HELPER_LABEL).is_some_and(|kind| kind == crate::gpu::HELPER_KIND) {
+        return None;
+    }
     let name = attrs.get("name").cloned().unwrap_or_else(|| id.clone());
     let detail = match (kind.as_str(), action.as_str()) {
         ("container", "die") => attrs

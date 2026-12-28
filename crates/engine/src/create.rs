@@ -22,6 +22,11 @@ pub(crate) fn said(e: DockerError) -> anyhow::Error {
     }
 }
 
+/// A start error of a container that asked for GPUs, said as what to do about it.
+fn gpu_error(req: &m::ContainerCreate, e: anyhow::Error) -> anyhow::Error {
+    if req.gpus.is_requested() { crate::gpu::explain_start_error(e) } else { e }
+}
+
 /// A folder on this machine as the engine sees it: on Windows the engine runs in a Linux VM that has the Windows
 /// drives under /mnt. On macOS the engine's VM shares the Mac's folders at the same paths, so only `~` needs expanding.
 fn engine_path(path: &str) -> String {
@@ -92,6 +97,7 @@ fn container_body(req: &m::ContainerCreate) -> Result<bm::ContainerCreateBody> {
         auto_remove: req.auto_remove.then_some(true),
         memory: (req.memory_mb > 0).then(|| i64::try_from(req.memory_mb).unwrap_or(i64::MAX).saturating_mul(1 << 20)),
         nano_cpus: (req.cpus > 0.0).then(|| (req.cpus * 1e9).round() as i64),
+        device_requests: crate::gpu::device_requests(&req.gpus),
         ..Default::default()
     };
 
@@ -245,6 +251,9 @@ impl Engine {
     /// again, so the same request can be tried once the problem is fixed.
     pub async fn container_create(&self, req: &m::ContainerCreate, report: impl Fn(m::PullProgress) + Send + Sync) -> Result<m::ContainerCreated> {
         req.validate().map_err(|e| anyhow!(e))?;
+        if let Some(known) = crate::gpu::cached_report(self).filter(|r| r.ready()) {
+            req.gpus.check_against(&known).map_err(|e| anyhow!(e))?;
+        }
         let mut body = container_body(req)?;
         if !matches!(req.network.as_str(), "" | "none" | "bridge" | "host" | "default") {
             if let Some(dns) = self.s2s_dns(&req.network).await? {
@@ -256,12 +265,12 @@ impl Engine {
         let docker = self.docker();
 
         let options = opt(&req.name).map(|name| qp::CreateContainerOptionsBuilder::default().name(&name).build());
-        let created = docker.create_container(options, body).await.map_err(said)?;
+        let created = docker.create_container(options, body).await.map_err(said).map_err(|e| gpu_error(req, e))?;
         if req.start {
             if let Err(e) = docker.start_container(&created.id, None::<qp::StartContainerOptions>).await {
                 let remove = qp::RemoveContainerOptionsBuilder::default().force(true).v(true).build();
                 let _ = docker.remove_container(&created.id, Some(remove)).await;
-                return Err(said(e));
+                return Err(gpu_error(req, said(e)));
             }
         }
         let name = docker
@@ -322,6 +331,18 @@ mod tests {
         assert!(body.cmd.is_none() && body.env.is_none() && body.tty.is_none() && body.exposed_ports.is_none());
         let host = body.host_config.unwrap();
         assert!(host.port_bindings.is_none() && host.mounts.is_none() && host.restart_policy.is_none() && host.memory.is_none());
+        assert!(host.device_requests.is_none(), "no GPU unless asked");
+    }
+
+    #[test]
+    fn gpus_reach_the_engine_as_device_requests() {
+        let mut req = run("nvidia/cuda:12.6.0-base-ubuntu24.04");
+        req.gpus = m::GpuRequest { selection: m::GpuSelection::Devices(vec!["0".into()]), ..Default::default() };
+        let requests = container_body(&req).unwrap().host_config.unwrap().device_requests.unwrap();
+        assert_eq!((requests.len(), requests[0].device_ids.clone()), (1, Some(vec!["0".to_string()])));
+        let hint = gpu_error(&req, anyhow!(r#"could not select device driver "" with capabilities: [[gpu]]"#)).to_string();
+        assert!(hint.contains("NVIDIA container toolkit"), "{hint}");
+        assert_eq!(gpu_error(&run("nginx"), anyhow!("port is already allocated")).to_string(), "port is already allocated");
     }
 
     #[test]

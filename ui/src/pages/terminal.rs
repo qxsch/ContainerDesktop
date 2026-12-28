@@ -68,12 +68,22 @@ fn teardown(state: State) {
     state.try_update_value(|s| s.keep_alive.clear());
 }
 
-async fn connect(state: State, id: String, sandbox_id: Option<String>, pod: Option<PodShell>, el: web_sys::Element, conn: RwSignal<Conn>) {
+#[derive(Clone)]
+pub enum TerminalTarget {
+    Container(String),
+    Agent { name: String, id: String },
+    Pod(PodShell),
+    Debug { id: String, image: String, pull: data::PullSignal },
+}
+
+async fn connect(state: State, generation: u32, target: TerminalTarget, el: web_sys::Element, conn: RwSignal<Conn>) {
+    if state.try_with_value(|s| s.generation) != Some(generation) {
+        return;
+    }
     if !term_available() {
         conn.set(Conn::Failed("The terminal component could not be loaded.".to_string()));
         return;
     }
-    let Some(generation) = state.try_with_value(|s| s.generation) else { return };
 
     let session_cell: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
     let on_data = {
@@ -103,13 +113,16 @@ async fn connect(state: State, id: String, sandbox_id: Option<String>, pod: Opti
     let cols = size.get(0).as_f64().unwrap_or(80.0) as u32;
     let rows = size.get(1).as_f64().unwrap_or(24.0) as u32;
 
-    let result = match pod {
-        Some(target) => api::kube_terminal(&target, cols, rows).await,
-        None => api::exec_start(&id, sandbox_id, cols, rows).await,
+    let result = match target {
+        TerminalTarget::Container(id) => api::exec_start(&id, None, cols, rows).await,
+        TerminalTarget::Agent { name, id } => api::exec_start(&name, Some(id), cols, rows).await,
+        TerminalTarget::Pod(pod) => api::kube_terminal(&pod, cols, rows).await,
+        TerminalTarget::Debug { id, image, pull } => super::debug_shell::start(&id, &image, cols, rows, pull).await,
     };
     let stale = state.try_with_value(|s| s.generation != generation).unwrap_or(true);
     match result {
         Ok(session) if stale => {
+            data::unsubscribe_exec(&session);
             let _ = api::exec_stop(&session).await;
             term_dispose(handle);
         }
@@ -146,9 +159,19 @@ async fn connect(state: State, id: String, sandbox_id: Option<String>, pod: Opti
 }
 
 #[component]
-pub fn TerminalView(id: String, #[prop(optional)] sandbox_id: Option<String>, #[prop(optional)] pod: Option<PodShell>, #[prop(into)] running: Signal<bool>) -> impl IntoView {
-    let agent = sandbox_id.is_some();
-    let pod_shell = pod.is_some();
+pub fn TerminalView(
+    target: TerminalTarget,
+    #[prop(into)] running: Signal<bool>,
+    #[prop(optional, into)]
+    on_debug: Option<Callback<()>>,
+) -> impl IntoView {
+    let agent = matches!(target, TerminalTarget::Agent { .. });
+    let hint = match &target {
+        TerminalTarget::Container(_) => "bash if available, otherwise sh",
+        TerminalTarget::Agent { .. } => "Profile command · Close to end this session",
+        TerminalTarget::Pod(_) => "kubectl exec · /bin/sh",
+        TerminalTarget::Debug { .. } => "Helper shell · closing removes the helper",
+    };
     let host = NodeRef::<leptos::html::Div>::new();
     let state: State = StoredValue::new_local(TermState::default());
     let conn = RwSignal::new(Conn::Connecting);
@@ -164,12 +187,11 @@ pub fn TerminalView(id: String, #[prop(optional)] sandbox_id: Option<String>, #[
         teardown(state);
         conn.set(Conn::Connecting);
         let el: web_sys::Element = el.unchecked_into();
-        let id = id.clone();
-        let sandbox_id = sandbox_id.clone();
-        let pod = pod.clone();
+        let target = target.clone();
+        let generation = state.with_value(|s| s.generation);
         // wait one frame so the host has its final size before xterm measures it
         request_animation_frame(move || {
-            leptos::task::spawn_local(connect(state, id, sandbox_id, pod, el, conn));
+            leptos::task::spawn_local(connect(state, generation, target, el, conn));
         });
     });
 
@@ -189,16 +211,29 @@ pub fn TerminalView(id: String, #[prop(optional)] sandbox_id: Option<String>, #[
     view! {
         <div class="log-toolbar">
             {status}
-            <span class="faint" style="font-size:12px">{if pod_shell { "kubectl exec · /bin/sh" } else if agent {"Profile command · Close to end this session"} else {"bash if available, otherwise sh"}}</span>
+            <span class="faint" style="font-size:12px">{hint}</span>
             <span style="flex:1"></span>
             <button class="btn sm" on:click=move |_| {
                 if let Some(handle) = state.with_value(|s| s.handle) {
                     term_clear(handle);
                 }
             }><Icon name="trash" size=14/>"Clear"</button>
-            <button class="btn sm" disabled=move ||agent && matches!(conn.get(),Conn::Connecting|Conn::Live) on:click=move |_| attempt.update(|a| *a += 1)><Icon name="refresh" size=14/>"New session"</button>
+            <button class="btn sm" disabled=move || matches!(conn.get(), Conn::Connecting) || (agent && matches!(conn.get(), Conn::Live)) on:click=move |_| attempt.update(|a| *a += 1)><Icon name="refresh" size=14/>"New session"</button>
         </div>
-        {move || failure().map(|e| view! { <div class="term-error">{e}</div> })}
+        {move || failure().map(|e| {
+            let offer = on_debug.filter(|_| crate::pages::debug_shell::is_missing_shell(&e));
+            view! {
+                <div class="term-error">
+                    {e}
+                    {offer.map(|open| view! {
+                        <div class="term-hint">
+                            "This container has no shell. A debug shell opens one in a temporary helper next to it, without changing it. "
+                            <button class="btn sm" on:click=move |_| open.run(())><Icon name="terminal" size=14/>"Open a debug shell"</button>
+                        </div>
+                    })}
+                </div>
+            }
+        })}
         {move || (!running.get()).then(|| empty_state("terminal", "Container is not running", "Start the container to open a terminal."))}
         <div class="term-host" class:hidden=move || !running.get() node_ref=host></div>
     }

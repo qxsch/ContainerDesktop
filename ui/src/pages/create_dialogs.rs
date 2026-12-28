@@ -28,6 +28,24 @@ fn text_signal() -> RwSignal<String> {
     RwSignal::new(String::new())
 }
 
+pub(super) fn pull_progress(progress: PullProgress) -> impl IntoView {
+    let percent = progress.percent();
+    let mut detail = vec![progress.status];
+    if progress.total > 0 {
+        detail.push(format!("{} of {}", fmt::bytes_si(progress.current as f64), fmt::bytes_si(progress.total as f64)));
+    }
+    if progress.layers > 0 {
+        detail.push(format!("{} of {} layers", progress.layers_done, progress.layers));
+    }
+    view! {
+        <div class="pull">
+            <div class="pull-head"><Icon name="download" size=15/><strong class="mono">{format!("Pulling {}", progress.image)}</strong></div>
+            <div class=if percent.is_some() { "bar" } else { "bar wait" }><i style=percent.map(|p| format!("width:{p:.1}%")).unwrap_or_default()></i></div>
+            <div class="pull-sub">{detail.join(" · ")}</div>
+        </div>
+    }
+}
+
 #[derive(Clone, Copy)]
 struct PortRow {
     id: u32,
@@ -128,6 +146,7 @@ fn CreateContainerDialog(initial: ContainerCreate, source: Option<ContainerTempl
         Some(s) => format!("Edit {}", s.config.name),
     };
     let blocker = source.as_ref().and_then(|s| s.recreate_blocker.clone());
+    let gpu_locked = source.as_ref().is_some_and(|s| s.gpu_locked);
     let source = StoredValue::new(source);
     let prefilled = !initial.image.is_empty();
     let image = RwSignal::new(initial.image);
@@ -158,6 +177,7 @@ fn CreateContainerDialog(initial: ContainerCreate, source: Option<ContainerTempl
     let cpus = RwSignal::new(if initial.cpus == 0.0 { String::new() } else { initial.cpus.to_string() });
     let labels = RwSignal::new(initial.labels.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("\n"));
     let pull_always = RwSignal::new(false);
+    let gpus = RwSignal::new(initial.gpus);
     let volumes: RwSignal<Vec<String>> = RwSignal::new(mounts.with_untracked(|rows| rows.iter()
         .filter(|m| m.kind.get_untracked() == MountKind::Volume).map(|m| m.source.get_untracked()).collect()));
     let busy = RwSignal::new(false);
@@ -305,6 +325,7 @@ fn CreateContainerDialog(initial: ContainerCreate, source: Option<ContainerTempl
             start: start.get_untracked(),
             pull_always: pull_always.get_untracked(),
             labels: parsed_labels,
+            gpus: gpus.get_untracked(),
         };
         request.validate()?;
         Ok(request)
@@ -313,8 +334,7 @@ fn CreateContainerDialog(initial: ContainerCreate, source: Option<ContainerTempl
     let apply = move |request: ContainerCreate, edit: Option<ContainerEdit>| {
         busy.set(true);
         error.set(None);
-        let request_id = next_id();
-        store.pull.set((request_id, None));
+        let request_id = crate::data::begin_pull(store.pull);
         let scope = store.engine_scope();
         let open = open.clone();
         leptos::task::spawn_local(async move {
@@ -322,9 +342,7 @@ fn CreateContainerDialog(initial: ContainerCreate, source: Option<ContainerTempl
                 Some(edit) => api::edit_container(edit, request_id).await,
                 None => api::create_container(&request, request_id).await,
             };
-            if store.pull.with_untracked(|(id, _)| *id == request_id) {
-                store.pull.set((0, None));
-            }
+            crate::data::finish_pull(request_id);
             let still_open = open.load(Ordering::Relaxed) && store.engine_scope() == scope;
             match result {
                 Ok(created) => {
@@ -382,22 +400,7 @@ fn CreateContainerDialog(initial: ContainerCreate, source: Option<ContainerTempl
         if !busy.get() {
             return None;
         }
-        let progress = store.pull.get().1.filter(|p| !p.done)?;
-        let percent = progress.percent();
-        let mut detail = vec![progress.status.clone()];
-        if progress.total > 0 {
-            detail.push(format!("{} of {}", fmt::bytes_si(progress.current as f64), fmt::bytes_si(progress.total as f64)));
-        }
-        if progress.layers > 0 {
-            detail.push(format!("{} of {} layers", progress.layers_done, progress.layers));
-        }
-        Some(view! {
-            <div class="pull">
-                <div class="pull-head"><Icon name="download" size=15/><strong class="mono">{format!("Pulling {}", progress.image)}</strong></div>
-                <div class=if percent.is_some() { "bar" } else { "bar wait" }><i style=percent.map(|p| format!("width:{p:.1}%")).unwrap_or_default()></i></div>
-                <div class="pull-sub">{detail.join(" · ")}</div>
-            </div>
-        })
+        store.pull.get().1.filter(|p| !p.done).map(pull_progress)
     };
 
     view! {
@@ -568,7 +571,7 @@ fn CreateContainerDialog(initial: ContainerCreate, source: Option<ContainerTempl
                     <button class="more-toggle" class:open=move || more.get() on:click=move |_| more.update(|m| *m = !*m)>
                         {move || view! { <Icon name=if more.get() { "chevron-down" } else { "chevron-right" } size=15/> }}
                         "More options"
-                        <span class="faint">"entrypoint, working directory, user, limits, labels"</span>
+                        <span class="faint">"entrypoint, working directory, user, limits, labels, GPU"</span>
                     </button>
                     {move || more.get().then(|| view! {
                         <div class="more-box">
@@ -600,6 +603,8 @@ fn CreateContainerDialog(initial: ContainerCreate, source: Option<ContainerTempl
                             <div class="check-row">
                                 <label class="check"><input type="checkbox" prop:checked=move || pull_always.get() on:change=move |ev| pull_always.set(event_target_checked(&ev))/><span><strong>"Pull the newest image first"</strong>" · even when a copy is on this machine"</span></label>
                             </div>
+                            <crate::pages::gpu::GpuPicker value=gpus disabled=Signal::derive(move || gpu_locked)/>
+                            {gpu_locked.then(|| view! { <p class="muted">"Custom device settings will be preserved."</p> })}
                         </div>
                     })}
 

@@ -264,6 +264,8 @@ pub fn Overview() -> impl IntoView {
                 </div>
             </div>
 
+            <crate::pages::gpu::GpuOverviewCard/>
+
             <div class="grid cols-2" style="margin-top:16px">
                 <StorageCard/>
                 <ActivityCard/>

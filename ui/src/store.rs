@@ -326,7 +326,7 @@ pub struct Store {
     pub container_create: RwSignal<Option<ContainerDialog>>,
     pub volume_create: RwSignal<Option<VolumeTarget>>,
     /// Only the current dialog's request can update its progress. Hidden jobs keep running.
-    pub pull: RwSignal<(u32, Option<PullProgress>)>,
+    pub pull: crate::data::PullSignal,
     /// Scanners being downloaded, by name.
     pub tool_installs: RwSignal<std::collections::HashMap<String, ToolInstallProgress>>,
     pub compose: RwSignal<Option<Vec<ComposeProject>>>,
