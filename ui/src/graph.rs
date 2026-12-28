@@ -22,8 +22,11 @@ const ROW: f64 = 88.0;
 const PORT_GAP: f64 = 16.0;
 /// Vertical room per label of the edges that run between the same two nodes.
 const LABEL_GAP: f64 = 18.0;
-/// How far an edge leaves a node horizontally before it bends.
+/// The least an edge bends: how far its curve's control points reach out horizontally.
 const BEND: f64 = 40.0;
+/// How far an edge runs straight where it leaves and enters a node: at least as long as the arrowhead, so the
+/// arrowhead lines up with the edge however steep the curve is.
+const STRAIGHT: f64 = 16.0;
 /// Space kept free around a fitted graph.
 const FIT_MARGIN: f64 = 24.0;
 const MIN_ZOOM: f64 = 0.1;
@@ -181,7 +184,7 @@ struct Route {
 
 /// Every edge's curve, leaving and entering on the sides of its nodes that face each other. Edges that meet the same
 /// side of a node are spread along it, ordered by where they come from so they do not cross. Edges between the same
-/// two nodes fan out in the middle, [`LABEL_GAP`] apart, so their labels do not overlap.
+/// two nodes run in their own lanes through the middle, [`LABEL_GAP`] apart, so their labels do not overlap.
 fn routes(graph: &ResourceGraph, layout: &HashMap<String, Position>, heights: &HashMap<String, f64>) -> Vec<Option<Route>> {
     let height = |id: &str| heights.get(id).copied().unwrap_or(NODE_HEIGHT);
     let middle = |id: &str| layout.get(id).map(|p| p.y + height(id) / 2.0).unwrap_or_default();
@@ -214,16 +217,31 @@ fn routes(graph: &ResourceGraph, layout: &HashMap<String, Position>, heights: &H
         for (rank, &i) in members.iter().enumerate() {
             let e = &graph.edges[i];
             let (from, to) = (layout[&e.source], layout[&e.target]);
-            let (x1, x2, bend) = if forward(e) { (from.x + NODE_WIDTH, to.x, BEND) } else { (from.x, to.x + NODE_WIDTH, -BEND) };
+            let (x1, x2, dir) = if forward(e) { (from.x + NODE_WIDTH, to.x, 1.0) } else { (from.x, to.x + NODE_WIDTH, -1.0) };
             let (y1, y2) = (ends[&(i, true)], ends[&(i, false)]);
-            let label_y = if members.len() == 1 { mids[0] } else { base + (rank as f64 - (members.len() - 1) as f64 / 2.0) * LABEL_GAP };
-            // Moving both control points by `lift` moves the curve's middle by three quarters of it.
-            let lift = (label_y - (y1 + y2) / 2.0) * 4.0 / 3.0;
-            out[i] = Some(Route {
-                path: format!("M {x1} {y1} C {} {}, {} {}, {x2} {y2}", x1 + bend, y1 + lift, x2 - bend, y2 + lift),
-                label_x: (x1 + x2) / 2.0,
-                label_y: label_y - 5.0,
-            });
+            // Straight where the edge meets its nodes, so neighbouring edges stay apart and the arrowhead sits in
+            // line with the edge.
+            let (sx, ex) = (x1 + dir * STRAIGHT, x2 - dir * STRAIGHT);
+            let middle_x = (x1 + x2) / 2.0;
+            let (path, label_y) = if members.len() == 1 {
+                let bend = dir * BEND.max((ex - sx).abs() / 2.0);
+                (format!("M {x1} {y1} L {sx} {y1} C {} {y1}, {} {y2}, {ex} {y2} L {x2} {y2}", sx + bend, ex - bend), mids[0])
+            } else {
+                // Its own lane through the middle, level where the label is.
+                let lane = base + (rank as f64 - (members.len() - 1) as f64 / 2.0) * LABEL_GAP;
+                let (b1, b2) = (dir * BEND.max((middle_x - sx).abs() / 2.0), dir * BEND.max((ex - middle_x).abs() / 2.0));
+                (
+                    format!(
+                        "M {x1} {y1} L {sx} {y1} C {} {y1}, {} {lane}, {middle_x} {lane} C {} {lane}, {} {y2}, {ex} {y2} L {x2} {y2}",
+                        sx + b1,
+                        middle_x - b1,
+                        middle_x + b2,
+                        ex - b2
+                    ),
+                    lane,
+                )
+            };
+            out[i] = Some(Route { path, label_x: middle_x, label_y: label_y - 5.0 });
         }
     }
     out
@@ -679,11 +697,13 @@ pub fn ResourceGraphView(
                     }
                 }>
                 <defs>
-                    <marker id="graph-arrow" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto">
-                        <path d="M0,0 L0,6 L8,3 z" fill="var(--graph-edge)"/>
+                    // Sized in graph units rather than by stroke width, so the highlighted arrowhead grows only a
+                    // little with its thicker line. The tip reaches just past the end, onto the node's border.
+                    <marker id="graph-arrow" markerUnits="userSpaceOnUse" markerWidth="16" markerHeight="12" refX="14" refY="6" orient="auto">
+                        <path d="M0,0 L0,12 L16,6 z" fill="var(--graph-edge)"/>
                     </marker>
-                    <marker id="graph-arrow-hot" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto">
-                        <path d="M0,0 L0,6 L8,3 z" fill="var(--accent)"/>
+                    <marker id="graph-arrow-hot" markerUnits="userSpaceOnUse" markerWidth="20" markerHeight="15" refX="17.5" refY="7.5" orient="auto">
+                        <path d="M0,0 L0,15 L20,7.5 z" fill="var(--accent)"/>
                     </marker>
                 </defs>
                 <g transform=move || viewport.with(|v| format!("translate({} {}) scale({})", v.x, v.y, v.k))>
@@ -849,6 +869,12 @@ mod tests {
         // Edges to the lower peer start below the ones to the upper peer, so they do not cross.
         let redis = ends(all.last().unwrap().as_ref().unwrap()).0;
         assert!(to_db.iter().all(|r| ends(r).0 < redis));
+        // Every edge enters its target straight, so the arrowhead lines up with it.
+        for route in all.iter().flatten() {
+            let n: Vec<f64> = route.path.split(|c: char| c == ' ' || c == ',').filter_map(|t| t.parse().ok()).collect();
+            let [ex, ey, x2, y2] = n[n.len() - 4..] else { unreachable!() };
+            assert!(ey == y2 && (x2 - ex).abs() >= STRAIGHT, "{}", route.path);
+        }
     }
 
     #[test]
