@@ -263,6 +263,7 @@ impl Extra {
 
 thread_local! {
     static X: RefCell<Option<Extra>> = const { RefCell::new(None) };
+    static LAUNCH_AT_LOGIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn x<R>(f: impl FnOnce(&mut Extra) -> R) -> R {
@@ -1332,6 +1333,17 @@ fn update_command(cmd: &str, args: &Value) -> Result<String, String> {
     }
 }
 
+#[test]
+fn demo_login_is_opt_in_and_round_trips_without_the_host() {
+    assert_eq!(handle("get_launch_at_login", &Value::Null).unwrap(), "false");
+    for enabled in [true, false] {
+        let args = serde_json::json!({ "enabled": enabled });
+        assert_eq!(handle("set_launch_at_login", &args).unwrap(), enabled.to_string());
+        assert_eq!(handle("get_launch_at_login", &Value::Null).unwrap(), enabled.to_string());
+    }
+    assert!(handle("set_launch_at_login", &Value::Null).is_err());
+}
+
 // ------------------------------------------------------------------ dispatcher
 
 pub fn handle(cmd: &str, args: &Value) -> Result<String, String> {
@@ -1525,6 +1537,12 @@ pub fn handle(cmd: &str, args: &Value) -> Result<String, String> {
                 rd_cycle(if crate::platform::is_mac() { "Stopping the VM to apply the new limits…" } else { "Shutting down WSL to apply the new limits…" }, if demo_full() { "Restarting the built-in backend…" } else { "Restarting Rancher Desktop…" });
             }
             ok(())
+        }
+        "get_launch_at_login" => ok(LAUNCH_AT_LOGIN.get()),
+        "set_launch_at_login" => {
+            let enabled = args["enabled"].as_bool().ok_or("Expected a launch at login switch value.")?;
+            LAUNCH_AT_LOGIN.set(enabled);
+            ok(enabled)
         }
         "get_prefs" => ok(x(|e| e.prefs.clone())),
         "set_prefs" => {

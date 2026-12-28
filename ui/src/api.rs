@@ -426,6 +426,12 @@ pub async fn get_prefs() -> Result<AppPrefs, String> {
 pub async fn set_prefs(prefs: &AppPrefs) -> Result<(), String> {
     call("set_prefs", &serde_json::json!({ "prefs": prefs })).await
 }
+pub async fn get_launch_at_login() -> Result<bool, String> {
+    call("get_launch_at_login", &NoArgs {}).await
+}
+pub async fn set_launch_at_login(enabled: bool) -> Result<bool, String> {
+    call("set_launch_at_login", &serde_json::json!({ "enabled": enabled })).await
+}
 
 // ----- diagnostics and image insights -----
 

@@ -7,6 +7,7 @@ mod create;
 mod files;
 mod host;
 mod insights;
+mod login;
 mod ops;
 mod telemetry;
 mod toast;
@@ -464,6 +465,8 @@ pub fn run() {
             host::wsl_apply,
             host::get_prefs,
             host::set_prefs,
+            login::get_launch_at_login,
+            login::set_launch_at_login,
             host::window_theme,
             update::update_status,
             update::update_check,
