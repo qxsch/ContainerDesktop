@@ -10,18 +10,18 @@ Both are built from the same code and look the same. Pick the one that fits wher
 
 **Start small: the UI edition.** Already running [Rancher Desktop](https://rancherdesktop.io/) with the dockerd (moby) engine, or Docker Desktop? Install the small UI edition on top of it and keep the engine you have. Container Desktop starts and stops Rancher Desktop for you and shows its WSL limits and disks; installing, updating and configuring the engine stays with you.
 
-**Unified stack: the full edition.** Want one installer and nothing else? The full edition brings the UI and its own engine: Docker Engine in a WSL 2 distribution, with the `docker` CLI, Compose, buildx and multi-platform builds on the `PATH`. The app sets the engine up on first start, keeps images, containers and volumes on their own data disk, and updates engine and UI together. It also bundles [cdsbx](docs/cdsbx.md), an experimental microVM CLI.
+**Unified stack: the full edition.** Want one installer and nothing else? The full edition brings the UI and its own engine: Docker Engine in a WSL 2 distribution, with the `docker` CLI, Compose, buildx and multi-platform builds on the `PATH`. The app sets the engine up on first start, keeps images, containers and volumes on their own data disk, and updates engine and UI together. On Windows x64 it also bundles [cdsbx](docs/cdsbx.md), an experimental microVM CLI.
 
 | | UI edition | Full edition |
 | --- | --- | --- |
-| Installer | `ContainerDesktop-<version>-x64-ui.msi` (about 5 MB) | `ContainerDesktop-<version>-x64-full.msi` (about 313 MB / 298 MiB) |
+| Windows installer | `ContainerDesktop-<version>-<arch>-ui.msi` | `ContainerDesktop-<version>-<arch>-full.msi` |
 | Engine | One you install yourself: Rancher Desktop with dockerd (moby), or Docker Desktop | Built in: Docker Engine in WSL 2 |
 | `docker` CLI, Compose, buildx | From your engine | Included, on the system `PATH` |
-| `cdsbx` microVM CLI (experimental) | Not included | Included, on the system `PATH` |
+| `cdsbx` microVM CLI and Sandboxes pages (experimental) | Not included | Windows x64 only |
 | Updates | The app updates itself; the engine updates on its own | App and engine update together |
 | Good for | Trying it next to the setup you already have | One stack for everything, with no other engine to install |
 
-Both install to the same place and share the upgrade code, so installing the other edition's MSI switches editions in place: start with the UI edition and move to the full one whenever you like.
+Choose `x64` for Intel/AMD PCs or `arm64` for Windows on Arm. Both editions install to the same place and share the upgrade code, so installing the other edition's MSI switches editions in place. Windows ARM64 has native app, MCP adapter, CLI and WSL engine builds, but no Windows ARM64 microVM runtime.
 
 Both editions also run on **macOS** (Apple silicon and Intel), as disk images: the UI edition for Docker Desktop, Rancher Desktop, Colima or OrbStack, and a full edition whose engine runs in a Lima VM on Apple's Virtualization framework. See [macOS](#macos).
 
@@ -32,7 +32,7 @@ winget install qxsch.ContainerDesktop        # full edition
 winget install qxsch.ContainerDesktop.UI     # UI edition
 ```
 
-winget only installs: the app updates itself from then on, so `winget upgrade --all` leaves it alone. The two packages are the two MSIs, so installing one replaces the other edition, as above; they are never installed side by side.
+winget only installs: the app updates itself from then on, so `winget upgrade --all` leaves it alone. The two packages correspond to the two editions. Installing one replaces the other; they are never installed side by side.
 
 ## What it does
 
@@ -78,11 +78,13 @@ winget only installs: the app updates itself from then on, so `winget upgrade --
 And a few more things:
 
 - **Lives in the tray.** The icon shows whether the engine runs, closing the window keeps the app running, and live statistics pause while the window is hidden (both can be turned off in Settings).
+- **Launch at login.** Turn this on or off in **Settings > Desktop app** for your account. It is off by default and independent of the tray and update settings. Windows **Apps > Startup** and macOS **General > Login Items** can override it. On macOS use the signed app in Applications.
+- **Engine selection.** Choose a Docker context in **Settings** or use **Automatic** to try the CLI context first and fall back to another reachable engine. A missing explicit context never falls back to a different daemon. Switching engines clears open resource views and selections, not a transfer already running on the old engine.
 - **Container connections.** The Containers list counts the TCP connections each container has open right now, incoming and outgoing. Click the count (or open the drawer's **Connections** tab) to see who connected to the container and whom it connected to: a graph with callers on the left and callees on the right, and lists with the protocol (named by its well-known port, otherwise the port number), state, how often and when it was last seen. Related protocols share one arrow, up to three per arrow, such as `{http, https}`; many arrows between the same two containers fan out so their arrowheads and labels never overlap. Connections are read from each container's `/proc/<pid>/net/tcp` and `tcp6` every 2 seconds, together with the live statistics and paused with them, by a small helper container (`cd-connections`: busybox in the engine's PID namespace, running as `nobody` with no network, no capabilities and a read-only file system). Connections not seen again for 48 hours are forgotten; the rest are kept in `connections.json` in the app's data folder across restarts. Very short connections that open and close between two samples can be missed, and containers on the host network are not tracked.
 - **[MCP integration](docs/mcp.md).** Use the optional local stdio server with GitHub Copilot, Claude Code or another client. All MCP access requires a token. Read bundled guides, diagnose shared Compose projects, inspect existing reports and review changes in the desktop.
 - **[Sandbox agents](docs/mcp.md#three-ways-to-sandbox-an-agent-full-edition) (full edition).** Launch your own agent inside a sandbox and interact in a terminal, preapprove disposable jobs for selected profiles, or give an external agent tools for one persistent sandbox, including the MCP servers installed inside it. Recipes declare the agent's launch command and guest MCP servers, and the Profiles page shows which workflow each profile fits. Command execution is always on for that sandbox. Grant uploads and downloads independently with separate host folders.
 - **Compose applications.** Deploy a compose file, or YAML written in the app, after a validated preview of its services, ports and volumes. Each application shows its services with scaling, merged logs, its compose file and live progress of up, pull, build, recreate and down. An application that is down stays listed while its compose file is on this machine, ready to bring up again.
-- **Image details and security.** Click an image to open its details on the right: how its containers start, its layers and files, the packages Syft found (export them as SPDX) and the Trivy and Grype findings, each on its own or combined. **Scan** runs all three; a scanner that is missing downloads its pinned release first, checked against its SHA-256 (a copy on `PATH` works too). Results are kept per image in `%LOCALAPPDATA%\dev.qxsch.containerdesktop\insights` (the 200 images scanned last), so the Images list shows each image's worst findings and the **Security** page sums them up: severity mix, riskiest images, most affected packages, package ecosystems, detection overlap, severity agreement, scan coverage and the top advisories, plus a Markdown report to copy.
+- **Image details and security.** Click an image to open its details on the right: how its containers start, its layers and files, the packages Syft found (export them as SPDX) and the Trivy and Grype findings, each on its own or combined. **Scan** runs all three; a scanner that is missing downloads its pinned release first, checked against its SHA-256 (a copy on `PATH` works too). On Windows ARM64 only Syft has a managed download; put compatible Trivy and Grype executables on `PATH`. Results are kept per image in `%LOCALAPPDATA%\dev.qxsch.containerdesktop\insights` (the 200 images scanned last), so the Images list shows each image's worst findings and the **Security** page sums them up: severity mix, riskiest images, most affected packages, package ecosystems, detection overlap, severity agreement, scan coverage and the top advisories, plus a Markdown report to copy.
 - **Reading scan results.** Each tab counts one finding per advisory ID and package name, using the highest reported severity in that view. Switch to **Raw matches** to see each scanner record, including repeats from the same scanner. Expand a row to compare the original ratings, package versions and fixes. An upstream fix does not guarantee an update for your distribution. Missing evidence in older reports is not inferred. Detection overlap counts findings reported by both scanners; severity agreement compares their highest ratings on just those shared findings.
 - **[Sandboxes](docs/cdsbx.md) (full edition).** Manage profiles and private Linux microVMs in separate searchable tables. Review the resolved permissions before creating a sandbox, pause or resume it, and change resources while stopped without losing the private disk.
 - **Images and volumes.** Usage, size and attachment counts, prune and remove with confirmation, run a container from an image in one click, load an image into the Kubernetes cluster, create volumes.
@@ -116,7 +118,7 @@ CPU percentages follow `docker stats` (per core, so a container can exceed 100%)
 
 The full edition is detected at run time: its installer carries `backend\manifest.json` next to the app. The engine lives in `crates/engine/src/backend`, the guest side in `backend\`.
 
-- **Distribution.** `backend\Dockerfile` builds a small Alpine root file system with Docker's static engine (dockerd, containerd, runc), BuildKit, QEMU user emulation for arm64, arm, riscv64, ppc64le and s390x, and `cd-init`, which starts everything. It writes that file system onto an 8 GiB ext4 system disk, a dynamic VHDX of about 320 MiB (110 MiB compressed in the installer). On first start the app unpacks it and registers it in place as the `container-desktop` WSL distribution (`wsl --import-in-place`), which takes a few seconds. Versions, checksums and the system disk size are pinned in `backend\versions.json`. The installer's `licenses` folder holds the license and NOTICE files of everything bundled, and `sources.txt` with links to the source code of all of it at the versions shipped, which every release also carries; see [backend/THIRD-PARTY.md](backend/THIRD-PARTY.md).
+- **Distribution.** `backend\Dockerfile` builds a small Alpine root file system with Docker's native static engine (dockerd, containerd, runc), BuildKit, QEMU user emulation for other processors (including arm64 on x64 and amd64 on ARM64), and `cd-init`, which starts everything. It writes that file system onto an 8 GiB ext4 system disk, a dynamic VHDX of about 320 MiB (110 MiB compressed in the installer). On first start the app unpacks it and registers it in place as the `container-desktop` WSL distribution (`wsl --import-in-place`), which takes a few seconds. Versions, checksums and the system disk size are pinned in `backend\versions.json`. The installer's `licenses` folder holds the license and NOTICE files of everything bundled, and `sources.txt` with links to the source code of all of it at the versions shipped, which every release also carries; see [backend/THIRD-PARTY.md](backend/THIRD-PARTY.md).
 - **Emulators.** `cd-init` registers the QEMU emulators with the kernel at every start and takes them back when the engine stops, so `docker run --platform linux/arm64` and multi-platform builds keep working after an update or a reset of the system disk, even while other WSL distributions keep WSL running.
 - **Two disks.** The system disk (`%LOCALAPPDATA%\dev.qxsch.containerdesktop\wsl\container-desktop\ext4.vhdx`) holds only what the installer ships and is replaced on every update, so updates never carry old system files along. Images, containers, volumes, build cache and `/etc/docker/daemon.json` live on the data disk `wsl\data.vhdx`: a dynamic VHDX formatted as ext4 with the label `cd-engine-data`, attached with `wsl --mount --vhd --bare` and mounted over `/var/lib/docker` and `/etc/docker`. It is detached whenever the engine stops, so you can back it up or swap it by copying the file. Neither disk needs administrator rights.
 - **Disk space.** The data disk starts with a limit of 32 GiB; the file on Windows grows only as data is written, up to that limit. The Resources page shows how full it is and offers "Increase limit…" at any time (64, 128 or 256 GiB, or any size up to 64 TiB). Raising the limit restarts a running engine for a few seconds and grows the file system on the next start; limits can only grow. The running engine checks disk space every two minutes, even when live statistics are paused in the tray. When the data disk is at least 90% full or has less than 5 GiB left, or the Windows drive that holds it has less than 10 GiB free, Container Desktop shows a warning on every page and sends a Windows notification. The build cache is capped at 20 GB (BuildKit garbage collection in a new data disk's `daemon.json`).
@@ -126,14 +128,14 @@ The full edition is detected at run time: its installer carries `backend\manifes
 
 ## Requirements
 
-- UI-only edition: Windows 11 with [Rancher Desktop](https://rancherdesktop.io/) 1.25 or newer, container engine set to **dockerd (moby)**. Rancher Desktop's own Kubernetes can stay disabled; the app brings its own opt-in cluster.
-- Full edition: Windows 10 2004 (build 19041) or newer with hardware virtualization enabled. The full MSI enables Virtual Machine Platform for WSL 2 and Windows Hypervisor Platform for `cdsbx` as needed and installs modern WSL machine-wide if missing. The Windows 10 inbox WSL alone lacks `wsl --mount`, which the data disk needs.
+- UI-only edition: Windows 11 with an external Docker-compatible engine, for example Docker Desktop or [Rancher Desktop](https://rancherdesktop.io/) 1.25 or newer set to **dockerd (moby)**. Rancher Desktop's own Kubernetes can stay disabled; the app brings its own opt-in cluster.
+- Full edition: Windows 10 2004 (build 19041) or newer with hardware virtualization enabled. The full MSI enables Virtual Machine Platform for WSL 2 and, on x64 only, Windows Hypervisor Platform for `cdsbx` as needed. It installs modern WSL machine-wide if missing. The Windows 10 inbox WSL alone lacks `wsl --mount`, which the data disk needs.
 - To build: Rust stable with the WebAssembly target: `rustup target add wasm32-unknown-unknown`
 - `cargo install tauri-cli trunk`
 
 Rancher Desktop does not need to be on `PATH` for the app itself: the backend looks for the `docker` CLI on `PATH` first and then in the Rancher Desktop and Docker Desktop install locations.
 
-For unattended deployment, run the full MSI elevated (for example, as SYSTEM with `msiexec /i <full.msi> /qn /norestart`). Handle exit code `3010` by restarting Windows before first use. If the WSL service is absent, setup downloads Microsoft's x64 WSL MSI from [Microsoft's GitHub releases](https://github.com/microsoft/WSL/releases) and verifies its SHA-256 against `backend\versions.json`. For offline deployment, preinstall the WSL MSI. Setup fails if it cannot provision the prerequisites; check the installer's temporary directory for `cd-wsl-*.log`. The app registers its own distribution on first launch as the signed-in user, without changing the default distribution. Uninstalling Container Desktop leaves WSL and both Windows features in place.
+For unattended deployment, run the full MSI elevated (for example, as SYSTEM with `msiexec /i <full.msi> /qn /norestart`). Handle exit code `3010` by restarting Windows before first use. If the WSL service is absent, setup downloads Microsoft's matching x64 or ARM64 WSL MSI from [Microsoft's GitHub releases](https://github.com/microsoft/WSL/releases) and verifies its SHA-256 against `backend\versions.json`. For offline deployment, preinstall the WSL MSI. Setup fails if it cannot provision the prerequisites; check the installer's temporary directory for `cd-wsl-*.log`. The app registers its own distribution on first launch as the signed-in user, without changing the default distribution. Uninstalling Container Desktop leaves WSL and the enabled Windows features in place.
 
 ## macOS
 
@@ -186,7 +188,7 @@ For a development build of the full edition without bundling, set `CD_BACKEND_DI
 
 [cdsbx.exe](docs/cdsbx.md) runs a separate Linux kernel per sandbox on Windows Hypervisor Platform. It supports disposable or persistent guests, fast restores, pause/resume, explicit filesystem sharing, [host-enforced firewall policies](docs/cdsbx-firewall.md) and an optional private 8 GiB Docker guest. Networking is off by default. [Build your own YAML profiles](docs/cdsbx-profiles.md) on top of any installed profile, including Docker. No agent software or vendor allowlists are preinstalled. It is experimental: commands, options and on-disk state may change between releases.
 
-`cdsbx.exe` comes bundled with the full edition only. The full MSI installs it in `<install>\bin`, on the system `PATH`, with its runtime in `<install>\bin\cdsbx-runtime`; the UI-only MSI never includes it. It uses the `HypervisorPlatform` feature enabled by the full installer, not WSL or the app at run time. The full edition embeds the same Rust library for sandbox and verification jobs instead of forking the CLI.
+`cdsbx.exe` comes bundled with the Windows x64 full edition only. That MSI installs it in `<install>\bin`, on the system `PATH`, with its runtime in `<install>\bin\cdsbx-runtime`; neither the UI-only MSI nor the Windows ARM64 MSI includes it. It uses the `HypervisorPlatform` feature enabled by the x64 full installer, not WSL or the app at run time. The desktop embeds the same Rust library for sandbox and verification jobs instead of forking the CLI.
 
 ## Run it
 
@@ -203,7 +205,7 @@ cd ui
 trunk serve
 ```
 
-Open http://127.0.0.1:1420 in a browser. Without the Tauri bridge the UI uses the mock backend in `ui/src/demo.rs`: nine containers in two Compose projects, a dev container, images, volumes, networks, builders and live-looking metrics. A "Demo data" badge in the status bar tells you it is mock data.
+Open http://127.0.0.1:1420 in a browser. Without the Tauri bridge the UI uses the mock backend in `ui/src/demo.rs`: nine containers in two Compose projects, a dev container, images, volumes, networks, builders and live-looking metrics. A "Demo data" badge in the status bar tells you it is mock data. Use `?edition=full` for the built-in engine and Sandboxes demo or `?edition=full&disk=full` to try the disk warning.
 
 ### Installer
 
@@ -211,7 +213,7 @@ Open http://127.0.0.1:1420 in a browser. Without the Tauri bridge the UI uses th
 cargo tauri build
 ```
 
-Produces the UI-only MSI under `target\release\bundle\msi`. The full edition needs the backend in `backend\dist` first (a Docker engine with buildx on the build machine, any edition of this app will do, and for cdsbx the WSL distribution `Ubuntu` with the build tools listed in [docs/cdsbx.md](docs/cdsbx.md)):
+On x64 this produces the UI-only MSI under `target\release\bundle\msi`. The x64 full edition needs the backend in `backend\dist` first (a Docker engine with buildx on the build machine, any edition of this app will do, and for cdsbx the WSL distribution `Ubuntu` with the build tools listed in [docs/cdsbx.md](docs/cdsbx.md)):
 
 ```powershell
 pwsh -File backend\build-rootfs.ps1          # backend\dist\backend: system disk and manifest
@@ -221,13 +223,24 @@ pwsh -File scripts\cdsbx\stage.ps1           # backend\dist\bin\cdsbx.exe, and t
 cargo tauri build --config src-tauri\tauri.full.conf.json
 ```
 
-Both MSIs install per machine with the usual wizard, and:
+For **Windows ARM64**, install the MSVC ARM64 build tools. Use a clean `backend\dist` and a builder that can run `linux/arm64` for the full edition. Build either installer under `target\aarch64-pc-windows-msvc\release\bundle\msi`:
+
+```powershell
+rustup target add aarch64-pc-windows-msvc
+cargo tauri build --target aarch64-pc-windows-msvc   # UI only
+
+pwsh -File backend\build-rootfs.ps1 -Arch arm64
+pwsh -File scripts\fetch-cli-tools.ps1 -Arch arm64
+cargo tauri build --target aarch64-pc-windows-msvc --config src-tauri\tauri.full.conf.json --config src-tauri\tauri.full.arm64.conf.json
+```
+
+All MSIs install per machine with the usual wizard, and:
 
 - close a running Container Desktop before they copy files, and offer to launch the app when they finish;
 - upgrade an older version in place (the upgrade code stays the same) and refuse to downgrade;
 - add Start menu and desktop shortcuts, and register in Apps and Features.
 
-The full MSI also installs the backend and the CLIs next to the app (`docker` and the experimental `cdsbx`), adds `<install>\bin` to the system `PATH` (removed again on uninstall) and refuses Windows builds older than 19041. For a development build of the full edition without installing, set `CD_BACKEND_DIR` to `backend\dist\backend` and `CD_CLI_DIR` to `backend\dist\bin` before `cargo tauri dev`. Uninstalling leaves the WSL distribution and the data disk in `%LOCALAPPDATA%\dev.qxsch.containerdesktop\wsl`; a full reset on the Resources page removes them first. It also leaves cdsbx's sandboxes and templates in `%LOCALAPPDATA%\cdsbx`; run `cdsbx reset` before uninstalling to stop all microVMs and delete every sandbox disk, Docker image and volume, profile template, snapshot and pool slot. The command prompts for `RESET`; `cdsbx reset --yes` is for explicitly approved scripts. It keeps the installed executable and runtime for the uninstaller to remove.
+The full MSI also installs the backend and the CLIs next to the app (`docker` and, on x64, the experimental `cdsbx`), adds `<install>\bin` to the system `PATH` (removed again on uninstall) and refuses Windows builds older than 19041. For a development build of the full edition without installing, set `CD_BACKEND_DIR` to `backend\dist\backend` and `CD_CLI_DIR` to `backend\dist\bin` before `cargo tauri dev`. Uninstalling leaves the WSL distribution and the data disk in `%LOCALAPPDATA%\dev.qxsch.containerdesktop\wsl`; a full reset on the Resources page removes them first. It also leaves cdsbx's sandboxes and templates in `%LOCALAPPDATA%\cdsbx`; run `cdsbx reset` before uninstalling to stop all microVMs and delete every sandbox disk, Docker image and volume, profile template, snapshot and pool slot. The command prompts for `RESET`; `cdsbx reset --yes` is for explicitly approved scripts. It keeps the installed executable and runtime for the uninstaller to remove.
 
 The UI-only edition does not bundle an engine or cdsbx. The wizard artwork is generated by `src-tauri\installer\make-art.ps1` (Windows PowerShell 5.1), and the extra WiX parts and texts live in `src-tauri\installer` (`full.wxs` and `en-US.full.wxl` for the full edition). The MSIs are not code-signed, so Windows SmartScreen may warn on first run.
 
@@ -247,14 +260,14 @@ Stable and pre-release builds both get an offer only when Latest has a `vMAJOR.M
 
 When there is a newer version, the window shows a banner whose What's new button opens the release notes, the tray menu gets an "Update to version X…" entry, and Windows shows a notification with Update now and What's new buttons. The notification uses the Start menu shortcut that the MSI creates for the app's name and icon, and a new one replaces the last. "Check for updates" in Settings restarts the schedule if automatic checks are enabled; when it finds a newer version it shows the banner and the notification the same way.
 
-Nothing is installed until you choose Update now. Each edition updates to the installer of its own edition (`-x64-ui.msi` or `-x64-full.msi` at the end of the file name). The app downloads the MSI to `%LOCALAPPDATA%\dev.qxsch.containerdesktop\updates`, checks its size and SHA-256 against the release, and closes while Windows Installer runs with a progress bar after the UAC prompt. A hidden helper waits for the installer, deletes the downloaded MSI and starts the app again, which then reports the result. In the full edition, the first start after an update replaces the system disk and keeps the data disk, so images, containers and volumes stay. Versions up to 0.5.1 have no updater, and 0.6.0 and 0.7.0 look for the installer names used before 0.8.0, so they are not offered 0.8.0 or later; install a newer MSI over them once.
+Nothing is installed until you choose Update now. Each edition updates only to the matching processor and edition (`-x64-ui.msi`, `-x64-full.msi`, `-arm64-ui.msi` or `-arm64-full.msi`). The app downloads the MSI to `%LOCALAPPDATA%\dev.qxsch.containerdesktop\updates`, checks its size and SHA-256 against the release, and closes while Windows Installer runs with a progress bar after the UAC prompt. A hidden helper waits for the installer, deletes the downloaded MSI and starts the app again, which then reports the result. In the full edition, the first start after an update replaces the system disk and keeps the data disk, so images, containers and volumes stay. Versions up to 0.5.1 have no updater, and 0.6.0 and 0.7.0 look for the installer names used before 0.8.0, so they are not offered 0.8.0 or later; install a newer MSI over them once.
 
 ## CI and releases
 
 Three workflows run on Windows runners, sharing the toolchain setup in `.github\actions\setup-windows`; the full edition's system disk is built on Linux runners, and so is a fourth check, `pins.yml`; the macOS editions are built on macOS runners with `.github/actions/setup-macos` (tests, the wasm check and the full edition's downloads in `ci.yml`; four disk images per release in `release.yml`):
 
-- `ci.yml` runs on pull requests and on pushes to `main`: the tests, a check that the UI crate compiles for WebAssembly, and a build of the backend's system disk with its notices (the Dockerfile checks the root file system's contents, the workflow the manifest, the disk, the notices and the source links). It builds nothing to ship.
-- `release.yml` ships a version, and only when you publish a GitHub release. Create a release for a semantic version tag (GitHub creates the tag if it does not exist) and the workflow builds both MSIs and attaches them, each with a SHA-256 checksum, to that release (`ContainerDesktop-1.0.0-x64-ui.msi`, `ContainerDesktop-1.0.0-x64-full.msi`), together with the links to the source code of everything the full edition bundles (`ContainerDesktop-1.0.0-sources.txt`):
+- `ci.yml` runs on pull requests and on pushes to `main`: the tests, a WebAssembly check, both backend system disks and their notices, and the Windows ARM64 installers. It inspects the packaged executables, disk and manifest and checks that neither ARM64 edition carries the x64 sandbox runtime. It publishes no release.
+- `release.yml` ships a version, and only when you publish a GitHub release. Create a release for a semantic version tag (GitHub creates the tag if it does not exist) and the workflow attaches UI and full MSIs for x64 and ARM64, each with a SHA-256 checksum, plus the full editions' source links (`ContainerDesktop-1.0.0-sources.txt` for x64 and `ContainerDesktop-1.0.0-arm64-sources.txt` for ARM64):
 
   ```powershell
   gh release create v1.0.0 --generate-notes
@@ -395,7 +408,6 @@ docs             cdsbx guide (cdsbx.md); docs/img holds the README screenshots (
 
 ## Not built yet
 
-- Launch at login
 - Full edition: `host.docker.internal` for Windows services that listen on `127.0.0.1` only, and in WSL's mirrored networking mode
 - macOS: notarized builds, and the update notification's Update now button (the window and the menu bar offer the update)
 

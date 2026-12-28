@@ -1,6 +1,6 @@
 # cdsbx: Windows microVMs (experimental)
 
-> **Experimental.** `cdsbx.exe` comes bundled with the full edition of Container Desktop only, never with the UI-only edition. Commands, options, profiles and on-disk state may change between releases without a migration path.
+> **Experimental.** `cdsbx.exe` comes bundled with the Windows x64 full edition of Container Desktop only, never with the UI-only edition or Windows ARM64. Commands, options, profiles and on-disk state may change between releases without a migration path.
 
 `cdsbx.exe` runs Linux commands in their own Windows Hypervisor Platform (WHP) partitions. It does not call Docker Desktop, `nvx.exe`, the Container Desktop UI or a WSL distribution at runtime. There is no account, background service or automatic download on the launch path. The VMM is a separate process; the CLI is **not** a single-file distribution.
 
