@@ -5,10 +5,11 @@ use crate::store::*;
 use leptos::prelude::*;
 
 fn select_engine(store: Store, name: String) {
-    store.context_pref.set(name.clone());
-    save_pref("cd.context", &name);
     store.run(async move {
-        api::select_context(&name).await.map(|_| format!("Using {}", if name == "auto" { "automatic engine detection" } else { name.as_str() }))
+        api::select_context(&name).await?;
+        store.context_pref.set(name.clone());
+        save_pref("cd.context", &name);
+        Ok(format!("Selected {}", if name == "auto" { "automatic engine detection" } else { name.as_str() }))
     });
 }
 

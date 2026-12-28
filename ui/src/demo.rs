@@ -26,6 +26,8 @@ pub(crate) struct Demo {
 
 thread_local! {
     static DEMO: RefCell<Option<Demo>> = const { RefCell::new(None) };
+    static OTHER_ENGINE: RefCell<Option<Demo>> = const { RefCell::new(None) };
+    static SELECTED: RefCell<String> = RefCell::new("auto".into());
 }
 
 pub(crate) fn with<R>(f: impl FnOnce(&mut Demo) -> R) -> R {
@@ -240,18 +242,53 @@ fn tick() {
     }
 }
 
+fn contexts() -> [ContextInfo; 2] {
+    [
+        ContextInfo { name: "default".into(), endpoint: "npipe:////./pipe/docker_engine".into(), description: "Current DOCKER_HOST based configuration".into(), current: true },
+        ContextInfo { name: "desktop-linux".into(), endpoint: "npipe:////./pipe/dockerDesktopLinuxEngine".into(), description: "Docker Desktop".into(), current: false },
+    ]
+}
+
+fn select_context(name: String) -> Result<(), String> {
+    let desktop = name == "desktop-linux";
+    if !desktop && name != "auto" && name != "default" {
+        return Err(format!("Docker context '{name}' was not found."));
+    }
+    let previous = SELECTED.with(|s| s.replace(name));
+    if desktop != (previous == "desktop-linux") {
+        // Keep event subscriptions, streams and the ticker alive when switching inventories.
+        OTHER_ENGINE.with(|other| {
+            let mut other = other.borrow_mut();
+            let other = other.get_or_insert_with(Demo::new);
+            with(|current| {
+                std::mem::swap(&mut current.containers, &mut other.containers);
+                std::mem::swap(&mut current.paused, &mut other.paused);
+                std::mem::swap(&mut current.images, &mut other.images);
+                std::mem::swap(&mut current.volumes, &mut other.volumes);
+                std::mem::swap(&mut current.networks, &mut other.networks);
+                std::mem::swap(&mut current.cache, &mut other.cache);
+            });
+        });
+        emit(events::STATUS, &status());
+    }
+    ok(())
+}
+
 fn info() -> EngineInfo {
+    let desktop = SELECTED.with(|s| *s.borrow() == "desktop-linux");
+    let [default, docker] = contexts();
+    let context = if desktop { docker } else { default };
     let (running, total) = with(|d| (d.containers.iter().filter(|c| c.state == "running").count() as u32, d.containers.len() as u32));
     EngineInfo {
-        context: "default".into(),
-        endpoint: "npipe:////./pipe/docker_engine".into(),
-        name: "DEMO-PC".into(),
+        context: context.name,
+        endpoint: context.endpoint,
+        name: if desktop { "docker-desktop" } else { "DEMO-PC" }.into(),
         server_version: "29.9.2".into(),
         api_version: "1.56".into(),
         os: "linux".into(),
         arch: "x86_64".into(),
         kernel: "6.6.87.2-microsoft-standard-WSL2".into(),
-        operating_system: if crate::demo_extra::demo_full() { "Container Desktop Backend (Alpine Linux 3.25, Docker 29.10.2)" } else { "Rancher Desktop WSL Distribution (containerized)" }.into(),
+        operating_system: if desktop { "Docker Desktop" } else if crate::demo_extra::demo_full() { "Container Desktop Backend (Alpine Linux 3.25, Docker 29.10.2)" } else { "Rancher Desktop WSL Distribution (containerized)" }.into(),
         ncpu: 16,
         mem_total: 33_600_000_000,
         containers: total,
@@ -265,7 +302,8 @@ fn info() -> EngineInfo {
 }
 
 fn status() -> EngineStatus {
-    EngineStatus { connected: true, context: "default".into(), endpoint: "npipe:////./pipe/docker_engine".into(), error: None, info: Some(info()) }
+    let info = info();
+    EngineStatus { connected: true, context: info.context.clone(), endpoint: info.endpoint.clone(), error: None, info: Some(info) }
 }
 
 fn disk() -> DiskUsage {
@@ -416,12 +454,9 @@ pub fn handle(cmd: &str, args_json: &str) -> Result<String, String> {
         | "build_history" | "build_history_remove" | "pick_path" => crate::demo_ops::handle(cmd, &args),
         "engine_status" => ok(status()),
         "engine_info" => ok(info()),
-        "list_contexts" => ok(vec![
-            ContextInfo { name: "default".into(), endpoint: "npipe:////./pipe/docker_engine".into(), description: "Current DOCKER_HOST based configuration".into(), current: true },
-            ContextInfo { name: "desktop-linux".into(), endpoint: "npipe:////./pipe/dockerDesktopLinuxEngine".into(), description: "Docker Desktop".into(), current: false },
-        ]),
-        "selected_context" => ok("default"),
-        "select_context" => ok(()),
+        "list_contexts" => ok(contexts()),
+        "selected_context" => SELECTED.with(|s| ok(&*s.borrow())),
+        "select_context" => select_context(arg_str(&args, "name")),
         "list_containers" => ok(with(|d| d.containers.clone())),
         "inspect_container" => detail(&arg_str(&args, "id")).and_then(ok),
         "container_connections" => ok(crate::demo_conns::container(&arg_str(&args, "id"))),

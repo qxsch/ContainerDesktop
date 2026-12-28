@@ -4,6 +4,7 @@ use crate::api;
 use crate::fmt;
 use crate::store::{OpKind, Operation, Page, Store, ToastKind};
 use cd_models::*;
+use futures_util::future::{AbortHandle, AbortRegistration, Abortable};
 use leptos::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -11,8 +12,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 thread_local! {
-    static IN_FLIGHT: Cell<bool> = const { Cell::new(false) };
-    static DIRTY: Cell<bool> = const { Cell::new(false) };
+    static REFRESH: RefCell<RefreshQueue> = RefCell::new(RefreshQueue::default());
     static LAST_DISK: Cell<f64> = const { Cell::new(0.0) };
     static LOG_SINKS: RefCell<HashMap<String, Rc<dyn Fn(LogBatch)>>> = RefCell::new(HashMap::new());
     static LOG_PENDING: RefCell<HashMap<String, Vec<LogBatch>>> = RefCell::new(HashMap::new());
@@ -174,7 +174,7 @@ pub fn init(store: Store) {
         store.mcp_pending.set(count);
     });
     api::listen::<EngineStatus>(events::STATUS, move |status| {
-        store.status.set(status);
+        engine_status(store, status);
         store.soft_reload();
     });
 
@@ -288,7 +288,7 @@ pub fn init(store: Store) {
 
     leptos::task::spawn_local(async move {
         if let Ok(status) = api::engine_status().await {
-            store.status.set(status);
+            engine_status(store, status);
         }
         if let Ok(prefs) = api::get_prefs().await {
             store.prefs.set(prefs);
@@ -298,7 +298,9 @@ pub fn init(store: Store) {
         }
         let pref = store.context_pref.get_untracked();
         if pref != "auto" {
-            let _ = api::select_context(&pref).await;
+            if let Err(e) = api::select_context(&pref).await {
+                store.toast(ToastKind::Bad, e);
+            }
         }
         store.soft_reload();
     });
@@ -327,23 +329,62 @@ pub async fn load_security(store: Store, overview: bool) {
     }
 }
 
+fn engine_status(store: Store, status: EngineStatus) {
+    let switched = store.status.with_untracked(|old| {
+        !old.context.is_empty() && (old.context != status.context || old.endpoint != status.endpoint)
+    });
+    if switched {
+        // Drop only the old engine's reads. A transfer already started on it must run to completion.
+        REFRESH.with(|q| q.borrow_mut().cancel());
+        store.clear_engine_views();
+    }
+    store.status.set(status);
+}
+
+#[derive(Default)]
+struct RefreshQueue {
+    running: Option<AbortHandle>,
+    pending: Option<(Page, bool)>,
+}
+
+impl RefreshQueue {
+    fn start(&mut self, page: Page, force: bool) -> Option<AbortRegistration> {
+        if self.running.is_some() {
+            // Navigation picks the destination. A timer tick must not lose a mutation's forced reload.
+            let force = force || self.pending.is_some_and(|(_, force)| force);
+            self.pending = Some((page, force));
+            return None;
+        }
+        let (handle, registration) = AbortHandle::new_pair();
+        self.running = Some(handle);
+        Some(registration)
+    }
+
+    fn finish(&mut self) -> Option<(Page, bool)> {
+        self.running = None;
+        self.pending.take()
+    }
+
+    fn cancel(&mut self) {
+        if let Some(handle) = self.running.take() {
+            handle.abort();
+        }
+        self.pending = None;
+    }
+}
+
 /// Fetches the data the visible page needs. Overlapping requests are coalesced into one re-run.
 pub fn request(store: Store, page: Page, force: bool) {
-    if IN_FLIGHT.with(|f| f.replace(true)) {
-        DIRTY.with(|d| d.set(true));
+    let Some(registration) = REFRESH.with(|q| q.borrow_mut().start(page, force)) else {
         return;
-    }
+    };
     leptos::task::spawn_local(async move {
-        let mut force = force;
-        loop {
-            DIRTY.with(|d| d.set(false));
-            refresh(store, page, force).await;
-            force = false;
-            if !DIRTY.with(|d| d.get()) {
-                break;
-            }
+        if Abortable::new(refresh(store, page, force), registration).await.is_err() {
+            return;
         }
-        IN_FLIGHT.with(|f| f.set(false));
+        if let Some((page, force)) = REFRESH.with(|q| q.borrow_mut().finish()) {
+            request(store, page, force);
+        }
     });
 }
 
@@ -466,5 +507,30 @@ async fn refresh(store: Store, page: Page, force: bool) {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn navigation_during_a_transfer_refreshes_the_visible_page() {
+        let mut queue = RefreshQueue::default();
+        let _active = queue.start(Page::Images, false).unwrap();
+        assert!(queue.start(Page::Images, true).is_none());
+        assert!(queue.start(Page::Volumes, false).is_none());
+        assert_eq!(queue.finish(), Some((Page::Volumes, true)));
+    }
+
+    #[test]
+    fn switching_engines_discards_current_and_queued_inventory_reads() {
+        let mut queue = RefreshQueue::default();
+        let active = queue.start(Page::Volumes, false).unwrap();
+        queue.start(Page::Images, true);
+        queue.cancel();
+        assert!(Abortable::new(std::future::ready(()), active).is_aborted());
+        let _new = queue.start(Page::Settings, false).unwrap();
+        assert_eq!(queue.finish(), None);
     }
 }

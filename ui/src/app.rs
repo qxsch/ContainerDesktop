@@ -53,6 +53,13 @@ pub fn App() -> impl IntoView {
     provide_context(store);
     data::init(store);
 
+    // Page-local selections, forms and previews belong to one engine, not just a resource name.
+    let engine = Memo::new(move |_| store.status.with(|s| (s.context.clone(), s.endpoint.clone())));
+    let active_page = move || {
+        engine.track();
+        store.page.get()
+    };
+
     Effect::new(move |_| apply_theme(store.theme.get(), store.accent.get()));
 
     // In System mode, follow the system when it switches between light and dark.
@@ -131,7 +138,7 @@ pub fn App() -> impl IntoView {
                 <EngineBanner/>
                 <UpdateBanner/>
                 <DataDiskBanner/>
-                {move || match store.page.get() {
+                {move || match active_page() {
                     Page::Overview => view! { <Overview/> }.into_any(),
                     Page::Containers => view! { <Containers/> }.into_any(),
                     Page::Compose => view! { <Compose/> }.into_any(),

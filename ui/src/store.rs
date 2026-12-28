@@ -577,11 +577,15 @@ impl Store {
     pub fn delete_many(&self, noun: &'static str, jobs: Vec<(String, String, Job)>) {
         let store = *self;
         let total = jobs.len();
+        let source = store.status.get_untracked();
+        let selection = store.context_pref.get_untracked();
         store.busy.update(|b| b.extend(jobs.iter().map(|j| j.0.clone())));
         leptos::task::spawn_local(async move {
             let mut failed: Vec<(String, String)> = Vec::new();
             for (key, name, job) in jobs {
-                let result = job.await;
+                let same_engine = store.status.with_untracked(|s| s.context == source.context && s.endpoint == source.endpoint)
+                    && store.context_pref.with_untracked(|pref| *pref == selection);
+                let result = if same_engine { job.await } else { Err("Engine changed; deletion skipped.".into()) };
                 store.busy.update(|b| {
                     b.remove(&key);
                 });
@@ -637,6 +641,48 @@ impl Store {
 
     pub fn connected(&self) -> bool {
         self.status.with(|s| s.connected)
+    }
+
+    /// Names (especially volume names) can refer to different resources on different engines.
+    pub fn clear_engine_views(&self) {
+        self.confirm.set(None);
+        self.prompt.set(None);
+        self.drawer.set(None);
+        self.image_drawer.set(None);
+        self.files.set(None);
+        self.container_create.set(None);
+        self.volume_create.set(None);
+        self.network_detail.set(None);
+        self.network_topology.set(None);
+        self.network_create.set(false);
+        self.azure_network.set(None);
+        self.compose_deploy.set(false);
+        self.build_dialog.set(None);
+        self.containers_loaded.set(false);
+        self.images_loaded.set(false);
+        self.networks_loaded.set(false);
+        self.containers.set(Vec::new());
+        self.images.set(Vec::new());
+        self.networks.set(Vec::new());
+        self.disk.set(None);
+        self.compose.set(None);
+        self.compose_selected.set(None);
+        self.builders.set(None);
+        self.kube.set(KubeStatus::default());
+        self.kube_overview.set(None);
+        self.topology.set(None);
+        self.s2s.set(S2sStatus::default());
+        self.connections.set(HashMap::new());
+        self.connections_error.set(None);
+        self.connections_at.set(0);
+        self.scan_queue.update(|q| {
+            if let Some(q) = q {
+                q.stop = true;
+            }
+        });
+        self.stats.set(HashMap::new());
+        self.events.set(Vec::new());
+        self.history.set(History::default());
     }
 
     /// Runs a mutation, toasts its outcome and refreshes the data.
