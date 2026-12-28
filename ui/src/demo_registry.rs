@@ -113,31 +113,34 @@ impl Demo {
                     "Demo artifacts".into(),
                 ))
             }
-            Request::Files { path, .. } => {
-                return Ok(match path {
-                    None => Response::Files(vec![
-                        File {
-                            path: "etc/os-release".into(),
-                            size: 18,
-                            kind: "file".into(),
-                            readable: true,
-                        },
-                        File {
-                            path: "app/server".into(),
-                            size: 3_000_000,
-                            kind: "file".into(),
-                            readable: false,
-                        },
-                    ]),
-                    Some(name) if name.is_empty() => {
-                        Response::Preview(r#"{"predicateType":"https://slsa.dev/provenance/v1","demo":true}"#.into())
-                    }
-                    Some(_) => Response::Preview("NAME=Demo Linux\n".into()),
+            Request::Files { path: None, .. } | Request::Filesystem { .. } => {
+                return Ok(Response::Files(vec![
+                    File {
+                        path: "etc/os-release".into(),
+                        size: 16,
+                        kind: "file".into(),
+                        readable: true,
+                        layer: 0,
+                    },
+                    File {
+                        path: "app/server".into(),
+                        size: 3_000_000,
+                        kind: "file".into(),
+                        readable: false,
+                        layer: 0,
+                    },
+                ]))
+            }
+            Request::Files { path: Some(path), .. } => {
+                return Ok(if path.is_empty() {
+                    Response::Preview(r#"{"predicateType":"https://slsa.dev/provenance/v1","demo":true}"#.into())
+                } else {
+                    Response::Preview("NAME=Demo Linux\n".into())
                 })
             }
             Request::Mirrors { save } => {
-                if !crate::demo_extra::demo_full() {
-                    return Err("Mirror editing requires the full edition".into());
+                if !crate::demo_extra::demo_full() || crate::demo::DemoEngine::current() != crate::demo::DemoEngine::Default {
+                    return Err("Mirror editing requires the running built-in engine".into());
                 }
                 if let Some(values) = save {
                     if !values

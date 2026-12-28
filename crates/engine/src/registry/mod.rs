@@ -105,6 +105,7 @@ pub async fn execute(
     | Request::Inspect { repository, .. }
     | Request::Referrers { repository, .. }
     | Request::Files { repository, .. }
+    | Request::Filesystem { repository, .. }
     | Request::Push { repository, .. }
     | Request::Pull { repository, .. } = &request
     {
@@ -146,6 +147,7 @@ pub async fn execute(
                 Request::Inspect { repository, reference } => registry.inspect(&repository, &reference).await.map(Response::Inspect),
                 Request::Referrers { repository, digest } => registry.referrers(&repository, &digest).await,
                 Request::Files { repository, digest, path } => registry.files(&repository, &digest, path).await,
+                Request::Filesystem { repository, layers } => registry.filesystem(&repository, layers).await,
                 _ => Err(anyhow!("Unsupported registry action")),
             };
         }
@@ -223,8 +225,14 @@ mod tests {
             }
         });
         let host = "transfers.example";
-        auth::set(host, None);
         let engine = Engine::connect("fixture", &endpoint).await.unwrap();
+        // A create may use a desktop login, never over this TCP connection. The automation path stays anonymous.
+        auth::set(host, Some(auth::basic(host, "fixture", "fixture-only").unwrap()));
+        let request = cd_models::ContainerCreate { image: "transfers.example/team/app:stable".into(), ..Default::default() };
+        let error = engine.container_create(&request, |_| {}).await.unwrap_err();
+        assert!(error.to_string().contains("local engine"));
+        engine.pull_image(&request.image, &|_| {}).await.unwrap();
+        auth::set(host, None);
         engine.registry_pull("transfers.example/team/app:stable", &|_| {}).await.unwrap();
         let id = format!("sha256:{}", "1".repeat(64));
         engine.push(host, "team/app", "v2", &id).await.unwrap();
@@ -233,7 +241,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(lines.iter().any(|l| l.contains("/images/create?") && l.contains("tag=stable")));
+        assert_eq!(lines.iter().filter(|l| l.contains("/images/create?") && l.contains("tag=stable")).count(), 2);
         assert!(lines
             .iter()
             .any(|l| l.contains(&format!("/images/{id}/tag?")) && l.contains("tag=v2")));

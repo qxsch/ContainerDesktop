@@ -166,6 +166,33 @@ pub(crate) fn convert<R: Read>(entry: &mut tar::Entry<'_, R>, plain: bool) -> Op
     Some(out)
 }
 
+/// Whiteouts hide lower layers, never entries from the same tar (regardless of tar order).
+pub(crate) fn merge_layer(map: &mut BTreeMap<String, (usize, usize)>, layer: usize, entries: &[LayerEntry]) {
+    for e in entries.iter().filter(|e| e.opaque || e.deleted) {
+        if e.opaque && e.path.is_empty() {
+            map.clear();
+            continue;
+        }
+        let prefix = format!("{}/", e.path);
+        let doomed: Vec<String> = map
+            .range(prefix.clone()..)
+            .take_while(|(k, _)| k.starts_with(&prefix))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in doomed {
+            map.remove(&k);
+        }
+        if e.deleted {
+            map.remove(&e.path);
+        }
+    }
+    for (index, e) in entries.iter().enumerate() {
+        if !e.opaque && !e.deleted {
+            map.insert(e.path.clone(), (layer, index));
+        }
+    }
+}
+
 /// A window into the exported image that behaves like a file of its own (offsets start at 0).
 struct Slice {
     file: File,
@@ -383,25 +410,7 @@ impl ImageIndex {
         self.merged.get_or_init(|| {
             let mut map: BTreeMap<String, (usize, usize)> = BTreeMap::new();
             for (li, layer) in self.layers.iter().enumerate() {
-                for e in layer.entries.iter().filter(|e| e.opaque || e.deleted) {
-                    let prefix = format!("{}/", e.path);
-                    let doomed: Vec<String> = map
-                        .range(prefix.clone()..)
-                        .take_while(|(k, _)| k.starts_with(&prefix))
-                        .map(|(k, _)| k.clone())
-                        .collect();
-                    for k in doomed {
-                        map.remove(&k);
-                    }
-                    if e.deleted {
-                        map.remove(&e.path);
-                    }
-                }
-                for (ei, e) in layer.entries.iter().enumerate() {
-                    if !e.opaque && !e.deleted {
-                        map.insert(e.path.clone(), (li, ei));
-                    }
-                }
+                merge_layer(&mut map, li, &layer.entries);
             }
             map
         })

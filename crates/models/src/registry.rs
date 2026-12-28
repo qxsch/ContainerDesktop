@@ -41,6 +41,10 @@ pub enum Request {
         digest: String,
         path: Option<String>,
     },
+    Filesystem {
+        repository: String,
+        layers: Vec<String>,
+    },
     Pull {
         repository: String,
         tag: String,
@@ -84,6 +88,8 @@ pub struct File {
     pub size: u64,
     pub kind: String,
     pub readable: bool,
+    /// Index in the requested layers, for fetching the visible file's contents.
+    pub layer: usize,
 }
 
 #[derive(Serialize, Deserialize)]

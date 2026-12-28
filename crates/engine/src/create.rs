@@ -257,7 +257,7 @@ impl Engine {
         };
         let pulled = missing || req.pull_always;
         if pulled {
-            self.pull_image(image, &report).await?;
+            self.registry_pull(image, &report).await?;
         }
 
         let options = opt(&req.name).map(|name| qp::CreateContainerOptionsBuilder::default().name(&name).build());
