@@ -478,6 +478,10 @@ mod runtime {
         fn inspect(&self, vm: &str) -> Result<Vm> {
             let host = cdsbx::Host::open(&self.home, &self.runtime)?;
             let info = host.inspect(vm)?;
+            ensure!(
+                !info.config.tools_inside_off,
+                "Tools inside is turned off in this sandbox's profile"
+            );
             Ok(Vm {
                 running: info.state != cdsbx::State::Stopped,
                 execution_id: host.execution_id(vm)?,

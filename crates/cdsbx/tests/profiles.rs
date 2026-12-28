@@ -189,6 +189,41 @@ mcpServers:
     assert_eq!(plan_id(&host.profile("dev")?)?, untouched);
     let dev = serde_json::to_string(&host.profile("dev")?)?;
     assert!(!dev.contains("mcp_servers") && !dev.contains("live_mounts") && !dev.contains("agent"));
+    assert!(!dev.contains("disposable_jobs_off") && !dev.contains("tools_inside_off"));
+    Ok(())
+}
+
+#[test]
+fn jobs_and_tools_opt_outs_inherit_and_reject_servers() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let host = host(&dir)?;
+    let path = dir.path().join("quiet.yaml");
+    fs::write(
+        &path,
+        "version: 1\nkind: Profile\nname: quiet\nextends: dev\nruntime: {disposableJobs: false, toolsInside: false}\n",
+    )?;
+    let config = host.build_profile(host.plan_profile(&path, None, None)?, false)?;
+    assert!(config.disposable_jobs_off && config.tools_inside_off);
+    let child = |body: &str| -> Result<Config> {
+        fs::write(
+            &path,
+            format!("version: 1\nkind: Profile\nname: child\nextends: quiet\n{body}"),
+        )?;
+        Ok(host.plan_profile(&path, None, None)?.config)
+    };
+    let inherited = child("")?;
+    assert!(inherited.disposable_jobs_off && inherited.tools_inside_off);
+    assert!(child("mcpServers: {repo: {command: x}}\n").is_err());
+    let reopened = child("runtime: {toolsInside: true}\nmcpServers: {repo: {command: x}}\n")?;
+    assert!(reopened.disposable_jobs_off && !reopened.tools_inside_off);
+    assert!(child("runtime: {toolsInside: no}\n").is_err());
+
+    let project = dir.path().join("cdsbx.yaml");
+    let sandbox = "version: 1\nkind: Sandbox\nname: work\nprofile: quiet\n";
+    fs::write(&project, format!("{sandbox}runtime: {{toolsInside: true}}\n"))?;
+    assert!(host.plan(&project).is_err());
+    fs::write(&project, sandbox)?;
+    assert!(host.plan(&project)?.config.tools_inside_off);
     Ok(())
 }
 

@@ -421,6 +421,10 @@ impl Broker {
                         for (name, id) in &access.job_profiles {
                             let config = host.profile(name)?;
                             ensure!(
+                                !config.disposable_jobs_off,
+                                "Disposable jobs are turned off in {name}"
+                            );
+                            ensure!(
                                 recipe::job_eligible(&config)
                                     && recipe::profile_id(&config, &runtime_id)? == *id,
                                 "Profile changed or unavailable. Refresh and review {name} again"

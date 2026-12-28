@@ -133,7 +133,8 @@ fn validate(r: &Recipe) -> Result<u64> {
 }
 
 pub(super) fn job_eligible(config: &Config) -> bool {
-    config.mounts.is_empty()
+    !config.disposable_jobs_off
+        && config.mounts.is_empty()
         && config.publish.is_empty()
         && config.workspace.is_none()
         && !config.git_clone
@@ -196,6 +197,10 @@ impl Plan {
         let runtime_id =
             hash(fs::read(runtime.join("runtime.json")).context("Missing cdsbx runtime")?);
         let preapproved = if interactive {
+            ensure!(
+                !config.disposable_jobs_off,
+                "Disposable jobs are turned off in this profile"
+            );
             ensure!(
                 job_eligible(&config),
                 "Disposable jobs require a profile without mounts, ports or a workspace"

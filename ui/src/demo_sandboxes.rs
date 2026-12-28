@@ -151,6 +151,8 @@ fn workflows(vm: &Item, instance: bool) -> Workflows {
         live_mounts: vm.live_mounts,
         ports: vm.details.contains("Publishes port"),
         workspace: instance && !vm.workspace.is_empty(),
+        jobs_off: vm.jobs_off,
+        tools_off: vm.tools_off,
         managed: vm.managed,
         instance,
         ..Traits::default()
@@ -163,6 +165,8 @@ struct Effective {
     agent: Option<String>,
     command: Vec<String>,
     live_mounts: LiveMounts,
+    jobs_off: bool,
+    tools_off: bool,
     mcp_servers: Vec<String>,
     network: String,
 }
@@ -174,6 +178,11 @@ fn effective(options: &str, base: &Item) -> Result<Effective, String> {
     let agent = if recipe.interactive { Some(recipe.agent.trim().to_owned()) } else { base.agent.clone() };
     if agent.is_some() && command.is_empty() {
         return Err("runtime.agent needs runtime.command to launch the agent".into());
+    }
+    let jobs_off = recipe.disposable_jobs.map_or(base.jobs_off, |on| !on);
+    let tools_off = recipe.tools_inside.map_or(base.tools_off, |on| !on);
+    if tools_off && !recipe.servers.is_empty() {
+        return Err(crate::recipe::TOOLS_OFF_SERVERS.into());
     }
     let mut mcp_servers = base.mcp_servers.clone();
     mcp_servers.extend(recipe.servers.iter().map(|s| s.name.trim().to_owned()));
@@ -195,7 +204,7 @@ fn effective(options: &str, base: &Item) -> Result<Effective, String> {
         Net::Inherit if !recipe.required_https.is_empty() => "Allowlist".into(),
         Net::Inherit => base.network.clone(),
     };
-    Ok(Effective { agent, command, live_mounts: recipe.live_mounts.unwrap_or(base.live_mounts), mcp_servers, network })
+    Ok(Effective { agent, command, live_mounts: recipe.live_mounts.unwrap_or(base.live_mounts), jobs_off, tools_off, mcp_servers, network })
 }
 
 fn check(draft: &Draft, base: Option<&Item>) -> Check {
@@ -213,6 +222,8 @@ fn check(draft: &Draft, base: Option<&Item>) -> Check {
                 command: !e.command.is_empty(),
                 live_mounts: e.live_mounts,
                 ports: base.details.contains("Publishes port"),
+                jobs_off: e.jobs_off,
+                tools_off: e.tools_off,
                 ..Traits::default()
             }),
             agent: e.agent,
@@ -507,10 +518,12 @@ pub fn handle(cmd: &str, args: Value) -> Result<String, String> {
                         ..Review::default()
                     });
                 }
-                let Effective { agent, command, live_mounts, mcp_servers, network } = resolved.unwrap_or(Effective {
+                let Effective { agent, command, live_mounts, jobs_off, tools_off, mcp_servers, network } = resolved.unwrap_or(Effective {
                     agent: base.agent,
                     command: base.command,
                     live_mounts: base.live_mounts,
+                    jobs_off: base.jobs_off,
+                    tools_off: base.tools_off,
                     mcp_servers: base.mcp_servers,
                     network: base.network,
                 });
@@ -523,6 +536,8 @@ pub fn handle(cmd: &str, args: Value) -> Result<String, String> {
                     command,
                     agent,
                     live_mounts,
+                    jobs_off,
+                    tools_off,
                     mcp_servers,
                     name: draft.name,
                     profile: draft.profile,
@@ -612,7 +627,7 @@ mod tests {
 
     impl From<Item> for Effective {
         fn from(vm: Item) -> Self {
-            Effective { agent: vm.agent, command: vm.command, live_mounts: vm.live_mounts, mcp_servers: vm.mcp_servers, network: vm.network }
+            Effective { agent: vm.agent, command: vm.command, live_mounts: vm.live_mounts, jobs_off: vm.jobs_off, tools_off: vm.tools_off, mcp_servers: vm.mcp_servers, network: vm.network }
         }
     }
 
@@ -633,6 +648,13 @@ mod tests {
         assert_eq!(denied.live_mounts, LiveMounts::Deny);
         assert_eq!(check(&draft(""), None).error, "Unknown parent profile");
         assert!(!check(&draft("runtime:\n  agent: x"), Some(&dev)).error.is_empty());
+        let no_tools = Item { name: "no-tools".into(), tools_off: true, ..Item::default() };
+        let both_off = check(&draft("runtime:\n  disposableJobs: false"), Some(&no_tools));
+        assert_eq!((both_off.workflows.disposable_jobs.reason.as_str(), both_off.workflows.tools_inside.reason.as_str()), (JOBS_OFF, TOOLS_OFF));
+        let server = "mcpServers:\n  repo:\n    command: x";
+        assert_eq!(check(&draft(server), Some(&no_tools)).error, crate::recipe::TOOLS_OFF_SERVERS);
+        let allowed = check(&draft(&format!("runtime:\n  toolsInside: true\n{server}")), Some(&no_tools));
+        assert!(allowed.error.is_empty() && allowed.workflows.tools_inside.supported, "{}", allowed.error);
     }
 
     #[test]
