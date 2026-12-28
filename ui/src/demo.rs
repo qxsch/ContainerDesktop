@@ -249,7 +249,7 @@ fn contexts() -> [ContextInfo; 2] {
     ]
 }
 
-fn select_context(name: String) -> Result<(), String> {
+fn select_context(name: String) -> Result<String, String> {
     let desktop = name == "desktop-linux";
     if !desktop && name != "auto" && name != "default" {
         return Err(format!("Docker context '{name}' was not found."));
