@@ -444,7 +444,6 @@ fn ConnectionsTab(id: String, summary: Memo<Option<ContainerSummary>>) -> impl I
     };
 
     view! {
-        <p class="muted topology-scope">"Peers that connected to this container on the left, peers it connected to on the right. One arrow per group of related protocols; dashed arrows have no connection open right now."</p>
         {notice}
         <div class="conn-stats">
             {mini_stat("Open now", move || format!("↓ {} · ↑ {}", open(ConnDirection::Incoming), open(ConnDirection::Outgoing)), || "incoming · outgoing".to_string())}
