@@ -306,7 +306,7 @@ pub fn DataDiskBanner() -> impl IntoView {
     }
 }
 
-/// Raises the full edition's data disk limit. It is never lowered: ext4 could shrink, but only offline and slowly.
+/// Raises the full edition's data disk limit. The backend never shrinks the disk.
 #[component]
 pub fn GrowDiskDialog() -> impl IntoView {
     let store = expect_context::<Store>();

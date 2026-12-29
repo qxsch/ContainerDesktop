@@ -4,7 +4,8 @@
 //! point deletion or restore at another place on the host.
 
 use super::jobs::{is_cancelled, JobCtx};
-use super::{archive, quiesce, registry, transfer, util, vol, Env};
+use super::capture::Capture;
+use super::{archive, registry, transfer, util, vol, Env};
 use anyhow::{anyhow, Context, Result};
 use bollard::models::Volume;
 use cd_models::{BackupOrigin, BackupRecord, BackupRequest, EncryptionKind, EncryptionSpec, ExportRequest};
@@ -216,10 +217,9 @@ impl Env {
         let partial = store.partial_path(&record);
         let final_path = store.archive_path(&record);
 
-        let quiesce = quiesce::begin(&self.engine, &self.journal(), ctx, &request.volume, &request.quiesce).await?;
-        record.capture = quiesce.capture.clone();
-        let written = transfer::write_archive(&self.engine, ctx, &volume, &partial, request.compression, &request.encryption).await;
-        quiesce.end(ctx).await;
+        let input = Capture::begin(self, ctx, &volume, &request.quiesce).await?;
+        let written = transfer::write_archive(&self.engine, ctx, input.bind("/vol"), &partial, request.compression, &request.encryption).await;
+        record.capture = input.end(ctx).await;
         let done = written?;
         record.bytes = done.bytes;
         record.raw_bytes = done.raw_bytes;
@@ -288,10 +288,9 @@ impl Env {
             .ok_or_else(|| anyhow!("Too many exports with the same name in {}.", dir.display()))?;
         let partial = dir.join(format!(".{stem}-{}.partial", ctx.id()));
 
-        let quiesce = quiesce::begin(&self.engine, &self.journal(), ctx, &request.volume, &request.quiesce).await?;
-        let capture = quiesce.capture.clone();
-        let written = transfer::write_archive(&self.engine, ctx, &volume, &partial, request.compression, &request.encryption).await;
-        quiesce.end(ctx).await;
+        let input = Capture::begin(self, ctx, &volume, &request.quiesce).await?;
+        let written = transfer::write_archive(&self.engine, ctx, input.bind("/vol"), &partial, request.compression, &request.encryption).await;
+        let capture = input.end(ctx).await;
         written?;
         let published = publish(&partial, &dest);
         cleanup(ctx, &partial);

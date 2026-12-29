@@ -10,19 +10,27 @@ For a clone, save point, export or backup, choose whether to leave writers runni
 | --- | --- |
 | **Live copy** | Writers kept running. A file can be copied mid-write. |
 | **No active writers** | Docker reported no active containers with a writable mount of this volume. |
-| **Paused** | Writers were frozen during the copy. Pausing does not flush application buffers. |
+| **Paused** | Writers were frozen during capture. Pausing does not flush application buffers. |
 | **Paused, flushed** | A before-command succeeded for every writer before the pause. The app cannot check what those commands flushed. |
-| **Stopped** | Docker stopped the writers before the copy. After a 30-second shutdown deadline Docker can force them to exit. |
+| **Stopped** | Docker stopped the writers before capture. After a 30-second shutdown deadline Docker can force them to exit. |
 
 Only containers with writable mounts are automatically paused or stopped. A writer that was already paused stays paused. Handle paused, restarting or auto-remove writers manually before choosing **Stop**: stopping an auto-remove container would delete it.
 
-Under **Application-consistent workflow**, enter application-specific commands to run inside each named container before the copy and, optionally, after resuming. Each command has a 120-second timeout. A failed before-command cancels the copy and the app attempts the after-commands for earlier completed steps. Cancellation cannot undo commands already run.
+Under **Application-consistent workflow**, enter application-specific commands to run inside each named container before capture and, optionally, after resuming. Each command has a 120-second timeout. A failed before-command cancels the copy and the app attempts the after-commands for earlier completed steps. Cancellation cannot undo commands already run.
 
 The app attempts to resume or restart the containers it changed, even after a failed or cancelled copy. It records pending changes in a journal before asking Docker to pause or stop a writer. If recovery fails, check the job warnings and container states. Unfinished entries are retried on shutdown or when the engine is first used after an app restart. Recovery does not replay application commands.
 
+## Btrfs snapshots
+
+On a new Btrfs data disk, the built-in Windows and macOS engines take a temporary read-only snapshot for clones, save points, exports and backups of ordinary local volumes. With **Pause** or **Stop**, the app resumes writers and runs after-commands immediately after the snapshot, before copying files or writing the archive. The job log shows when a snapshot is taken. **Live copy** still allows in-flight writes at capture time. A snapshot does not flush a database.
+
+The snapshot covers Docker's volumes subvolume, not its images or container layers. Only the selected volume's data is mounted read-only in the helper. Changes to other volumes can temporarily retain disk space until the job removes the snapshot. If the app ends abruptly before a job removes its snapshot, the app removes it after its next start, even if the engine kept running. The guest also removes abandoned snapshots at every engine startup. Clones and save points are ordinary Docker volumes; where supported, reflinks share the unchanged file data until either copy is modified. Backups and exports remain independent archives.
+
+Existing ext4 data disks are not converted. On those disks, external engines, volumes with custom drivers or mount options, and layouts with nested mounts or subvolumes that cannot be captured safely, the app uses the usual Docker copy and keeps writers paused or stopped throughout the transfer. If taking a snapshot fails, the job attempts to resume writers and reports the failure instead of switching to a live copy. Restoring over existing data still requires writers to stay stopped throughout the restore.
+
 ## Clone
 
-Copies a volume into a **new** volume (the target name must not exist; nothing is ever overwritten). Row action *Clone* on the Volumes page. Owner, permissions, timestamps, symlinks and hard links are kept (BusyBox `tar`; extended attributes and ACLs are not copied by clones and save points).
+Copies a volume into a **new** volume (the target name must not exist; nothing is ever overwritten). Row action *Clone* on the Volumes page. Owner, permissions, timestamps, symlinks and hard links are kept (BusyBox `cp` or `tar`; extended attributes and ACLs are not copied by clones and save points).
 
 ## Save points
 
@@ -105,7 +113,7 @@ Closing the drawer or switching engines does not move or cancel a job. Return to
 ## Limits
 
 * Retention applies only to what the app created itself and never to the registry.
-* Clones, save points and restores from save points use BusyBox `tar`, which does not carry extended attributes or ACLs. Test recovery with your workload before relying on a backup.
+* Clones, save points and restores from save points do not carry extended attributes or ACLs. Test recovery with your workload before relying on a backup.
 * Compression is gzip only; sparse files are written out in full and sparse archives are refused on import.
 * A live copy is only as consistent as the files were while it ran.
 * `docker volume prune --all` on the command line can remove save points.
@@ -120,3 +128,5 @@ cargo test -p cd-engine --test volumes_e2e -- --test-threads=1 --nocapture
 ```
 
 Set `CD_VOLUME_E2E_REGISTRY` to a repository (for example `localhost:5000/cdvt` served by a local `registry:2`) to include the registry round trip.
+
+On Linux with Btrfs support, `btrfs-progs` and loop devices, `sudo sh backend/test-snapshots.sh` exercises the guest helper in a private mount namespace with disposable Btrfs and ext4 filesystems.

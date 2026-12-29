@@ -1,20 +1,12 @@
 //! Docker Hub mirrors belong to the bundled guest, never to an arbitrary Docker context.
 
-use super::{imp, DISTRO, OPERATION};
+use super::{guest_command, owns, OPERATION};
 use anyhow::{ensure, Context, Result};
 use cd_models::registry::valid_host;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{process::Stdio, time::Duration};
 use tokio::io::AsyncWriteExt;
-
-fn owned(endpoint: &str, bundled: bool, alive: bool) -> bool {
-    #[cfg(target_os = "macos")]
-    let matches = endpoint == imp::endpoint();
-    #[cfg(not(target_os = "macos"))]
-    let matches = endpoint == super::relay::PIPE_ENDPOINT;
-    bundled && alive && matches
-}
 
 fn update(data: &mut Value, save: Option<Vec<String>>) -> Result<Vec<String>> {
     let object = data.as_object_mut().context("Invalid daemon configuration")?;
@@ -44,19 +36,7 @@ fn update(data: &mut Value, save: Option<Vec<String>>) -> Result<Vec<String>> {
 }
 
 async fn guest(script: &str, input: Option<Vec<u8>>) -> Result<Vec<u8>> {
-    #[cfg(target_os = "macos")]
-    let mut cmd = {
-        let mut cmd = imp::lima_command(&imp::limactl().context("Lima unavailable")?);
-        cmd.args(["shell", "--workdir", "/", DISTRO, "--", "sudo", "-n"]);
-        cmd
-    };
-    #[cfg(not(target_os = "macos"))]
-    let mut cmd = {
-        let mut cmd = super::distro::wsl();
-        cmd.args(["-d", DISTRO, "--user", "root", "--exec"]);
-        cmd
-    };
-    let mut child = cmd
+    let mut child = guest_command()?
         .args(["sh", "-ec", script])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -78,7 +58,7 @@ async fn guest(script: &str, input: Option<Vec<u8>>) -> Result<Vec<u8>> {
 pub async fn configure(endpoint: &str, save: Option<Vec<String>>) -> Result<Vec<String>> {
     let _guard = OPERATION.try_lock().context("The built-in engine is busy")?;
     ensure!(
-        owned(endpoint, imp::is_bundled(), imp::is_alive()),
+        owns(endpoint),
         "Mirror editing requires the running built-in engine. Configure external engines in their own settings."
     );
     tokio::time::timeout(Duration::from_secs(30), async {
@@ -112,6 +92,7 @@ pub async fn configure(endpoint: &str, save: Option<Vec<String>>) -> Result<Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::owned;
     use serde_json::json;
 
     #[test]

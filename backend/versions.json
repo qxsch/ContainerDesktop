@@ -76,6 +76,23 @@
       "arm64Sha512": "d9edec26f04bb196caa6d49e351be5b2b1e34db01cfb954b4a70da605b4c64e2128b7520c8ca25e226da2c504ca56c35df186c3ee62368aa62b5a615c283135c",
       "x64Sha512": "95353a3ba8480eb3560ccbb6cff82738d9d0fb066cc30fff9ce8d6978468f8cb82d5b935b8f150d3f481f33dba62be6b2236e7a79111e33569762269867a2e42"
     },
+    "dataTools": {
+      "btrfs-progs": {
+        "path": "b/btrfs-progs/btrfs-progs_6.14-1",
+        "arm64Sha256": "aaf42d86c34a6a8885bc9cf8078ef50b9d64c043b238f64a52c59c244f286f95",
+        "x64Sha256": "ae3ab86d467b8b765ea1ea3e264c11a07a6f8a73e6b3df665c787d45b9b3491f"
+      },
+      "liblzo2-2": {
+        "path": "l/lzo2/liblzo2-2_2.10-3+b1",
+        "arm64Sha256": "ee0f990bef6693c8249d7a3de4b17f65d549beae84b6d1413421618ac6427914",
+        "x64Sha256": "f3032201fe2928a87e13f05ce256ff3ac2a7860c7e594dc51ae6d7348a4466ce"
+      },
+      "libreiserfscore0t64": {
+        "path": "r/reiserfsprogs/libreiserfscore0t64_3.6.27-9",
+        "arm64Sha256": "d6b935a8b795ae0e4a3e0445b287ec0140e78f4180f360cff37e6cbed0878f8e",
+        "x64Sha256": "138245c2abc72dc0428328da0a5991cae176d51b20552a313f566ccbca7f8a98"
+      }
+    },
     "dockerCli": {
       "arm64Sha256": "d014808f55a299eb8f61c8c13c47fc673bf8092a92ff87c48b33dc975fe895f6",
       "x64Sha256": "9c6e016313cca6e838e902a8506e3da2aed0ebcbe0f1d40ca483e65e5523a14d"

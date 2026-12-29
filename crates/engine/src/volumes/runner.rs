@@ -6,7 +6,7 @@ use super::util::tail_lines;
 use super::vol;
 use crate::client::Engine;
 use crate::fs::{ensure_busybox, BUSYBOX, HELPER_LABEL};
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, ensure, Result};
 use bollard::models as bm;
 use bollard::query_parameters as qp;
 use futures_util::StreamExt;
@@ -17,14 +17,41 @@ pub const JOB_LABEL: &str = "dev.containerdesktop.job";
 /// themselves to.
 pub const JOB_KIND: &str = "volume-job";
 
+enum Source<'a> {
+    Volume(&'a bm::Volume, bool),
+    Snapshot(&'a str),
+}
+
 pub struct Bind<'a> {
-    volume: &'a bm::Volume,
-    spec: String,
+    source: Source<'a>,
+    target: &'a str,
 }
 
 /// Keep the volume inspected before the job started, not just its reusable name.
-pub fn bind<'a>(volume: &'a bm::Volume, path: &str, ro: bool) -> Bind<'a> {
-    Bind { volume, spec: format!("{}:{path}{}", volume.name, if ro { ":ro" } else { "" }) }
+pub fn bind<'a>(volume: &'a bm::Volume, target: &'a str, ro: bool) -> Bind<'a> {
+    Bind { source: Source::Volume(volume, ro), target }
+}
+
+pub(super) fn snapshot_bind<'a>(path: &'a str, target: &'a str) -> Bind<'a> {
+    Bind { source: Source::Snapshot(path), target }
+}
+
+fn host_config(binds: &[Bind<'_>]) -> bm::HostConfig {
+    let mut config = bm::HostConfig { network_mode: Some("none".to_string()), ..Default::default() };
+    for bind in binds {
+        match bind.source {
+            Source::Volume(volume, ro) => config.binds.get_or_insert_default().push(format!("{}:{}{}", volume.name, bind.target, if ro { ":ro" } else { "" })),
+            // Unlike a -v bind, a structured mount fails rather than creating a missing snapshot directory.
+            Source::Snapshot(path) => config.mounts.get_or_insert_default().push(bm::Mount {
+                typ: Some(bm::MountTypeEnum::BIND),
+                source: Some(path.to_string()),
+                target: Some(bind.target.to_string()),
+                read_only: Some(true),
+                ..Default::default()
+            }),
+        }
+    }
+    config
 }
 
 /// A client for requests the engine answers only when a long transfer is done (uploads, imports, waiting for a copy);
@@ -36,7 +63,10 @@ pub fn patient(engine: &Engine) -> bollard::Docker {
 async fn create(engine: &Engine, ctx: &JobCtx, binds: &[Bind<'_>], cmd: Vec<String>) -> Result<String> {
     ensure_busybox(engine).await?;
     for bind in binds {
-        vol::recheck(engine, bind.volume).await?;
+        match bind.source {
+            Source::Volume(volume, _) => vol::recheck(engine, volume).await?,
+            Source::Snapshot(_) => ensure!(crate::backend::owns(&engine.endpoint), "The built-in engine is no longer running"),
+        }
     }
     ctx.check()?;
     let mut labels = HashMap::new();
@@ -46,13 +76,14 @@ async fn create(engine: &Engine, ctx: &JobCtx, binds: &[Bind<'_>], cmd: Vec<Stri
         image: Some(BUSYBOX.to_string()),
         cmd: Some(cmd),
         labels: Some(labels),
-        host_config: Some(bm::HostConfig { binds: Some(binds.iter().map(|b| b.spec.clone()).collect()), network_mode: Some("none".to_string()), ..Default::default() }),
+        host_config: Some(host_config(binds)),
         ..Default::default()
     };
     let id = engine.docker().create_container(None::<qp::CreateContainerOptions>, body).await.map_err(|e| anyhow!("could not create the helper container: {e}"))?.id;
     // Now that Docker holds the mounts, check once more before a helper can change any files.
     for bind in binds {
-        if let Err(e) = vol::recheck(engine, bind.volume).await {
+        let Source::Volume(volume, _) = bind.source else { continue };
+        if let Err(e) = vol::recheck(engine, volume).await {
             remove(engine, ctx, &id).await;
             return Err(e);
         }
@@ -158,11 +189,15 @@ impl Helper {
 /// With `verify` the number of entries of both sides must match afterwards. A failing reader on the source side is
 /// noticed even though it sits in a pipeline.
 pub const COPY_SCRIPT: &str = r#"set -e
-rm -f /tmp/cd-source-failed
 cd /from
-{ tar -cf - . || : > /tmp/cd-source-failed; } | (cd /to && tar -xpf -)
-if [ -e /tmp/cd-source-failed ]; then echo "reading the source failed" >&2; exit 42; fi
-if [ "$1" = verify ]; then
+if [ "$1" = snapshot ] && cp --reflink=auto /dev/null /tmp/cd-probe 2>/dev/null; then
+  cp -a --reflink=auto . /to/
+else
+  rm -f /tmp/cd-source-failed
+  { tar -cf - . || : > /tmp/cd-source-failed; } | (cd /to && tar -xpf -)
+  if [ -e /tmp/cd-source-failed ]; then echo "reading the source failed" >&2; exit 42; fi
+fi
+if [ "$1" = verify ] || [ "$1" = snapshot ]; then
   a=$(cd /from && find . | wc -l)
   b=$(cd /to && find . | wc -l)
   if [ "$a" != "$b" ]; then echo "entry count differs: source $a, copy $b" >&2; exit 41; fi
@@ -195,8 +230,23 @@ mod tests {
     #[test]
     fn binds_mount_read_only_when_asked() {
         let volume = bm::Volume { name: "data".into(), ..Default::default() };
-        assert_eq!(bind(&volume, "/from", true).spec, "data:/from:ro");
-        assert_eq!(bind(&volume, "/to", false).spec, "data:/to");
+        let config = host_config(&[bind(&volume, "/from", true), bind(&volume, "/to", false)]);
+        assert_eq!(config.binds.unwrap(), ["data:/from:ro", "data:/to"]);
+        assert!(config.mounts.is_none());
+    }
+
+    #[test]
+    fn snapshot_mount_is_read_only_and_cannot_create_an_empty_source() {
+        let volume = bm::Volume { name: "copy".into(), ..Default::default() };
+        let path = "/var/lib/docker/.cd-snapshots/job-0123456789abcdef/data/_data";
+        let config = host_config(&[snapshot_bind(path, "/from"), bind(&volume, "/to", false)]);
+        assert_eq!(config.binds.unwrap(), ["copy:/to"]);
+        let mounts = config.mounts.unwrap();
+        assert_eq!(mounts.len(), 1);
+        assert_eq!(mounts[0].typ, Some(bm::MountTypeEnum::BIND));
+        assert_eq!(mounts[0].source.as_deref(), Some(path));
+        assert_eq!(mounts[0].read_only, Some(true));
+        assert!(mounts[0].bind_options.is_none());
     }
 
     #[test]

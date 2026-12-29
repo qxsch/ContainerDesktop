@@ -1,0 +1,86 @@
+#!/bin/sh
+# Both guests bind the persistent Docker root here. Snapshot its volumes subvolume, not the images and layers.
+set -eu
+root=/var/lib/docker
+volumes=$root/volumes
+shots=$root/.cd-snapshots
+op=$1
+
+unsupported() {
+  case $op in
+    init|reap) exit 0 ;;
+    probe) echo unsupported; exit 0 ;;
+    *) echo "The volume snapshot layout changed" >&2; exit 1 ;;
+  esac
+}
+
+valid_id() {
+  case $1 in ''|*[!0-9a-f]*) return 1 ;; esac
+  [ "${#1}" = 16 ]
+}
+
+remove_snapshot() {
+  [ ! -L "$1" ] || return 1
+  [ -e "$1" ] || return 0
+  [ "$(btrfs property get -ts "$1" ro)" = ro=true ] || return 1
+  btrfs subvolume delete "$1"
+}
+
+# Snapshots left by jobs that never reached their cleanup. The arguments name running jobs whose snapshots stay.
+reap() {
+  failed=0
+  for path in "$shots"/job-*; do
+    id=${path##*/job-}
+    valid_id "$id" || continue
+    case " $* " in *" $id "*) continue ;; esac
+    remove_snapshot "$path" || failed=1
+  done
+  return "$failed"
+}
+
+mountpoint -q "$root" || unsupported
+fs=$(stat -f -c %t "$root")
+[ "$fs" = 9123683e ] || unsupported
+[ ! -L "$volumes" ] && [ ! -L "$shots" ] || unsupported
+if [ "$op" = init ]; then
+  if [ ! -e "$volumes" ]; then
+    btrfs subvolume create "$volumes"
+    chmod 0701 "$volumes"
+  fi
+  # At engine startup no job can be using one.
+  mkdir -p -m 0700 "$shots"
+  reap
+  exit 0
+fi
+if [ "$op" = reap ]; then
+  shift
+  for id in "$@"; do valid_id "$id" || exit 2; done
+  reap "$@"
+  exit 0
+fi
+
+valid_id "$2" || exit 2
+shot=$shots/job-$2
+if [ "$op" = delete ]; then
+  remove_snapshot "$shot"
+  exit 0
+fi
+case $op in probe|create) ;; *) exit 2 ;; esac
+case $3 in ''|[!a-zA-Z0-9]*|*[!a-zA-Z0-9_.-]*) exit 2 ;; esac
+dir=$volumes/$3
+data=$dir/_data
+[ -d "$shots" ] && [ ! -e "$shot" ] && [ ! -L "$shot" ] || exit 1
+[ -d "$data" ] && [ ! -L "$dir" ] && [ ! -L "$data" ] || unsupported
+[ "$(stat -c %i "$volumes")" = 256 ] || unsupported
+# A snapshot does not traverse mounts or nested subvolumes. Check again after the before-hooks.
+mounts=$(awk -v v="$volumes" -v d="$dir" '$5 == v || $5 == d || index($5, d "/") == 1 {print $5}' /proc/self/mountinfo)
+[ -z "$mounts" ] || unsupported
+nested=$(btrfs subvolume list -o "$volumes")
+[ -z "$nested" ] || unsupported
+identity=$(stat -c %d:%i "$data")
+if [ "$op" = probe ]; then
+  echo "$identity"
+  exit 0
+fi
+[ "$identity" = "$4" ] || unsupported
+btrfs subvolume snapshot -r "$volumes" "$shot"

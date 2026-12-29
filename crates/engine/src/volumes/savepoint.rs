@@ -3,6 +3,7 @@
 //! A save point is a volume named `cdsp-<id>` with the facts about it in its labels (which cannot change afterwards), so
 //! the engine itself is the list of save points and every engine has its own.
 
+use super::capture::Capture;
 use super::jobs::JobCtx;
 use super::policy::{self, Item};
 use super::runner::{self, bind, COPY_SCRIPT};
@@ -70,6 +71,13 @@ pub fn verify_arg(capture: &CaptureInfo) -> &'static str {
     } else {
         "verify"
     }
+}
+
+async fn copy(engine: &crate::client::Engine, ctx: &JobCtx, source: &Capture<'_>, target: &Volume) -> Result<()> {
+    ctx.phase("Copying files");
+    let binds = [source.bind("/from"), bind(target, "/to", false)];
+    let mode = if source.is_snapshot() { "snapshot" } else { verify_arg(&source.info) };
+    runner::run_script(engine, ctx, &binds, COPY_SCRIPT, &[mode]).await
 }
 
 impl Env {
@@ -157,17 +165,14 @@ impl Env {
         let from = vol::require(&self.engine, source).await?;
         let id = util::new_id();
         let name = volume_name(&id);
-        let quiesce = quiesce::begin(&self.engine, &self.journal(), ctx, source, spec).await?;
-        let capture = quiesce.capture.clone();
+        let input = Capture::begin(self, ctx, &from, spec).await?;
         let created = util::now_secs();
         let copied = async {
             ctx.phase("Creating the save point");
             self.mark_pending(&id, Some(ctx.id()))?;
             let result = async {
-                let to = vol::create_new(&self.engine, &name, encode(&id, source, kind, created, note, &capture), ctx.id()).await?;
-                ctx.phase("Copying files");
-                let binds = [bind(&from, "/from", true), bind(&to, "/to", false)];
-                runner::run_script(&self.engine, ctx, &binds, COPY_SCRIPT, &[verify_arg(&capture)]).await
+                let to = vol::create_new(&self.engine, &name, encode(&id, source, kind, created, note, &input.info), ctx.id()).await?;
+                copy(&self.engine, ctx, &input, &to).await
             }.await;
             // An interrupted create request may have reached Docker even if the response never arrived.
             if let Err(e) = result {
@@ -180,7 +185,7 @@ impl Env {
             self.mark_pending(&id, None)
         }
         .await;
-        quiesce.end(ctx).await;
+        let capture = input.end(ctx).await;
         copied?;
         Ok(SavePoint { id, volume: name, source: source.to_string(), kind, created, note: note.trim().to_string(), capture, source_exists: true, size: None })
     }
@@ -223,16 +228,13 @@ impl Env {
 
     pub async fn clone_volume(&self, ctx: &JobCtx, request: &CloneRequest) -> Result<String> {
         let source = self.check_clone(request).await?;
-        let quiesce = quiesce::begin(&self.engine, &self.journal(), ctx, &request.source, &request.quiesce).await?;
-        let capture = quiesce.capture.clone();
+        let input = Capture::begin(self, ctx, &source, &request.quiesce).await?;
         let copied = async {
             ctx.phase("Creating the new volume");
             let mut labels = HashMap::new();
             labels.insert("dev.containerdesktop.clone-of".to_string(), request.source.clone());
             let target = vol::create_new(&self.engine, &request.name, labels, ctx.id()).await?;
-            ctx.phase("Copying files");
-            let binds = [bind(&source, "/from", true), bind(&target, "/to", false)];
-            if let Err(e) = runner::run_script(&self.engine, ctx, &binds, COPY_SCRIPT, &[verify_arg(&capture)]).await {
+            if let Err(e) = copy(&self.engine, ctx, &input, &target).await {
                 if let Err(cleanup) = vol::remove_created(&self.engine, &request.name, ctx.id()).await {
                     ctx.warn(&format!("Could not remove the unfinished clone: {cleanup}"));
                 }
@@ -241,10 +243,10 @@ impl Env {
             Ok(())
         }
         .await;
-        quiesce.end(ctx).await;
+        let capture = input.end(ctx).await;
         copied?;
         if capture.consistency == Consistency::Live {
-            ctx.warn("The source was in use while it was copied. Files that were being written may be incomplete in the clone.");
+            ctx.warn("The source was captured while in use. Files that were being written may be incomplete in the clone.");
         }
         Ok(request.name.clone())
     }

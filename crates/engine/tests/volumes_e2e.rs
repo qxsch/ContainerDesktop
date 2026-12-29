@@ -316,7 +316,7 @@ async fn quiesce_distinguishes_live_copies_from_paused_and_stopped_ones() {
         assert!(!live.capture.application_consistent());
         assert_eq!(lab.container_state(&writer), "running");
 
-        // Pause: frozen during the copy, resumed afterwards. A flush command makes it application-consistent.
+        // Pause: frozen during capture, resumed afterwards. A flush command makes it application-consistent.
         let spec = QuiesceSpec { mode: QuiesceMode::Pause, hooks: vec![QuiesceHook { container: writer.clone(), before: "sync && echo flushed > /v/flush-marker".into(), after: "echo resumed > /v/after-marker".into() }] };
         let paused = lab.savepoint(&volume, spec).await;
         assert_eq!(paused.capture.consistency, Consistency::Paused);
@@ -324,18 +324,29 @@ async fn quiesce_distinguishes_live_copies_from_paused_and_stopped_ones() {
         assert_eq!(paused.capture.containers, [writer.clone()]);
         assert_eq!(lab.container_state(&writer), "running", "paused containers are resumed");
         assert!(lab.fingerprint_of_savepoint(&paused.volume).contains("flush-marker"), "the flush ran before the copy");
-        assert!(!lab.fingerprint_of_savepoint(&paused.volume).contains("after-marker"), "the after command runs once the copy is done");
+        assert!(!lab.fingerprint_of_savepoint(&paused.volume).contains("after-marker"), "the after command runs once capture is done");
         assert!(lab.fingerprint(&volume).contains("after-marker"));
 
         // Pause without a flush command is labelled as such.
         let frozen = lab.savepoint(&volume, QuiesceSpec { mode: QuiesceMode::Pause, hooks: vec![] }).await;
         assert_eq!((frozen.capture.consistency, frozen.capture.flushed, frozen.capture.application_consistent()), (Consistency::Paused, false, false));
 
-        // Stop: stopped during the copy, started again afterwards.
+        // Stop: stopped during capture, started again afterwards.
         let stopped = lab.savepoint(&volume, QuiesceSpec { mode: QuiesceMode::Stop, hooks: vec![] }).await;
         assert_eq!(stopped.capture.consistency, Consistency::Stopped);
         assert!(stopped.capture.application_consistent());
         assert_eq!(lab.container_state(&writer), "running", "stopped containers are started again");
+        for point in [&paused, &stopped] {
+            let job = lab.volumes.jobs(&lab.engine).into_iter().find(|job| job.result == point.id).unwrap();
+            let phase = |name: &str| job.log.iter().position(|line| line == name);
+            let resume = phase("Resuming containers").unwrap();
+            let copy = phase("Copying files").unwrap();
+            if let Some(snapshot) = phase("Taking a read-only Btrfs snapshot") {
+                assert!(snapshot < resume && resume < copy, "{:?}", job.log);
+            } else {
+                assert!(copy < resume, "{:?}", job.log);
+            }
+        }
 
         // A failing flush cancels the copy, but completed hooks may need to undo their changes.
         let before = lab.volumes.savepoints(&lab.engine).await.unwrap().len();

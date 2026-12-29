@@ -135,6 +135,7 @@ jobs:
       - name: Check the guest scripts
         run: |
           sh -n backend/rootfs/usr/local/sbin/cd-init
+          sh -n backend/rootfs/usr/local/sbin/cd-snapshot
           sh -n backend/rootfs/usr/local/sbin/cd-stop
           sh -n backend/third-party.sh
           for script in scripts/cdsbx/*.sh; do bash -n "$script"; done

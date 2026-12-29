@@ -1,6 +1,6 @@
 #!/bin/sh
 # Container Desktop backend for macOS: prepares the Lima VM for the engine and starts it. Lima runs this as root at
-# every boot of the `container-desktop` VM (a provision script of mode "system"), after it mounted the data disk.
+# every boot of the `container-desktop` VM (a provision script of mode "system"), after it attached the data disk.
 #
 # The VM itself is a pinned Debian cloud image that holds only the system; an update of the app replaces it whole.
 # The engine comes from the app as well: Docker's static Linux binaries, which this script installs from the folder
@@ -17,17 +17,53 @@ MARKER=/usr/local/lib/container-desktop/engine
 USER_NAME=${LIMA_CIDATA_USER:-}
 
 say() { echo "cd-provision: $*"; }
+fail() { say "ERROR $*" >&2; exit 1; }
 
 # ---- the data disk ----
 
-if ! mountpoint -q "$DATA_ROOT"; then
-  say "ERROR the data disk is not mounted at $DATA_ROOT"
-  exit 1
+# Lima's first additional disk is vdb. It still runs growpart before provisioning, but leaves formatting and
+# mounting to us: the pinned image has no mkfs.btrfs, and existing disks must mount as ext4.
+[ "${LIMA_CIDATA_DISK_0_NAME:-}" = cd-data ] && [ "${LIMA_CIDATA_DISK_0_DEVICE:-}" = vdb ] || fail "unexpected data disk"
+disk=/dev/vdb
+device=${disk}1
+[ -b "$disk" ] || fail "missing data disk $disk"
+if ! command -v btrfs >/dev/null || ! command -v mkfs.btrfs >/dev/null; then
+  dpkg -i "$GUEST/liblzo2-2.deb" "$GUEST/libreiserfscore0t64.deb" "$GUEST/btrfs-progs.deb" || fail "cannot install the data disk utilities"
 fi
-# The app raises the disk's limit while the VM is off; the file system grows into the new space here, online.
-device=$(findmnt -n -o SOURCE "$DATA_ROOT")
-if [ -n "$device" ] && resize2fs "$device" > /var/log/cd-data-resize.log 2>&1; then
-  grep -q ' is now ' /var/log/cd-data-resize.log && say "the data disk grew to $(df -h "$DATA_ROOT" | awk 'NR == 2 { print $2 }')"
+install -m 0755 "$GUEST/cd-snapshot" /usr/local/sbin/cd-snapshot
+status=0
+signature=$(blkid -p -o export "$disk") || status=$?
+if [ "$status" = 2 ] && [ -z "$signature" ] && [ "$(lsblk -nr -o NAME "$disk")" = vdb ]; then
+  modprobe btrfs || fail "the guest kernel does not support Btrfs"
+  echo 'type=linux,name=cd-data-btrfs' | sfdisk --label gpt "$disk"
+  udevadm settle
+elif [ "$status" != 0 ] || ! echo "$signature" | grep -qx 'PTTYPE=gpt'; then
+  fail "unrecognized data disk $disk; left untouched"
+fi
+[ "$(lsblk -nr -o NAME "$disk")" = "$(printf 'vdb\nvdb1')" ] && [ -b "$device" ] || fail "unexpected data disk partitions"
+signature=$(blkid -p -o export "$device") || fail "cannot identify $device"
+fs=$(echo "$signature" | sed -n 's/^TYPE=//p')
+# Only our own new partition can be finished after an interrupted first boot. Never force mkfs.
+if [ -z "$fs" ] && echo "$signature" | grep -qx 'PART_ENTRY_NAME=cd-data-btrfs'; then
+  mkfs.btrfs -q -K -L lima-cd-data "$device"
+  fs=btrfs
+elif ! echo "$signature" | grep -qx 'LABEL=lima-cd-data'; then
+  fail "unexpected data disk label; left untouched"
+fi
+case $fs in
+  ext4|btrfs) ;;
+  *) fail "unsupported data disk file system: $fs" ;;
+esac
+mkdir -p "$DATA_ROOT"
+if mountpoint -q "$DATA_ROOT"; then
+  [ "$(findmnt -n -o SOURCE "$DATA_ROOT")" = "$device" ] || fail "unexpected mount at $DATA_ROOT"
+else
+  mount -t "$fs" -o noatime "$device" "$DATA_ROOT" || fail "cannot mount $device"
+fi
+if [ "$fs" = btrfs ]; then
+  btrfs filesystem resize max "$DATA_ROOT"
+else
+  resize2fs "$device" > /var/log/cd-data-resize.log 2>&1 || say "could not grow the data disk, see /var/log/cd-data-resize.log"
 fi
 for dir in $DATA_DIRS; do
   mountpoint -q "$dir" && continue
@@ -39,6 +75,7 @@ for dir in $DATA_DIRS; do
   mkdir -p "$dir"
   mount --bind "$kept" "$dir"
 done
+/usr/local/sbin/cd-snapshot init || fail "could not prepare volume snapshots on the data disk"
 # A new data disk starts with the same build cache limit as on Windows.
 if [ ! -s /etc/docker/daemon.json ]; then
   cat > /etc/docker/daemon.json <<'EOF'
@@ -85,6 +122,8 @@ cat > /etc/systemd/system/docker.service <<EOF
 Description=Docker Engine (Container Desktop)
 After=network-online.target nss-lookup.target
 Wants=network-online.target
+ConditionPathIsMountPoint=/var/lib/docker
+ConditionPathIsMountPoint=/etc/docker
 
 [Service]
 Type=notify
@@ -101,11 +140,9 @@ Delegate=yes
 KillMode=process
 OOMScoreAdjust=-500
 
-[Install]
-WantedBy=multi-user.target
 EOF
 systemctl daemon-reload
-systemctl enable docker.service > /dev/null 2>&1
+# Start only here, after the data mounts are ready on each boot.
 systemctl restart docker.service
 
 # Containers started with bind mounts need the root mount to propagate.

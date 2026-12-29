@@ -32,10 +32,9 @@ ARG BINFMT_PLATFORMS
 # iptables and ip6tables: container networking and published ports. socat: offers the engine socket to Windows on
 # a Hyper-V socket. netcat-openbsd: the fallback when that is not possible, `nc -N -U` run through wsl.exe (it
 # passes on a closed input, as `docker run -i` needs, and ends as soon as the engine closes the connection).
-# git and openssh-client: `docker build` from a Git URL. ca-certificates: image pulls. e2fsprogs: formats and, after
-# an unclean shutdown, repairs the data disk. e2fsprogs-extra: resize2fs, which grows the data disk's file system
-# once its limit is raised.
-RUN apk add --no-cache ca-certificates iptables ip6tables socat netcat-openbsd git openssh-client-default xz pigz e2fsprogs e2fsprogs-extra
+# git and openssh-client: `docker build` from a Git URL. ca-certificates: image pulls. util-linux blkid probes
+# signatures; btrfs-progs handles new data disks and snapshots, e2fsprogs keeps existing ext4 disks working.
+RUN apk add --no-cache ca-certificates iptables ip6tables socat netcat-openbsd git openssh-client-default xz pigz blkid btrfs-progs e2fsprogs e2fsprogs-extra
 
 COPY --from=engine /engine/ /usr/local/bin/
 
@@ -54,7 +53,7 @@ RUN set -e; \
 COPY rootfs/ /
 # A checkout with CRLF line endings would break the scripts' shebang lines, so normalise them here too.
 RUN find /etc/wsl.conf /etc/docker /usr/local/sbin -type f -exec sed -i 's/\r$//' {} + \
- && chmod 0755 /usr/local/sbin/cd-init /usr/local/sbin/cd-stop \
+ && chmod 0755 /usr/local/sbin/cd-init /usr/local/sbin/cd-stop /usr/local/sbin/cd-snapshot \
  && mkdir -p /var/lib/docker /var/log /run/container-desktop /data \
  && printf 'NAME="Container Desktop Backend"\nID=container-desktop\nID_LIKE=alpine\nVERSION_ID=%s\nPRETTY_NAME="Container Desktop Backend (Alpine Linux %s, Docker %s)"\nHOME_URL="https://github.com/qxsch/ContainerDesktop"\n' \
       "${ALPINE_VERSION}" "${ALPINE_VERSION}" "${DOCKER_VERSION}" > /etc/os-release \
@@ -63,7 +62,7 @@ RUN find /etc/wsl.conf /etc/docker /usr/local/sbin -type f -exec sed -i 's/\r$//
 # What the app and cd-init rely on: the build fails when one of them is missing.
 RUN set -e; \
     case "$TARGETARCH" in amd64) emulator=qemu-aarch64 ;; arm64) emulator=qemu-x86_64 ;; esac; \
-    for c in cd-init cd-stop dockerd containerd docker socat nc mkfs.ext4 e2fsck resize2fs blkid "$emulator"; do \
+    for c in cd-init cd-stop cd-snapshot dockerd containerd docker socat nc mkfs.btrfs btrfs e2fsck resize2fs blkid "$emulator"; do \
       command -v "$c" > /dev/null || { echo "missing in the root file system: $c"; exit 1; }; \
     done; \
     test -f /etc/wsl.conf; \

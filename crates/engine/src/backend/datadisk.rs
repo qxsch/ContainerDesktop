@@ -12,7 +12,7 @@ use anyhow::{anyhow, Result};
 use std::path::Path;
 use std::time::Duration;
 
-/// The ext4 label that `cd-init` finds the disk by.
+/// The label that `cd-init` finds both Btrfs and older ext4 disks by.
 pub const LABEL: &str = "cd-engine-data";
 /// The limit of a new disk: the size it can grow to. The disk is dynamic, so its file takes only the space its data
 /// needs; 32 GiB holds the images of a typical project with room for builds, yet takes little of a small laptop
@@ -252,7 +252,7 @@ fn parse_usage(text: &str) -> Option<Usage> {
 /// How full the data disk is. The engine has to run: the disk is mounted on `/data` then.
 pub async fn usage() -> Result<Usage> {
     let script = format!(
-        "mountpoint -q /data || exit 3; dev=$(blkid | grep -F 'LABEL=\"{LABEL}\"' | cut -d: -f1 | head -n 1); \
+        "mountpoint -q /data || exit 3; dev=$(blkid -c /dev/null -t LABEL={LABEL} -o device | head -n 1); \
          [ -n \"$dev\" ] || exit 4; echo \"device $(cat /sys/class/block/${{dev#/dev/}}/size)\"; df -P -k /data | tail -n 1"
     );
     let (code, text) = guest(&["sh", "-c", &script]).await?;
@@ -342,7 +342,10 @@ pub async fn prepare(path: &Path) -> Result<()> {
         std::fs::rename(&new, path).map_err(|e| anyhow!("could not create the data disk {}: {e}", path.display()))?;
     }
     attach(path).await?;
-    let (_, all) = guest(&["blkid"]).await?;
+    let (code, all) = guest(&["blkid", "-c", "/dev/null"]).await?;
+    if code != 0 && code != 2 {
+        return Err(anyhow!("could not identify the disks attached to WSL: {all}"));
+    }
     match labelled(&all, LABEL).len() {
         1 => return Ok(()),
         0 => {}
@@ -370,25 +373,32 @@ pub async fn prepare(path: &Path) -> Result<()> {
     let dev = format!("/dev/{device}");
 
     // Only an empty disk is formatted: one with partitions or any file system is left alone.
-    let (_, parts) = guest(&["ls", &format!("/sys/block/{device}")]).await?;
+    let (code, parts) = guest(&["ls", &format!("/sys/block/{device}")]).await?;
+    if code != 0 {
+        return Err(anyhow!("could not check the partitions on {dev}: {parts}"));
+    }
     let partitioned = parts.split_whitespace().any(|p| p.starts_with(device.as_str()));
-    let (_, probe) = guest(&["blkid", &dev]).await?;
-    if tag(&probe, "LABEL").as_deref() == Some(LABEL) {
+    let (code, probe) = guest(&["blkid", "-p", &dev]).await?;
+    if code == 0 && !partitioned && tag(&probe, "LABEL").as_deref() == Some(LABEL) {
         return Ok(());
     }
-    if partitioned || tag(&probe, "TYPE").is_some() {
-        let what = tag(&probe, "TYPE").map(|t| format!("a {t} file system")).unwrap_or_else(|| "partitions".to_string());
+    if code != 0 && (code != 2 || !probe.trim().is_empty()) {
+        return Err(anyhow!("could not safely identify {dev} (blkid exit code {code}): {probe}"));
+    }
+    if partitioned || code == 0 {
+        let what = tag(&probe, "TYPE").map(|t| format!("a {t} file system")).unwrap_or_else(|| "a disk signature or partitions".to_string());
         detach(path).await;
         return Err(anyhow!(
             "the data disk {} holds {what} that Container Desktop did not create, so it was left as it is. Move the file away, then start the backend to get a new, empty data disk.",
             path.display()
         ));
     }
-    // Lazy initialisation and no discard: a new dynamic disk reads as zeros already, so writing them would only
-    // make the file grow. -G 4096 (as WSL formats its own disks) keeps the group metadata in a few places instead of
-    // one per 2 GiB, each of which would take a whole 1 MiB block of the VHDX.
-    let (code, text) =
-        guest(&["mkfs.ext4", "-q", "-L", LABEL, "-m", "0", "-G", "4096", "-E", "lazy_itable_init=1,lazy_journal_init=1,nodiscard", &dev]).await?;
+    let (code, text) = guest(&["sh", "-c", "grep -qw btrfs /proc/filesystems || modprobe btrfs"]).await?;
+    if code != 0 {
+        return Err(anyhow!("WSL needs Btrfs support for a new data disk. Update it with wsl --update. {text}"));
+    }
+    // No full-device discard on a fresh sparse VHDX. Older WSL kernels lack the block group tree.
+    let (code, text) = guest(&["mkfs.btrfs", "-q", "-K", "-O", "^block-group-tree", "-L", LABEL, &dev]).await?;
     if code != 0 {
         return Err(anyhow!("could not format the data disk ({dev}): {text}"));
     }

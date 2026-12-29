@@ -83,7 +83,7 @@ pub fn capture_note(capture: &CaptureInfo) -> String {
         Consistency::Live => "Live copy: files may be half written.".to_string(),
         Consistency::Paused if capture.flushed => format!("Containers were paused after their flush commands ran{who}"),
         Consistency::Paused => format!("Containers were paused without a successful flush command for every writer{who}"),
-        Consistency::Stopped => format!("Containers were stopped for the copy{who}"),
+        Consistency::Stopped => format!("Containers were stopped for capture{who}"),
         Consistency::Idle => "No active Docker writer was detected.".to_string(),
     }
 }
@@ -296,7 +296,7 @@ impl QuiesceState {
 
 const QUIESCE_CHOICES: [(QuiesceMode, &str, &str); 3] = [
     (QuiesceMode::None, "Keep running (live copy)", "Nothing is interrupted. Files that are being written can end up half written in the copy."),
-    (QuiesceMode::Pause, "Pause containers that write to the volume", "They are frozen while the copy is made and resumed right after, with their memory intact."),
+    (QuiesceMode::Pause, "Pause containers that write to the volume", "Writers are frozen with their memory intact. Pausing does not flush application buffers."),
     (QuiesceMode::Stop, "Stop containers that write to the volume and start them again", "Docker gives writers 30 seconds to shut down. Paused and auto-remove writers must be handled manually."),
 ];
 
@@ -324,7 +324,7 @@ pub fn QuiescePicker(state: QuiesceState, volume: String) -> impl IntoView {
 
     view! {
         <div class="field vd-quiesce">
-            <label class="field-label">"Containers while the copy is made"</label>
+            <label class="field-label">"Containers during capture"</label>
             <div class="choice-list" role="radiogroup">
                 {QUIESCE_CHOICES.into_iter().map(|(mode, title, detail)| view! {
                     <label class="choice" class:on=move || state.mode.get() == mode>
@@ -337,6 +337,9 @@ pub fn QuiescePicker(state: QuiesceState, volume: String) -> impl IntoView {
                 }).collect_view()}
             </div>
             {users_note}
+            {move || (state.mode.get() != QuiesceMode::None).then(|| view! {
+                <p class="field-hint">"On supported local volumes, the built-in engine resumes writers as soon as it takes a Btrfs snapshot. Otherwise they resume after the copy."</p>
+            })}
             {move || (state.mode.get() == QuiesceMode::None).then(|| note("warn", "alert", "Live copy: files may be half written. Applications may need to repair them when they start from this copy."))}
             <button class="more-toggle" class:open=move || more.get() on:click=move |_| more.update(|m| *m = !*m)>
                 {move || view! { <Icon name=if more.get() { "chevron-down" } else { "chevron-right" } size=15/> }}
@@ -347,7 +350,7 @@ pub fn QuiescePicker(state: QuiesceState, volume: String) -> impl IntoView {
                 let list_id = list_id.clone();
                 view! {
                     <div class="more-box">
-                        <p class="field-hint">"Use an application-specific flush command for every writer and pause or stop them during the copy. Commands run inside the named container. A failed before-command cancels the copy but cannot undo the commands already run."</p>
+                        <p class="field-hint">"Flush each writer before pausing or stopping it. After-commands run when writers resume, which can be before copying finishes. A failed before-command cancels the copy but cannot undo commands already run."</p>
                         <datalist id=list_id.clone()>
                             {move || container_names().into_iter().map(|n| view! { <option value=n></option> }).collect_view()}
                         </datalist>
