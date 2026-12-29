@@ -1,13 +1,22 @@
 name: cdsbx Linux parts for macOS
 
 # The kernels, guest images and notices of cdsbx for macOS, as the artifact cdsbx-macos-linux-parts. GitHub's macOS
-# runners cannot run VMs, so an arm64 Linux runner builds them. cdsbx-macos.yml (the cdsbx package) and release.yml (the
-# full edition for Apple silicon) call this and build the rest on macOS.
+# runners cannot run VMs, so an arm64 Linux runner builds them, and release-macos.yml builds the rest on a Mac.
+#
+# Compiling the kernels takes about 17 of 18 minutes, and they change only with their recipe or pinned sources. So a run
+# keeps them for 90 days as the artifact cdsbx-macos-kernels-KEY, and later runs with the same key reuse them. The
+# images are always built, with the current Alpine packages.
 on:
   workflow_call:
+    inputs:
+      ref:
+        description: Commit, branch or tag to check out.
+        type: string
+        required: true
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   build:
@@ -15,9 +24,37 @@ jobs:
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+
+      # build.sh compiles the kernels anyway when their stamp is not the key.
+      - name: Key of the kernels
+        id: key
+        run: echo "key=$(macos/cdsbx/scripts/build.sh -KernelKey)" >> "$GITHUB_OUTPUT"
+
+      - id: kernels
+        uses: ./.github/actions/reuse-artifact
+        with:
+          name: cdsbx-macos-kernels-${{ steps.key.outputs.key }}
+          path: target/cdsbx-macos
 
       - name: Build the kernels, images and notices
         run: macos/cdsbx/scripts/build.sh -LinuxParts -Licenses
+
+      # New kernels, or ones whose artifact expires within three weeks.
+      - name: Keep the kernels
+        if: steps.kernels.outputs.fresh != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: cdsbx-macos-kernels-${{ steps.key.outputs.key }}
+          path: |
+            target/cdsbx-macos/vmlinux
+            target/cdsbx-macos/vmlinux-docker
+            target/cdsbx-macos/vmlinux.config
+            target/cdsbx-macos/vmlinux-docker.config
+            target/cdsbx-macos/kernel.stamp
+          if-no-files-found: error
+          retention-days: 90
 
       - uses: actions/upload-artifact@v4
         with:

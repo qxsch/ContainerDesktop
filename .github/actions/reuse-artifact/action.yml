@@ -1,0 +1,51 @@
+name: Reuse a kept artifact
+description: >-
+  Restores what an earlier run of any branch or tag kept as the artifact NAME, for results that take long and depend
+  only on what the name's key covers. The Actions cache is no place for them: it is per branch and usually full. Only
+  artifacts of this repository's own runs count, never those of a fork's pull request. The job needs actions: read, and
+  uploads the artifact again when `fresh` is not true.
+
+inputs:
+  name:
+    description: The artifact's name, with the key of its contents.
+    required: true
+  path:
+    description: Folder to restore it to.
+    required: true
+
+outputs:
+  restored:
+    description: true when the artifact was restored.
+    value: ${{ steps.find.outputs.restored }}
+  fresh:
+    description: true when it was restored and does not expire within three weeks.
+    value: ${{ steps.find.outputs.fresh }}
+
+runs:
+  using: composite
+  steps:
+    - id: find
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        NAME: ${{ inputs.name }}
+        DESTINATION: ${{ inputs.path }}
+      run: |
+        set -euo pipefail
+        soon=$(date -u -d '+21 days' +%Y-%m-%dT%H:%M:%SZ)
+        found=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$NAME&per_page=100" --jq "
+          [.artifacts[] | select((.expired | not) and .workflow_run.head_repository_id == .workflow_run.repository_id)]
+          | sort_by(.expires_at) | last // empty | \"\(.id) \(.expires_at > \"$soon\")\"")
+        read -r id fresh <<<"$found" || true
+        restored=false
+        if [ -n "${id:-}" ] && gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$RUNNER_TEMP/kept.zip" \
+          && mkdir -p "$DESTINATION" && unzip -o -q "$RUNNER_TEMP/kept.zip" -d "$DESTINATION"; then
+          restored=true
+          echo "Reusing $NAME (artifact $id)"
+        else
+          fresh=false
+          echo "Nothing kept as $NAME"
+        fi
+        rm -f "$RUNNER_TEMP/kept.zip"
+        echo "restored=$restored" >> "$GITHUB_OUTPUT"
+        echo "fresh=$fresh" >> "$GITHUB_OUTPUT"

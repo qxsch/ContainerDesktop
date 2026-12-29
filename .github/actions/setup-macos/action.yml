@@ -8,6 +8,9 @@ inputs:
   tauri-cli-version:
     description: Tauri CLI release to install.
     default: "2.13.1"
+  cache:
+    description: Restore the cargo cache. It holds the debug builds of ci.yml, which release builds do not use.
+    default: "true"
 
 runs:
   using: composite
@@ -17,6 +20,7 @@ runs:
         targets: wasm32-unknown-unknown, aarch64-apple-darwin, x86_64-apple-darwin
 
     - uses: Swatinem/rust-cache@v2
+      if: inputs.cache == 'true'
       with:
         shared-key: macos
 

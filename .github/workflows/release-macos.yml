@@ -1,0 +1,225 @@
+name: Release macOS
+
+# Builds the macOS files of a release. Publishing a GitHub release starts this workflow and "Release Windows"
+# (release-windows.yml). They are independent: each attaches its own files to that release, and either can be run or
+# repeated alone.
+#
+#   ContainerDesktop-1.0.0-macos-arm64-ui.dmg    the app alone, for Docker Desktop, Rancher Desktop, Colima or
+#                                                OrbStack (Apple silicon)
+#   ContainerDesktop-1.0.0-macos-arm64-full.dmg  the app with its own engine in a Lima VM, the docker CLI, Compose and
+#                                                buildx, and cdsbx with the Sandboxes pages
+#   cdsbx-1.0.0-macos-arm64.tar.gz               cdsbx alone, with its runtime (cdsbx-runtime), notices and LICENSE
+#   ContainerDesktop-1.0.0-macos-x64-ui.dmg, ContainerDesktop-1.0.0-macos-x64-full.dmg
+#                                                the same apps for Intel Macs, without cdsbx, which needs Apple silicon
+#
+# each with a SHA-256 checksum, and ContainerDesktop-1.0.0-macos-<arch>-sources.txt for the full ones. The in-app
+# updater picks the disk image of its processor and edition by these names.
+#
+# GitHub's Macs are often busy, and a job that gets none is cancelled after 15 minutes. So this needs only two, one per
+# processor and from different pools, and everything that can be built elsewhere is: the UI and the Linux side of cdsbx.
+# Each file is attached as soon as it is finished. retry-macos.yml starts jobs again that got no Mac.
+#
+# Start it by hand (Actions > Release macOS > Run workflow, or gh workflow run release-macos.yml -f tag=v1.0.0) to
+#
+#   try a build      with "attach" off: the files stay with the run as artifacts, and no release is touched. The tag
+#                    need not exist; it only sets the version.
+#   repeat a build   with "attach" on: builds the tag of an existing release again and replaces its files.
+#
+# To continue a run in which some jobs failed, use "Re-run failed jobs" on it instead; finished jobs are kept.
+#
+# With the Apple secrets set, the apps, the tools the full edition bundles, cdsbx and the disk images are signed with a
+# Developer ID and notarized, so Gatekeeper opens a download without a warning (.github/actions/apple-signing):
+#
+#   APPLE_CERTIFICATE             base64 of the Developer ID Application certificate and key (.p12)
+#   APPLE_CERTIFICATE_PASSWORD    the .p12's password
+#   APPLE_API_KEY_P8              an App Store Connect API key (contents of AuthKey_XXXX.p8), Developer role
+#   APPLE_API_KEY                 that key's ID
+#   APPLE_API_ISSUER              the issuer ID of the App Store Connect API keys
+#   variable APPLE_SIGNING_IDENTITY  optional, when the certificate holds more than one Developer ID identity
+#
+# Without them everything is signed ad hoc and not notarized, like the MSIs are not code-signed.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Version tag, for example v1.0.0
+        required: true
+      attach:
+        description: Attach the files to that release (it must exist). Off, this is a trial build
+        type: boolean
+        default: false
+      processor:
+        description: Which Macs to build for
+        type: choice
+        options: [both, arm64, x64]
+        default: both
+
+permissions:
+  contents: write
+
+# A trial build never holds up the real one.
+concurrency:
+  group: release-macos-${{ github.event.release.tag_name || inputs.tag }}-${{ github.event_name == 'release' || inputs.attach }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ github.event.release.tag_name || inputs.tag }}
+  ATTACH: ${{ github.event_name == 'release' || inputs.attach }}
+  # Files for a release always come from its tag, whatever branch the workflow is started on.
+  REF: ${{ (github.event_name == 'release' || inputs.attach) && format('refs/tags/{0}', github.event.release.tag_name || inputs.tag) || github.sha }}
+
+jobs:
+  ui:
+    name: Shared UI
+    uses: ./.github/workflows/build-ui.yml
+    with:
+      tag: ${{ github.event.release.tag_name || inputs.tag }}
+      ref: ${{ (github.event_name == 'release' || inputs.attach) && format('refs/tags/{0}', github.event.release.tag_name || inputs.tag) || github.sha }}
+
+  # The Linux side of cdsbx: GitHub's Macs cannot run the VM that would build it.
+  linux:
+    name: Linux parts of cdsbx
+    if: ${{ inputs.processor != 'x64' }}
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/cdsbx-macos-parts.yml
+    with:
+      ref: ${{ (github.event_name == 'release' || inputs.attach) && format('refs/tags/{0}', github.event.release.tag_name || inputs.tag) || github.sha }}
+
+  macos:
+    name: macOS (${{ matrix.arch }})
+    needs: [ui, linux]
+    if: ${{ !cancelled() && needs.ui.result == 'success' }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'macos-latest' || 'macos-15-intel' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJSON((inputs.processor || 'both') == 'both' && '["arm64", "x64"]' || format('["{0}"]', inputs.processor)) }}
+    env:
+      ARCH: ${{ matrix.arch }}
+      TARGET: ${{ matrix.arch == 'arm64' && 'aarch64-apple-darwin' || 'x86_64-apple-darwin' }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.REF }}
+
+      - name: Require the Linux parts of cdsbx
+        if: matrix.arch == 'arm64' && needs.linux.result != 'success'
+        run: |
+          echo "::error::The Linux parts of cdsbx were not built"
+          exit 1
+
+      - name: Version from the tag
+        id: version
+        shell: pwsh
+        run: ./scripts/set-version.ps1 -Tag $env:TAG
+
+      - uses: ./.github/actions/setup-macos
+        with:
+          cache: "false"
+
+      - id: signing
+        uses: ./.github/actions/apple-signing
+        with:
+          certificate: ${{ secrets.APPLE_CERTIFICATE }}
+          certificate-password: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          identity: ${{ vars.APPLE_SIGNING_IDENTITY }}
+          api-key-p8: ${{ secrets.APPLE_API_KEY_P8 }}
+          api-key-id: ${{ secrets.APPLE_API_KEY }}
+          api-issuer: ${{ secrets.APPLE_API_ISSUER }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: ui-dist
+          path: ui/dist
+
+      - uses: actions/download-artifact@v4
+        if: matrix.arch == 'arm64'
+        with:
+          name: cdsbx-macos-linux-parts
+          path: target/cdsbx-macos
+
+      # What every later step needs. The UI is in ui/dist already, so Tauri must not compile it again.
+      - name: Settings
+        env:
+          IDENTITY: ${{ steps.signing.outputs.identity }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 - "$IDENTITY" > "$RUNNER_TEMP/release.json" <<'PY'
+          import json, sys
+          config = {"build": {"beforeBuildCommand": None}}
+          if sys.argv[1] != "-":
+              config["bundle"] = {"macOS": {"signingIdentity": sys.argv[1]}}
+          print(json.dumps(config))
+          PY
+          {
+            echo "IDENTITY=$IDENTITY"
+            echo "CD_SIGN_IDENTITY=$IDENTITY"
+            echo "CDSBX_SIGN_IDENTITY=$IDENTITY"
+            echo "VERSION=$VERSION"
+            echo "DMG_DIR=target/$TARGET/release/bundle/dmg"
+          } >> "$GITHUB_ENV"
+
+      # Builds the app once and packs it. For Intel the full edition is the same program with more resources.
+      - name: UI edition
+        run: |
+          set -euo pipefail
+          cargo tauri build --ci --target "$TARGET" --config "$RUNNER_TEMP/release.json"
+          macos/release/finish-dmg.sh "$DMG_DIR" "$VERSION" "$ARCH" ui "$IDENTITY"
+          if [ "$ATTACH" = true ]; then gh release upload "$TAG" dist-release/*-"$ARCH"-ui.dmg* --clobber; fi
+
+      # ci.yml tests the patched cdsbx on every change, so it is only built here.
+      - name: cdsbx
+        if: matrix.arch == 'arm64'
+        run: |
+          set -euo pipefail
+          macos/cdsbx/scripts/build.sh
+          macos/cdsbx/scripts/package.sh "$VERSION"
+          mkdir -p dist-release
+          cp target/cdsbx-macos/dist/* dist-release/
+          if [ "$ATTACH" = true ]; then gh release upload "$TAG" target/cdsbx-macos/dist/* --clobber; fi
+
+      # Lima, the docker CLI with Compose and buildx, Docker's static Linux engine and the notices, with the checksums
+      # from versions.json. The VM's system image is downloaded on the first start. Tauri signs the app, not its
+      # resources: the bundled executables need the Developer ID before notarization.
+      - name: Tools of the full edition
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ./scripts/fetch-macos-tools.sh --arch "$ARCH"
+          macos/release/sign-tools.sh backend/dist-macos "$IDENTITY"
+
+      - name: Full edition
+        run: |
+          set -euo pipefail
+          sources=backend/dist-macos/licenses/sources.txt
+          if [ "$ARCH" = arm64 ]; then
+            # With the Sandboxes pages, from a copy of the workspace; it reuses the dependencies compiled above.
+            CD_PREBUILT_UI=1 CD_APP_TARGET_DIR="$PWD/target" macos/release/build-full.sh --config "$RUNNER_TEMP/release.json"
+            sources=target/macos-app/src/$sources
+          else
+            cargo tauri bundle --ci --target "$TARGET" --config src-tauri/tauri.macos.full.conf.json --config "$RUNNER_TEMP/release.json"
+          fi
+          macos/release/finish-dmg.sh "$DMG_DIR" "$VERSION" "$ARCH" full "$IDENTITY"
+          cp "$sources" "dist-release/ContainerDesktop-$VERSION-macos-$ARCH-sources.txt"
+          if [ "$ATTACH" = true ]; then gh release upload "$TAG" dist-release/*-"$ARCH"-full.dmg* dist-release/*-"$ARCH"-sources.txt --clobber; fi
+
+      # Also when a later file failed: the finished ones are worth keeping.
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: macos-${{ matrix.arch }}
+          path: dist-release/*
+          if-no-files-found: error
+
+      - if: always()
+        uses: ./.github/actions/apple-signing
+        with:
+          cleanup: "true"

@@ -109,7 +109,7 @@ sets the identity for the build, not for packaging. `package.sh` checks the sign
 
 `build.sh -LinuxParts` builds only the kernels, images and (with `-Licenses`) notices, on a Mac or on arm64 Linux with
 Docker; a later `build.sh` on a Mac reuses them, because the stamps hash the recipes' contents. The workflow
-`.github/workflows/cdsbx-macos.yml` works this way: GitHub's macOS runners cannot run VMs, so Apple's `container` tool
+`.github/workflows/release-macos.yml` works this way: GitHub's macOS runners cannot run VMs, so Apple's `container` tool
 does not run there. Once the tap is
 published, Homebrew installs the package with `brew install qxsch/tap/cdsbx` (`macos/homebrew`).
 

@@ -11,6 +11,9 @@
 #
 # Usage: macos/release/build-full.sh [arguments for cargo tauri build]
 # Output: target/macos-app/cargo/aarch64-apple-darwin/release/bundle
+#
+# CD_APP_TARGET_DIR  another target folder, such as the repository's own, to reuse the dependencies compiled there
+# CD_PREBUILT_UI=1   embed the UI that is in ui/dist already instead of compiling it
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 repo=$PWD
@@ -24,7 +27,7 @@ done
 
 rm -rf "$src"
 mkdir -p "$src"
-git ls-files -z --cached --others --exclude-standard -- . ':!crates/cdsbx' ':!crates/cdsbx-init' ':!crates/cdsbx-protocol' |
+git ls-files -z --cached --others --exclude-standard -- . ':!dist-release' ':!crates/cdsbx' ':!crates/cdsbx-init' ':!crates/cdsbx-protocol' |
     while IFS= read -r -d '' file; do [ ! -e "$file" ] || printf '%s\0' "$file"; done | xargs -0 tar -cf - | tar -xf - -C "$src"
 cp -R "$cdsbx/src/crates/cdsbx" "$cdsbx/src/crates/cdsbx-init" "$cdsbx/src/crates/cdsbx-protocol" "$src/crates/"
 
@@ -38,7 +41,14 @@ mkdir -p "$tools/licenses/cdsbx"
 cp -R "$cdsbx/licenses/linux" "$cdsbx/licenses/packages.txt" "$tools/licenses/cdsbx/"
 { echo; cat "$cdsbx/licenses/sources.txt"; } >> "$tools/licenses/sources.txt"
 
-export CARGO_TARGET_DIR=$app/cargo
+prebuilt=()
+if [ "${CD_PREBUILT_UI:-}" = 1 ]; then
+    [ -s ui/dist/index.html ] || { echo "CD_PREBUILT_UI is set, but ui/dist is empty" >&2; exit 1; }
+    cp -R ui/dist "$src/ui/dist"
+    prebuilt=(--config '{"build":{"beforeBuildCommand":null}}')
+fi
+
+export CARGO_TARGET_DIR=${CD_APP_TARGET_DIR:-$app/cargo}
 cd "$src"
 cargo tauri build --ci --target aarch64-apple-darwin --config src-tauri/tauri.macos.full.conf.json \
-    --config '{"build":{"features":["sandbox"]}}' "$@"
+    --config '{"build":{"features":["sandbox"]}}' ${prebuilt[@]+"${prebuilt[@]}"} "$@"

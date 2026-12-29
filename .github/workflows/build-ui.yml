@@ -1,0 +1,55 @@
+name: Build the UI
+
+# The WebAssembly UI as the artifact ui-dist. It is the same for every edition and system and takes about 7 minutes to
+# compile, so a release builds it once, on Linux, and the installers and disk images only embed it.
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: Version tag to build.
+        type: string
+        required: true
+      ref:
+        description: Commit, branch or tag to check out.
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: UI (WebAssembly)
+    runs-on: ubuntu-latest
+    env:
+      TRUNK_VERSION: "0.22.2"
+      TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+
+      # The UI shows the version, so it is set before the build, as in the jobs that embed the UI.
+      - name: Version from the tag
+        shell: pwsh
+        run: ./scripts/set-version.ps1 -Tag $env:TAG
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Build
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL --retry 5 "https://github.com/trunk-rs/trunk/releases/download/v$TRUNK_VERSION/trunk-x86_64-unknown-linux-gnu.tar.gz" | tar -xz -C "$RUNNER_TEMP/bin"
+          cd ui
+          "$RUNNER_TEMP/bin/trunk" build --release
+          test -s dist/index.html && ls dist/*.wasm
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ui-dist
+          path: ui/dist
+          if-no-files-found: error
+          retention-days: 7
