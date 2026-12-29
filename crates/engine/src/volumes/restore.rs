@@ -348,7 +348,8 @@ mod tests {
 
     #[test]
     fn jobs_are_described_without_secrets_and_imports_are_told_from_restores() {
-        let (kind, title) = plan(RestoreSource::File { path: "C:\\Users\\me\\old.tar.gz.age".into() }, RestoreMode::New).describe();
+        let path = std::env::temp_dir().join("old.tar.gz.age").display().to_string();
+        let (kind, title) = plan(RestoreSource::File { path }, RestoreMode::New).describe();
         assert_eq!((kind, title.as_str()), (VolumeJobKind::Import, "Create data from old.tar.gz.age"));
         let (kind, title) = plan(RestoreSource::SavePoint { id: "x".into() }, RestoreMode::Replace).describe();
         assert_eq!((kind, title.as_str()), (VolumeJobKind::Restore, "Replace data with a save point"));
