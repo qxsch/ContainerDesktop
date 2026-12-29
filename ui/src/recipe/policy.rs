@@ -410,7 +410,7 @@ impl Rule {
         let kind = self.kind(mode);
         let mut line = format!("{} {}", if self.deny { "Deny" } else { "Allow" }, self.protocol_label());
         let to = match (kind, self.target()) {
-            (Kind::Broker, Target::Host) => "the Windows host".to_owned(),
+            (Kind::Broker, Target::Host) => format!("the {} host", crate::platform::host()),
             (Kind::Broker, Target::Peers) if self.peers.len() == 1 => format!("sandbox {}", self.peers[0]),
             (Kind::Broker, Target::Peers) if !self.peers.is_empty() => format!("sandboxes {}", few(&self.peers)),
             (Kind::Broker, Target::Domains) if !self.domains.is_empty() => few(&self.domains),
@@ -939,7 +939,7 @@ impl Policy {
                 global(format!("network.sets.{name} is not used; remove it or reference ${name}"), false);
             }
             if dns == "open" {
-                global("dns: open sends queries to Windows DNS unfiltered; they can carry data whatever the rules say".into(), true);
+                global(format!("dns: open sends queries to {} DNS unfiltered; they can carry data whatever the rules say", crate::platform::host()), true);
             }
             if self.enforce == "audit" {
                 global("Audit allows otherwise unmatched public HTTP and HTTPS; review what it learns before enforcing".into(), true);
@@ -1212,6 +1212,7 @@ impl Template {
             Template::Udp => ("Allow UDP", "activity", "Direct UDP, e.g. NTP on port 123; DNS stays filtered"),
             Template::DenySubnet => ("Deny subnet", "x-circle", "Block addresses; denies win over grants"),
             Template::DenyDomains => ("Deny domains", "x-circle", "Block names; denies win over grants"),
+            Template::Host if crate::platform::is_mac() => ("Mac service", "power", "A TCP service on the Mac's loopback"),
             Template::Host => ("Windows host service", "power", "A TCP service on the Windows loopback"),
             Template::Peer => ("Peer sandbox", "layers", "A published port of another sandbox"),
         }

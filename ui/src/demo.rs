@@ -283,8 +283,8 @@ fn tick() {
 
 fn contexts() -> [ContextInfo; 2] {
     [
-        ContextInfo { name: "default".into(), endpoint: "npipe:////./pipe/docker_engine".into(), description: "Current DOCKER_HOST based configuration".into(), current: true },
-        ContextInfo { name: "desktop-linux".into(), endpoint: "npipe:////./pipe/dockerDesktopLinuxEngine".into(), description: "Docker Desktop".into(), current: false },
+        ContextInfo { name: "default".into(), endpoint: crate::demo_extra::on_mac("npipe:////./pipe/docker_engine", "unix:///var/run/docker.sock"), description: "Current DOCKER_HOST based configuration".into(), current: true },
+        ContextInfo { name: "desktop-linux".into(), endpoint: crate::demo_extra::on_mac("npipe:////./pipe/dockerDesktopLinuxEngine", "unix:///Users/demo/.docker/run/docker.sock"), description: "Docker Desktop".into(), current: false },
     ]
 }
 

@@ -436,7 +436,11 @@ impl Broker {
                 extra += "\nAgents may use sandboxes with read-only live host mounts"
             }
             cdsbx::LiveMounts::ReadWrite => {
-                extra += "\nAgents may read and change live host mounts, including files that run on Windows"
+                extra += if cfg!(target_os = "macos") {
+                    "\nAgents may read and change live host mounts, including files that run on macOS"
+                } else {
+                    "\nAgents may read and change live host mounts, including files that run on Windows"
+                }
             }
         }
         if plan.config.disposable_jobs_off {

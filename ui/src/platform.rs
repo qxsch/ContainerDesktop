@@ -6,7 +6,9 @@ use std::sync::OnceLock;
 pub fn is_mac() -> bool {
     static MAC: OnceLock<bool> = OnceLock::new();
     *MAC.get_or_init(|| {
-        web_sys::window()
+        // Unit tests run natively, without a window.
+        cfg!(target_arch = "wasm32")
+            && web_sys::window()
             .and_then(|w| w.navigator().user_agent().ok())
             .is_some_and(|agent| agent.contains("Macintosh") || agent.contains("Mac OS X"))
     })
@@ -15,6 +17,11 @@ pub fn is_mac() -> bool {
 /// The operating system's name.
 pub fn os() -> &'static str {
     if is_mac() { "macOS" } else { "Windows" }
+}
+
+/// The computer, as the owner of files, an account or a loopback address.
+pub fn host() -> &'static str {
+    if is_mac() { "Mac" } else { "Windows" }
 }
 
 /// The drive that holds the data disk.

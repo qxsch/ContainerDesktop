@@ -102,6 +102,8 @@ pub fn GpuOverviewCard() -> impl IntoView {
     gpu::watch_while(move || gpu.ready().is_some() && !store.stats_paused.get_untracked());
     move || match gpu.report.get() {
         Some(Ok(report)) if report.ready() => view! { <GpuLive report=report/> }.into_any(),
+        // A Mac's own engines run in a VM without an NVIDIA GPU, so there is nothing to look for; a remote engine may have one.
+        Some(Ok(report)) if report.status == GpuStatus::NotDetected && crate::platform::is_mac() && store.status.with(|s| s.endpoint.starts_with("unix://")) => ().into_any(),
         Some(Ok(report)) => view! { <GpuUnavailable report=report/> }.into_any(),
         Some(Err(message)) => view! { <div class="gpu-note warn">{message}</div> }.into_any(),
         None => ().into_any(),

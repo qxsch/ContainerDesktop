@@ -1323,9 +1323,9 @@ async fn real_guest_servers_are_discovered_forwarded_and_opted_out() -> Result<(
 }
 
 /// The real `cd-mcp`, with this test process as its broker on a private pipe.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[tokio::test]
-#[ignore = "requires WHP, CDSBX_RUNTIME, symlinks (Developer Mode) and cargo build -p cd-mcp"]
+#[ignore = "requires WHP or macOS, CDSBX_RUNTIME, symlinks (Developer Mode) and cargo build -p cd-mcp"]
 async fn real_cd_mcp_lists_calls_and_follows_guest_opt_outs() -> Result<()> {
     use std::{
         io::{BufRead, Write},
@@ -1415,17 +1415,31 @@ async fn real_cd_mcp_lists_calls_and_follows_guest_opt_outs() -> Result<()> {
         built.display()
     );
     let tmp = tempfile::tempdir()?;
-    // cd-mcp only trusts a broker that runs as the containerdesktop.exe next to it.
+    // cd-mcp only trusts a broker that runs as the containerdesktop(.exe) next to it.
     let bin = tmp.path().join("bin");
     std::fs::create_dir(&bin)?;
     let adapter = bin.join(cd_models::mcp::ADAPTER);
     std::fs::copy(&built, &adapter)?;
+    #[cfg(windows)]
     std::os::windows::fs::symlink_file(std::env::current_exe()?, bin.join("containerdesktop.exe"))
         .context("creating a symlink requires Developer Mode")?;
+    #[cfg(target_os = "macos")]
+    std::os::unix::fs::symlink(std::env::current_exe()?, bin.join("containerdesktop"))?;
 
     let b = real_broker(tmp.path())?;
     let name = "mcp-pipe".to_string();
     let id = start_real_sandbox(&b, "mcp-pipe-echo", &name)?;
+    // On macOS the socket is in the broker's folder, which cd-mcp looks for under HOME.
+    #[cfg(target_os = "macos")]
+    let home = {
+        let home = tempfile::tempdir_in("/tmp")?;
+        let app = home
+            .path()
+            .join("Library/Application Support/dev.qxsch.containerdesktop");
+        std::fs::create_dir_all(&app)?;
+        std::os::unix::fs::symlink(&b.dir, app.join("mcp"))?;
+        home
+    };
     // The pipe name derives from USERNAME; a running Container Desktop may own the real one.
     let user = std::env::var_os("USERNAME");
     std::env::set_var("USERNAME", format!("cd-e2e-{}", crate::random::<8>()?));
@@ -1434,25 +1448,28 @@ async fn real_cd_mcp_lists_calls_and_follows_guest_opt_outs() -> Result<()> {
     let result = async {
         let server = real_handover(&b, tmp.path(), &name, &id, &adapter)?;
         tokio::time::sleep(Duration::from_millis(500)).await;
-        let mut child =
-            std::process::Command::new(server["command"].as_str().context("missing command")?)
-                .args(
-                    server["args"]
-                        .as_array()
-                        .context("missing args")?
-                        .iter()
-                        .filter_map(Value::as_str),
-                )
-                .env(
-                    "CD_MCP_TOKEN",
-                    server["env"]["CD_MCP_TOKEN"]
-                        .as_str()
-                        .context("missing token")?,
-                )
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()?;
+        let mut command =
+            std::process::Command::new(server["command"].as_str().context("missing command")?);
+        #[cfg(target_os = "macos")]
+        command.env("HOME", home.path());
+        let mut child = command
+            .args(
+                server["args"]
+                    .as_array()
+                    .context("missing args")?
+                    .iter()
+                    .filter_map(Value::as_str),
+            )
+            .env(
+                "CD_MCP_TOKEN",
+                server["env"]["CD_MCP_TOKEN"]
+                    .as_str()
+                    .context("missing token")?,
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
         let mut stderr = child.stderr.take().context("missing stderr")?;
         let errors = std::thread::spawn(move || {
             let mut text = String::new();
