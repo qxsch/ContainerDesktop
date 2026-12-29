@@ -1,4 +1,5 @@
 # Files that run inside the Linux backend need LF line endings, whatever the checkout's Git settings are.
 backend/Dockerfile text eol=lf
+backend/macos/cd-provision text eol=lf
 backend/rootfs/** text eol=lf
 *.sh text eol=lf

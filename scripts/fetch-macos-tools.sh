@@ -3,6 +3,7 @@
 #
 #   backend/manifest.json            what the app reads to find and check the rest
 #   backend/guest/cd-provision       the guest's setup script (backend/macos/cd-provision)
+#   backend/guest/cd-snapshot, *.deb the snapshot helper and Debian data disk tools
 #   backend/guest/docker-<v>.tgz     Docker's static Linux engine, installed in the VM at every boot
 #   backend/<image>.qcow2            the VM's system, only with --bundle-image (otherwise the app downloads it once
 #                                    and checks it against the SHA-512 in the manifest)
@@ -81,6 +82,11 @@ mkdir -p "$output"/{backend/guest,bin/cli-plugins,lima/bin,lima/share/lima,licen
 engine="docker-$docker.tgz"
 fetch "https://download.docker.com/linux/static/stable/$linux/docker-$docker.tgz" "$engine_sha" "$output/backend/guest/$engine"
 install -m 0755 "$root/backend/macos/cd-provision" "$output/backend/guest/cd-provision"
+install -m 0755 "$root/backend/rootfs/usr/local/sbin/cd-snapshot" "$output/backend/guest/cd-snapshot"
+for pkg in btrfs-progs liblzo2-2 libreiserfscore0t64; do
+  path=$(v "macos.dataTools.$pkg.path")
+  fetch "https://deb.debian.org/debian/pool/main/${path}_${debian}.deb" "$(v "macos.dataTools.$pkg.${arch}Sha256")" "$output/backend/guest/$pkg.deb"
+done
 
 image_file=null
 if [ "$bundle_image" = 1 ]; then
@@ -174,6 +180,10 @@ Debian 13 cloud image $image_release ($debian)
   image     $image_url
   sources   https://snapshot.debian.org/
   manifest  https://cloud.debian.org/images/cloud/trixie/$image_release/$(basename "$image_name" .qcow2).json
+Debian 13 data disk utilities and libraries (copyright files inside each package under /usr/share/doc)
+  https://sources.debian.org/src/btrfs-progs/6.14-1/
+  https://sources.debian.org/src/lzo2/2.10-3/
+  https://sources.debian.org/src/reiserfsprogs/1%3A3.6.27-9/
 EOF
 
 ( cd "$output" && find . -type f | sort | while read -r f; do printf '%-70s %8s\n' "$f" "$(du -h "$f" | cut -f1)"; done )

@@ -4,6 +4,7 @@
 
 pub mod archive;
 pub mod backup;
+mod capture;
 pub mod jobs;
 pub mod policy;
 pub mod quiesce;
@@ -72,6 +73,7 @@ struct Inner {
     gate: Arc<Semaphore>,
     journals: Mutex<HashMap<String, Journal>>,
     ready: tokio::sync::Mutex<HashSet<String>>,
+    reaped: Mutex<HashSet<String>>,
     edits: Mutex<HashMap<(String, String), Instant>>,
     running: Mutex<HashSet<(String, String, bool)>>,
     files: Mutex<()>,
@@ -112,6 +114,7 @@ impl Volumes {
             gate: Arc::new(Semaphore::new(PARALLEL_JOBS)),
             journals: Mutex::new(HashMap::new()),
             ready: tokio::sync::Mutex::new(HashSet::new()),
+            reaped: Mutex::new(HashSet::new()),
             edits: Mutex::new(HashMap::new()),
             running: Mutex::new(HashSet::new()),
             files: Mutex::new(()),
@@ -126,6 +129,13 @@ impl Volumes {
     pub async fn ensure(&self, engine: &Engine) -> Env {
         let env = self.env(engine);
         let mut ready = self.0.ready.lock().await;
+        let reap = {
+            let mut reaped = self.0.reaped.lock().unwrap();
+            !reaped.contains(&env.scope) && crate::backend::owns(&engine.endpoint) && reaped.insert(env.scope.clone())
+        };
+        if reap {
+            self.reap_snapshots(&engine.endpoint);
+        }
         if ready.insert(env.scope.clone()) {
             let recovered = quiesce::recover(engine, &env.journal()).await;
             let copies = env.discard_incomplete().await;
@@ -143,6 +153,18 @@ impl Volumes {
             }
         }
         env
+    }
+
+    /// A killed app can leave snapshots in an engine that kept running. The engine only removes them when it restarts.
+    fn reap_snapshots(&self, endpoint: &str) {
+        let jobs = self.0.jobs.clone();
+        let endpoint = endpoint.to_string();
+        tokio::spawn(async move {
+            let args = || std::iter::once("reap".to_string()).chain(jobs.running_ids().into_iter().filter(|id| util::is_id(id))).collect();
+            if let Err(e) = crate::backend::snapshot_command_with(&endpoint, args).await {
+                eprintln!("Leftover volume snapshots will be removed when the engine restarts: {e:#}");
+            }
+        });
     }
 
     // ------------------------------------------------------------ jobs

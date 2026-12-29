@@ -37,7 +37,7 @@ const DATA_MOUNT: &str = "/mnt/lima-cd-data";
 const GUEST_MOUNT: &str = "/opt/container-desktop";
 const PROVISION: &str = "cd-provision";
 /// Bumped when the VM's configuration changes in a way that needs a new VM (the data disk stays).
-const TEMPLATE: u32 = 1;
+const TEMPLATE: u32 = 2;
 const GIB: u64 = 1 << 30;
 const INITIAL_DATA_LIMIT: u64 = 32 * GIB;
 /// The largest data disk this app makes: Lima's disks are files on the Mac's disk, so the drive limits them anyway.
@@ -402,7 +402,8 @@ fn lima_config(pkg: &Package, cpus: u32, memory_mb: u64, rosetta: bool) -> serde
             { "location": "/private/var/folders", "mountPoint": "/private/var/folders", "writable": true },
             { "location": guest_dir().to_string_lossy(), "mountPoint": GUEST_MOUNT, "writable": false },
         ],
-        "additionalDisks": [{ "name": DATA_DISK, "format": true, "fsType": "ext4" }],
+        // Lima runs before the guest has mkfs.btrfs and can't select the mount type of an older disk.
+        "additionalDisks": [{ "name": DATA_DISK, "format": false, "mount": false, "fsType": "btrfs" }],
         "containerd": { "system": false, "user": false },
         "ssh": { "loadDotSSHPubKeys": false },
         "provision": [{ "mode": "system", "script": provision }],
@@ -454,13 +455,17 @@ async fn sync_guest(pkg: &Package) -> Result<()> {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
-        let script = to.join(PROVISION);
-        let wanted = std::fs::read(from.join(PROVISION)).map_err(|e| anyhow!("could not read the backend files: {e}. Reinstall Container Desktop."))?;
-        if std::fs::read(&script).ok().as_deref() != Some(wanted.as_slice()) {
-            std::fs::write(&script, wanted)?;
-        }
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+        for name in [PROVISION, "cd-snapshot", "btrfs-progs.deb", "liblzo2-2.deb", "libreiserfscore0t64.deb"] {
+            let dest = to.join(name);
+            let wanted = std::fs::read(from.join(name)).map_err(|e| anyhow!("could not read the backend files: {e}. Reinstall Container Desktop."))?;
+            if std::fs::read(&dest).ok().as_deref() != Some(wanted.as_slice()) {
+                std::fs::write(&dest, wanted)?;
+            }
+            if name.starts_with("cd-") {
+                std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755))?;
+            }
+        }
         Ok(())
     })
     .await?
@@ -939,6 +944,8 @@ mod tests {
         assert_eq!(config["images"][0]["location"], "https://example.org/debian.qcow2");
         assert_eq!(config["images"][0]["digest"], "sha512:CD");
         assert_eq!(config["additionalDisks"][0]["name"], DATA_DISK);
+        assert_eq!(config["additionalDisks"][0]["format"], false);
+        assert_eq!(config["additionalDisks"][0]["mount"], false);
         assert_eq!(config["vmOpts"]["vz"]["rosetta"]["enabled"], true);
         assert_eq!(config["hostResolver"]["hosts"]["host.docker.internal"], "host.lima.internal");
         assert!(config["provision"][0]["script"].as_str().unwrap().contains(DATA_MOUNT));

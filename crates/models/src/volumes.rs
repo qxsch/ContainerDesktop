@@ -47,16 +47,16 @@ impl fmt::Debug for Secret {
 
 // ---------------------------------------------------------------- consistency
 
-/// Docker writer state observed during the copy. Other writers and application-level consistency cannot be inferred.
+/// Docker writer state at capture (the snapshot or, without one, the copy). Other writers and application-level consistency cannot be inferred.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum Consistency {
-    /// A plain filesystem copy. Writers may have changed files while it ran.
+    /// Writers may have been changing files at capture time.
     #[default]
     Live,
-    /// Containers writing to the volume were paused (frozen) during the copy.
+    /// Containers writing to the volume were paused (frozen) during capture.
     Paused,
-    /// Containers writing to the volume were stopped during the copy.
+    /// Containers writing to the volume were stopped during capture.
     Stopped,
     /// No active Docker writer was detected.
     Idle,
@@ -88,14 +88,14 @@ pub enum QuiesceMode {
     /// Copy while everything keeps running.
     #[default]
     None,
-    /// Freeze the containers that write to the volume while it is copied.
+    /// Freeze the containers that write to the volume during capture.
     Pause,
-    /// Stop the containers that write to the volume, copy, then start them again.
+    /// Stop the containers that write to the volume, capture, then start them again.
     Stop,
 }
 
 /// Commands run inside a container that has the volume mounted, so the application writes out what it holds in
-/// memory (`sync`, `redis-cli save`, `psql -c CHECKPOINT` …) before the copy and resumes after it.
+/// memory (`sync`, `redis-cli save`, `psql -c CHECKPOINT` …) before capture and resumes after it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct QuiesceHook {
     /// A container name or id from the volume's users.

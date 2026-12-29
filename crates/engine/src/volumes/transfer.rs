@@ -2,7 +2,7 @@
 
 use super::archive::{self, ChanReader, ChanWriter, Done, Report, Sink, ENGINE_STOPPED, LIMITS};
 use super::jobs::{Cancelled, JobCtx};
-use super::runner::{bind, patient, Helper};
+use super::runner::{patient, Bind, Helper};
 use crate::client::Engine;
 use anyhow::{anyhow, Result};
 use bollard::query_parameters as qp;
@@ -42,13 +42,13 @@ pub fn sha256_file(path: &Path, cancel: &AtomicBool) -> Result<String> {
 }
 
 /// Only remove an unfinished file if this operation actually created it.
-pub async fn write_archive(engine: &Engine, ctx: &JobCtx, volume: &bollard::models::Volume, path: &Path, compression: BackupCompression, encryption: &EncryptionSpec) -> Result<Done> {
+pub async fn write_archive(engine: &Engine, ctx: &JobCtx, source: Bind<'_>, path: &Path, compression: BackupCompression, encryption: &EncryptionSpec) -> Result<Done> {
     encryption.validate().map_err(|e| anyhow!(e))?;
     let sink = Sink::create(path, compression, encryption)?;
     ctx.reset_bytes(None);
     ctx.phase("Writing the archive");
     let outcome = async {
-        let helper = Helper::start(engine, ctx, &[bind(volume, "/vol", true)]).await?;
+        let helper = Helper::start(engine, ctx, &[source]).await?;
         let outcome = stream_out(engine, ctx, helper.id(), sink).await;
         helper.finish(ctx).await;
         outcome

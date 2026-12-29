@@ -29,6 +29,8 @@ The backend is a system disk (an ext4 file system in a VHDX) that the app regist
 | OpenSSH client | BSD | https://www.openssh.com |
 | iptables | GPL-2.0 | https://www.netfilter.org |
 | e2fsprogs (`mkfs.ext4`, `e2fsck`, `resize2fs`) | GPL-2.0, LGPL-2.0 (libraries), MIT (libuuid) | https://e2fsprogs.sourceforge.net |
+| btrfs-progs (`mkfs.btrfs`, `btrfs`) | GPL-2.0-or-later | https://github.com/kdave/btrfs-progs |
+| util-linux (`blkid`) | GPL-2.0-or-later, LGPL-2.1-or-later | https://github.com/util-linux/util-linux |
 | ca-certificates (Mozilla CA bundle) | MPL-2.0 | https://curl.se/docs/caextract.html |
 | xz, pigz | 0BSD / public domain, zlib | https://tukaani.org/xz/, https://zlib.net/pigz/ |
 
@@ -68,5 +70,6 @@ The macOS full edition's app bundle carries the software below in `Contents/Reso
 | Docker CLI (`bin/docker`), Compose and Buildx (`bin/cli-plugins`) | Apache-2.0 | https://github.com/docker/cli, https://github.com/docker/compose, https://github.com/docker/buildx | `licenses/macos/docker-cli`, `compose`, `buildx` |
 | docker-credential-osxkeychain | MIT | https://github.com/docker/docker-credential-helpers | `licenses/macos/docker-credential-helpers` (LICENSE) |
 | Docker Engine, containerd, runc, tini: the official static Linux build (`backend/guest/docker-<version>.tgz`), installed in the VM | Apache-2.0 (tini: MIT) | https://github.com/moby/moby, https://github.com/containerd/containerd, https://github.com/opencontainers/runc, https://github.com/krallin/tini | `licenses/macos/moby` (LICENSE, NOTICE) |
+| Debian data disk tools and dependencies (`backend/guest/*.deb`): btrfs-progs, liblzo2-2, libreiserfscore0t64 | GPL-2.0, GPL-2.0-or-later (see packages) | https://sources.debian.org/src/btrfs-progs/, https://sources.debian.org/src/lzo2/, https://sources.debian.org/src/reiserfsprogs/ | `/usr/share/doc/<package>/copyright` inside each package and in the VM |
 
 The VM's system is the Debian 13 cloud image named in `backend/versions.json`, downloaded from cloud.debian.org on the first start and checked against its SHA-512 (or bundled with `--bundle-image`). Its packages keep their Debian licenses (`/usr/share/doc/*/copyright` in the VM); QEMU's user-mode emulators (GPL-2.0) are installed in the VM from Debian's `qemu-user-binfmt` package.

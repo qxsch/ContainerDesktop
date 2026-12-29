@@ -229,7 +229,7 @@ impl Quiesce {
         }
         for (id, command) in self.after {
             if let Err(e) = run_hook(&self.engine, &id, &command).await {
-                ctx.warn(&format!("The command run after the copy failed: {e}"));
+                ctx.warn(&format!("The command run after capture failed: {e}"));
             }
         }
     }

@@ -137,6 +137,54 @@ fn runtime() -> &'static Mutex<Runtime> {
 /// One start, stop, reset or install at a time.
 static OPERATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+fn owned(endpoint: &str, bundled: bool, alive: bool) -> bool {
+    #[cfg(target_os = "macos")]
+    let matches = endpoint == imp::endpoint();
+    #[cfg(not(target_os = "macos"))]
+    let matches = endpoint == relay::PIPE_ENDPOINT;
+    bundled && alive && matches
+}
+
+pub(crate) fn owns(endpoint: &str) -> bool {
+    owned(endpoint, imp::is_bundled(), imp::is_alive())
+}
+
+fn guest_command() -> Result<tokio::process::Command> {
+    #[cfg(target_os = "macos")]
+    let cmd = {
+        let mut cmd = imp::lima_command(&imp::limactl().ok_or_else(|| anyhow::anyhow!("Lima unavailable"))?);
+        cmd.args(["shell", "--workdir", "/", DISTRO, "--", "sudo", "-n"]);
+        cmd
+    };
+    #[cfg(not(target_os = "macos"))]
+    let cmd = {
+        let mut cmd = distro::wsl();
+        cmd.args(["-d", DISTRO, "--user", "root", "--exec"]);
+        cmd
+    };
+    Ok(cmd)
+}
+
+/// Never run guest commands on behalf of an external Docker context, even if the backend changed mid-job.
+pub(crate) async fn snapshot_command(endpoint: &str, args: &[&str]) -> Result<String> {
+    snapshot_command_with(endpoint, || args.iter().map(|a| a.to_string()).collect()).await
+}
+
+/// Like [`snapshot_command`], but `args` runs under the lock, after any snapshot command that was already running.
+pub(crate) async fn snapshot_command_with(endpoint: &str, args: impl FnOnce() -> Vec<String>) -> Result<String> {
+    use anyhow::{ensure, Context};
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let _guard = OPERATION.lock().await;
+        ensure!(owns(endpoint), "The built-in engine is no longer running");
+        let args = args();
+        let output = guest_command()?.arg("/usr/local/sbin/cd-snapshot").args(&args).output().await?;
+        ensure!(output.status.success(), "Volume snapshot {} failed ({}): {}", args.first().map_or("command", String::as_str), output.status, String::from_utf8_lossy(&output.stderr).trim());
+        Ok(String::from_utf8(output.stdout)?.trim().to_string())
+    })
+    .await
+    .context("Volume snapshot command timed out")?
+}
+
 type Notifier = Box<dyn Fn() + Send + Sync>;
 static NOTIFIER: OnceLock<Notifier> = OnceLock::new();
 

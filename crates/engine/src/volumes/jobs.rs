@@ -164,6 +164,10 @@ impl Jobs {
         self.state.lock().unwrap().entries.iter().filter(|e| e.job.running()).count()
     }
 
+    pub(crate) fn running_ids(&self) -> Vec<String> {
+        self.state.lock().unwrap().entries.iter().filter(|e| e.job.running()).map(|e| e.job.id.clone()).collect()
+    }
+
     pub fn dismiss(&self, scope: &str, id: &str) -> Result<()> {
         let mut state = self.state.lock().unwrap();
         match state.entries.iter().position(|e| e.scope == scope && e.job.id == id) {

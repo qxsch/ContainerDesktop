@@ -85,11 +85,10 @@ release_emulators() {
 }
 
 # Mounts the data disk, found by its label, and binds the folders in DATA_DIRS to it. A folder the disk does not
-# have yet starts as a copy of the system's (the default daemon.json, for one). A disk that does not mount is
-# checked and repaired once.
+# have yet starts as a copy of the system's (the default daemon.json, for one).
 mount_data() {
   if ! mountpoint -q "$DATA_ROOT"; then
-    devices=$(blkid | grep -F "LABEL=\"$data_label\"" | cut -d: -f1)
+    devices=$(blkid -c /dev/null -t "LABEL=$data_label" -o device)
     count=$(printf '%s' "$devices" | grep -c .)
     if [ "$count" -eq 0 ]; then
       say "ERROR the data disk (label $data_label) is not attached to WSL"
@@ -100,23 +99,30 @@ mount_data() {
       exit 1
     fi
     mkdir -p "$DATA_ROOT"
-    # noinit_itable: the kernel would otherwise zero the disk's inode tables in the background, making the
-    # dynamic VHDX grow by gigabytes for nothing (a new one reads as zeros already).
-    if ! mount -t ext4 -o noatime,noinit_itable "$devices" "$DATA_ROOT" 2>/dev/null; then
-      say "checking the data disk"
-      e2fsck -p "$devices" > /var/log/data-disk-check.log 2>&1
-      if ! mount -t ext4 -o noatime,noinit_itable "$devices" "$DATA_ROOT" 2>> /var/log/data-disk-check.log; then
-        say "ERROR the data disk $devices does not mount, see /var/log/data-disk-check.log"
-        exit 1
-      fi
-    fi
-    # Container Desktop raises the disk's limit while the engine is off; the file system grows into the new space
-    # here, online. When it fills the disk already, resize2fs does nothing.
-    if resize2fs "$devices" > /var/log/data-disk-resize.log 2>&1; then
-      grep -q ' is now ' /var/log/data-disk-resize.log && say "the data disk grew to $(df -h "$DATA_ROOT" | awk 'NR == 2 { print $2 }')"
-    else
-      say "could not grow the data disk's file system, see /var/log/data-disk-resize.log"
-    fi
+    fs=$(blkid -p -o value -s TYPE "$devices") || { say "ERROR cannot identify $devices"; exit 1; }
+    case $fs in
+      btrfs)
+        mount -t btrfs -o noatime "$devices" "$DATA_ROOT" || { say "ERROR cannot mount Btrfs data disk $devices; check the disk and WSL kernel"; exit 1; }
+        btrfs filesystem resize max "$DATA_ROOT" > /var/log/data-disk-resize.log 2>&1 || say "could not grow the data disk, see /var/log/data-disk-resize.log"
+        ;;
+      ext4)
+        # noinit_itable avoids growing a sparse VHDX by zeroing already empty inode tables.
+        if ! mount -t ext4 -o noatime,noinit_itable "$devices" "$DATA_ROOT" 2>/dev/null; then
+          say "checking the data disk"
+          e2fsck -p "$devices" > /var/log/data-disk-check.log 2>&1
+          if ! mount -t ext4 -o noatime,noinit_itable "$devices" "$DATA_ROOT" 2>> /var/log/data-disk-check.log; then
+            say "ERROR the data disk $devices does not mount, see /var/log/data-disk-check.log"
+            exit 1
+          fi
+        fi
+        if resize2fs "$devices" > /var/log/data-disk-resize.log 2>&1; then
+          grep -q ' is now ' /var/log/data-disk-resize.log && say "the data disk grew to $(df -h "$DATA_ROOT" | awk 'NR == 2 { print $2 }')"
+        else
+          say "could not grow the data disk's file system, see /var/log/data-disk-resize.log"
+        fi
+        ;;
+      *) say "ERROR unsupported data disk file system: $fs"; exit 1 ;;
+    esac
   fi
   for dir in $DATA_DIRS; do
     mountpoint -q "$dir" && continue
@@ -128,6 +134,7 @@ mount_data() {
     mkdir -p "$dir"
     mount --bind "$kept" "$dir" || { say "ERROR could not bind $dir to the data disk"; exit 1; }
   done
+  /usr/local/sbin/cd-snapshot init >/var/log/data-snapshots.log 2>&1 || { say "ERROR could not prepare volume snapshots, see /var/log/data-snapshots.log"; exit 1; }
 }
 
 mkdir -p "$RUN_DIR" /var/run /var/lib/docker
