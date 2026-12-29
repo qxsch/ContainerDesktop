@@ -34,6 +34,7 @@ $Installers = (Resolve-Path $Installers).Path
 $Output = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Output)
 
 $repo = 'qxsch/ContainerDesktop'
+$privacyUrl = "https://github.com/$repo/blob/main/PRIVACY.md"
 $manifestVersion = '1.28.0'
 # winget-cli's JSON schemas for manifest 1.28.0, at the commit that last changed them.
 $schemaCommit = 'dafe5e7795c6b36e2a8cea86aa9fddec898df795'
@@ -199,6 +200,7 @@ $packages = foreach ($edition in $editions) {
             Publisher           = $publisher
             PublisherUrl        = 'https://github.com/qxsch'
             PublisherSupportUrl = "https://github.com/$repo/issues"
+            PrivacyUrl          = $privacyUrl
             Author              = $publisher
             PackageName         = $edition.PackageName
             PackageUrl          = "https://github.com/$repo"
@@ -227,13 +229,17 @@ $packages = foreach ($edition in $editions) {
             installer { "$id.installer.yaml" }
             defaultLocale { "$id.locale.en-US.yaml" }
         }
-        $text = @(
+        $lines = @(
             "# yaml-language-server: `$schema=https://aka.ms/winget-manifest.$type.$manifestVersion.schema.json"
             "# Created by scripts/winget/manifests.ps1 in https://github.com/$repo"
             ''
             ConvertTo-WingetYaml $manifest
-        ) -join "`n"
-        [IO.File]::WriteAllText((Join-Path $dir $file), "$text`n", [Text.UTF8Encoding]::new($false))
+        )
+        # The schema makes PrivacyUrl optional, but winget policy 1.5.1 applies to both editions.
+        if ($type -eq 'defaultLocale' -and $lines -cnotcontains "PrivacyUrl: $privacyUrl") {
+            throw "$file must link to the product privacy policy at $privacyUrl"
+        }
+        [IO.File]::WriteAllText((Join-Path $dir $file), ($lines -join "`n") + "`n", [Text.UTF8Encoding]::new($false))
     }
     Write-Host "$id $Version`: $dir"
     [ordered]@{ id = $id; version = $Version; path = "$id/$Version"; url = $entries[0].InstallerUrl; sha256 = $entries[0].InstallerSha256 }
