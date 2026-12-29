@@ -41,11 +41,12 @@ pub async fn fs_upload(
     name: String,
     base64: String,
 ) -> Result<(), String> {
+    let engine = state.engine()?;
     let data = base64::engine::general_purpose::STANDARD.decode(base64.as_bytes()).map_err(err)?;
     if data.len() > MAX_UPLOAD_BYTES {
         return Err(format!("files larger than {} MB are not supported for upload", MAX_UPLOAD_BYTES / (1024 * 1024)));
     }
-    state.engine()?.fs_upload(&target, &dir, &name, &data).await.map_err(err)
+    engine.fs_upload(&target, &dir, &name, &data).await.map_err(err)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -72,9 +73,9 @@ pub async fn fs_download(app: AppHandle, state: State<'_, AppState>, target: FsT
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn fs_close(state: State<'_, AppState>, target: FsTarget) -> Result<(), String> {
-    if let Ok(engine) = state.engine() {
-        engine.fs_close(&target).await;
+pub async fn fs_close(state: State<'_, AppState>, target: FsTarget, endpoint: String) -> Result<(), String> {
+    if let Some(engine) = state.manager.engine().filter(|e| e.endpoint == endpoint) {
+        engine.fs_close(&target).await.map_err(err)?;
     }
     Ok(())
 }

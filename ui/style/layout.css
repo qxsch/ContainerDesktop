@@ -369,6 +369,7 @@ button.nav-label:focus-visible .icon,
   animation: fade-in 0.2s;
 }
 .drawer {
+  container: drawer / inline-size;
   position: fixed;
   top: 0;
   right: 0;
@@ -428,6 +429,18 @@ button.nav-label:focus-visible .icon,
   flex: 1;
   min-width: 0;
 }
+.drawer-actions {
+  display: inline-flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+@container drawer (max-width: 540px) {
+  .drawer-head { flex-wrap: wrap; }
+  .drawer-actions { order: 1; flex-basis: 100%; justify-content: flex-start; }
+}
+.drawer > .tabs { flex: none; flex-wrap: wrap; gap: 2px; }
+.drawer > .tabs button { padding-inline: 8px; white-space: nowrap; }
 .drawer-head h2 {
   font-family: var(--font-display);
   font-size: 18px;

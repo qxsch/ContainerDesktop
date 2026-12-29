@@ -15,7 +15,8 @@
 #>
 [CmdletBinding()]
 param(
-  [string] $Output
+  [string] $Output,
+  [ValidateSet('x64', 'arm64')] [string] $Arch = 'x64'
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -30,6 +31,26 @@ $Output = (Resolve-Path $Output).Path
 $bin = Join-Path $Output 'bin'
 $plugins = Join-Path $bin 'cli-plugins'
 $licenses = Join-Path $Output 'licenses'
+$manifest = Join-Path $Output 'backend\manifest.json'
+if (Test-Path $manifest) {
+  $diskArch = (Get-Content $manifest -Raw | ConvertFrom-Json).arch
+  if (-not $diskArch) { $diskArch = 'x64' }
+  if ($diskArch -ne $Arch) { throw "The $diskArch system disk does not match the $Arch CLI. Build both for the same architecture." }
+}
+if ($Arch -eq 'arm64') {
+  if ((Test-Path (Join-Path $bin 'cdsbx.exe')) -or (Test-Path (Join-Path $bin 'cdsbx-runtime'))) {
+    throw 'The x64 cdsbx runtime cannot be bundled on Windows ARM64. Use a clean staging directory.'
+  }
+  $platform = 'aarch64'
+  $goArch = 'arm64'
+  $dockerHash = $versions.docker.windowsArm64ZipSha256
+  $hashKey = 'windowsArm64Sha256'
+} else {
+  $platform = 'x86_64'
+  $goArch = 'amd64'
+  $dockerHash = $versions.docker.windowsZipSha256
+  $hashKey = 'windowsSha256'
+}
 New-Item -ItemType Directory -Force $bin, $plugins, $licenses | Out-Null
 $work = Join-Path ([IO.Path]::GetTempPath()) ("cd-cli-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory -Force $work | Out-Null
@@ -47,7 +68,7 @@ function Get-Verified([string] $Url, [string] $Sha256, [string] $Path) {
 try {
   $docker = $versions.docker.version
   $zip = Join-Path $work 'docker.zip'
-  Get-Verified "https://download.docker.com/win/static/stable/x86_64/docker-$docker.zip" $versions.docker.windowsZipSha256 $zip
+  Get-Verified "https://download.docker.com/win/static/stable/$platform/docker-$docker.zip" $dockerHash $zip
   $archive = [IO.Compression.ZipFile]::OpenRead($zip)
   try {
     $entry = $archive.Entries | Where-Object { $_.FullName -eq 'docker/docker.exe' }
@@ -57,13 +78,13 @@ try {
   finally { $archive.Dispose() }
 
   $compose = $versions.compose.version
-  Get-Verified "https://github.com/docker/compose/releases/download/$compose/docker-compose-windows-x86_64.exe" $versions.compose.windowsSha256 (Join-Path $plugins 'docker-compose.exe')
+  Get-Verified "https://github.com/docker/compose/releases/download/$compose/docker-compose-windows-$platform.exe" $versions.compose.$hashKey (Join-Path $plugins 'docker-compose.exe')
 
   $buildx = $versions.buildx.version
-  Get-Verified "https://github.com/docker/buildx/releases/download/$buildx/buildx-$buildx.windows-amd64.exe" $versions.buildx.windowsSha256 (Join-Path $plugins 'docker-buildx.exe')
+  Get-Verified "https://github.com/docker/buildx/releases/download/$buildx/buildx-$buildx.windows-$goArch.exe" $versions.buildx.$hashKey (Join-Path $plugins 'docker-buildx.exe')
 
   $helper = $versions.credentialHelper.version
-  Get-Verified "https://github.com/docker/docker-credential-helpers/releases/download/$helper/docker-credential-wincred-$helper.windows-amd64.exe" $versions.credentialHelper.windowsSha256 (Join-Path $bin 'docker-credential-wincred.exe')
+  Get-Verified "https://github.com/docker/docker-credential-helpers/releases/download/$helper/docker-credential-wincred-$helper.windows-$goArch.exe" $versions.credentialHelper.$hashKey (Join-Path $bin 'docker-credential-wincred.exe')
 
   Copy-Item (Join-Path $root 'backend\THIRD-PARTY.md') (Join-Path $licenses 'THIRD-PARTY.md') -Force
   Copy-Item (Join-Path $root 'LICENSE') (Join-Path $licenses 'LICENSE') -Force

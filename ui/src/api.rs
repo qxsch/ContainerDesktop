@@ -94,6 +94,9 @@ pub async fn engine_info() -> Result<EngineInfo, String> {
 pub async fn list_contexts() -> Result<Vec<ContextInfo>, String> {
     call("list_contexts", &NoArgs {}).await
 }
+pub async fn selected_context() -> Result<String, String> {
+    call("selected_context", &NoArgs {}).await
+}
 pub async fn select_context(name: &str) -> Result<(), String> {
     #[derive(Serialize)]
     struct A<'a> {
@@ -129,12 +132,46 @@ pub async fn remove_image(id: &str, force: bool) -> Result<(), String> {
     }
     call("remove_image", &A { id, force }).await
 }
-pub async fn prune_images(all_unused: bool) -> Result<PruneResult, String> {
+pub async fn prune_images(all_unused: bool) -> Result<ImagePrune, String> {
     #[derive(Serialize)]
     struct A {
         all_unused: bool,
     }
     call("prune_images", &A { all_unused }).await
+}
+
+// ----- local image operations -----
+
+/// Starts pulling an image in the background; follow it with the `IMAGE_JOB` event.
+pub async fn image_pull(reference: &str) -> Result<ImageJob, String> {
+    call("image_pull", &serde_json::json!({ "reference": reference })).await
+}
+/// Asks for a file in a native dialog, then saves the images into it in the background. `None` when the dialog was cancelled.
+pub async fn image_save(images: &[String]) -> Result<Option<ImageJob>, String> {
+    call("image_save", &serde_json::json!({ "images": images })).await
+}
+/// Asks for an archive in a native dialog, then loads it in the background. `None` when the dialog was cancelled.
+pub async fn image_load() -> Result<Option<ImageJob>, String> {
+    call("image_load", &NoArgs {}).await
+}
+pub async fn image_jobs() -> Result<Vec<ImageJob>, String> {
+    call("image_jobs", &NoArgs {}).await
+}
+pub async fn image_job_cancel(id: &str) -> Result<(), String> {
+    call("image_job_cancel", &Id { id }).await
+}
+pub async fn image_job_dismiss(id: &str) -> Result<bool, String> {
+    call("image_job_dismiss", &Id { id }).await
+}
+/// Adds `target` as a tag of the image; `remove_old` names one of its tags to take off again (a rename).
+pub async fn image_retag(id: &str, target: &str, remove_old: Option<&str>) -> Result<Retagged, String> {
+    call("image_retag", &serde_json::json!({ "id": id, "target": target, "remove_old": remove_old })).await
+}
+pub async fn image_pins() -> Result<Vec<ImagePin>, String> {
+    call("image_pins", &NoArgs {}).await
+}
+pub async fn image_pin(id: &str, pinned: bool) -> Result<Vec<ImagePin>, String> {
+    call("image_pin", &serde_json::json!({ "id": id, "pinned": pinned })).await
 }
 pub async fn list_networks() -> Result<Vec<NetworkSummary>, String> {
     call("list_networks", &NoArgs {}).await
@@ -201,8 +238,20 @@ pub async fn open_url(url: &str) -> Result<(), String> {
 pub async fn inspect_image(id: &str) -> Result<ImageDetail, String> {
     call("inspect_image", &Id { id }).await
 }
-pub async fn image_layers(id: &str) -> Result<ImageLayers, String> {
-    call("image_layers", &Id { id }).await
+pub async fn image_efficiency(id: &str) -> Result<(ImageLayers, u64), String> {
+    call("image_efficiency", &Id { id }).await
+}
+pub async fn image_compare(id: &str, other: &str) -> Result<ImageComparison, String> {
+    call("image_compare", &serde_json::json!({ "id": id, "other": other })).await
+}
+pub async fn image_path_history(id: &str, path: &str) -> Result<Vec<PathRevision>, String> {
+    call("image_path_history", &serde_json::json!({ "id": id, "path": path })).await
+}
+pub async fn image_text_pair(id: &str, other: &str, path: &str, left_layer: Option<u32>, right_layer: Option<u32>) -> Result<(Option<String>, Option<String>), String> {
+    call("image_text_pair", &serde_json::json!({ "id": id, "other": other, "path": path, "left_layer": left_layer, "right_layer": right_layer })).await
+}
+pub async fn image_analysis_tool(id: &str, other: Option<&str>, tool: &str) -> Result<String, String> {
+    call("image_analysis_tool", &serde_json::json!({ "id": id, "other": other, "tool": tool })).await
 }
 pub async fn fs_list(target: &FsTarget, path: &str) -> Result<FsListing, String> {
     call("fs_list", &serde_json::json!({ "target": target, "path": path })).await
@@ -228,8 +277,8 @@ pub async fn fs_rename(target: &FsTarget, from: &str, to: &str) -> Result<(), St
 pub async fn fs_download(target: &FsTarget, path: &str) -> Result<String, String> {
     call("fs_download", &serde_json::json!({ "target": target, "path": path })).await
 }
-pub async fn fs_close(target: &FsTarget) -> Result<(), String> {
-    call("fs_close", &serde_json::json!({ "target": target })).await
+pub async fn fs_close(target: &FsTarget, endpoint: &str) -> Result<(), String> {
+    call("fs_close", &serde_json::json!({ "target": target, "endpoint": endpoint })).await
 }
 pub async fn reveal_path(path: &str) -> Result<(), String> {
     call("reveal_path", &serde_json::json!({ "path": path })).await
@@ -258,9 +307,79 @@ pub async fn list_volumes() -> Result<Vec<VolumeSummary>, String> {
 pub async fn create_volume(request: &VolumeCreate) -> Result<String, String> {
     call("create_volume", &serde_json::json!({ "request": request })).await
 }
+// ----- volume recovery and backups; the starting commands return a job id, the progress arrives on `events::VOLUME_JOB` -----
+
+pub async fn volume_users(volume: &str) -> Result<Vec<VolumeUser>, String> {
+    call("volume_users", &serde_json::json!({ "volume": volume })).await
+}
+pub async fn volume_jobs() -> Result<Vec<VolumeJob>, String> {
+    call("volume_jobs", &NoArgs {}).await
+}
+pub async fn volume_job_cancel(id: &str) -> Result<(), String> {
+    call("volume_job_cancel", &Id { id }).await
+}
+pub async fn volume_job_dismiss(id: &str) -> Result<(), String> {
+    call("volume_job_dismiss", &Id { id }).await
+}
+pub async fn volume_clone(request: &CloneRequest) -> Result<String, String> {
+    call("volume_clone", &serde_json::json!({ "request": request })).await
+}
+pub async fn volume_savepoint_create(request: &SavePointRequest) -> Result<String, String> {
+    call("volume_savepoint_create", &serde_json::json!({ "request": request })).await
+}
+pub async fn volume_savepoints() -> Result<Vec<SavePoint>, String> {
+    call("volume_savepoints", &NoArgs {}).await
+}
+pub async fn volume_savepoint_delete(id: &str) -> Result<(), String> {
+    call("volume_savepoint_delete", &Id { id }).await
+}
+/// Restores a save point, a backup or a file into a volume. Also imports files.
+pub async fn volume_restore(request: &RestoreRequest) -> Result<String, String> {
+    call("volume_restore", &serde_json::json!({ "request": request })).await
+}
+pub async fn volume_export(request: &ExportRequest) -> Result<String, String> {
+    call("volume_export", &serde_json::json!({ "request": request })).await
+}
+pub async fn volume_backup_create(request: &BackupRequest) -> Result<String, String> {
+    call("volume_backup_create", &serde_json::json!({ "request": request })).await
+}
+pub async fn volume_backups() -> Result<Vec<BackupRecord>, String> {
+    call("volume_backups", &NoArgs {}).await
+}
+pub async fn volume_backup_delete(id: &str) -> Result<(), String> {
+    call("volume_backup_delete", &Id { id }).await
+}
+pub async fn volume_backup_dir() -> Result<String, String> {
+    call("volume_backup_dir", &NoArgs {}).await
+}
+pub async fn volume_policy_get(volume: &str) -> Result<PolicyView, String> {
+    call("volume_policy_get", &serde_json::json!({ "volume": volume })).await
+}
+pub async fn volume_policy_set(policy: &VolumePolicy) -> Result<PolicyView, String> {
+    call("volume_policy_set", &serde_json::json!({ "policy": policy })).await
+}
+pub async fn volume_policy_run(volume: &str, plan: PlanKind) -> Result<String, String> {
+    call("volume_policy_run", &serde_json::json!({ "volume": volume, "plan": plan })).await
+}
+pub async fn volume_keypair() -> Result<KeyPair, String> {
+    call("volume_keypair", &NoArgs {}).await
+}
+
 /// Pulls the image first when the engine does not have it; `events::PULL` tells how far that is.
-pub async fn create_container(request: &ContainerCreate) -> Result<ContainerCreated, String> {
-    call("create_container", &serde_json::json!({ "request": request })).await
+pub async fn create_container(request: &ContainerCreate, request_id: u32) -> Result<ContainerCreated, String> {
+    call("create_container", &serde_json::json!({ "request": request, "request_id": request_id })).await
+}
+pub async fn container_template(id: &str) -> Result<ContainerTemplate, String> {
+    call("container_template", &Id { id }).await
+}
+pub async fn edit_container(request: &ContainerEdit, request_id: u32) -> Result<ContainerCreated, String> {
+    call("edit_container", &serde_json::json!({ "request": request, "request_id": request_id })).await
+}
+pub async fn commit_container(id: &str, reference: &str) -> Result<String, String> {
+    call("commit_container", &serde_json::json!({ "id": id, "reference": reference })).await
+}
+pub async fn export_container(id: &str) -> Result<String, String> {
+    call("export_container", &Id { id }).await
 }
 
 // ----- networks -----
@@ -378,8 +497,44 @@ pub async fn kube_scale(namespace: &str, name: &str, replicas: u32) -> Result<()
 pub async fn kube_pod_logs(namespace: &str, pod: &str, tail: u32) -> Result<String, String> {
     call("kube_pod_logs", &serde_json::json!({ "namespace": namespace, "pod": pod, "tail": tail })).await
 }
-pub async fn kube_apply(yaml: &str) -> Result<String, String> {
-    call("kube_apply", &serde_json::json!({ "yaml": yaml })).await
+pub async fn kube_apply(target: Option<&KubeObject>, yaml: &str, preview: bool) -> Result<String, String> {
+    call("kube_apply", &serde_json::json!({ "target": target, "yaml": yaml, "preview": preview })).await
+}
+pub async fn kube_discover() -> Result<Vec<KubeResource>, String> {
+    call("kube_discover", &NoArgs {}).await
+}
+pub async fn kube_browse(resource: &str, namespace: &str) -> Result<Vec<KubeRow>, String> {
+    call("kube_browse", &serde_json::json!({ "resource": resource, "namespace": namespace })).await
+}
+pub async fn kube_inspect(target: &KubeObject, view: KubeView) -> Result<String, String> {
+    call("kube_inspect", &serde_json::json!({ "target": target, "view": view })).await
+}
+pub async fn kube_metrics() -> Result<Vec<KubeUsage>, String> {
+    call("kube_metrics", &NoArgs {}).await
+}
+pub async fn kube_terminal(target: &PodShell, cols: u32, rows: u32) -> Result<String, String> {
+    call("kube_terminal", &serde_json::json!({ "target": target, "cols": cols, "rows": rows })).await
+}
+pub async fn kube_forward_start(request: &KubeForward) -> Result<(), String> {
+    call("kube_forward_start", &serde_json::json!({ "request": request })).await
+}
+pub async fn kube_forward_list() -> Result<Vec<ForwardStatus>, String> {
+    call("kube_forward_list", &NoArgs {}).await
+}
+pub async fn kube_forward_stop(local: u16) -> Result<(), String> {
+    call("kube_forward_stop", &serde_json::json!({ "local": local })).await
+}
+pub async fn helm_repos() -> Result<Vec<HelmRepo>, String> {
+    call("helm_repos", &NoArgs {}).await
+}
+pub async fn helm_search(query: &str) -> Result<Vec<HelmChart>, String> {
+    call("helm_search", &serde_json::json!({ "query": query })).await
+}
+pub async fn helm_repo_change(change: &HelmRepoChange) -> Result<(), String> {
+    call("helm_repo_change", &serde_json::json!({ "change": change })).await
+}
+pub async fn helm_change(name: &str, namespace: &str, change: &HelmChange) -> Result<(), String> {
+    call("helm_change", &serde_json::json!({ "name": name, "namespace": namespace, "change": change })).await
 }
 pub async fn kube_load_image(image: &str) -> Result<String, String> {
     call("kube_load_image", &serde_json::json!({ "image": image })).await
@@ -425,6 +580,12 @@ pub async fn get_prefs() -> Result<AppPrefs, String> {
 }
 pub async fn set_prefs(prefs: &AppPrefs) -> Result<(), String> {
     call("set_prefs", &serde_json::json!({ "prefs": prefs })).await
+}
+pub async fn get_launch_at_login() -> Result<bool, String> {
+    call("get_launch_at_login", &NoArgs {}).await
+}
+pub async fn set_launch_at_login(enabled: bool) -> Result<bool, String> {
+    call("set_launch_at_login", &serde_json::json!({ "enabled": enabled })).await
 }
 
 // ----- diagnostics and image insights -----

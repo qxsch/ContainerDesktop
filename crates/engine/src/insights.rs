@@ -1,11 +1,10 @@
 use crate::client::Engine;
 use anyhow::{anyhow, Result};
 use cd_models::{
-    DiagnosticStep, GraphEdge, GraphNode, HelmRelease, HelmReleaseRevision, HelmToolStatus,
+    DiagnosticStep, GraphEdge, GraphNode,
     NetworkDiagnostic, ResourceGraph,
 };
 use serde_json::Value;
-use std::process::Stdio;
 use std::time::Instant;
 
 impl Engine {
@@ -305,7 +304,7 @@ impl Engine {
         let mut documents = Vec::new();
         for resources in [
             "namespaces,services,pods,persistentvolumeclaims",
-            "deployments,replicasets,statefulsets,daemonsets",
+            "deployments,replicasets,statefulsets,daemonsets,jobs,cronjobs",
             "ingresses",
             "endpointslices",
         ] {
@@ -594,78 +593,4 @@ impl Engine {
             .dedup_by(|a, b| a.source == b.source && a.target == b.target && a.kind == b.kind);
         Ok(graph)
     }
-}
-
-fn helm_command() -> tokio::process::Command {
-    let mut command = tokio::process::Command::new("helm");
-    command
-        .env("KUBECONFIG", crate::kube::own_kubeconfig_path())
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
-    command
-}
-
-pub async fn helm_status() -> HelmToolStatus {
-    match helm_command().args(["version", "--short"]).output().await {
-        Ok(output) if output.status.success() => HelmToolStatus {
-            installed: true,
-            version: String::from_utf8_lossy(&output.stdout).trim().to_string(),
-            error: String::new(),
-        },
-        Ok(output) => HelmToolStatus {
-            installed: true,
-            version: String::new(),
-            error: String::from_utf8_lossy(&output.stderr).trim().to_string(),
-        },
-        Err(error) => HelmToolStatus {
-            installed: false,
-            version: String::new(),
-            error: error.to_string(),
-        },
-    }
-}
-
-pub async fn helm_list(namespace: Option<&str>) -> Result<Vec<HelmRelease>> {
-    let mut command = helm_command();
-    command.arg("list");
-    if let Some(namespace) = namespace.filter(|value| !value.is_empty()) {
-        command.args(["--namespace", namespace]);
-    } else {
-        command.arg("--all-namespaces");
-    }
-    command.args(["--output", "json", "--max", "1000"]);
-    let output = command.output().await?;
-    if !output.status.success() {
-        return Err(anyhow!(
-            "{}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    Ok(serde_json::from_slice(&output.stdout)?)
-}
-
-pub async fn helm_history(name: &str, namespace: &str) -> Result<Vec<HelmReleaseRevision>> {
-    if name.is_empty() || namespace.is_empty() {
-        return Err(anyhow!("a release and namespace are required"));
-    }
-    let output = helm_command()
-        .args([
-            "history",
-            name,
-            "--namespace",
-            namespace,
-            "--output",
-            "json",
-            "--max",
-            "1000",
-        ])
-        .output()
-        .await?;
-    if !output.status.success() {
-        return Err(anyhow!(
-            "{}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    Ok(serde_json::from_slice(&output.stdout)?)
 }

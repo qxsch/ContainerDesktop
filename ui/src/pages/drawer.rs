@@ -2,9 +2,10 @@ use crate::api;
 use crate::charts::{self, Series};
 use crate::components::*;
 use crate::fmt;
+use crate::pages::debug_shell::ContainerTerminal;
 use crate::pages::files::FileBrowser;
+use crate::pages::gpu::GpuStatsSection;
 use crate::pages::logs::{LogSource, LogViewer};
-use crate::pages::terminal::TerminalView;
 use crate::store::*;
 use cd_models::*;
 use leptos::prelude::*;
@@ -36,6 +37,7 @@ fn DrawerBody(id: String) -> impl IntoView {
         Some("files") => Tab::Files,
         Some("logs") => Tab::Logs,
         Some("connections") => Tab::Connections,
+        Some("config") => Tab::Config,
         _ => Tab::Overview,
     };
     store.drawer_tab.set(None);
@@ -55,7 +57,7 @@ fn DrawerBody(id: String) -> impl IntoView {
             leptos::task::spawn_local(async move {
                 let result = api::inspect_container(&id).await;
                 if store.drawer.get_untracked().as_deref() == Some(id.as_str()) {
-                    detail.set(Some(result));
+                    detail.try_set(Some(result));
                 }
             });
         });
@@ -106,7 +108,7 @@ fn DrawerBody(id: String) -> impl IntoView {
         (Tab::Topology, "Topology"),
         (Tab::Config, "Config"),
     ];
-    let (id_overview, id_logs, id_stats, id_config, id_term, id_files, id_topology) = (id.clone(), id.clone(), id.clone(), id.clone(), id.clone(), id.clone(), id.clone());
+    let (id_overview, id_logs, id_stats, id_term, id_files, id_topology) = (id.clone(), id.clone(), id.clone(), id.clone(), id.clone(), id.clone());
     let id_conns = id.clone();
     let running = Signal::derive(move || summary.get().map(|c| c.state == "running").unwrap_or(false));
 
@@ -122,7 +124,7 @@ fn DrawerBody(id: String) -> impl IntoView {
                     <h2>{move || summary.get().map(|c| c.name).unwrap_or_else(|| "Container".to_string())}</h2>
                     <div class="sub">{move || summary.get().map(|c| format!("{} · {}", c.image, short_id(&c.id))).unwrap_or_default()}</div>
                 </div>
-                <span style="display:inline-flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">{actions}</span>
+                <span class="drawer-actions">{actions}</span>
                 <button class="btn ghost icon-only" title="Close (Esc)" on:click=close><Icon name="x" size=18/></button>
             </div>
             <div class="tabs">
@@ -138,12 +140,12 @@ fn DrawerBody(id: String) -> impl IntoView {
                 {move || match tab.get() {
                     Tab::Overview => view! { <OverviewTab id=id_overview.clone() summary=summary detail=detail/> }.into_any(),
                     Tab::Logs => view! { <LogViewer source=LogSource::Container(id_logs.clone())/> }.into_any(),
-                    Tab::Terminal => view! { <TerminalView id=id_term.clone() running=running/> }.into_any(),
+                    Tab::Terminal => view! { <ContainerTerminal id=id_term.clone() running=running/> }.into_any(),
                     Tab::Files => view! { <FileBrowser base=FsTarget::Container { id: id_files.clone() }/> }.into_any(),
                     Tab::Stats => view! { <StatsTab id=id_stats.clone()/> }.into_any(),
                     Tab::Connections => view! { <ConnectionsTab id=id_conns.clone() summary=summary/> }.into_any(),
                     Tab::Topology => view! { <TopologyTab id=id_topology.clone() summary=summary/> }.into_any(),
-                    Tab::Config => view! { <ConfigTab id=id_config.clone() detail=detail/> }.into_any(),
+                    Tab::Config => view! { <ConfigTab summary=summary detail=detail/> }.into_any(),
                 }}
             </div>
         </aside>
@@ -284,9 +286,11 @@ fn OverviewTab(id: String, summary: Memo<Option<ContainerSummary>>, detail: RwSi
 }
 
 #[component]
-fn ConfigTab(id: String, detail: RwSignal<Option<Result<ContainerDetail, String>>>) -> impl IntoView {
-    let _ = id;
+fn ConfigTab(summary: Memo<Option<ContainerSummary>>, detail: RwSignal<Option<Result<ContainerDetail, String>>>) -> impl IntoView {
     view! {
+        <div class="container-config-actions">
+            {move || summary.get().map(|c| crate::pages::lifecycle::actions(c, false))}
+        </div>
         {detail_state(detail)}
         {move || detail.get().and_then(|r| r.ok()).map(|d| view! {
             <div class="section-title">"Environment"</div>
@@ -536,6 +540,7 @@ fn mini_chart(title: &'static str, current: String, series: Vec<(String, Vec<f64
 #[component]
 fn StatsTab(id: String) -> impl IntoView {
     let store = expect_context::<Store>();
+    let gpu_id = id.clone();
     let ncpu = move || store.status.with(|s| s.info.as_ref().map(|i| i.ncpu).unwrap_or(1)).max(1) as f64;
     view! {
         {move || {
@@ -559,5 +564,6 @@ fn StatsTab(id: String) -> impl IntoView {
                 </div>
             }.into_any()
         }}
+        <div class="gpu-stats"><GpuStatsSection id=gpu_id/></div>
     }
 }

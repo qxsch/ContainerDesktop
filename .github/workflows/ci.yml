@@ -49,6 +49,36 @@ jobs:
       - name: Check the UI (wasm)
         run: cargo check -p cd-ui --target wasm32-unknown-unknown --locked
 
+  # Build the UI edition first, before staging the ARM64 disk and Docker tools for the full installer.
+  windows-arm64:
+    name: Windows ARM64 installers
+    needs: rootfs
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-windows
+      - run: rustup target add aarch64-pc-windows-msvc
+      - run: cargo tauri build --ci --target aarch64-pc-windows-msvc
+      - name: Check the native ARM64 installer and its payload
+        shell: pwsh
+        run: |
+          $built = @(Get-ChildItem target/aarch64-pc-windows-msvc/release/bundle/msi/*.msi)
+          if ($built.Count -ne 1) { throw "Expected one MSI, found: $($built.Name -join ', ')" }
+          ./scripts/check-arm64-msi.ps1 -Path $built[0].FullName
+      - uses: actions/download-artifact@v4
+        with:
+          name: backend-rootfs-arm64
+          path: backend/dist
+      - name: Build and verify the native ARM64 full installer
+        shell: pwsh
+        run: |
+          ./scripts/fetch-cli-tools.ps1 -Arch arm64 -Output backend/dist
+          cargo tauri build --ci --target aarch64-pc-windows-msvc --config src-tauri/tauri.full.conf.json --config src-tauri/tauri.full.arm64.conf.json
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $built = @(Get-ChildItem target/aarch64-pc-windows-msvc/release/bundle/msi/*.msi)
+          if ($built.Count -ne 1) { throw "Expected one MSI, found: $($built.Name -join ', ')" }
+          ./scripts/check-arm64-msi.ps1 -Path $built[0].FullName -Edition full
+
   # The macOS editions: the same code, with the Lima backend of the full edition instead of WSL.
   macos:
     name: Tests (macOS)
@@ -93,8 +123,12 @@ jobs:
   # Dockerfile itself checks that what the app relies on (cd-init, the engine, the data disk tools, the emulators) is
   # in the root file system.
   rootfs:
-    name: Backend system disk
-    runs-on: ubuntu-latest
+    name: Backend system disk (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, arm64]
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -107,7 +141,7 @@ jobs:
 
       - name: Build the system disk
         shell: pwsh
-        run: ./backend/build-rootfs.ps1 -Output backend/dist/backend
+        run: ./backend/build-rootfs.ps1 -Arch ${{ matrix.arch }} -Output backend/dist/backend
 
       - name: Check the manifest and the disk
         shell: bash
@@ -115,6 +149,7 @@ jobs:
         run: |
           cat manifest.json
           [ "$(jq -r .format manifest.json)" = 2 ] || { echo "manifest format is not 2"; exit 1; }
+          [ "$(jq -r .arch manifest.json)" = '${{ matrix.arch }}' ] || { echo "wrong disk architecture"; exit 1; }
           disk=$(jq -r .system manifest.json)
           echo "$(jq -r .sha256 manifest.json)  $disk" | sha256sum -c -
           sig=$(gzip -dc "$disk" | head -c 8 || true)
@@ -139,3 +174,11 @@ jobs:
           grep -q '^  upstream  https://github.com/tonistiigi/binfmt/archive/[0-9a-f]*\.tar\.gz$' "$sources"
           if grep '^  [a-z]' "$sources" | grep -v '^  [a-z]*  *\(https\?\|ftp\)://[^ ]*$'; then echo "not a link"; exit 1; fi
           echo "sources.txt: $(grep -c '^  [a-z]' "$sources") links, $(wc -c < "$sources") bytes"
+
+      - uses: actions/upload-artifact@v4
+        if: matrix.arch == 'arm64'
+        with:
+          name: backend-rootfs-arm64
+          path: backend/dist/
+          if-no-files-found: error
+          retention-days: 1

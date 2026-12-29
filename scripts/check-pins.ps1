@@ -24,10 +24,10 @@ $pins = Get-Content $Versions -Raw | ConvertFrom-Json
 $lines = Get-Content $Versions
 
 $checks = @(
-    @{ Name = 'WSL'; Section = 'wsl'; Repo = 'microsoft/WSL'; Pinned = $pins.wsl.version; Asset = { param($v) "wsl.$v.0.x64.msi" }; Keys = 'wsl.version, wsl.x64MsiSha256' }
+    @{ Name = 'WSL'; Section = 'wsl'; Repo = 'microsoft/WSL'; Pinned = $pins.wsl.version; Asset = { param($v) "wsl.$v.0.x64.msi" }; Arm = { param($v) "wsl.$v.0.arm64.msi" }; Keys = 'wsl.version, wsl.x64MsiSha256, wsl.arm64MsiSha256' }
     @{ Name = 'Trivy'; Section = 'trivy'; Repo = 'aquasecurity/trivy'; Pinned = $pins.scanners.trivy.version; Asset = { param($v) "trivy_${v}_windows-64bit.zip" }; Keys = 'scanners.trivy.version, scanners.trivy.windowsZipSha256'; Mac = { param($v) "trivy_${v}_macOS-ARM64.tar.gz", "trivy_${v}_macOS-64bit.tar.gz" } }
     @{ Name = 'Grype'; Section = 'grype'; Repo = 'anchore/grype'; Pinned = $pins.scanners.grype.version; Asset = { param($v) "grype_${v}_windows_amd64.zip" }; Keys = 'scanners.grype.version, scanners.grype.windowsZipSha256'; Mac = { param($v) "grype_${v}_darwin_arm64.tar.gz", "grype_${v}_darwin_amd64.tar.gz" } }
-    @{ Name = 'Syft'; Section = 'syft'; Repo = 'anchore/syft'; Pinned = $pins.scanners.syft.version; Asset = { param($v) "syft_${v}_windows_amd64.zip" }; Keys = 'scanners.syft.version, scanners.syft.windowsZipSha256'; Mac = { param($v) "syft_${v}_darwin_arm64.tar.gz", "syft_${v}_darwin_amd64.tar.gz" } }
+    @{ Name = 'Syft'; Section = 'syft'; Repo = 'anchore/syft'; Pinned = $pins.scanners.syft.version; Asset = { param($v) "syft_${v}_windows_amd64.zip" }; Arm = { param($v) "syft_${v}_windows_arm64.zip" }; Keys = 'scanners.syft.version, scanners.syft.windowsZipSha256, scanners.syft.windowsArm64ZipSha256'; Mac = { param($v) "syft_${v}_darwin_arm64.tar.gz", "syft_${v}_darwin_amd64.tar.gz" } }
 )
 
 function ConvertTo-Version([string]$text) {
@@ -98,6 +98,11 @@ foreach ($check in $checks) {
             $details += $(if ($sha) { "- SHA-256 (as published by GitHub): ``$sha``" } else { '- SHA-256: GitHub publishes no digest for this asset; take it from the release checksums.' })
         } else {
             $details += "- The release has no asset named ``$asset``; the download URL pattern may have changed."
+        }
+        if ($check.Arm) {
+            $name = & $check.Arm $latest.ToString()
+            $digest = ($release.assets | Where-Object name -EQ $name | Select-Object -First 1).digest -replace '^sha256:', ''
+            $details += "- Windows ARM64: ``$name``: ``$digest``"
         }
         if ($check.Mac) {
             $details += '- macOS (`macArm64TarSha256`, `macX64TarSha256`), which must move with the version:'

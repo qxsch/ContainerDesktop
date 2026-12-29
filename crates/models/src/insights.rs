@@ -58,23 +58,37 @@ pub struct NetworkDiagnostic {
     pub summary: String,
 }
 
+fn helm_revision<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Revision { Number(u32), Text(String) }
+    match Revision::deserialize(d)? {
+        Revision::Number(n) => Ok(n),
+        Revision::Text(s) => s.parse().map_err(serde::de::Error::custom),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct HelmRelease {
     pub name: String,
     pub namespace: String,
+    #[serde(deserialize_with = "helm_revision")]
     pub revision: u32,
     pub updated: String,
     pub status: String,
     pub chart: String,
+    #[serde(default)]
     pub app_version: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct HelmReleaseRevision {
+    #[serde(deserialize_with = "helm_revision")]
     pub revision: u32,
     pub updated: String,
     pub status: String,
     pub chart: String,
+    #[serde(default)]
     pub app_version: String,
     pub description: String,
 }

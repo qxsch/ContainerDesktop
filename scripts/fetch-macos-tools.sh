@@ -39,6 +39,7 @@ for k in sys.argv[2].split("."): d=d[k]
 print(d)' "$root/backend/versions.json" "$1"; }
 
 docker=$(v docker.version)
+if [ "$arch" = arm64 ]; then engine_sha=$(v docker.linuxArm64TgzSha256); else engine_sha=$(v docker.linuxTgzSha256); fi
 compose=$(v compose.version)
 buildx=$(v buildx.version)
 helper=$(v credentialHelper.version)
@@ -78,7 +79,7 @@ mkdir -p "$output"/{backend/guest,bin/cli-plugins,lima/bin,lima/share/lima,licen
 
 # ---- the engine for the VM ----
 engine="docker-$docker.tgz"
-fetch "https://download.docker.com/linux/static/stable/$linux/docker-$docker.tgz" "$(v "macos.dockerEngine.${arch}Sha256")" "$output/backend/guest/$engine"
+fetch "https://download.docker.com/linux/static/stable/$linux/docker-$docker.tgz" "$engine_sha" "$output/backend/guest/$engine"
 install -m 0755 "$root/backend/macos/cd-provision" "$output/backend/guest/cd-provision"
 
 image_file=null
@@ -94,7 +95,7 @@ cat > "$output/backend/manifest.json" <<EOF
   "docker": "$docker",
   "lima": "$lima",
   "engine": "$engine",
-  "engineSha256": "$(v "macos.dockerEngine.${arch}Sha256")",
+  "engineSha256": "$engine_sha",
   "image": {
     "arch": "$linux",
     "url": "$image_url",

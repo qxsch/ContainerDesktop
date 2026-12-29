@@ -3,10 +3,11 @@
 //! swept when idle.
 
 use crate::client::Engine;
-use anyhow::{anyhow, Result};
+use crate::volumes::{runner, util, vol};
+use anyhow::{ensure, Context, Result};
+use bollard::errors::Error as DockerError;
 use bollard::models as bm;
 use bollard::query_parameters as qp;
-use futures_util::StreamExt;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -16,31 +17,50 @@ const VOLUME_LABEL: &str = "dev.containerdesktop.volume";
 pub const MOUNT: &str = "/vol";
 pub(crate) const IMAGE: &str = "busybox:latest";
 
-fn last_used() -> &'static Mutex<HashMap<String, Instant>> {
-    static MAP: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+type LastUsed = Mutex<HashMap<(String, String), Instant>>;
+
+fn last_used() -> &'static LastUsed {
+    static MAP: OnceLock<LastUsed> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn helper_name(volume: &str) -> String {
-    let safe: String = volume
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-' { c } else { '_' })
-        .take(80)
-        .collect();
-    format!("cd-fs-{safe}")
+    format!("cd-fs-{volume}")
 }
 
 pub(crate) async fn ensure_image(engine: &Engine) -> Result<()> {
-    let docker = engine.docker();
-    if docker.inspect_image(IMAGE).await.is_ok() {
-        return Ok(());
+    match engine.docker().inspect_image(IMAGE).await {
+        Ok(_) => Ok(()),
+        Err(DockerError::DockerResponseServerError { status_code: 404, .. }) => {
+            engine.pull_image(IMAGE, &|_| {}).await.context("Could not pull BusyBox for the helper")
+        }
+        Err(e) => Err(e.into()),
     }
-    let opts = qp::CreateImageOptionsBuilder::default().from_image("busybox").tag("latest").build();
-    let mut stream = docker.create_image(Some(opts), None, None);
-    while let Some(item) = stream.next().await {
-        item.map_err(|e| anyhow!("could not pull busybox for the file browser: {e}"))?;
+}
+
+fn matches(volume: &str, labels: Option<&HashMap<String, String>>, mounts: Option<&[bm::MountPoint]>) -> bool {
+    labels.is_some_and(|l| l.get(HELPER_LABEL).is_some_and(|k| k == "fs") && l.get(VOLUME_LABEL).is_some_and(|v| v == volume))
+        && mounts.is_some_and(|ms| ms.iter().any(|m| {
+            m.typ == Some(bm::MountPointTypeEnum::VOLUME) && m.name.as_deref() == Some(volume) && m.destination.as_deref() == Some(MOUNT)
+        }))
+}
+
+pub(crate) fn is_volume_helper(c: &bm::ContainerSummary, volume: &str) -> bool {
+    matches(volume, c.labels.as_ref(), c.mounts.as_deref())
+        && c.names.iter().flatten().any(|n| n.trim_start_matches('/') == helper_name(volume))
+}
+
+async fn inspect(engine: &Engine, volume: &str) -> Result<Option<bm::ContainerInspectResponse>> {
+    ensure!(cd_models::valid_object_name(volume), "Invalid volume name: {volume}");
+    match engine.docker().inspect_container(&helper_name(volume), None::<qp::InspectContainerOptions>).await {
+        Ok(info) => Ok(Some(info)),
+        Err(DockerError::DockerResponseServerError { status_code: 404, .. }) => Ok(None),
+        Err(e) => Err(e.into()),
     }
-    Ok(())
+}
+
+fn owned(info: &bm::ContainerInspectResponse, volume: &str) -> bool {
+    matches(volume, info.config.as_ref().and_then(|c| c.labels.as_ref()), info.mounts.as_deref())
 }
 
 /// Returns the id of a running helper that has the volume mounted at [`MOUNT`].
@@ -48,20 +68,18 @@ pub async fn ensure(engine: &Engine, volume: &str) -> Result<String> {
     let docker = engine.docker();
     let name = helper_name(volume);
 
-    match docker.inspect_container(&name, None::<qp::InspectContainerOptions>).await {
-        Ok(info) => {
-            let running = info.state.as_ref().and_then(|s| s.running).unwrap_or(false);
-            let id = info.id.unwrap_or(name.clone());
-            if !running {
-                docker.start_container(&id, None::<qp::StartContainerOptions>).await?;
-            }
-            touch(volume);
-            return Ok(id);
+    if let Some(info) = inspect(engine, volume).await? {
+        ensure!(owned(&info, volume), "Container {name} is not the file browser helper for {volume}. It was left untouched.");
+        let id = info.id.context("Docker did not identify the file browser helper")?;
+        if !info.state.and_then(|s| s.running).context("Unknown file browser helper state")? {
+            docker.start_container(&id, None::<qp::StartContainerOptions>).await?;
         }
-        Err(_) => {}
+        touch(engine, &id);
+        return Ok(id);
     }
 
     ensure_image(engine).await?;
+    let expected = vol::require(engine, volume).await?;
     let mut labels = HashMap::new();
     labels.insert(HELPER_LABEL.to_string(), "fs".to_string());
     labels.insert(VOLUME_LABEL.to_string(), volume.to_string());
@@ -79,50 +97,81 @@ pub async fn ensure(engine: &Engine, volume: &str) -> Result<String> {
     };
     let opts = qp::CreateContainerOptionsBuilder::default().name(&name).build();
     let created = docker.create_container(Some(opts), body).await?;
-    docker.start_container(&created.id, None::<qp::StartContainerOptions>).await?;
-    touch(volume);
+    let start: Result<()> = async {
+        vol::recheck(engine, &expected).await?;
+        docker.start_container(&created.id, None::<qp::StartContainerOptions>).await?;
+        Ok(())
+    }.await;
+    if let Err(e) = start {
+        remove(engine, &created.id).await.with_context(|| format!("Could not clean up after failing to start {name}: {e:#}"))?;
+        return Err(e);
+    }
+    touch(engine, &created.id);
     Ok(created.id)
 }
 
-pub fn touch(volume: &str) {
-    last_used().lock().unwrap().insert(volume.to_string(), Instant::now());
+fn touch(engine: &Engine, id: &str) {
+    last_used().lock().unwrap().insert((engine.endpoint.clone(), id.to_string()), Instant::now());
 }
 
-/// Removes the helper of one volume, e.g. because the browser was closed or the volume is deleted.
-pub async fn drop_volume(engine: &Engine, volume: &str) {
-    let name = helper_name(volume);
+async fn remove(engine: &Engine, id: &str) -> Result<()> {
     let opts = qp::RemoveContainerOptionsBuilder::default().force(true).build();
-    let _ = engine.docker().remove_container(&name, Some(opts)).await;
-    last_used().lock().unwrap().remove(volume);
+    match engine.docker().remove_container(id, Some(opts)).await {
+        Ok(()) | Err(DockerError::DockerResponseServerError { status_code: 404, .. }) => {}
+        Err(e) => return Err(e.into()),
+    }
+    last_used().lock().unwrap().remove(&(engine.endpoint.clone(), id.to_string()));
+    Ok(())
 }
 
-/// Removes volume helpers nobody used for `idle`; with `idle` zero every helper goes, also the connections reader.
-pub async fn sweep(engine: &Engine, idle: Duration) {
+/// Names can be reused. Never remove a container solely because its name looks like a helper.
+pub async fn drop_volume(engine: &Engine, volume: &str) -> Result<()> {
+    if let Some(info) = inspect(engine, volume).await?.filter(|i| owned(i, volume)) {
+        remove(engine, info.id.as_deref().context("Docker did not identify the file browser helper")?).await?;
+    }
+    Ok(())
+}
+
+/// With zero idle, include non-volume helpers such as the connections reader.
+pub async fn sweep(engine: &Engine, idle: Duration, created_before: Option<i64>) {
     let docker = engine.docker();
     let mut filters: HashMap<String, Vec<String>> = HashMap::new();
     filters.insert("label".to_string(), vec![HELPER_LABEL.to_string()]);
     let opts = qp::ListContainersOptionsBuilder::default().all(true).filters(&filters).build();
     let Ok(list) = docker.list_containers(Some(opts)).await else { return };
     for c in list {
-        let labels = c.labels.clone().unwrap_or_default();
-        if !idle.is_zero() && labels.get(HELPER_LABEL).map(String::as_str) != Some("fs") {
+        if created_before.is_some_and(|start| c.created.is_none_or(|created| created >= start)) {
             continue;
         }
-        let volume = labels.get(VOLUME_LABEL).cloned().unwrap_or_default();
-        let stale = if idle.is_zero() {
-            true
-        } else {
-            match last_used().lock().unwrap().get(&volume) {
-                Some(at) => at.elapsed() > idle,
-                None => true,
+        let Some(labels) = &c.labels else { continue };
+        let Some(kind) = labels.get(HELPER_LABEL) else { continue };
+        if !idle.is_zero() && kind != "fs" {
+            continue;
+        }
+        if kind == "fs" {
+            if !labels.get(VOLUME_LABEL).is_some_and(|v| is_volume_helper(&c, v)) {
+                continue;
             }
-        };
+        } else if kind == runner::JOB_KIND {
+            if !labels.get(runner::JOB_LABEL).is_some_and(|id| util::is_id(id)) {
+                continue;
+            }
+        } else if kind == "debug" {
+            let Some(target) = labels.get(cd_models::DEBUG_LABEL) else { continue };
+            let prefix = format!("/cd-debug-{}-", cd_models::short_id(target));
+            if !c.names.iter().flatten().any(|name| name.starts_with(&prefix)) {
+                continue;
+            }
+        } else if kind != "connections" && kind != crate::gpu::HELPER_KIND {
+            continue;
+        }
+        let Some(id) = c.id else { continue };
+        let key = (engine.endpoint.clone(), id.clone());
+        let stale = idle.is_zero() || last_used().lock().unwrap().get(&key).is_none_or(|at| at.elapsed() > idle);
         if stale {
-            if let Some(id) = c.id {
-                let opts = qp::RemoveContainerOptionsBuilder::default().force(true).build();
-                let _ = docker.remove_container(&id, Some(opts)).await;
+            if let Err(e) = remove(engine, &id).await {
+                eprintln!("Could not remove idle helper {id}: {e:#}");
             }
-            last_used().lock().unwrap().remove(&volume);
         }
     }
 }

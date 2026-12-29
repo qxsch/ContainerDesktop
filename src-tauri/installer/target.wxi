@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Include xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <?if $(sys.BUILDARCH)="arm64"?>
+    <?define CdTarget = "aarch64-pc-windows-msvc" ?>
+  <?elseif $(sys.BUILDARCH)="x64"?>
+    <?define CdTarget = "x86_64-pc-windows-msvc" ?>
+  <?else?>
+    <?error Unsupported Windows architecture $(sys.BUILDARCH)?>
+  <?endif?>
+</Include>

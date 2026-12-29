@@ -10,10 +10,16 @@ use futures_util::StreamExt;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
+pub mod helm;
+mod forward;
+mod resources;
+pub use forward::Forwards;
+
 pub const CONTAINER: &str = "cd-k3s";
+const K3S_CONFIG: &str = "/etc/rancher/k3s/k3s.yaml";
 /// The old cluster container is parked under this name during an upgrade, for rollback.
 const PREVIOUS: &str = "cd-k3s-previous";
 const DATA_VOLUME: &str = "cd-k3s-data";
@@ -26,23 +32,23 @@ const HTTPS_PORT: u16 = 8443;
 const NODE_PORTS: std::ops::RangeInclusive<u16> = 30000..=30009;
 const K3S_IMAGE: &str = "rancher/k3s";
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Runtime {
     progress: Option<String>,
     error: Option<String>,
 }
 
-fn runtime() -> &'static Mutex<Runtime> {
-    static RT: OnceLock<Mutex<Runtime>> = OnceLock::new();
-    RT.get_or_init(|| Mutex::new(Runtime::default()))
-}
+// Background operations can outlive a context change and an engine reconnect.
+static RUNTIMES: LazyLock<Mutex<HashMap<String, Runtime>>> = LazyLock::new(Default::default);
 
-fn set_progress(text: Option<&str>) {
-    runtime().lock().unwrap().progress = text.map(|t| t.to_string());
-}
+impl Engine {
+    fn kube_progress(&self, text: Option<&str>) {
+        RUNTIMES.lock().unwrap().entry(self.endpoint.clone()).or_default().progress = text.map(str::to_owned);
+    }
 
-fn set_error(text: Option<String>) {
-    runtime().lock().unwrap().error = text;
+    fn kube_error(&self, text: Option<String>) {
+        RUNTIMES.lock().unwrap().entry(self.endpoint.clone()).or_default().error = text;
+    }
 }
 
 fn home() -> PathBuf {
@@ -88,7 +94,18 @@ fn name_of(v: &serde_yaml::Value) -> Option<&str> {
 
 /// Rewrites the k3s kubeconfig so it names things `container-desktop` and points at localhost.
 pub fn rewrite_k3s_kubeconfig(raw: &str, port: u16) -> Result<serde_yaml::Value> {
-    let mut doc: serde_yaml::Value = serde_yaml::from_str(raw)?;
+    let mut doc: serde_yaml::Value = serde_yaml::from_str(raw).map_err(|_| anyhow!("Invalid k3s kubeconfig."))?;
+    for (list, key) in [("clusters", "cluster"), ("contexts", "context"), ("users", "user")] {
+        if !doc.get(list).and_then(|v| v.as_sequence()).is_some_and(|items| {
+            items.len() == 1 && items[0].get(key).is_some_and(|v| v.is_mapping())
+        }) {
+            return Err(anyhow!("Expected one k3s {key} in the managed kubeconfig."));
+        }
+    }
+    let user = &doc["users"][0]["user"];
+    if user.get("exec").is_some() || user.get("auth-provider").is_some() {
+        return Err(anyhow!("The managed k3s kubeconfig must not use credential plugins."));
+    }
     for cluster in seq_mut(&mut doc, "clusters") {
         cluster["name"] = yaml_str(CONTEXT_NAME);
         cluster["cluster"]["server"] = yaml_str(&format!("https://127.0.0.1:{port}"));
@@ -313,7 +330,7 @@ fn node_line_ready(line: &str, version: Option<K3sVersion>) -> bool {
 
 impl Engine {
     pub(crate) async fn kubectl(&self, args: &[&str], stdin: Option<Vec<u8>>) -> Result<String> {
-        let mut cmd = vec!["kubectl"];
+        let mut cmd = vec!["kubectl", "--kubeconfig", K3S_CONFIG];
         cmd.extend_from_slice(args);
         let out = self.exec_capture(CONTAINER, &cmd, stdin).await?.ok()?;
         Ok(out.stdout_text())
@@ -321,10 +338,7 @@ impl Engine {
 
     pub async fn kube_status(&self) -> KubeStatus {
         let docker = self.docker();
-        let (progress, error) = {
-            let rt = runtime().lock().unwrap();
-            (rt.progress.clone(), rt.error.clone())
-        };
+        let Runtime { progress, error } = RUNTIMES.lock().unwrap().get(&self.endpoint).cloned().unwrap_or_default();
         let mut status = KubeStatus {
             version: DEFAULT_VERSION.to_string(),
             image: image_ref(DEFAULT_VERSION),
@@ -385,11 +399,11 @@ impl Engine {
     pub async fn kube_enable(&self, version: &str, on_progress: impl Fn()) -> Result<()> {
         let version = if version.trim().is_empty() { DEFAULT_VERSION } else { version.trim() };
         let image = image_ref(version);
-        set_error(None);
+        self.kube_error(None);
         let result = self.kube_enable_inner(version, &image, &on_progress).await;
-        set_progress(None);
+        self.kube_progress(None);
         if let Err(e) = &result {
-            set_error(Some(e.to_string()));
+            self.kube_error(Some(e.to_string()));
         }
         on_progress();
         result
@@ -400,7 +414,7 @@ impl Engine {
         if docker.inspect_container(CONTAINER, None::<qp::InspectContainerOptions>).await.is_ok() {
             return Err(anyhow!("the cluster already exists"));
         }
-        set_progress(Some(&format!("Pulling {image}")));
+        self.kube_progress(Some(&format!("Pulling {image}")));
         on_progress();
         if docker.inspect_image(image).await.is_err() {
             self.pull(image).await?;
@@ -411,7 +425,7 @@ impl Engine {
     /// Creates and starts the cluster container on the shared data volume, then waits for the node.
     async fn create_cluster(&self, version: &str, image: &str, on_progress: &impl Fn()) -> Result<()> {
         let docker = self.docker();
-        set_progress(Some("Creating the cluster container"));
+        self.kube_progress(Some("Creating the cluster container"));
         on_progress();
         let mut bindings: HashMap<String, Option<Vec<bm::PortBinding>>> = HashMap::new();
         let mut bind = |container_port: u16, host_port: u16| {
@@ -455,7 +469,7 @@ impl Engine {
         let opts = qp::CreateContainerOptionsBuilder::default().name(CONTAINER).build();
         docker.create_container(Some(opts), body).await?;
 
-        set_progress(Some("Starting k3s"));
+        self.kube_progress(Some("Starting k3s"));
         on_progress();
         if let Err(e) = docker.start_container(CONTAINER, None::<qp::StartContainerOptions>).await {
             let _ = docker
@@ -464,10 +478,10 @@ impl Engine {
             return Err(anyhow!("could not start the cluster: {e}. Another program may be using port {API_PORT}, {HTTP_PORT} or {HTTPS_PORT}."));
         }
 
-        set_progress(Some("Waiting for the node to become ready"));
+        self.kube_progress(Some("Waiting for the node to become ready"));
         on_progress();
         self.wait_ready(Duration::from_secs(180), Some(version)).await?;
-        set_progress(Some("Writing the kubeconfig"));
+        self.kube_progress(Some("Writing the kubeconfig"));
         on_progress();
         self.kube_write_kubeconfig().await?;
         Ok(())
@@ -477,11 +491,11 @@ impl Engine {
     /// certificates (and with them every kubeconfig) are kept. The old container is parked and
     /// restored when the new version does not come up.
     pub async fn kube_upgrade(&self, version: &str, on_progress: impl Fn()) -> Result<()> {
-        set_error(None);
+        self.kube_error(None);
         let result = self.kube_upgrade_inner(version.trim(), &on_progress).await;
-        set_progress(None);
+        self.kube_progress(None);
         if let Err(e) = &result {
-            set_error(Some(e.to_string()));
+            self.kube_error(Some(e.to_string()));
         }
         on_progress();
         result
@@ -507,13 +521,13 @@ impl Engine {
         let image = image_ref(version);
         let (from, to) = (k3s_display(&current), k3s_display(version));
 
-        set_progress(Some(&format!("Upgrading to {to}: pulling {image}")));
+        self.kube_progress(Some(&format!("Upgrading to {to}: pulling {image}")));
         on_progress();
         if docker.inspect_image(&image).await.is_err() {
             self.pull(&image).await?;
         }
 
-        set_progress(Some(&format!("Upgrading to {to}: stopping {from}")));
+        self.kube_progress(Some(&format!("Upgrading to {to}: stopping {from}")));
         on_progress();
         let _ = docker.remove_container(PREVIOUS, force()).await;
         if was_running {
@@ -530,7 +544,7 @@ impl Engine {
                 Ok(())
             }
             Err(e) => {
-                set_progress(Some(&format!("{to} did not come up, restoring {from}")));
+                self.kube_progress(Some(&format!("{to} did not come up, restoring {from}")));
                 on_progress();
                 let _ = docker.remove_container(CONTAINER, force()).await;
                 docker
@@ -561,19 +575,19 @@ impl Engine {
     }
 
     pub async fn kube_start(&self, on_progress: impl Fn()) -> Result<()> {
-        set_error(None);
-        set_progress(Some("Starting k3s"));
+        self.kube_error(None);
+        self.kube_progress(Some("Starting k3s"));
         on_progress();
         let result = async {
             self.docker().start_container(CONTAINER, None::<qp::StartContainerOptions>).await?;
-            set_progress(Some("Waiting for the node to become ready"));
+            self.kube_progress(Some("Waiting for the node to become ready"));
             on_progress();
             self.wait_ready(Duration::from_secs(180), None).await
         }
         .await;
-        set_progress(None);
+        self.kube_progress(None);
         if let Err(e) = &result {
-            set_error(Some(e.to_string()));
+            self.kube_error(Some(e.to_string()));
         }
         on_progress();
         result
@@ -588,7 +602,7 @@ impl Engine {
     /// Removes the cluster, its data volume, the kubeconfig entries and optionally the k3s images.
     pub async fn kube_disable(&self, remove_images: bool) -> Result<()> {
         let docker = self.docker();
-        set_error(None);
+        self.kube_error(None);
         let opts = qp::RemoveContainerOptionsBuilder::default().force(true).v(true).build();
         let _ = docker.remove_container(CONTAINER, Some(opts.clone())).await;
         let _ = docker.remove_container(PREVIOUS, Some(opts)).await;
@@ -601,7 +615,7 @@ impl Engine {
             let opts = qp::ListImagesOptionsBuilder::default().filters(&filters).build();
             for image in docker.list_images(Some(opts)).await.unwrap_or_default() {
                 let _ = docker
-                    .remove_image(&image.id, Some(qp::RemoveImageOptionsBuilder::default().force(true).build()), None)
+                    .remove_image(&image.id, Some(qp::RemoveImageOptionsBuilder::default().force(true).noprune(true).build()), None)
                     .await;
             }
         }
@@ -610,9 +624,31 @@ impl Engine {
 
     // ---- kubeconfig ----
 
+    async fn cluster_config(&self) -> Result<serde_yaml::Value> {
+        let info = self.docker().inspect_container(CONTAINER, None::<qp::InspectContainerOptions>).await?;
+        let labels = info.config.and_then(|c| c.labels).unwrap_or_default();
+        if !labels.get(KUBE_LABEL).is_some_and(|v| v == "k3s") {
+            return Err(anyhow!("The selected container is not a Container Desktop k3s cluster."));
+        }
+        let id = info.id.ok_or_else(|| anyhow!("Missing cluster container ID."))?;
+        let raw = self.exec_capture(&id, &["cat", K3S_CONFIG], None).await?.ok()?.stdout_text();
+        rewrite_k3s_kubeconfig(&raw, API_PORT)
+    }
+
+    /// Host tools must not accidentally talk to a different engine's cluster on localhost.
+    async fn check_host_config(&self) -> Result<()> {
+        let path = own_kubeconfig_path();
+        let saved = tokio::fs::read_to_string(&path).await
+            .map_err(|e| anyhow!("Could not read {}: {e}", path.display()))?;
+        let doc: serde_yaml::Value = serde_yaml::from_str(&saved).map_err(|_| anyhow!("Invalid Container Desktop kubeconfig"))?;
+        if doc != self.cluster_config().await? {
+            return Err(anyhow!("The Container Desktop kubeconfig does not match the running k3s cluster. Check your engine context."));
+        }
+        Ok(())
+    }
+
     pub async fn kube_write_kubeconfig(&self) -> Result<()> {
-        let raw = self.exec_capture(CONTAINER, &["cat", "/etc/rancher/k3s/k3s.yaml"], None).await?.ok()?.stdout_text();
-        let doc = rewrite_k3s_kubeconfig(&raw, API_PORT)?;
+        let doc = self.cluster_config().await?;
         std::fs::create_dir_all(kube_dir())?;
         std::fs::write(own_kubeconfig_path(), serde_yaml::to_string(&doc)?)?;
         Ok(())
@@ -648,6 +684,7 @@ impl Engine {
     }
 
     pub async fn kube_delete(&self, kind: &str, namespace: &str, name: &str) -> Result<()> {
+        resources::validate_target(namespace, name)?;
         if !matches!(kind, "pod" | "deployment" | "service") {
             return Err(anyhow!("unsupported resource kind"));
         }
@@ -656,22 +693,25 @@ impl Engine {
     }
 
     pub async fn kube_restart_deployment(&self, namespace: &str, name: &str) -> Result<()> {
+        resources::validate_target(namespace, name)?;
         self.kubectl(&["rollout", "restart", "deployment", name, "-n", namespace], None).await?;
         Ok(())
     }
 
     pub async fn kube_scale(&self, namespace: &str, name: &str, replicas: u32) -> Result<()> {
+        resources::validate_target(namespace, name)?;
         self.kubectl(&["scale", "deployment", name, "-n", namespace, &format!("--replicas={replicas}")], None).await?;
         Ok(())
     }
 
     pub async fn kube_pod_logs(&self, namespace: &str, pod: &str, tail: u32) -> Result<String> {
+        resources::validate_target(namespace, pod)?;
         let tail = format!("--tail={tail}");
         self.kubectl(&["logs", pod, "-n", namespace, &tail, "--all-containers=true", "--timestamps=true"], None).await
     }
 
     pub async fn kube_apply(&self, yaml: &str) -> Result<String> {
-        self.kubectl(&["apply", "-f", "-"], Some(yaml.as_bytes().to_vec())).await
+        self.kube_manifest(None, yaml, false).await
     }
 
     /// Copies an image from the Docker engine into the cluster's own containerd (like `kind load`).
@@ -720,6 +760,12 @@ mod tests {
 
     const K3S: &str = "apiVersion: v1\nclusters:\n- cluster:\n    certificate-authority-data: AAA\n    server: https://127.0.0.1:6443\n  name: default\ncontexts:\n- context:\n    cluster: default\n    user: default\n  name: default\ncurrent-context: default\nkind: Config\npreferences: {}\nusers:\n- name: default\n  user:\n    client-certificate-data: BBB\n";
     const MINE: &str = "apiVersion: v1\nkind: Config\nclusters:\n- name: prod\n  cluster:\n    server: https://prod\ncontexts:\n- name: prod\n  context:\n    cluster: prod\n    user: me\ncurrent-context: prod\nusers:\n- name: me\n  user:\n    token: t\n";
+
+    #[test]
+    fn refuses_invalid_or_plugin_based_cluster_configs() {
+        assert!(rewrite_k3s_kubeconfig("incomplete", 6443).is_err());
+        assert!(rewrite_k3s_kubeconfig(&K3S.replace("client-certificate-data: BBB", "exec: {}"), 6443).is_err());
+    }
 
     #[test]
     fn merges_and_unmerges_kubeconfig() {

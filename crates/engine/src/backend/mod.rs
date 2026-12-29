@@ -17,6 +17,7 @@ pub mod distro;
 #[cfg(windows)]
 pub mod hvsock;
 pub mod integration;
+pub mod mirrors;
 pub mod paths;
 pub mod proxy;
 pub mod relay;

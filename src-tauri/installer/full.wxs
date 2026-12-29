@@ -2,6 +2,7 @@
 <!-- Full edition only: the app together with its own WSL 2 backend. tauri.full.conf.json adds this fragment, the
      backend files (backend\, bin\, licenses\) and en-US.full.wxl to the UI-only installer. -->
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <?include $(sys.SOURCEFILEDIR)target.wxi?>
   <Fragment>
     <!-- The backend runs in WSL 2, which needs Windows 10 version 2004 (build 19041) or later. VersionNT and WindowsBuild
          report Windows 8.1 on later versions, so the build number comes from the registry. -->
@@ -15,7 +16,7 @@
     <Property Id="CDWSLSERVICE" Secure="yes">
       <RegistrySearch Id="CdFindWslService" Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\WslService" Name="ImagePath" Type="raw" Win64="yes" />
     </Property>
-    <Binary Id="CdWslSetup" SourceFile="$(sys.SOURCEFILEDIR)..\..\target\release\cd-wsl-setup.exe" />
+    <Binary Id="CdWslSetup" SourceFile="$(sys.SOURCEFILEDIR)..\..\target\$(var.CdTarget)\release\cd-wsl-setup.exe" />
     <EmbeddedChainer Id="CdInstallWsl" BinarySource="CdWslSetup">NOT Installed AND NOT REMOVE AND NOT CDWSLSERVICE</EmbeddedChainer>
 
     <!-- WSL 2 and cdsbx need separate Windows features even if WSL is installed. Do not initiate a

@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 cd-models = { path = "../crates/models" }
 leptos = { version = "0.8", features = ["csr"] }
+futures-util = "0.3"
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"

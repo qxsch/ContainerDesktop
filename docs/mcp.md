@@ -1,6 +1,8 @@
 # Container Desktop MCP
 
-Use your own MCP client. Both Windows installers put `cd-mcp.exe` next to `containerdesktop.exe`; on macOS it is `/Applications/Container Desktop.app/Contents/MacOS/cd-mcp`. It speaks MCP over stdio, not HTTP. There is no built-in assistant, model, cloud account or remote listener. **All MCP access requires a valid `CD_MCP_TOKEN` and a running desktop with MCP enabled**, including bundled guides, resources and prompts. There is no anonymous mode.
+Use your own MCP client. Both editions on Windows x64 and ARM64 put `cd-mcp.exe` next to `containerdesktop.exe`; on macOS it is `/Applications/Container Desktop.app/Contents/MacOS/cd-mcp`. It speaks MCP over stdio, not HTTP. There is no built-in assistant, model, cloud account or remote listener. **All MCP access requires a valid `CD_MCP_TOKEN` and a running desktop with MCP enabled**, including bundled guides, resources and prompts. There is no anonymous mode.
+
+Sandbox jobs and single-sandbox handovers require a full edition with the microVM runtime. The Windows ARM64 editions do not include that runtime.
 
 ## Connect a client
 

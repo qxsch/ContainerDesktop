@@ -42,7 +42,7 @@ The Alpine packages come from the Alpine release named in `backend/versions.json
 
 ## Experimental cdsbx microVM CLI (`bin\cdsbx.exe`, `bin\cdsbx-runtime`)
 
-Only the full installer bundles [cdsbx](../docs/cdsbx.md), and it is experimental. `cdsbx.exe` and the guest agent `cdsbx-init` are built from this repository. The runtime next to it contains:
+Only the Windows x64 full installer bundles [cdsbx](../docs/cdsbx.md), and it is experimental. `cdsbx.exe` and the guest agent `cdsbx-init` are built from this repository. The runtime next to it contains:
 
 | Component | License | Source | License files |
 | --- | --- | --- | --- |
@@ -56,7 +56,7 @@ Only the full installer bundles [cdsbx](../docs/cdsbx.md), and it is experimenta
 
 ## Source code
 
-`licenses\sources.txt` in the installation folder lists where to download the source code of everything the full installer bundles, pinned to the versions in it: the Docker Engine components, QEMU and the tonistiigi/binfmt revision that built the emulators (with the patches it applies to QEMU), the Windows command line tools and, for every Alpine package in the system disk, its recipe in aports at the commit the package was built from, its upstream sources (with Alpine's copies of them, where Alpine's distfiles mirror has one) and Alpine's patches. Its last sections cover the experimental cdsbx runtime the same way: this repository's commit, NVX, OpenVMM, Linux, the Docker components of the docker image and every Alpine package in the guest images. `backend/third-party.sh` and `scripts/cdsbx/notices.sh` write it with the notices, and every release carries the same file next to its installers as `ContainerDesktop-<version>-sources.txt`.
+`licenses\sources.txt` in the installation folder lists where to download the source code of everything the full installer bundles, pinned to the versions in it: the Docker Engine components, QEMU and the tonistiigi/binfmt revision that built the emulators (with the patches it applies to QEMU), the Windows command line tools and, for every Alpine package in the system disk, its recipe in aports at the commit the package was built from, its upstream sources (with Alpine's copies of them, where Alpine's distfiles mirror has one) and Alpine's patches. On x64 its last sections cover the experimental cdsbx runtime the same way: this repository's commit, NVX, OpenVMM, Linux, the Docker components of the docker image and every Alpine package in the guest images. `backend/third-party.sh` and, on x64, `scripts/cdsbx/notices.sh` write it with the notices. Each release carries the same files as `ContainerDesktop-<version>-sources.txt` (x64) and `ContainerDesktop-<version>-arm64-sources.txt` (ARM64).
 
 ## macOS full edition
 

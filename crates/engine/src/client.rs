@@ -382,7 +382,7 @@ impl Engine {
     }
 
     pub async fn remove_image(&self, id: &str, force: bool) -> Result<()> {
-        let o = qp::RemoveImageOptionsBuilder::default().force(force).build();
+        let o = qp::RemoveImageOptionsBuilder::default().force(force).noprune(true).build();
         self.docker.remove_image(id, Some(o), None).await.map_err(|e| anyhow!("{e}"))?;
         Ok(())
     }
@@ -455,6 +455,7 @@ impl Engine {
             .into_iter()
             .map(|v| m::VolumeSummary {
                 compose_project: v.labels.get(COMPOSE_PROJECT).cloned(),
+                managed: crate::volumes::is_managed(&v.name, &v.labels),
                 name: v.name,
                 driver: v.driver,
                 mountpoint: v.mountpoint,
@@ -468,18 +469,41 @@ impl Engine {
     }
 
     pub async fn remove_volume(&self, name: &str) -> Result<()> {
+        let volume = crate::volumes::vol::require(self, name).await?;
+        // Refuses while a volume operation holds it, and takes a save point first when the volume's policy asks for it.
+        let _guard = crate::volumes::guard_change(self, name, true).await?;
         // The file browser may still hold the volume through its helper container.
-        crate::fs::drop_volume_helper(self, name).await;
+        crate::fs::drop_volume_helper(self, name).await?;
+        crate::volumes::vol::recheck(self, &volume).await?;
         let o = qp::RemoveVolumeOptionsBuilder::default().force(false).build();
         self.docker.remove_volume(name, Some(o)).await.map_err(|e| anyhow!("{e}"))
     }
 
-    /// With `all`, named volumes are pruned too (the engine default only prunes anonymous ones).
+    /// With `all`, named volumes are pruned too (the engine default only prunes anonymous ones). Save points are never
+    /// pruned: they are unused by design.
     pub async fn prune_volumes(&self, all: bool) -> Result<m::PruneResult> {
+        if let Some(svc) = crate::volumes::current()? {
+            // The engine's bulk endpoint cannot run our before-delete policy or reserve each volume.
+            svc.policies(self).await?;
+            let mut result = m::PruneResult { reclaimed: 0, deleted: 0 };
+            for v in self.docker.df(None).await?.volumes.unwrap_or_default() {
+                if v.driver != "local" || v.labels.contains_key(crate::volumes::SAVEPOINT_FILTER)
+                    || (!all && !v.labels.contains_key("com.docker.volume.anonymous"))
+                {
+                    continue;
+                }
+                let Some(usage) = v.usage_data.filter(|u| u.ref_count == 0) else { continue };
+                self.remove_volume(&v.name).await.map_err(|e| anyhow!("Removed {} volumes. Stopped at {}: {e:#}", result.deleted, v.name))?;
+                result.reclaimed += nonneg(usage.size);
+                result.deleted += 1;
+            }
+            return Ok(result);
+        }
         let mut filters: HashMap<&str, Vec<&str>> = HashMap::new();
         if all {
             filters.insert("all", vec!["true"]);
         }
+        filters.insert("label!", vec![crate::volumes::SAVEPOINT_FILTER]);
         let o = qp::PruneVolumesOptionsBuilder::default().filters(&filters).build();
         let r = self.docker.prune_volumes(Some(o)).await?;
         Ok(m::PruneResult {
@@ -535,6 +559,7 @@ impl Engine {
                 let usage = v.usage_data;
                 m::VolumeSummary {
                     compose_project: v.labels.get(COMPOSE_PROJECT).cloned(),
+                    managed: crate::volumes::is_managed(&v.name, &v.labels),
                     size: usage.as_ref().filter(|u| u.size >= 0).map(|u| u.size as u64),
                     ref_count: usage.map(|u| u.ref_count),
                     name: v.name,
@@ -546,12 +571,13 @@ impl Engine {
             .collect();
         volume_list.sort_by(|a, b| a.name.cmp(&b.name));
         let volume_section = m::DiskSection {
-            count: volume_list.len() as u32,
-            active: volume_list.iter().filter(|v| v.ref_count.unwrap_or(0) > 0).count() as u32,
+            count: volume_list.iter().filter(|v| !v.managed).count() as u32,
+            active: volume_list.iter().filter(|v| !v.managed && v.ref_count.unwrap_or(0) > 0).count() as u32,
+            // Save points take real space, so they count here, but they are never offered as reclaimable.
             size: volume_list.iter().map(|v| v.size.unwrap_or(0)).sum(),
             reclaimable: volume_list
                 .iter()
-                .filter(|v| v.ref_count.unwrap_or(0) <= 0)
+                .filter(|v| !v.managed && v.ref_count.unwrap_or(0) <= 0)
                 .map(|v| v.size.unwrap_or(0))
                 .sum(),
         };

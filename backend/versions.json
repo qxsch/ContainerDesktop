@@ -3,26 +3,32 @@
   "systemDiskGiB": 8,
   "wsl": {
     "version": "3.0.5",
-    "x64MsiSha256": "2313efc5873e3f8552f42e77f950fabd913c0289078fa89d2100f3421a525eaa"
+    "x64MsiSha256": "2313efc5873e3f8552f42e77f950fabd913c0289078fa89d2100f3421a525eaa",
+    "arm64MsiSha256": "0596d4e3f4df1d7c78eed39ac83576863a9fd663c90fac35f76ba7d2c8d79157"
   },
   "docker": {
     "version": "29.10.2",
     "windowsZipSha256": "3438bfa948dbdc580c02d2f8679589a3ff18876192ee5ec999275b27a67b54bf",
+    "windowsArm64ZipSha256": "bf703309fa2aa543a3daef7f48803cdae20499567fed6008891fad8e5bad565b",
+    "linuxArm64TgzSha256": "99b00c61e432feedd1c723fb95c9d8b639e7d46948d527346764f467611d205f",
     "linuxTgzSha256": "6813af07af22b513006ef8c5a06ce9de8e19342274fdd300999ebd11ef5501d9"
   },
   "compose": {
     "version": "v5.8.1",
     "windowsSha256": "7a0e8c884521adfb5dbf7c6250f89172cd7f5cb68ce284c401cc3fe1a116f988",
+    "windowsArm64Sha256": "b20430bda14878cee26410c1aadd6e0282a44c26f81bad540d7c8c101b4b9139",
     "linuxSha256": "cf2713394ca63900da5d00e0be12045634cea93a504e1ab2f2ae24eed7f2d359"
   },
   "buildx": {
     "version": "v0.39.1",
     "windowsSha256": "4a665d2c71f6f87a42313cb8847b8e834e2dfb1626a1b57fcdbaacf41a6c8387",
+    "windowsArm64Sha256": "2edf4093a6eefc56c140a00b781c332e0654591e5952d7f13a8dd8353a9a57e1",
     "linuxSha256": "903090816da68f8bc1a2ff5346dd163a5adacfce4548d003c75df42cd47a9bf4"
   },
   "credentialHelper": {
     "version": "v0.9.14",
-    "windowsSha256": "9c775ddb9178d1b13c209faad9b851ce414d0099745f7dd557300ae54d50829f"
+    "windowsSha256": "9c775ddb9178d1b13c209faad9b851ce414d0099745f7dd557300ae54d50829f",
+    "windowsArm64Sha256": "2cb36ade553a7810e7aceea8021c3d92da5bad6f8fd54c46da37ffc535d0e5e3"
   },
   "scanners": {
     "trivy": {
@@ -34,6 +40,7 @@
     "syft": {
       "version": "1.58.0",
       "windowsZipSha256": "ded1dc54ffa38b527ec49d075ae3725ed1b772582c0388a848cfdaebbae73d5f",
+      "windowsArm64ZipSha256": "3e22ca65ced65243dcad2002f8e2b80b705aa8666c80d22fde418c83fe179254",
       "macArm64TarSha256": "24818be31c9473ad791e80802412e0942da8a2747facb53432b0c3053a699053",
       "macX64TarSha256": "2c9a9b71cc4437e3cf32a4f1ff05867cb4afc8a8f7fa93ee1dc4dcd6de632cc4"
     },
@@ -46,7 +53,8 @@
   },
   "binfmt": {
     "image": "tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0",
-    "platforms": "arm64,arm,riscv64,ppc64le,s390x"
+    "platforms": "arm64,arm,riscv64,ppc64le,s390x",
+    "arm64Platforms": "amd64,arm,riscv64,ppc64le,s390x"
   },
   "cdsbx": {
     "nvxRelease": "v0.1.0-dev.ce29402fe272",
@@ -67,10 +75,6 @@
       "release": "20261217-2695",
       "arm64Sha512": "d9edec26f04bb196caa6d49e351be5b2b1e34db01cfb954b4a70da605b4c64e2128b7520c8ca25e226da2c504ca56c35df186c3ee62368aa62b5a615c283135c",
       "x64Sha512": "95353a3ba8480eb3560ccbb6cff82738d9d0fb066cc30fff9ce8d6978468f8cb82d5b935b8f150d3f481f33dba62be6b2236e7a79111e33569762269867a2e42"
-    },
-    "dockerEngine": {
-      "arm64Sha256": "99b00c61e432feedd1c723fb95c9d8b639e7d46948d527346764f467611d205f",
-      "x64Sha256": "6813af07af22b513006ef8c5a06ce9de8e19342274fdd300999ebd11ef5501d9"
     },
     "dockerCli": {
       "arm64Sha256": "d014808f55a299eb8f61c8c13c47fc673bf8092a92ff87c48b33dc975fe895f6",

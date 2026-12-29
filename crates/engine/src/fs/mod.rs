@@ -8,7 +8,7 @@ mod util;
 use crate::client::Engine;
 use anyhow::{anyhow, Result};
 use bollard::query_parameters as qp;
-use cd_models::{FsFile, FsListing, FsTarget, ImageLayers};
+use cd_models::{FsFile, FsListing, FsTarget, ImageLayers, PathRevision};
 use futures_util::StreamExt;
 use layers::ImageIndex;
 use std::path::{Path, PathBuf};
@@ -16,7 +16,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 pub use helper::HELPER_LABEL;
-pub(crate) use helper::{ensure_image as ensure_busybox, IMAGE as BUSYBOX};
+pub(crate) use layers::{convert as layer_entry, merge_layer, LayerEntry};
+pub(crate) use helper::{ensure_image as ensure_busybox, is_volume_helper, IMAGE as BUSYBOX};
 
 const IMAGE_CACHE_SLOTS: usize = 3;
 
@@ -42,13 +43,18 @@ pub fn clear_image_cache() {
     let _ = std::fs::remove_dir_all(cache_dir());
 }
 
-/// Removes volume helpers nobody has used for a while.
+/// Removes idle volume helpers, or all helpers on shutdown.
 pub async fn sweep_helpers(engine: &Engine, idle: Duration) {
-    helper::sweep(engine, idle).await;
+    helper::sweep(engine, idle, None).await;
 }
 
-pub async fn drop_volume_helper(engine: &Engine, volume: &str) {
-    helper::drop_volume(engine, volume).await;
+/// Startup cleanup can race a freshly opened terminal or an automatic GPU probe.
+pub async fn sweep_previous_helpers(engine: &Engine, started: i64) {
+    helper::sweep(engine, Duration::ZERO, Some(started)).await;
+}
+
+pub async fn drop_volume_helper(engine: &Engine, volume: &str) -> Result<()> {
+    helper::drop_volume(engine, volume).await
 }
 
 impl Engine {
@@ -72,13 +78,21 @@ impl Engine {
     }
 
     async fn image_index(&self, id: &str) -> Result<Arc<ImageIndex>> {
-        if let Some((_, index)) = cache().lock().unwrap().iter().find(|(k, _)| k == id) {
-            return Ok(index.clone());
+        use sha2::{Digest, Sha256};
+        let key = format!("{:x}", Sha256::digest(format!("{}\0{id}", self.endpoint)));
+        let cached = || cache().lock().unwrap().iter().find(|(k, _)| *k == key).map(|(_, i)| i.clone());
+        if let Some(index) = cached() {
+            return Ok(index);
+        }
+        // The layer tab, history and comparison can request the same export concurrently.
+        static BUILD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _guard = BUILD.lock().await;
+        if let Some(index) = cached() {
+            return Ok(index);
         }
         let dir = cache_dir();
         tokio::fs::create_dir_all(&dir).await?;
-        let safe: String = id.chars().filter(|c| c.is_ascii_alphanumeric()).take(64).collect();
-        let tar = dir.join(format!("{safe}.tar"));
+        let tar = dir.join(format!("{key}.tar"));
         if !tar.exists() {
             self.export_image_to(id, &tar).await?;
         }
@@ -88,8 +102,7 @@ impl Engine {
         let index = Arc::new(index);
 
         let mut slots = cache().lock().unwrap();
-        slots.retain(|(k, _)| k != id);
-        slots.push((id.to_string(), index.clone()));
+        slots.push((key, index.clone()));
         while slots.len() > IMAGE_CACHE_SLOTS {
             let (_, old) = slots.remove(0);
             let _ = std::fs::remove_file(old.tar_path());
@@ -131,6 +144,23 @@ impl Engine {
         Ok((summary, visible))
     }
 
+    pub async fn image_path_history(&self, id: &str, path: &str) -> Result<Vec<PathRevision>> {
+        let index = self.image_index(id).await?;
+        let path = util::normalize(path);
+        Ok(tokio::task::spawn_blocking(move || index.history(&path)).await?)
+    }
+
+    pub async fn image_text(&self, id: &str, layer: Option<u32>, path: &str) -> Result<Option<String>> {
+        let index = self.image_index(id).await?;
+        let path = util::normalize(path);
+        tokio::task::spawn_blocking(move || index.text(layer, &path)).await?
+    }
+
+    /// Use an archive-only tool source, never an image reference that might trigger a pull.
+    pub async fn image_archive(&self, id: &str) -> Result<PathBuf> {
+        Ok(self.image_index(id).await?.tar_path().to_owned())
+    }
+
     pub async fn fs_list(&self, target: &FsTarget, path: &str) -> Result<FsListing> {
         let path = util::normalize(path);
         match target {
@@ -162,27 +192,39 @@ impl Engine {
         }
     }
 
+    async fn edit_guard(&self, target: &FsTarget) -> Result<Option<crate::volumes::jobs::Reservation>> {
+        match target {
+            FsTarget::Volume { name } => crate::volumes::guard_change(self, name, false).await,
+            _ => Ok(None),
+        }
+    }
+
     pub async fn fs_write(&self, target: &FsTarget, path: &str, text: &str) -> Result<()> {
+        let _guard = self.edit_guard(target).await?;
         let root = self.live_root(target).await?;
         live::write(self, &root, &util::normalize(path), text).await
     }
 
     pub async fn fs_upload(&self, target: &FsTarget, dir: &str, name: &str, data: &[u8]) -> Result<()> {
+        let _guard = self.edit_guard(target).await?;
         let root = self.live_root(target).await?;
         live::upload(self, &root, &util::normalize(dir), name, data).await
     }
 
     pub async fn fs_mkdir(&self, target: &FsTarget, path: &str) -> Result<()> {
+        let _guard = self.edit_guard(target).await?;
         let root = self.live_root(target).await?;
         live::mkdir(self, &root, &util::normalize(path)).await
     }
 
     pub async fn fs_delete(&self, target: &FsTarget, path: &str) -> Result<()> {
+        let _guard = self.edit_guard(target).await?;
         let root = self.live_root(target).await?;
         live::delete(self, &root, &util::normalize(path)).await
     }
 
     pub async fn fs_rename(&self, target: &FsTarget, from: &str, to: &str) -> Result<()> {
+        let _guard = self.edit_guard(target).await?;
         let root = self.live_root(target).await?;
         live::rename(self, &root, &util::normalize(from), &util::normalize(to)).await
     }
@@ -213,9 +255,10 @@ impl Engine {
     }
 
     /// Releases what a browser session held, e.g. the helper container of a volume.
-    pub async fn fs_close(&self, target: &FsTarget) {
+    pub async fn fs_close(&self, target: &FsTarget) -> Result<()> {
         if let FsTarget::Volume { name } = target {
-            helper::drop_volume(self, name).await;
+            helper::drop_volume(self, name).await?;
         }
+        Ok(())
     }
 }

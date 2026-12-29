@@ -5,8 +5,11 @@ name: Release
 # and attaches each MSI, with a SHA-256 checksum, to that release:
 #
 #   ContainerDesktop-1.0.0-x64-ui.msi    the app alone, for Rancher Desktop or Docker Desktop
+#   ContainerDesktop-1.0.0-arm64-ui.msi  the native Windows ARM64 app for an external engine
 #   ContainerDesktop-1.0.0-x64-full.msi  the app with its own engine in WSL 2, the docker CLI and the
 #                                        experimental cdsbx microVM CLI
+#   ContainerDesktop-1.0.0-arm64-full.msi  the native ARM64 app, engine and CLI, without cdsbx
+#   ContainerDesktop-1.0.0-arm64-sources.txt  corresponding ARM64 source links
 #   ContainerDesktop-1.0.0-sources.txt   where to download the source code of everything the full
 #                                        installer bundles, pinned to the versions in it (the full
 #                                        installer carries the same file in licenses\sources.txt)
@@ -51,8 +54,12 @@ jobs:
   # Windows runners do not have for Linux images. Also its third-party notices, which the full MSI
   # ships in licenses, among them sources.txt, which the release also carries next to the MSIs.
   rootfs:
-    name: Backend system disk
-    runs-on: ubuntu-latest
+    name: Backend system disk (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, arm64]
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     env:
       RELEASE_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.version }}
     steps:
@@ -65,12 +72,12 @@ jobs:
 
       - name: Build the system disk
         shell: pwsh
-        run: ./backend/build-rootfs.ps1 -Output backend/dist/backend
+        run: ./backend/build-rootfs.ps1 -Arch ${{ matrix.arch }} -Output backend/dist/backend
 
       # Holds backend/ (the disk and its manifest), licenses/system/ and licenses/sources.txt.
       - uses: actions/upload-artifact@v4
         with:
-          name: backend-rootfs
+          name: backend-rootfs-${{ matrix.arch }}
           path: |
             backend/dist/backend/
             backend/dist/licenses/system/
@@ -109,10 +116,10 @@ jobs:
           retention-days: 7
 
   windows:
-    name: Windows MSI (${{ matrix.edition }})
+    name: Windows MSI (${{ matrix.arch }}, ${{ matrix.edition }})
     needs: [rootfs, cdsbx]
-    # A failed cdsbx runtime fails only the full edition, which bundles it.
-    if: ${{ !cancelled() && needs.rootfs.result == 'success' }}
+    # Each installer requires only its own artifacts. A failed disk or cdsbx build cannot block the UI editions.
+    if: ${{ !cancelled() }}
     runs-on: windows-latest
     strategy:
       # One edition failing still ships the other.
@@ -120,9 +127,17 @@ jobs:
       matrix:
         include:
           - edition: ui
+            arch: x64
             tauri-config: ""
           - edition: full
+            arch: x64
             tauri-config: --config src-tauri/tauri.full.conf.json
+          - edition: ui
+            arch: arm64
+            tauri-config: --target aarch64-pc-windows-msvc
+          - edition: full
+            arch: arm64
+            tauri-config: --target aarch64-pc-windows-msvc --config src-tauri/tauri.full.conf.json --config src-tauri/tauri.full.arm64.conf.json
     env:
       RELEASE_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.version }}
     steps:
@@ -136,35 +151,39 @@ jobs:
 
       - uses: ./.github/actions/setup-windows
 
+      - name: Windows ARM64 target
+        if: matrix.arch == 'arm64'
+        run: rustup target add aarch64-pc-windows-msvc
+
       # Cargo.lock still records the old version of the workspace crates, so --locked cannot be
       # used from here on; the dependencies themselves stay pinned by the lock file. Both editions
       # are the same code, so the tests run once.
       - name: Tests
-        if: matrix.edition == 'ui'
+        if: matrix.edition == 'ui' && matrix.arch == 'x64'
         run: cargo test
 
       # tauri.full.conf.json bundles backend\dist: the system disk with its notices, from versions.json
       # with verified checksums, docker.exe with the Compose and buildx plugins and their license
-      # files and, experimental, cdsbx.exe with its runtime.
+      # files and, on x64 only, the experimental cdsbx.exe with its runtime.
       - uses: actions/download-artifact@v4
         if: matrix.edition == 'full'
         with:
-          name: backend-rootfs
+          name: backend-rootfs-${{ matrix.arch }}
           path: backend/dist
 
       - name: Download the docker CLI
         if: matrix.edition == 'full'
         shell: pwsh
-        run: ./scripts/fetch-cli-tools.ps1 -Output backend/dist
+        run: ./scripts/fetch-cli-tools.ps1 -Arch ${{ matrix.arch }} -Output backend/dist
 
       - name: Require the cdsbx runtime
-        if: matrix.edition == 'full' && needs.cdsbx.result != 'success'
+        if: matrix.edition == 'full' && matrix.arch == 'x64' && needs.cdsbx.result != 'success'
         run: |
           echo "::error::The cdsbx runtime was not built, and the full edition bundles it."
           exit 1
 
       - uses: actions/download-artifact@v4
-        if: matrix.edition == 'full'
+        if: matrix.edition == 'full' && matrix.arch == 'x64'
         with:
           name: cdsbx-runtime
           path: backend/dist
@@ -172,7 +191,7 @@ jobs:
       # Experimental, full edition only: cdsbx.exe next to docker.exe and its runtime, and the
       # runtime's source links at the end of licenses\sources.txt.
       - name: Add the cdsbx CLI
-        if: matrix.edition == 'full'
+        if: matrix.edition == 'full' && matrix.arch == 'x64'
         shell: pwsh
         run: ./scripts/cdsbx/stage.ps1 -Output backend/dist
 
@@ -185,20 +204,24 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
           EDITION: ${{ matrix.edition }}
+          ARCH: ${{ matrix.arch }}
         run: |
-          $built = @(Get-ChildItem target/release/bundle/msi/*.msi)
+          $dir = if ($env:ARCH -eq 'arm64') { 'target/aarch64-pc-windows-msvc/release' } else { 'target/release' }
+          $built = @(Get-ChildItem "$dir/bundle/msi/*.msi")
           if ($built.Count -ne 1) { throw "Expected one MSI, found: $($built.Name -join ', ')" }
+          if ($env:ARCH -eq 'arm64') { ./scripts/check-arm64-msi.ps1 -Path $built[0].FullName -Edition $env:EDITION }
           $out = New-Item -ItemType Directory -Force dist-release
-          $name = "ContainerDesktop-$env:VERSION-x64-$env:EDITION.msi"
+          $name = "ContainerDesktop-$env:VERSION-$env:ARCH-$env:EDITION.msi"
           $msi = Join-Path $out $name
           Copy-Item $built[0].FullName $msi
           $hash = (Get-FileHash $msi -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  $name" | Out-File -FilePath "$msi.sha256" -Encoding ascii -NoNewline
           Write-Host "$name ($([math]::Round((Get-Item $msi).Length / 1MB, 2)) MiB) sha256 $hash"
           "name=$name" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          # The source links describe what the full MSI bundles, the cdsbx runtime included.
+          # Keep the original x64 link name, and publish the ARM64 disk's sources separately.
           if ($env:EDITION -eq 'full') {
-            Copy-Item backend/dist/licenses/sources.txt (Join-Path $out "ContainerDesktop-$env:VERSION-sources.txt")
+            $suffix = if ($env:ARCH -eq 'arm64') { '-arm64' } else { '' }
+            Copy-Item backend/dist/licenses/sources.txt (Join-Path $out "ContainerDesktop-$env:VERSION$suffix-sources.txt")
           }
 
       - uses: actions/upload-artifact@v4

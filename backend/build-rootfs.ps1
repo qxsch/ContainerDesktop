@@ -23,7 +23,8 @@
 param(
   [string] $Output,
   # Where the notices go; licenses\system next to the output folder when not given. sources.txt goes to its parent.
-  [string] $Licenses
+  [string] $Licenses,
+  [ValidateSet('x64', 'arm64')] [string] $Arch = 'x64'
 )
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -48,15 +49,24 @@ if (Test-Path $build) { Remove-Item -Recurse -Force $build }
 # What an older version of this script wrote.
 Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $Output 'container-desktop-rootfs.tar.gz')
 
+if ($Arch -eq 'arm64') {
+  $platform = 'linux/arm64'
+  $emulators = $versions.binfmt.arm64Platforms
+  $engineHash = $versions.docker.linuxArm64TgzSha256
+} else {
+  $platform = 'linux/amd64'
+  $emulators = $versions.binfmt.platforms
+  $engineHash = $versions.docker.linuxTgzSha256
+}
 $common = @(
   'buildx', 'build', $here,
-  '--platform', 'linux/amd64',
+  '--platform', $platform,
   '--build-arg', "ALPINE_VERSION=$($versions.alpine)",
   '--build-arg', "SYSTEM_DISK_GIB=$($versions.systemDiskGiB)",
   '--build-arg', "BINFMT_IMAGE=$($versions.binfmt.image)",
-  '--build-arg', "BINFMT_PLATFORMS=$($versions.binfmt.platforms)",
+  '--build-arg', "BINFMT_PLATFORMS=$emulators",
   '--build-arg', "DOCKER_VERSION=$($versions.docker.version)",
-  '--build-arg', "DOCKER_LINUX_SHA256=$($versions.docker.linuxTgzSha256)",
+  '--build-arg', "DOCKER_LINUX_SHA256=$engineHash",
   '--build-arg', "COMPOSE_VERSION=$($versions.compose.version)",
   '--build-arg', "BUILDX_VERSION=$($versions.buildx.version)",
   '--build-arg', "CREDENTIAL_HELPER_VERSION=$($versions.credentialHelper.version)"
@@ -66,7 +76,7 @@ function Invoke-Build([string] $Target, [string] $Destination) {
   if ($LASTEXITCODE -ne 0) { throw "docker buildx build --target $Target failed with exit code $LASTEXITCODE" }
 }
 
-Write-Host "Building the backend (Alpine $($versions.alpine), Docker $($versions.docker.version), $($versions.systemDiskGiB) GiB system disk)"
+Write-Host "Building the $platform backend (Alpine $($versions.alpine), Docker $($versions.docker.version), $($versions.systemDiskGiB) GiB system disk)"
 Invoke-Build 'systemdisk' "type=local,dest=$build"
 $vhdx = Join-Path $build $disk
 if (-not (Test-Path $vhdx)) { throw "the build did not produce $disk" }
@@ -88,6 +98,7 @@ Remove-Item -Recurse -Force $build
 $hash = (Get-FileHash $gz -Algorithm SHA256).Hash.ToLowerInvariant()
 $manifest = [ordered]@{
   format        = 2
+  arch          = $Arch.ToLowerInvariant()
   system        = $name
   sha256        = $hash
   size          = (Get-Item $gz).Length

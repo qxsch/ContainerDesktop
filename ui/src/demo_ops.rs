@@ -1,7 +1,7 @@
 //! Demo Compose applications and image builds. Operations print what the real CLI prints with `--progress plain`, a
 //! line at a time, and change the demo engine when they finish.
 
-use crate::demo::{self, arg_str, emit, ok, with};
+use crate::demo::{self, arg_str, emit, ok, with, DemoEngine};
 use crate::demo_create::sleep;
 use cd_models::*;
 use serde_json::Value;
@@ -116,7 +116,8 @@ fn hex(n: usize) -> String {
 type Script = Vec<(i32, String)>;
 
 /// Plays `script` as operation output, then lets `finish` change the engine and decide how it ended.
-fn play(id: String, script: Script, finish: impl FnOnce(bool, &[String]) -> Result<(), String> + 'static) {
+fn play(id: String, script: Script, finish: impl FnOnce(DemoEngine, bool, &[String]) -> Result<(), String> + 'static) {
+    let engine = DemoEngine::current();
     leptos::task::spawn_local(async move {
         let started = js_sys::Date::now();
         let mut lines = Vec::new();
@@ -130,7 +131,7 @@ fn play(id: String, script: Script, finish: impl FnOnce(bool, &[String]) -> Resu
             lines.push(line.clone());
             emit(events::OPERATION, &OperationOutput { op_id: id.clone(), lines: vec![line], done: None });
         }
-        let result = finish(cancelled, &lines);
+        let result = finish(engine, cancelled, &lines);
         CANCELLED.with(|c| c.borrow_mut().remove(&id));
         let done = OperationResult {
             success: !cancelled && result.is_ok(),
@@ -181,8 +182,8 @@ fn live_projects() -> Vec<ComposeProject> {
         .collect()
 }
 
-fn members(project: &str, services: &[String]) -> Vec<ContainerSummary> {
-    with(|d| {
+fn members(engine: DemoEngine, project: &str, services: &[String]) -> Vec<ContainerSummary> {
+    engine.with(|d| {
         d.containers
             .iter()
             .filter(|c| c.compose_project.as_deref() == Some(project))
@@ -201,10 +202,11 @@ fn steps(script: &mut Script, names: &[String], kind: &str, working: &str, done:
     }
 }
 
-fn act_all(ids: &[String], action: ContainerAction) {
+fn act_all(engine: DemoEngine, ids: &[String], action: ContainerAction) -> Result<(), String> {
     for id in ids {
-        let _ = demo::action(id, action);
+        demo::action(engine, id, action)?;
     }
+    Ok(())
 }
 
 fn new_container(project: &str, service: &str, index: usize, image: &str, ports: Vec<PortMapping>) -> ContainerSummary {
@@ -259,7 +261,7 @@ fn compose_action(args: &Value) -> Result<String, String> {
         let spec = ComposeDeploy { project: project.clone(), file: file.clone(), pull: "missing".into(), remove_orphans: true, ..Default::default() };
         return deploy_with(&spec, yaml, file, dir);
     }
-    let list = members(&project, &services);
+    let list = members(DemoEngine::current(), &project, &services);
     let names: Vec<String> = list.iter().map(|c| c.name.clone()).collect();
     let ids: Vec<String> = list.iter().map(|c| c.id.clone()).collect();
     let running: Vec<String> = list.iter().filter(|c| c.is_running()).map(|c| c.name.clone()).collect();
@@ -327,18 +329,18 @@ fn compose_action(args: &Value) -> Result<String, String> {
         other => return Err(format!("Unknown Compose action {other}.")),
     }
     let (p, a, svc) = (project.clone(), action.clone(), services.clone());
-    play(id.clone(), script, move |cancelled, _| {
+    play(id.clone(), script, move |engine, cancelled, _| {
         if cancelled {
             return Ok(());
         }
         match a.as_str() {
-            "stop" => act_all(&ids, ContainerAction::Stop),
-            "start" | "up" | "restart" | "recreate" => act_all(&ids, ContainerAction::Start),
-            "pause" => act_all(&ids, ContainerAction::Pause),
-            "unpause" => act_all(&ids, ContainerAction::Unpause),
+            "stop" => act_all(engine, &ids, ContainerAction::Stop)?,
+            "start" | "up" | "restart" | "recreate" => act_all(engine, &ids, ContainerAction::Start)?,
+            "pause" => act_all(engine, &ids, ContainerAction::Pause)?,
+            "unpause" => act_all(engine, &ids, ContainerAction::Unpause)?,
             "down" | "down_volumes" => {
-                act_all(&ids, ContainerAction::Remove);
-                with(|d| {
+                act_all(engine, &ids, ContainerAction::Remove)?;
+                engine.with(|d| {
                     d.networks.retain(|n| n.compose_project.as_deref() != Some(p.as_str()));
                     if a == "down_volumes" {
                         d.volumes.retain(|v| v.compose_project.as_deref() != Some(p.as_str()));
@@ -347,10 +349,10 @@ fn compose_action(args: &Value) -> Result<String, String> {
             }
             "scale" => {
                 let service = svc.first().cloned().unwrap_or_default();
-                let list = members(&p, &svc);
+                let list = members(engine, &p, &svc);
                 if replicas > list.len() {
                     let template = list.first().cloned();
-                    with(|d| {
+                    engine.with(|d| {
                         for i in list.len() + 1..=replicas {
                             let image = template.as_ref().map(|t| t.image.clone()).unwrap_or_default();
                             d.containers.push(new_container(&p, &service, i, &image, Vec::new()));
@@ -358,7 +360,7 @@ fn compose_action(args: &Value) -> Result<String, String> {
                     });
                 } else {
                     let gone: Vec<String> = list.iter().skip(replicas).map(|c| c.id.clone()).collect();
-                    act_all(&gone, ContainerAction::Remove);
+                    act_all(engine, &gone, ContainerAction::Remove)?;
                 }
             }
             _ => {}
@@ -471,7 +473,7 @@ fn deploy(args: &Value) -> Result<String, String> {
 fn deploy_with(spec: &ComposeDeploy, yaml: String, file: String, dir: String) -> Result<String, String> {
     let project = if spec.project.is_empty() { folder_project(&file) } else { spec.project.clone() };
     let plan = parse(&yaml, &project)?;
-    let existing = members(&project, &[]);
+    let existing = members(DemoEngine::current(), &project, &[]);
     let mut script: Script = Vec::new();
     for s in plan.services.iter().filter(|s| !s.build && (spec.pull == "always" || !existing.iter().any(|c| c.compose_service.as_deref() == Some(s.name.as_str())))) {
         pull_lines(&mut script, &s.name);
@@ -520,12 +522,12 @@ fn deploy_with(spec: &ComposeDeploy, yaml: String, file: String, dir: String) ->
     }
     let id = next_id("deploy");
     let existing_ids: Vec<String> = existing.iter().filter(|c| !c.is_running()).map(|c| c.id.clone()).collect();
-    play(id.clone(), script, move |cancelled, _| {
+    play(id.clone(), script, move |engine, cancelled, _| {
         if cancelled {
             return Ok(());
         }
-        act_all(&existing_ids, ContainerAction::Start);
-        with(|d| {
+        act_all(engine, &existing_ids, ContainerAction::Start)?;
+        engine.with(|d| {
             for s in &fresh {
                 let ports = s
                     .ports
@@ -554,6 +556,7 @@ fn deploy_with(spec: &ComposeDeploy, yaml: String, file: String, dir: String) ->
                     size: Some(0),
                     ref_count: Some(1),
                     compose_project: Some(project.clone()),
+                    managed: false,
                 });
             }
         });
@@ -707,12 +710,12 @@ fn build_start(args: &Value) -> Result<String, String> {
     with_history(|h| h.insert(0, BuildRecord { id: id.clone(), started, spec: spec.clone(), status: "running".into(), ..Default::default() }));
     let rid = id.clone();
     let begun = js_sys::Date::now();
-    play(id.clone(), script, move |cancelled, lines| {
+    play(id.clone(), script, move |engine, cancelled, lines| {
         let progress = build_progress(lines);
         let status = if cancelled { "cancelled" } else if fail { "failed" } else { "succeeded" };
         let digest = if status == "succeeded" { format!("sha256:{}", hex(64)) } else { String::new() };
         if status == "succeeded" && spec.platforms.len() <= 1 {
-            with(|d| {
+            engine.with(|d| {
                 for tag in &spec.tags {
                     for image in d.images.iter_mut() {
                         image.repo_tags.retain(|t| t != tag);
@@ -756,10 +759,12 @@ fn pick_path(args: &Value) -> Result<String, String> {
     let folder = args.get("folder").and_then(Value::as_bool).unwrap_or(false);
     let path = if folder && title.contains("upload base") {
         if crate::platform::is_mac() { "/Users/demo/Projects/shop/input".into() } else { r"C:\Users\demo\Projects\shop\input".into() }
-    } else if folder && title.contains("download base") {
+    } else if folder && (title.contains("download base") || title.contains("save the export")) {
         if crate::platform::is_mac() { "/Users/demo/Downloads/shop".into() } else { r"C:\Users\demo\Downloads\shop".into() }
     } else if folder {
         format!(r"{SHOP}\web")
+    } else if title.contains("volume archive") {
+        if crate::platform::is_mac() { "/Users/demo/Downloads/shop_pgdata.tar.gz".into() } else { r"C:\Users\demo\Downloads\shop_pgdata.tar.gz".into() }
     } else if title.contains("compose") {
         r"C:\Users\demo\src\todo\compose.yaml".to_string()
     } else if title.contains("environment") {

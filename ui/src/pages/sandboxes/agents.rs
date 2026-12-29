@@ -1,5 +1,5 @@
 use super::*;
-use crate::pages::{mcp, terminal::TerminalView};
+use crate::pages::{mcp, terminal::{TerminalTarget, TerminalView}};
 
 const MODES: [(&str, &str, &str); 3] = [
     (
@@ -252,7 +252,7 @@ fn instances(p: Page, inside: bool) -> impl IntoView {
                     <div class="modal-head"><h3>{format!("Agent · {name}")}</h3>
                         <button class="btn sm" on:click=move |_|{terminal.set(None);p.refresh();}>"End session"</button>
                     </div>
-                    <TerminalView id=name sandbox_id=id running=Signal::derive(||true)/>
+                    <TerminalView target=TerminalTarget::Agent { name, id } running=Signal::derive(||true)/>
                 </div>
             </div>
         })}

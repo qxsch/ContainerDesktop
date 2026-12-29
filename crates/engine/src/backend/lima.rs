@@ -163,7 +163,7 @@ pub fn socket_path() -> PathBuf {
     data_dir().join("docker.sock")
 }
 
-fn endpoint() -> String {
+pub(super) fn endpoint() -> String {
     format!("unix://{}", socket_path().display())
 }
 
@@ -241,7 +241,7 @@ fn writable(dir: &Path) -> bool {
 
 // ----- limactl -----
 
-fn lima_command(limactl: &Path) -> Command {
+pub(super) fn lima_command(limactl: &Path) -> Command {
     let mut cmd = Command::new(limactl);
     cmd.env("LIMA_HOME", lima_home()).env_remove("LIMA_INSTANCE").kill_on_drop(true).stdin(std::process::Stdio::null());
     cmd
@@ -527,7 +527,7 @@ fn host_agent_pid() -> Option<i32> {
     (pid > 0 && unsafe { libc::kill(pid, 0) } == 0).then_some(pid)
 }
 
-fn is_alive() -> bool {
+pub(super) fn is_alive() -> bool {
     host_agent_pid().is_some()
 }
 

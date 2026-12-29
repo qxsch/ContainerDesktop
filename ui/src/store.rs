@@ -77,6 +77,35 @@ pub enum FilesSubject {
     Volume(String),
 }
 
+/// What a restore starts from. The dialog also serves imports, where the file may or may not be encrypted.
+#[derive(Clone, PartialEq, Debug)]
+pub struct RestoreIntent {
+    pub source: RestoreSource,
+    /// How the dialog names the source, such as "Save point of shop_pgdata".
+    pub label: String,
+    /// The volume the source came from; it is the suggested target.
+    pub volume: String,
+    /// The archive is age encrypted, so the dialog asks for the passphrase or secret key.
+    pub encrypted: bool,
+    /// A file picked on the Volumes page. Whether it is encrypted shows only when it is read.
+    pub import: bool,
+    /// The dialog offers a new volume only (cloning a save point), not Replace or Merge.
+    pub only_new: bool,
+}
+
+/// The dialogs of volume recovery. One is open at a time, and Escape closes it.
+#[derive(Clone, PartialEq, Debug)]
+pub enum VolumeDialog {
+    Clone(String),
+    SavePoint(String),
+    Export(String),
+    Backup(String),
+    Restore(RestoreIntent),
+    /// The save points of volumes that were deleted.
+    Orphans,
+    Backups,
+}
+
 /// An SBOM or a vulnerability scan that runs for an image. It goes on when the image drawer closes.
 #[derive(Clone, PartialEq, Debug)]
 pub struct ScanJob {
@@ -194,7 +223,7 @@ impl History {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ToastKind {
     Ok,
     Bad,
@@ -264,6 +293,13 @@ pub struct VolumeTarget {
     pub on_created: Option<Callback<String>>,
 }
 
+#[derive(Clone)]
+pub enum ContainerDialog {
+    New(String),
+    Menu { container: ContainerSummary, x: i32, y: i32 },
+    Edit { source: ContainerTemplate, duplicate: bool },
+}
+
 #[derive(Clone, Copy)]
 pub struct Store {
     pub page: RwSignal<Page>,
@@ -299,10 +335,20 @@ pub struct Store {
     pub drawer_tab: RwSignal<Option<&'static str>>,
     pub drawer_width: RwSignal<f64>,
     pub files: RwSignal<Option<FilesSubject>>,
+    /// Tab the volume drawer should open on ("files", "savepoints", "backups", "schedule"), consumed when it opens.
+    pub volume_drawer_tab: RwSignal<Option<&'static str>>,
+    pub volume_dialog: RwSignal<Option<VolumeDialog>>,
+    /// Volume jobs the backend knows, newest first. They go on when the window is elsewhere.
+    pub volume_jobs: RwSignal<Vec<VolumeJob>>,
+    /// Counts the volume jobs that finished, so lists of save points and backups know when to load again.
+    pub volume_rev: RwSignal<u64>,
+    /// Every save point, once loaded.
+    pub volume_savepoints: RwSignal<Option<Result<Vec<SavePoint>, String>>>,
     /// The image whose drawer is open.
     pub image_drawer: RwSignal<Option<String>>,
     /// Tab the image drawer should open on ("files", "packages", "vulnerabilities"), consumed when it opens.
     pub image_drawer_tab: RwSignal<Option<&'static str>>,
+    pub image_compare_with: RwSignal<String>,
     /// What is known about the security of each scanned image, by image ID.
     pub image_security: RwSignal<HashMap<String, ImageSecurity>>,
     /// The full SBOM and scans of images whose drawer was opened, by image ID.
@@ -315,11 +361,10 @@ pub struct Store {
     /// The network whose topology dialog is open.
     pub network_topology: RwSignal<Option<String>>,
     pub network_create: RwSignal<bool>,
-    /// The New container dialog, holding the image it starts from (empty for none).
-    pub container_create: RwSignal<Option<String>>,
+    pub container_create: RwSignal<Option<ContainerDialog>>,
     pub volume_create: RwSignal<Option<VolumeTarget>>,
-    /// How far the image pull of the container being created has come.
-    pub pull: RwSignal<Option<PullProgress>>,
+    /// Only the current dialog's request can update its progress. Hidden jobs keep running.
+    pub pull: crate::data::PullSignal,
     /// Scanners being downloaded, by name.
     pub tool_installs: RwSignal<std::collections::HashMap<String, ToolInstallProgress>>,
     pub compose: RwSignal<Option<Vec<ComposeProject>>>,
@@ -425,8 +470,14 @@ impl Store {
             drawer_tab: RwSignal::new(None),
             drawer_width: RwSignal::new(load_pref("cd.drawer_w").and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_DRAWER_WIDTH)),
             files: RwSignal::new(None),
+            volume_drawer_tab: RwSignal::new(None),
+            volume_dialog: RwSignal::new(None),
+            volume_jobs: RwSignal::new(Vec::new()),
+            volume_rev: RwSignal::new(0),
+            volume_savepoints: RwSignal::new(None),
             image_drawer: RwSignal::new(None),
             image_drawer_tab: RwSignal::new(None),
+            image_compare_with: RwSignal::new(String::new()),
             image_security: RwSignal::new(HashMap::new()),
             image_reports: RwSignal::new(HashMap::new()),
             scan_jobs: RwSignal::new(Vec::new()),
@@ -437,7 +488,7 @@ impl Store {
             network_create: RwSignal::new(false),
             container_create: RwSignal::new(None),
             volume_create: RwSignal::new(None),
-            pull: RwSignal::new(None),
+            pull: RwSignal::new((0, None)),
             tool_installs: RwSignal::new(Default::default()),
             compose: RwSignal::new(None),
             compose_selected: RwSignal::new(load_pref("cd.compose").filter(|p| !p.is_empty())),
@@ -459,7 +510,7 @@ impl Store {
             busy: RwSignal::new(HashSet::new()),
             refresh_tick: RwSignal::new(0),
             force: RwSignal::new(false),
-            context_pref: RwSignal::new(load_pref("cd.context").unwrap_or_else(|| "auto".to_string())),
+            context_pref: RwSignal::new(load_pref("cd.context").unwrap_or_default()),
             update: RwSignal::new(UpdateStatus::default()),
             update_open: RwSignal::new(false),
             update_later: RwSignal::new(None),
@@ -491,6 +542,12 @@ impl Store {
         save_pref("cd.page", key);
     }
 
+    /// Opens the volume drawer, optionally on a specific tab.
+    pub fn open_volume(&self, name: String, tab: Option<&'static str>) {
+        self.volume_drawer_tab.set(tab);
+        self.files.set(Some(FilesSubject::Volume(name)));
+    }
+
     /// Opens the container drawer, optionally on a specific tab.
     pub fn open_container(&self, id: String, tab: Option<&'static str>) {
         self.image_drawer.set(None);
@@ -501,8 +558,14 @@ impl Store {
     /// Opens the image drawer, optionally on a specific tab.
     pub fn open_image(&self, id: String, tab: Option<&'static str>) {
         self.drawer.set(None);
+        self.image_compare_with.set(String::new());
         self.image_drawer_tab.set(tab);
         self.image_drawer.set(Some(id));
+    }
+
+    pub fn open_image_comparison(&self, base: String, target: String) {
+        self.open_image(base, Some("compare"));
+        self.image_compare_with.set(target);
     }
 
     /// Whether `tool` is running for the image (any tool when `tool` is empty).
@@ -519,9 +582,10 @@ impl Store {
 
     /// Closes the New container dialog. A request that is still pulling its image goes on without it.
     pub fn close_container_dialog(&self) {
-        if self.pull.with_untracked(|p| p.as_ref().is_some_and(|p| !p.done)) {
-            self.toast(ToastKind::Info, "Still pulling the image. The container is created when it is done.");
+        if self.pull.with_untracked(|(_, p)| p.as_ref().is_some_and(|p| !p.done)) {
+            self.toast(ToastKind::Info, "Still pulling the image. The operation continues in the background.");
         }
+        self.pull.set((0, None));
         self.container_create.set(None);
     }
 
@@ -571,23 +635,30 @@ impl Store {
         }));
     }
 
+    /// Snapshot for asynchronous views and batches. The preference can change before the next status event.
+    pub fn engine_scope(&self) -> (String, String, String) {
+        self.status.with_untracked(|s| (s.context.clone(), s.endpoint.clone(), self.context_pref.get_untracked()))
+    }
+
     /// Deletes several things one after another, marking each busy until it is done, then reports
     /// once: how many went, and why the first that could not be deleted stayed. `jobs` holds the
     /// busy key, the name to report and the deletion of each.
     pub fn delete_many(&self, noun: &'static str, jobs: Vec<(String, String, Job)>) {
         let store = *self;
         let total = jobs.len();
+        let source = store.engine_scope();
         store.busy.update(|b| b.extend(jobs.iter().map(|j| j.0.clone())));
         leptos::task::spawn_local(async move {
             let mut failed: Vec<(String, String)> = Vec::new();
             for (key, name, job) in jobs {
-                let result = job.await;
+                let same_engine = store.engine_scope() == source;
+                let result = if same_engine { job.await } else { Err("Engine changed; deletion skipped.".into()) };
                 store.busy.update(|b| {
                     b.remove(&key);
                 });
                 match result {
                     Ok(()) => {
-                        if store.drawer.get_untracked().as_deref() == Some(key.as_str()) {
+                        if store.engine_scope() == source && store.drawer.get_untracked().as_deref() == Some(key.as_str()) {
                             store.drawer.set(None);
                         }
                     }
@@ -637,6 +708,58 @@ impl Store {
 
     pub fn connected(&self) -> bool {
         self.status.with(|s| s.connected)
+    }
+
+    /// Names (especially volume names) can refer to different resources on different engines.
+    pub fn clear_engine_views(&self) {
+        self.confirm.set(None);
+        self.prompt.set(None);
+        self.drawer.set(None);
+        self.image_drawer.set(None);
+        self.image_compare_with.set(String::new());
+        if let Some(ops) = crate::pages::image_ops::current() {
+            ops.clear_engine_views();
+        }
+        self.files.set(None);
+        self.volume_dialog.set(None);
+        self.volume_drawer_tab.set(None);
+        self.volume_jobs.set(Vec::new());
+        self.volume_savepoints.set(None);
+        self.volume_rev.update(|n| *n += 1);
+        self.container_create.set(None);
+        self.pull.set((0, None));
+        self.volume_create.set(None);
+        self.network_detail.set(None);
+        self.network_topology.set(None);
+        self.network_create.set(false);
+        self.azure_network.set(None);
+        self.compose_deploy.set(false);
+        self.build_dialog.set(None);
+        self.containers_loaded.set(false);
+        self.images_loaded.set(false);
+        self.networks_loaded.set(false);
+        self.containers.set(Vec::new());
+        self.images.set(Vec::new());
+        self.networks.set(Vec::new());
+        self.disk.set(None);
+        self.compose.set(None);
+        self.compose_selected.set(None);
+        self.builders.set(None);
+        self.kube.set(KubeStatus::default());
+        self.kube_overview.set(None);
+        self.topology.set(None);
+        self.s2s.set(S2sStatus::default());
+        self.connections.set(HashMap::new());
+        self.connections_error.set(None);
+        self.connections_at.set(0);
+        self.scan_queue.update(|q| {
+            if let Some(q) = q {
+                q.stop = true;
+            }
+        });
+        self.stats.set(HashMap::new());
+        self.events.set(Vec::new());
+        self.history.set(History::default());
     }
 
     /// Runs a mutation, toasts its outcome and refreshes the data.
