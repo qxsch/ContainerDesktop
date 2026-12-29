@@ -32,15 +32,18 @@ fn versions() -> &'static Value {
 /// The release archives of a system: its checksum in versions.json and what the publishers call it.
 struct Platform {
     sha256: &'static str,
-    trivy: &'static str,
+    trivy: Option<&'static str>,
     anchore: &'static str,
 }
 
-const WINDOWS: Platform = Platform { sha256: "windowsZipSha256", trivy: "windows-64bit.zip", anchore: "windows_amd64.zip" };
-const MAC_ARM64: Platform = Platform { sha256: "macArm64TarSha256", trivy: "macOS-ARM64.tar.gz", anchore: "darwin_arm64.tar.gz" };
-const MAC_X64: Platform = Platform { sha256: "macX64TarSha256", trivy: "macOS-64bit.tar.gz", anchore: "darwin_amd64.tar.gz" };
+const WINDOWS: Platform = Platform { sha256: "windowsZipSha256", trivy: Some("windows-64bit.zip"), anchore: "windows_amd64.zip" };
+const WINDOWS_ARM64: Platform = Platform { sha256: "windowsArm64ZipSha256", trivy: None, anchore: "windows_arm64.zip" };
+const MAC_ARM64: Platform = Platform { sha256: "macArm64TarSha256", trivy: Some("macOS-ARM64.tar.gz"), anchore: "darwin_arm64.tar.gz" };
+const MAC_X64: Platform = Platform { sha256: "macX64TarSha256", trivy: Some("macOS-64bit.tar.gz"), anchore: "darwin_amd64.tar.gz" };
 
-const PLATFORM: Platform = if !cfg!(target_os = "macos") {
+const PLATFORM: Platform = if cfg!(all(windows, target_arch = "aarch64")) {
+    WINDOWS_ARM64
+} else if !cfg!(target_os = "macos") {
     WINDOWS
 } else if cfg!(target_arch = "aarch64") {
     MAC_ARM64
@@ -66,7 +69,7 @@ pub(crate) fn pin(name: &str) -> Option<Pin> {
 fn download_url(name: &str, version: &str, platform: &Platform) -> Option<String> {
     let Platform { trivy, anchore, .. } = platform;
     Some(match name {
-        "trivy" => format!("https://github.com/aquasecurity/trivy/releases/download/v{version}/trivy_{version}_{trivy}"),
+        "trivy" => format!("https://github.com/aquasecurity/trivy/releases/download/v{version}/trivy_{version}_{}", (*trivy)?),
         "syft" => format!("https://github.com/anchore/syft/releases/download/v{version}/syft_{version}_{anchore}"),
         "grype" => format!("https://github.com/anchore/grype/releases/download/v{version}/grype_{version}_{anchore}"),
         _ => return None,
@@ -74,7 +77,9 @@ fn download_url(name: &str, version: &str, platform: &Platform) -> Option<String
 }
 
 fn root(app: &AppHandle) -> Option<PathBuf> {
-    app.path().app_local_data_dir().ok().map(|dir| dir.join("tools"))
+    // An x64 installation under emulation may have cached the same tool version.
+    let folder = if cfg!(all(windows, target_arch = "aarch64")) { "tools-arm64" } else { "tools" };
+    app.path().app_local_data_dir().ok().map(|dir| dir.join(folder))
 }
 
 fn exe_name(name: &str) -> String {
@@ -333,6 +338,17 @@ mod tests {
             }
         }
         assert_eq!(pin_from(&pins, "helm", &WINDOWS), None);
+    }
+
+    #[test]
+    fn windows_arm64_uses_native_scanners_only() {
+        let syft = pin_from(versions(), "syft", &WINDOWS_ARM64).unwrap();
+        let url = download_url("syft", &syft.version, &WINDOWS_ARM64).unwrap();
+        assert!(url.ends_with("_windows_arm64.zip"));
+        assert_ne!(syft.sha256, pin_from(versions(), "syft", &WINDOWS).unwrap().sha256);
+        for name in ["trivy", "grype"] {
+            assert!(pin_from(versions(), name, &WINDOWS_ARM64).is_none());
+        }
     }
 
     #[test]

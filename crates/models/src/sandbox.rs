@@ -43,6 +43,12 @@ pub struct Item {
     /// The profile's `runtime.liveMounts` opt-in for agent access.
     #[serde(default)]
     pub live_mounts: LiveMounts,
+    /// The profile turned off ② with `runtime.disposableJobs: false`.
+    #[serde(default)]
+    pub jobs_off: bool,
+    /// The profile turned off ③ with `runtime.toolsInside: false`; sandboxes keep their profile's value.
+    #[serde(default)]
+    pub tools_off: bool,
     /// Names of the MCP servers the profile declares.
     #[serde(default)]
     pub mcp_servers: Vec<String>,
@@ -102,6 +108,10 @@ pub struct Traits {
     pub ports: bool,
     pub workspace: bool,
     pub git_clone: bool,
+    /// `runtime.disposableJobs: false` in the profile.
+    pub jobs_off: bool,
+    /// `runtime.toolsInside: false` in the profile.
+    pub tools_off: bool,
     /// A temporary job VM rather than a persistent sandbox.
     pub managed: bool,
     /// An instance rather than a profile. Jobs always start from profiles.
@@ -144,6 +154,7 @@ impl Workflows {
                         t.instance,
                         "Jobs start from profiles, not existing sandboxes",
                     ),
+                    (t.jobs_off, JOBS_OFF),
                     (t.mounts, "Live host mounts are not allowed"),
                     (t.ports, "Published ports are not allowed"),
                     (
@@ -154,11 +165,15 @@ impl Workflows {
             },
             tools_inside: Fit::check(&[
                 (t.managed, "Temporary job VMs cannot be handed over"),
+                (t.tools_off, TOOLS_OFF),
                 (mounts.is_some(), mounts.unwrap_or_default()),
             ]),
         }
     }
 }
+
+pub const JOBS_OFF: &str = "Turned off in the profile (runtime.disposableJobs: false)";
+pub const TOOLS_OFF: &str = "Turned off in the profile (runtime.toolsInside: false)";
 
 /// Where a guest MCP server definition was found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -514,6 +529,19 @@ mod tests {
             ..Traits::default()
         };
         assert!(Workflows::evaluate(agent).agent_inside.supported);
+        let off = Workflows::evaluate(Traits {
+            jobs_off: true,
+            tools_off: true,
+            ..agent
+        });
+        assert!(off.agent_inside.supported);
+        assert_eq!(
+            (
+                off.disposable_jobs.reason.as_str(),
+                off.tools_inside.reason.as_str()
+            ),
+            (JOBS_OFF, TOOLS_OFF)
+        );
         let mounted = Traits {
             instance: true,
             mounts: true,

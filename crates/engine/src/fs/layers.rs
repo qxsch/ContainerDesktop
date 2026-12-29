@@ -3,7 +3,7 @@
 
 use super::util::{self, FileMeta};
 use anyhow::{anyhow, Context, Result};
-use cd_models::{FsChange, FsContent, FsEntry, FsFile, FsKind, FsListing, ImageLayer, ImageLayers};
+use cd_models::{FsChange, FsContent, FsEntry, FsFile, FsKind, FsListing, ImageLayer, ImageLayers, PathRevision};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
@@ -113,7 +113,7 @@ fn clean_path(raw: &str) -> String {
     raw.replace('\\', "/").trim_start_matches("./").trim_start_matches('/').trim_end_matches('/').to_string()
 }
 
-fn convert<R: Read>(entry: &mut tar::Entry<'_, R>, plain: bool) -> Option<LayerEntry> {
+pub(crate) fn convert<R: Read>(entry: &mut tar::Entry<'_, R>, plain: bool) -> Option<LayerEntry> {
     let raw = entry.path().ok()?.to_string_lossy().to_string();
     let path = clean_path(&raw);
     if path.is_empty() || path == "." {
@@ -164,6 +164,33 @@ fn convert<R: Read>(entry: &mut tar::Entry<'_, R>, plain: bool) -> Option<LayerE
         }
     }
     Some(out)
+}
+
+/// Whiteouts hide lower layers, never entries from the same tar (regardless of tar order).
+pub(crate) fn merge_layer(map: &mut BTreeMap<String, (usize, usize)>, layer: usize, entries: &[LayerEntry]) {
+    for e in entries.iter().filter(|e| e.opaque || e.deleted) {
+        if e.opaque && e.path.is_empty() {
+            map.clear();
+            continue;
+        }
+        let prefix = format!("{}/", e.path);
+        let doomed: Vec<String> = map
+            .range(prefix.clone()..)
+            .take_while(|(k, _)| k.starts_with(&prefix))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in doomed {
+            map.remove(&k);
+        }
+        if e.deleted {
+            map.remove(&e.path);
+        }
+    }
+    for (index, e) in entries.iter().enumerate() {
+        if !e.opaque && !e.deleted {
+            map.insert(e.path.clone(), (layer, index));
+        }
+    }
 }
 
 /// A window into the exported image that behaves like a file of its own (offsets start at 0).
@@ -383,25 +410,7 @@ impl ImageIndex {
         self.merged.get_or_init(|| {
             let mut map: BTreeMap<String, (usize, usize)> = BTreeMap::new();
             for (li, layer) in self.layers.iter().enumerate() {
-                for e in layer.entries.iter().filter(|e| e.opaque || e.deleted) {
-                    let prefix = format!("{}/", e.path);
-                    let doomed: Vec<String> = map
-                        .range(prefix.clone()..)
-                        .take_while(|(k, _)| k.starts_with(&prefix))
-                        .map(|(k, _)| k.clone())
-                        .collect();
-                    for k in doomed {
-                        map.remove(&k);
-                    }
-                    if e.deleted {
-                        map.remove(&e.path);
-                    }
-                }
-                for (ei, e) in layer.entries.iter().enumerate() {
-                    if !e.opaque && !e.deleted {
-                        map.insert(e.path.clone(), (li, ei));
-                    }
-                }
+                merge_layer(&mut map, li, &layer.entries);
             }
             map
         })
@@ -415,6 +424,58 @@ impl ImageIndex {
     pub fn visible_bytes(&self) -> u64 {
         self.merged().values().map(|&loc| self.entry(loc))
             .filter(|e| e.kind != FsKind::Dir).map(|e| e.size).sum()
+    }
+
+    /// Whiteouts apply to lower layers only, even if they occur after the replacement in the tar.
+    pub fn history(&self, path: &str) -> Vec<PathRevision> {
+        let key = path.trim_start_matches('/');
+        let mut present = None;
+        let mut revisions = Vec::new();
+        for (i, layer) in self.layers.iter().enumerate() {
+            if let Some(e) = layer.paths.get(key).map(|&j| &layer.entries[j]).filter(|e| !e.deleted) {
+                revisions.push(PathRevision {
+                    layer: i as u32,
+                    change: if present.is_some() { FsChange::Modified } else { FsChange::Added },
+                    kind: e.kind,
+                    size: e.size,
+                });
+                present = Some(e.kind);
+            } else if let Some(kind) = present {
+                if layer.entries.iter().any(|e| {
+                    (e.deleted && e.path == key) || ((e.opaque || e.deleted)
+                        && (e.path.is_empty() || key.strip_prefix(&e.path).is_some_and(|rest| rest.starts_with('/'))))
+                }) {
+                    revisions.push(PathRevision { layer: i as u32, change: FsChange::Deleted, kind, size: 0 });
+                    present = None;
+                }
+            }
+        }
+        revisions
+    }
+
+    /// Read an exact revision or the merged file. Absence is different from a failed or partial read.
+    pub fn text(&self, layer: Option<u32>, path: &str) -> Result<Option<String>> {
+        let loc = match layer {
+            Some(i) => self.layers.get(i as usize).context("No such layer")?.paths
+                .get(path.trim_start_matches('/')).map(|&j| (i as usize, j)),
+            None => self.merged().get(self.resolve(path).trim_start_matches('/')).copied(),
+        };
+        let Some(loc) = loc.filter(|&loc| !self.entry(loc).deleted) else { return Ok(None) };
+        let e = self.entry(self.data_entry(loc));
+        if e.kind != FsKind::File || e.deleted || e.hardlink {
+            return Err(anyhow!("{path} is not a readable regular file"));
+        }
+        if e.size > util::TEXT_LIMIT {
+            return Err(anyhow!("{path} exceeds the 1 MiB text comparison limit"));
+        }
+        let data = self.read_range(loc, util::TEXT_LIMIT)?;
+        if data.len() as u64 != e.size {
+            return Err(anyhow!("Incomplete file data for {path}"));
+        }
+        if data.contains(&0) {
+            return Err(anyhow!("{path} is binary; only UTF-8 text can be compared"));
+        }
+        Ok(Some(String::from_utf8(data).with_context(|| format!("{path} is not UTF-8 text"))?))
     }
 
     /// Follows symlinks in every component of `path` (merged view only).
@@ -724,7 +785,7 @@ mod tests {
         add("blobs/sha256/config", config.to_string().as_bytes());
         let manifest = serde_json::json!([{"Config": "blobs/sha256/config", "Layers": names}]);
         add("manifest.json", manifest.to_string().as_bytes());
-        let path = std::env::temp_dir().join(format!("cd-layer-test-{}.tar", std::process::id()));
+        let path = std::env::temp_dir().join(format!("cd-layer-test-{}-{:?}.tar", std::process::id(), std::thread::current().id()));
         std::fs::write(&path, outer.into_inner().unwrap()).unwrap();
         path
     }
@@ -754,5 +815,27 @@ mod tests {
         assert!(changes.contains(&("a.conf".to_string(), Some(FsChange::Modified))));
         assert!(changes.contains(&("b.conf".to_string(), Some(FsChange::Deleted))));
         std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn history_and_text_respect_whiteouts_recreation_and_metadata_only_steps() {
+        let path = export(vec![
+            tar_with(&[("etc/a", b"one\n"), ("etc2/a", b"other"), ("bin/b", b"\0abc")]),
+            tar_with(&[("etc/a", b"two\n"), ("etc/.wh..wh..opq", b"")]),
+            tar_with(&[(".wh.etc", b"")]),
+            tar_with(&[("etc/a", b"")]),
+            tar_with(&[(".wh..wh..opq", b"")]),
+        ], &[("COPY", false), ("ENV", true), ("RUN", false)]);
+        let index = ImageIndex::build(&path, "amd64").unwrap();
+        use FsChange::*;
+        let changes = |p| index.history(p).into_iter().map(|e| (e.layer, e.change)).collect::<Vec<_>>();
+        assert_eq!(changes("/etc/a"), [(0, Added), (1, Modified), (2, Deleted), (3, Added), (4, Deleted)]);
+        assert_eq!(changes("/etc2/a"), [(0, Added), (4, Deleted)]);
+        assert!(index.text(Some(0), "/bin/b").is_err());
+        assert_eq!(index.text(Some(1), "/etc/a").unwrap().as_deref(), Some("two\n"));
+        assert_eq!(index.text(Some(3), "/etc/a").unwrap().as_deref(), Some(""));
+        assert_eq!(index.text(None, "/etc/a").unwrap(), None);
+        assert_eq!(index.visible_bytes(), 0);
+        std::fs::remove_file(path).unwrap();
     }
 }

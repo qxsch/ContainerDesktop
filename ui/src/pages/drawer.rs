@@ -2,9 +2,10 @@ use crate::api;
 use crate::charts::{self, Series};
 use crate::components::*;
 use crate::fmt;
+use crate::pages::debug_shell::ContainerTerminal;
 use crate::pages::files::FileBrowser;
+use crate::pages::gpu::GpuStatsSection;
 use crate::pages::logs::{LogSource, LogViewer};
-use crate::pages::terminal::TerminalView;
 use crate::store::*;
 use cd_models::*;
 use leptos::prelude::*;
@@ -17,6 +18,7 @@ enum Tab {
     Terminal,
     Files,
     Stats,
+    Connections,
     Topology,
     Config,
 }
@@ -34,6 +36,8 @@ fn DrawerBody(id: String) -> impl IntoView {
         Some("terminal") => Tab::Terminal,
         Some("files") => Tab::Files,
         Some("logs") => Tab::Logs,
+        Some("connections") => Tab::Connections,
+        Some("config") => Tab::Config,
         _ => Tab::Overview,
     };
     store.drawer_tab.set(None);
@@ -53,7 +57,7 @@ fn DrawerBody(id: String) -> impl IntoView {
             leptos::task::spawn_local(async move {
                 let result = api::inspect_container(&id).await;
                 if store.drawer.get_untracked().as_deref() == Some(id.as_str()) {
-                    detail.set(Some(result));
+                    detail.try_set(Some(result));
                 }
             });
         });
@@ -100,10 +104,12 @@ fn DrawerBody(id: String) -> impl IntoView {
         (Tab::Terminal, "Terminal"),
         (Tab::Files, "Files"),
         (Tab::Stats, "Stats"),
+        (Tab::Connections, "Connections"),
         (Tab::Topology, "Topology"),
         (Tab::Config, "Config"),
     ];
-    let (id_overview, id_logs, id_stats, id_config, id_term, id_files, id_topology) = (id.clone(), id.clone(), id.clone(), id.clone(), id.clone(), id.clone(), id.clone());
+    let (id_overview, id_logs, id_stats, id_term, id_files, id_topology) = (id.clone(), id.clone(), id.clone(), id.clone(), id.clone(), id.clone());
+    let id_conns = id.clone();
     let running = Signal::derive(move || summary.get().map(|c| c.state == "running").unwrap_or(false));
 
     let dragging = RwSignal::new(false);
@@ -118,7 +124,7 @@ fn DrawerBody(id: String) -> impl IntoView {
                     <h2>{move || summary.get().map(|c| c.name).unwrap_or_else(|| "Container".to_string())}</h2>
                     <div class="sub">{move || summary.get().map(|c| format!("{} · {}", c.image, short_id(&c.id))).unwrap_or_default()}</div>
                 </div>
-                <span style="display:inline-flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">{actions}</span>
+                <span class="drawer-actions">{actions}</span>
                 <button class="btn ghost icon-only" title="Close (Esc)" on:click=close><Icon name="x" size=18/></button>
             </div>
             <div class="tabs">
@@ -134,11 +140,12 @@ fn DrawerBody(id: String) -> impl IntoView {
                 {move || match tab.get() {
                     Tab::Overview => view! { <OverviewTab id=id_overview.clone() summary=summary detail=detail/> }.into_any(),
                     Tab::Logs => view! { <LogViewer source=LogSource::Container(id_logs.clone())/> }.into_any(),
-                    Tab::Terminal => view! { <TerminalView id=id_term.clone() running=running/> }.into_any(),
+                    Tab::Terminal => view! { <ContainerTerminal id=id_term.clone() running=running/> }.into_any(),
                     Tab::Files => view! { <FileBrowser base=FsTarget::Container { id: id_files.clone() }/> }.into_any(),
                     Tab::Stats => view! { <StatsTab id=id_stats.clone()/> }.into_any(),
+                    Tab::Connections => view! { <ConnectionsTab id=id_conns.clone() summary=summary/> }.into_any(),
                     Tab::Topology => view! { <TopologyTab id=id_topology.clone() summary=summary/> }.into_any(),
-                    Tab::Config => view! { <ConfigTab id=id_config.clone() detail=detail/> }.into_any(),
+                    Tab::Config => view! { <ConfigTab summary=summary detail=detail/> }.into_any(),
                 }}
             </div>
         </aside>
@@ -279,9 +286,11 @@ fn OverviewTab(id: String, summary: Memo<Option<ContainerSummary>>, detail: RwSi
 }
 
 #[component]
-fn ConfigTab(id: String, detail: RwSignal<Option<Result<ContainerDetail, String>>>) -> impl IntoView {
-    let _ = id;
+fn ConfigTab(summary: Memo<Option<ContainerSummary>>, detail: RwSignal<Option<Result<ContainerDetail, String>>>) -> impl IntoView {
     view! {
+        <div class="container-config-actions">
+            {move || summary.get().map(|c| crate::pages::lifecycle::actions(c, false))}
+        </div>
         {detail_state(detail)}
         {move || detail.get().and_then(|r| r.ok()).map(|d| view! {
             <div class="section-title">"Environment"</div>
@@ -297,6 +306,185 @@ fn ConfigTab(id: String, detail: RwSignal<Option<Result<ContainerDetail, String>
                 }.into_any()
             }}
         })}
+    }
+}
+
+/// The connections table's protocol cell: the protocol the port usually carries and the port, or only the port.
+fn protocol_cell(port: u16) -> AnyView {
+    match service_name(port) {
+        Some(name) => view! { <span class="conn-proto"><strong>{name}</strong><span class="faint mono">{port}</span></span> }.into_any(),
+        None => view! { <span class="conn-proto mono">{port}</span> }.into_any(),
+    }
+}
+
+fn peer_detail(r: &ConnectionRecord) -> String {
+    match r.peer_kind {
+        PeerKind::Container => r.remote_ip.clone(),
+        PeerKind::Host if r.peer.is_empty() => r.remote_ip.clone(),
+        PeerKind::Host => format!("{} · gateway of {}", r.remote_ip, r.peer),
+        PeerKind::Local => format!("{} · inside the container", r.remote_ip),
+        PeerKind::External => "outside the engine".to_string(),
+    }
+}
+
+fn connections_table(mut records: Vec<ConnectionRecord>, incoming: bool, sampled_ms: i64) -> AnyView {
+    if records.is_empty() {
+        let text = if incoming { "Nothing connected to this container yet." } else { "This container has not connected anywhere yet." };
+        return view! { <p class="faint conn-none">{text}</p> }.into_any();
+    }
+    records.sort_by(|a, b| (b.open > 0).cmp(&(a.open > 0)).then(b.last_seen_ms.cmp(&a.last_seen_ms)).then(a.service_port().cmp(&b.service_port())));
+    view! {
+        <table class="table compact conn-table">
+            <thead><tr>
+                <th>{if incoming { "From" } else { "To" }}</th>
+                <th title="The protocol the port usually carries, or only the port number">{if incoming { "Port" } else { "Service" }}</th>
+                <th>"State"</th>
+                <th class="right" title="Connections seen in the retention period">"Seen"</th>
+                <th class="right">"Last"</th>
+            </tr></thead>
+            <tbody>
+                {records.into_iter().map(|r| {
+                    let state = if r.open > 0 {
+                        view! { <span class="badge ok" title=r.state.clone()>{format!("{} open", r.open)}</span> }.into_any()
+                    } else if !r.state.is_empty() {
+                        view! { <span class="badge" title="Closed; the socket lingers a moment">{r.state.clone()}</span> }.into_any()
+                    } else {
+                        view! { <span class="faint">"closed"</span> }.into_any()
+                    };
+                    let last = if r.open > 0 || r.last_seen_ms >= sampled_ms { "now".to_string() } else { fmt::ago_ms(r.last_seen_ms as f64) };
+                    let first = format!("First seen {}", fmt::ago_ms(r.first_seen_ms as f64));
+                    view! {
+                        <tr>
+                            <td><span class="names"><strong>{crate::graph::peer_title(&r)}</strong><span class="mono">{peer_detail(&r)}</span></span></td>
+                            <td>{protocol_cell(r.service_port())}</td>
+                            <td>{state}</td>
+                            <td class="num right">{r.count}</td>
+                            <td class="right faint" title=first>{last}</td>
+                        </tr>
+                    }
+                }).collect_view()}
+            </tbody>
+        </table>
+    }
+    .into_any()
+}
+
+/// TCP connections from and to the container, read from its `/proc/<pid>/net/tcp` and `tcp6` while live statistics
+/// run and kept for [`CONNECTION_RETENTION_HOURS`].
+#[component]
+fn ConnectionsTab(id: String, summary: Memo<Option<ContainerSummary>>) -> impl IntoView {
+    let store = expect_context::<Store>();
+    let data: RwSignal<Option<Result<ContainerConnections, String>>> = RwSignal::new(None);
+    {
+        let id = id.clone();
+        Effect::new(move |_| {
+            store.connections_at.track();
+            let id = id.clone();
+            leptos::task::spawn_local(async move {
+                let result = Some(api::container_connections(&id).await);
+                // The tab may have closed while the call ran.
+                if data.try_with_untracked(|d| *d != result) == Some(true) {
+                    let _ = data.try_set(result);
+                }
+            });
+        });
+    }
+    let conns = Memo::new(move |_| data.with(|d| d.as_ref().and_then(|r| r.as_ref().ok()).cloned()));
+    let me = {
+        let id = id.clone();
+        Memo::new(move |_| summary.get().unwrap_or_else(|| ContainerSummary { id: id.clone(), name: "This container".into(), ..Default::default() }))
+    };
+    let drawn = Memo::new(move |_| {
+        data.with(|d| {
+            d.as_ref().map(|r| match r {
+                Err(e) => (Err(e.clone()), 0),
+                Ok(c) => {
+                    let (graph, hidden) = store.containers.with(|cs| me.with(|m| crate::graph::connection_graph(c, m, cs)));
+                    (Ok(graph), hidden)
+                }
+            })
+        })
+    });
+    let graph = Memo::new(move |_| drawn.with(|d| d.as_ref().map(|(g, _)| g.clone())));
+    let hidden = Memo::new(move |_| drawn.with(|d| d.as_ref().map(|(_, h)| *h).unwrap_or(0)));
+    let host_network = Memo::new(move |_| conns.with(|c| c.as_ref().is_some_and(|c| c.host_network)));
+    let focus = format!("self:{id}");
+
+    let open = move |direction: ConnDirection| conns.with(|c| c.as_ref().map(|c| c.connections.iter().filter(|r| r.direction == direction).map(|r| r.open).sum::<u32>()).unwrap_or(0));
+    let peers = move || {
+        conns.with(|c| {
+            c.as_ref()
+                .map(|c| c.connections.iter().filter(|r| r.peer_kind != PeerKind::Local).map(crate::graph::peer_title).collect::<std::collections::HashSet<_>>().len())
+                .unwrap_or(0)
+        })
+    };
+    let seen = move || conns.with(|c| c.as_ref().map(|c| c.connections.iter().map(|r| r.count).sum::<u64>()).unwrap_or(0));
+    let listening = move || {
+        conns.with(|c| {
+            let mut ports: Vec<u16> = c.as_ref().map(|c| c.listening.iter().map(|l| l.port).collect()).unwrap_or_default();
+            ports.sort_unstable();
+            ports.dedup();
+            ports
+        })
+    };
+
+    let notice = move || {
+        let error = data.with(|d| match d {
+            Some(Err(e)) => Some(e.clone()),
+            Some(Ok(c)) => c.error.clone(),
+            None => None,
+        });
+        let error = error.or_else(|| store.connections_error.get());
+        if let Some(error) = error {
+            return Some(view! { <p class="conn-notice bad"><Icon name="alert" size=14/>{error}</p> }.into_any());
+        }
+        if store.stats_paused.get() {
+            return Some(view! { <p class="conn-notice"><Icon name="pause" size=14/>"Live statistics are paused while the window is in the tray, so connections are not read right now."</p> }.into_any());
+        }
+        if summary.with(|c| c.as_ref().is_some_and(|c| c.state != "running")) {
+            return Some(view! { <p class="conn-notice"><Icon name="stop" size=14/>"The container is not running. Connections it had in the last 48 hours are still listed."</p> }.into_any());
+        }
+        None
+    };
+
+    view! {
+        {notice}
+        <div class="conn-stats">
+            {mini_stat("Open now", move || format!("↓ {} · ↑ {}", open(ConnDirection::Incoming), open(ConnDirection::Outgoing)), || "incoming · outgoing".to_string())}
+            {mini_stat("Peers", move || peers().to_string(), || format!("in the last {CONNECTION_RETENTION_HOURS} h"))}
+            {mini_stat("Connections", move || seen().to_string(), || format!("seen in {CONNECTION_RETENTION_HOURS} h"))}
+            {mini_stat("Listening", move || listening().len().to_string(), move || {
+                let ports = listening();
+                if ports.is_empty() { "no ports".to_string() } else { ports.iter().take(4).map(|p| service_label(*p)).collect::<Vec<_>>().join(", ") + if ports.len() > 4 { ", …" } else { "" } }
+            })}
+        </div>
+        {move || if host_network.get() {
+            empty_state("network", "Uses the host's network", "This container shares the engine's network stack (network mode host), so its connections cannot be told apart from the engine's own and are not tracked.").into_any()
+        } else {
+            view! {
+                <crate::graph::TopologyView graph=graph focus=focus.clone() height=380 arrange=crate::graph::connection_layout()
+                    empty_title="No connections yet"
+                    empty_text="Connections show up here once the container accepts or opens one. They are read every 2 seconds while live statistics run."/>
+            }.into_any()
+        }}
+        {move || (hidden.get() > 0).then(|| view! { <p class="faint conn-more">{format!("{} more peers are not drawn; the lists below name all of them.", hidden.get())}</p> })}
+        <div class="section-title">"Incoming"</div>
+        {move || conns.get().map(|c| connections_table(c.connections.iter().filter(|r| r.direction == ConnDirection::Incoming).cloned().collect(), true, c.sampled_ms))}
+        <div class="section-title">"Outgoing"</div>
+        {move || conns.get().map(|c| connections_table(c.connections.iter().filter(|r| r.direction == ConnDirection::Outgoing).cloned().collect(), false, c.sampled_ms))}
+        {move || conns.with(|c| c.as_ref().filter(|c| !c.listening.is_empty()).map(|c| {
+            let mut ports = c.listening.clone();
+            ports.sort();
+            view! {
+                <div class="section-title">"Listening"</div>
+                <div class="chip-wrap">
+                    {ports.into_iter().map(|l| view! { <span class="chip" title=format!("Listening on {}:{}", l.ip, l.port)><span class="chip-k">{l.ip.clone()}</span>{service_label(l.port)}{service_name(l.port).map(|_| format!(" {}", l.port))}</span> }).collect_view()}
+                </div>
+            }
+        }))}
+        <p class="faint conn-footnote">{format!(
+            "Read from /proc/<pid>/net/tcp and tcp6 of the container every 2 seconds while live statistics run. Connections shorter than that can be missed; ones not seen again for {CONNECTION_RETENTION_HOURS} hours are forgotten."
+        )}</p>
     }
 }
 
@@ -352,6 +540,7 @@ fn mini_chart(title: &'static str, current: String, series: Vec<(String, Vec<f64
 #[component]
 fn StatsTab(id: String) -> impl IntoView {
     let store = expect_context::<Store>();
+    let gpu_id = id.clone();
     let ncpu = move || store.status.with(|s| s.info.as_ref().map(|i| i.ncpu).unwrap_or(1)).max(1) as f64;
     view! {
         {move || {
@@ -375,5 +564,6 @@ fn StatsTab(id: String) -> impl IntoView {
                 </div>
             }.into_any()
         }}
+        <div class="gpu-stats"><GpuStatsSection id=gpu_id/></div>
     }
 }

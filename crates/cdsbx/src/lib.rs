@@ -136,6 +136,12 @@ pub struct Config {
     /// Whether agents may use a sandbox from this profile that has live host mounts.
     #[serde(default, skip_serializing_if = "LiveMounts::is_deny")]
     pub live_mounts: LiveMounts,
+    /// The profile turned off disposable jobs for agents (`runtime.disposableJobs: false`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disposable_jobs_off: bool,
+    /// The profile turned off handing its sandboxes to outside agents (`runtime.toolsInside: false`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tools_inside_off: bool,
     /// Stdio MCP servers installed in the image, by name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub mcp_servers: BTreeMap<String, McpServer>,

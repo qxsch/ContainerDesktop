@@ -115,6 +115,7 @@ pub fn endpoint_for(name: &str) -> Option<String> {
     let hash = hex(&Sha256::digest(name.as_bytes()));
     let path = config_dir().join("contexts").join("meta").join(hash).join("meta.json");
     read_meta(&path)
+        .filter(|m| m.name == name)
         .map(|m| m.endpoint)
         .filter(|e| !e.is_empty())
         .or_else(|| list_contexts().into_iter().find(|c| c.name == name).map(|c| c.endpoint))

@@ -34,6 +34,7 @@ enum Mode {
     Offline,
     Allowlist,
     Denylist,
+    Open,
     Hybrid,
     Brokered,
     Firewall,
@@ -46,6 +47,7 @@ fn mode(net: &Net) -> Mode {
         Net::Offline => Mode::Offline,
         Net::Allowlist => Mode::Allowlist,
         Net::Denylist => Mode::Denylist,
+        Net::Open => Mode::Open,
         Net::Policy(rp::Mode::Hybrid) => Mode::Hybrid,
         Net::Policy(rp::Mode::Brokered) => Mode::Brokered,
         Net::Policy(rp::Mode::Firewall) => Mode::Firewall,
@@ -58,6 +60,7 @@ fn net(mode: Mode) -> Net {
         Mode::Offline => Net::Offline,
         Mode::Allowlist => Net::Allowlist,
         Mode::Denylist => Net::Denylist,
+        Mode::Open => Net::Open,
         Mode::Hybrid => Net::Policy(rp::Mode::Hybrid),
         Mode::Brokered => Net::Policy(rp::Mode::Brokered),
         Mode::Firewall => Net::Policy(rp::Mode::Firewall),
@@ -76,9 +79,10 @@ const NETWORK: [Choice<Mode>; 7] = [
     (Mode::Brokered, "Brokered", "Domain rules through the broker"),
     (Mode::Firewall, "Firewall", "IP rules through the native firewall"),
 ];
-const BUILD_NETWORK: [Choice<Mode>; 2] = [
+const BUILD_NETWORK: [Choice<Mode>; 3] = [
     (Mode::Inherit, "Offline", "The image builds without network access"),
     (Mode::Allowlist, "Allowlist", "HTTPS only to the listed domains while building"),
+    (Mode::Open, "Allow all", "Any public address and protocol while building, with unfiltered DNS; private networks stay blocked"),
 ];
 const USERS: [Choice<&str>; 3] = [
     ("", "Default", "Use the parent profile's user"),
@@ -90,6 +94,16 @@ const LIVE: [Choice<Option<LiveMounts>>; 4] = [
     (Some(LiveMounts::Deny), "Deny", "Agents cannot use sandboxes with live host mounts"),
     (Some(LiveMounts::ReadOnly), "Read-only", "Agents may use sandboxes with read-only live host mounts"),
     (Some(LiveMounts::ReadWrite), "Read-write", "Agents may use sandboxes with writable live host mounts"),
+];
+const JOBS: [Choice<Option<bool>>; 3] = [
+    (None, "Inherit", "Use the parent profile's setting"),
+    (Some(true), "Allow", "You can grant paired agents disposable job VMs from this profile"),
+    (Some(false), "Off", "Never offer this profile for disposable jobs"),
+];
+const TOOLS: [Choice<Option<bool>>; 3] = [
+    (None, "Inherit", "Use the parent profile's setting"),
+    (Some(true), "Allow", "You can hand sandboxes from this profile to an outside agent"),
+    (Some(false), "Off", "Never hand over sandboxes from this profile; it cannot declare MCP servers"),
 ];
 
 /// How a segmented control looks beyond its labels.
@@ -422,6 +436,8 @@ fn runtime(ed: Ed, line: RwSignal<String>) -> impl IntoView {
     });
     let workdir = ed.memo(|r| r.workdir.clone());
     let live = ed.memo(|r| r.live_mounts);
+    let jobs = ed.memo(|r| r.disposable_jobs);
+    let tools = ed.memo(|r| r.tools_inside);
     let lockdown = ed.memo(|r| r.lockdown);
     let typo = RwSignal::new(None::<&'static str>);
     let summary = move || {
@@ -431,7 +447,9 @@ fn runtime(ed: Ed, line: RwSignal<String>) -> impl IntoView {
             (false, true) => "Inherited".into(),
         })
     };
-    let open = ed.recipe.with_untracked(|r| !r.command.is_empty() || r.interactive || r.live_mounts.is_some());
+    let open = ed.recipe.with_untracked(|r| {
+        !r.command.is_empty() || r.interactive || r.live_mounts.is_some() || r.disposable_jobs.is_some() || r.tools_inside.is_some()
+    });
     section("terminal", "Agent & runtime", open, summary, view! {
         <div class="field">
             <span class="field-label">"Launch command"</span>
@@ -496,6 +514,14 @@ fn runtime(ed: Ed, line: RwSignal<String>) -> impl IntoView {
                 {move || lockdown.get().then(|| view! {<span class="chip tone-slate"><Icon name="shield" size=12/>"Lockdown: deny"</span>})}
             </div>
         </div>
+        <div class="vgrid">
+            <div class="field"><span class="field-label">"② Disposable jobs"</span>
+                {seg("Disposable jobs", &JOBS, jobs, Signal::stored(false), move |on| ed.set(|r| r.disposable_jobs = on))}
+            </div>
+            <div class="field"><span class="field-label">"③ Tools inside"</span>
+                {seg("Tools inside", &TOOLS, tools, Signal::stored(false), move |on| ed.set(|r| r.tools_inside = on))}
+            </div>
+        </div>
     })
 }
 
@@ -549,6 +575,7 @@ fn network(ed: Ed, visual: RwSignal<bool>, error: Memo<String>) -> impl IntoView
                 Net::Offline => "Offline".into(),
                 Net::Allowlist => format!("Allowlist · {}", fmt::count(r.domains.len() as u64, "domain")),
                 Net::Denylist => format!("Denylist · {}", fmt::count(r.domains.len() as u64, "domain")),
+                Net::Open => "Allow all".into(),
                 Net::Policy(m) => format!("{} · {}", mode_label(mode(&Net::Policy(*m))), fmt::count(r.policy.rules.len() as u64, "rule")),
                 Net::Advanced(mode) => mode.clone(),
             }];
@@ -638,6 +665,9 @@ fn build(ed: Ed, visual: RwSignal<bool>) -> impl IntoView {
             }
             if r.build_network == Net::Allowlist {
                 parts.push(fmt::count(r.build_domains.len() as u64, "build host"));
+            }
+            if r.build_network == Net::Open {
+                parts.push("any build host".into());
             }
             if parts.is_empty() { "Nothing to install".into() } else { parts.join(" · ") }
         })
@@ -767,9 +797,17 @@ fn server_card(ed: Ed, i: usize) -> impl IntoView {
     }
 }
 
-fn servers(ed: Ed) -> impl IntoView {
+fn servers(ed: Ed, check: RwSignal<Option<Check>>) -> impl IntoView {
     let count = ed.memo(|r| r.servers.len());
+    // Turned off here, or inherited from the parent as the last check reports.
+    let off = Memo::new(move |_| match ed.recipe.with(|r| r.tools_inside) {
+        Some(on) => !on,
+        None => check.with(|c| c.as_ref().is_some_and(|c| c.workflows.tools_inside.reason == cd_models::sandbox::TOOLS_OFF)),
+    });
     let summary = move || {
+        if off.get() && count.get() == 0 {
+            return "Off · Tools inside is turned off".into();
+        }
         ed.recipe.with(|r| {
             let names: Vec<&str> = r.servers.iter().map(|s| s.name.trim()).filter(|n| !n.is_empty()).collect();
             if names.is_empty() { "None".into() } else { names.join(", ") }
@@ -777,11 +815,16 @@ fn servers(ed: Ed) -> impl IntoView {
     };
     let open = count.get_untracked() > 0;
     section("plug", "MCP servers", open, summary, view! {
+        {move || off.get().then(|| view! {
+            <div class="recipe-note"><Icon name="info" size=14/>
+                <span>"③ Tools inside is turned off, so this profile cannot declare MCP servers."</span></div>
+        })}
         <div class="vservers">
             {move || (0..count.get()).map(|i| server_card(ed, i)).collect_view()}
         </div>
         <div class="vsect-actions">
-            <button type="button" class="btn ghost sm" disabled=move || { count.get() >= MAX_SERVERS }
+            <button type="button" class="btn ghost sm" disabled=move || { off.get() || count.get() >= MAX_SERVERS }
+                title=move || off.get().then_some("Allow ③ Tools inside first")
                 on:click=move |_| ed.set(|r| r.servers.push(Server::default()))><Icon name="plus" size=14/>"Add MCP server"</button>
         </div>
     })
@@ -806,7 +849,7 @@ pub(super) fn visual(draft: RwSignal<Draft>, visual: RwSignal<bool>, check: RwSi
                 <span class="field-label">"Presets"</span>
                 <button type="button" class="btn sm" title="An interactive shell as the agent" on:click=move |_| preset(Preset::Shell)>
                     <Icon name="terminal" size=14/>"Shell"</button>
-                <button type="button" class="btn sm" title="Installs GitHub Copilot CLI with Node.js and Git while building" on:click=move |_| preset(Preset::Copilot)>
+                <button type="button" class="btn sm" title="Installs GitHub Copilot CLI with Node.js and Git while building, and requires HTTPS to GitHub's sign-in and Copilot API hosts at runtime" on:click=move |_| preset(Preset::Copilot)>
                     <Icon name="rocket" size=14/>"GitHub Copilot CLI"</button>
             </div>
             {move || { let keys = kept.get(); (!keys.is_empty()).then(|| view! {
@@ -823,7 +866,7 @@ pub(super) fn visual(draft: RwSignal<Draft>, visual: RwSignal<bool>, check: RwSi
             {network(ed, visual, error)}
             {build(ed, visual)}
             {environment(ed)}
-            {servers(ed)}
+            {servers(ed, check)}
         </div>
     }
 }

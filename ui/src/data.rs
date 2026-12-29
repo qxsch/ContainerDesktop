@@ -2,8 +2,10 @@
 
 use crate::api;
 use crate::fmt;
+use crate::pages::volume_drawer::jobs::{load_jobs, on_job, refresh_savepoints};
 use crate::store::{OpKind, Operation, Page, Store, ToastKind};
 use cd_models::*;
+use futures_util::future::{AbortHandle, AbortRegistration, Abortable};
 use leptos::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -11,18 +13,46 @@ use std::rc::Rc;
 use std::time::Duration;
 
 thread_local! {
-    static IN_FLIGHT: Cell<bool> = const { Cell::new(false) };
-    static DIRTY: Cell<bool> = const { Cell::new(false) };
+    static REFRESH: RefCell<RefreshQueue> = RefCell::new(RefreshQueue::default());
     static LAST_DISK: Cell<f64> = const { Cell::new(0.0) };
     static LOG_SINKS: RefCell<HashMap<String, Rc<dyn Fn(LogBatch)>>> = RefCell::new(HashMap::new());
     static LOG_PENDING: RefCell<HashMap<String, Vec<LogBatch>>> = RefCell::new(HashMap::new());
     static EXEC_SINKS: RefCell<HashMap<String, Rc<dyn Fn(ExecOutput)>>> = RefCell::new(HashMap::new());
     static EXEC_PENDING: RefCell<HashMap<String, Vec<ExecOutput>>> = RefCell::new(HashMap::new());
+    static PULLS: RefCell<HashMap<u32, PullSignal>> = RefCell::default();
+    static PULL_ID: Cell<u32> = const { Cell::new(0) };
     static OP_PENDING: RefCell<HashMap<String, Vec<OperationOutput>>> = RefCell::new(HashMap::new());
 }
 
 const OP_LINES: usize = 20_000;
 const KEEP_OPS: usize = 30;
+
+pub type PullSignal = RwSignal<(u32, Option<PullProgress>)>;
+
+/// A container dialog and a debug terminal can both pull images at the same time.
+pub fn begin_pull(signal: PullSignal) -> u32 {
+    let id = PULL_ID.get().wrapping_add(1).max(1);
+    PULL_ID.set(id);
+    signal.set((id, None));
+    PULLS.with_borrow_mut(|pulls| pulls.insert(id, signal));
+    id
+}
+
+pub fn finish_pull(id: u32) {
+    if let Some(signal) = PULLS.with_borrow_mut(|pulls| pulls.remove(&id)) {
+        if signal.try_with_untracked(|(active, _)| *active) == Some(id) {
+            signal.set((0, None));
+        }
+    }
+}
+
+fn route_pull(id: u32, progress: PullProgress) {
+    if let Some(signal) = PULLS.with_borrow(|pulls| pulls.get(&id).copied()) {
+        if signal.try_with_untracked(|(active, _)| *active) == Some(id) {
+            signal.set((id, Some(progress)));
+        }
+    }
+}
 
 /// Follows an operation the backend started, replaying output that arrived before the id came back.
 pub fn track(store: Store, id: String, kind: OpKind, subject: &str, title: impl Into<String>) -> Operation {
@@ -174,7 +204,7 @@ pub fn init(store: Store) {
         store.mcp_pending.set(count);
     });
     api::listen::<EngineStatus>(events::STATUS, move |status| {
-        store.status.set(status);
+        engine_status(store, status);
         store.soft_reload();
     });
 
@@ -190,6 +220,17 @@ pub fn init(store: Store) {
         if !paused {
             store.soft_reload();
         }
+    });
+
+    api::listen::<ConnectionsSnapshot>(events::CONNECTIONS, move |snap| {
+        let map: HashMap<String, ConnectionCounts> = snap.containers.into_iter().map(|c| (c.id.clone(), c)).collect();
+        if store.connections.with_untracked(|m| *m != map) {
+            store.connections.set(map);
+        }
+        if store.connections_error.with_untracked(|e| *e != snap.error) {
+            store.connections_error.set(snap.error);
+        }
+        store.connections_at.set(snap.ts_ms);
     });
 
     api::listen::<EngineEvent>(events::ENGINE_EVENT, move |event| {
@@ -221,7 +262,12 @@ pub fn init(store: Store) {
             store.soft_reload();
         }
     });
-    api::listen::<PullProgress>(events::PULL, move |progress| store.pull.set(Some(progress)));
+    api::listen::<(u32, PullProgress)>(events::PULL, |(id, progress)| route_pull(id, progress));
+    api::listen::<(String, VolumeJob)>(events::VOLUME_JOB, move |(endpoint, job)| {
+        if store.status.with_untracked(|s| s.connected && s.endpoint == endpoint) {
+            on_job(store, job);
+        }
+    });
     api::listen::<ToolInstallProgress>(events::TOOL_INSTALL, move |progress| {
         store.tool_installs.update(|m| {
             if matches!(progress.phase.as_str(), "done" | "failed") {
@@ -276,18 +322,25 @@ pub fn init(store: Store) {
     );
 
     leptos::task::spawn_local(async move {
+        // No preference means the edition's default. Explicit Automatic must also survive a restart.
+        let pref = store.context_pref.get_untracked();
+        if pref.is_empty() {
+            match api::selected_context().await {
+                Ok(name) if store.context_pref.with_untracked(String::is_empty) => store.context_pref.set(name),
+                Ok(_) => {}
+                Err(e) => store.toast(ToastKind::Bad, e),
+            }
+        } else if let Err(e) = api::select_context(&pref).await {
+            store.toast(ToastKind::Bad, e);
+        }
         if let Ok(status) = api::engine_status().await {
-            store.status.set(status);
+            engine_status(store, status);
         }
         if let Ok(prefs) = api::get_prefs().await {
             store.prefs.set(prefs);
         }
         if let Ok(rd) = api::rd_status().await {
             store.rd.set(rd);
-        }
-        let pref = store.context_pref.get_untracked();
-        if pref != "auto" {
-            let _ = api::select_context(&pref).await;
         }
         store.soft_reload();
     });
@@ -316,23 +369,69 @@ pub async fn load_security(store: Store, overview: bool) {
     }
 }
 
+fn engine_status(store: Store, status: EngineStatus) {
+    let (switched, was_connected) = store.status.with_untracked(|old| {
+        (!old.context.is_empty() && (old.context != status.context || old.endpoint != status.endpoint), old.connected)
+    });
+    if switched || (was_connected && !status.connected) {
+        // Drop only the old engine's reads. A transfer already started on it must run to completion.
+        REFRESH.with(|q| q.borrow_mut().cancel());
+        store.clear_engine_views();
+    }
+    if switched || !status.connected {
+        crate::gpu::sync_engine(false, "");
+    }
+    let load = status.connected && (switched || !was_connected);
+    store.status.set(status);
+    if load {
+        leptos::task::spawn_local(load_jobs(store));
+    }
+}
+
+#[derive(Default)]
+struct RefreshQueue {
+    running: Option<AbortHandle>,
+    pending: Option<(Page, bool)>,
+}
+
+impl RefreshQueue {
+    fn start(&mut self, page: Page, force: bool) -> Option<AbortRegistration> {
+        if self.running.is_some() {
+            // Navigation picks the destination. A timer tick must not lose a mutation's forced reload.
+            let force = force || self.pending.is_some_and(|(_, force)| force);
+            self.pending = Some((page, force));
+            return None;
+        }
+        let (handle, registration) = AbortHandle::new_pair();
+        self.running = Some(handle);
+        Some(registration)
+    }
+
+    fn finish(&mut self) -> Option<(Page, bool)> {
+        self.running = None;
+        self.pending.take()
+    }
+
+    fn cancel(&mut self) {
+        if let Some(handle) = self.running.take() {
+            handle.abort();
+        }
+        self.pending = None;
+    }
+}
+
 /// Fetches the data the visible page needs. Overlapping requests are coalesced into one re-run.
 pub fn request(store: Store, page: Page, force: bool) {
-    if IN_FLIGHT.with(|f| f.replace(true)) {
-        DIRTY.with(|d| d.set(true));
+    let Some(registration) = REFRESH.with(|q| q.borrow_mut().start(page, force)) else {
         return;
-    }
+    };
     leptos::task::spawn_local(async move {
-        let mut force = force;
-        loop {
-            DIRTY.with(|d| d.set(false));
-            refresh(store, page, force).await;
-            force = false;
-            if !DIRTY.with(|d| d.get()) {
-                break;
-            }
+        if Abortable::new(refresh(store, page, force), registration).await.is_err() {
+            return;
         }
-        IN_FLIGHT.with(|f| f.set(false));
+        if let Some((page, force)) = REFRESH.with(|q| q.borrow_mut().finish()) {
+            request(store, page, force);
+        }
     });
 }
 
@@ -454,6 +553,54 @@ async fn refresh(store: Store, page: Page, force: bool) {
                 store.images.set(l);
             }
         }
+        Page::Volumes => refresh_savepoints(store).await,
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn helper_and_container_pulls_ignore_closed_or_superseded_requests() {
+        let owner = Owner::new();
+        owner.with(|| {
+            let dialog = RwSignal::new((0, None));
+            let helper = RwSignal::new((0, None));
+            let old = begin_pull(dialog);
+            let debug = begin_pull(helper);
+            let new = begin_pull(dialog);
+            route_pull(new, PullProgress { current: 10, ..Default::default() });
+            route_pull(debug, PullProgress { current: 7, ..Default::default() });
+            route_pull(old, PullProgress { current: 55, ..Default::default() });
+            finish_pull(old);
+            assert_eq!(dialog.get_untracked().1.unwrap().current, 10);
+            assert_eq!(helper.get_untracked().1.unwrap().current, 7);
+            finish_pull(debug);
+            finish_pull(new);
+            route_pull(new, PullProgress::default());
+            assert!(dialog.get_untracked().1.is_none());
+        });
+    }
+
+    #[test]
+    fn navigation_during_a_transfer_refreshes_the_visible_page() {
+        let mut queue = RefreshQueue::default();
+        let _active = queue.start(Page::Images, false).unwrap();
+        assert!(queue.start(Page::Images, true).is_none());
+        assert!(queue.start(Page::Volumes, false).is_none());
+        assert_eq!(queue.finish(), Some((Page::Volumes, true)));
+    }
+
+    #[test]
+    fn switching_engines_discards_current_and_queued_inventory_reads() {
+        let mut queue = RefreshQueue::default();
+        let active = queue.start(Page::Volumes, false).unwrap();
+        queue.start(Page::Images, true);
+        queue.cancel();
+        assert!(Abortable::new(std::future::ready(()), active).is_aborted());
+        let _new = queue.start(Page::Settings, false).unwrap();
+        assert_eq!(queue.finish(), None);
     }
 }

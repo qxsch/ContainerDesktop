@@ -5,10 +5,11 @@ use crate::store::*;
 use leptos::prelude::*;
 
 fn select_engine(store: Store, name: String) {
-    store.context_pref.set(name.clone());
-    save_pref("cd.context", &name);
     store.run(async move {
-        api::select_context(&name).await.map(|_| format!("Using {}", if name == "auto" { "automatic engine detection" } else { name.as_str() }))
+        api::select_context(&name).await?;
+        store.context_pref.set(name.clone());
+        save_pref("cd.context", &name);
+        Ok(format!("Selected {}", if name == "auto" { "automatic engine detection" } else { name.as_str() }))
     });
 }
 
@@ -21,6 +22,55 @@ fn save_prefs(store: Store, change: impl FnOnce(&mut cd_models::AppPrefs)) {
             store.toast(ToastKind::Bad, e);
         }
     });
+}
+
+#[component]
+fn LaunchAtLogin() -> impl IntoView {
+    let store = expect_context::<Store>();
+    let active = RwSignal::new(None::<bool>);
+    let busy = RwSignal::new(false);
+    let refresh = move |change: Option<bool>| {
+        if busy.get_untracked() {
+            return;
+        }
+        busy.set(true);
+        leptos::task::spawn_local(async move {
+            let result = match change {
+                Some(enabled) => api::set_launch_at_login(enabled).await,
+                None => api::get_launch_at_login().await,
+            };
+            match result {
+                Ok(enabled) => { active.try_set(Some(enabled)); }
+                Err(e) => {
+                    store.toast(ToastKind::Bad, e);
+                    let state = if change.is_some() { api::get_launch_at_login().await.ok() } else { None };
+                    active.try_set(state);
+                }
+            }
+            busy.try_set(false);
+        });
+    };
+    refresh(None);
+    let focus = window_event_listener(leptos::ev::focus, move |_| refresh(None));
+    on_cleanup(move || focus.remove());
+
+    view! {
+        <div class="row-between">
+            <span class="names"><strong>"Launch at login"</strong><span class="faint">
+                {move || match active.get() {
+                    Some(_) => "Open Container Desktop automatically when you sign in.",
+                    None if busy.get() => "Checking login settings...",
+                    None => "Could not read login settings. Return to Settings to retry.",
+                }}
+            </span></span>
+            <button
+                class=move || if active.get() == Some(true) { "switch on" } else { "switch" }
+                role="switch" aria-label="Launch at login" aria-checked=move || if active.get() == Some(true) { "true" } else { "false" }
+                disabled=move || busy.get() || active.get().is_none()
+                on:click=move |_| refresh(active.get_untracked().map(|value| !value))
+            ></button>
+        </div>
+    }
 }
 
 #[component]
@@ -86,6 +136,8 @@ pub fn Settings() -> impl IntoView {
                 </div>
             </div>
 
+            <crate::pages::registries::RegistrySettings/>
+
             <div class="grid cols-2" style="margin-top:16px">
                 <div class="card">
                     <div class="card-head"><h3>"Appearance"</h3></div>
@@ -136,6 +188,7 @@ pub fn Settings() -> impl IntoView {
             <div class="card" style="margin-top:16px">
                 <div class="card-head"><h3>"Desktop app"</h3><span class="hint">{format!("{} icon and window behaviour", crate::platform::tray())}</span></div>
                 <div class="stack">
+                    <LaunchAtLogin/>
                     <div class="row-between">
                         <span class="names"><strong>{format!("Keep running in the {} when the window is closed", crate::platform::tray())}</strong><span class="faint">{format!("The {} icon shows the engine state and has Open and Quit. Turn this off to quit when the window closes.", crate::platform::tray())}</span></span>
                         <button

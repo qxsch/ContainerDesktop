@@ -2,7 +2,7 @@
 //! the UI on `events::OPERATION` while they run, and they can be cancelled.
 
 use crate::AppState;
-use cd_engine::{compose, contexts};
+use cd_engine::{compose, Engine};
 use cd_models::{
     events, remember_projects, BuildRecord, BuildSpec, ComposeDeploy, ComposeFile, ComposePreview, ComposeProject,
     DockerfileInfo, KeyValue, OperationOutput, OperationResult,
@@ -27,11 +27,6 @@ static HISTORY: Mutex<()> = Mutex::new(());
 static KNOWN: Mutex<()> = Mutex::new(());
 
 type OnDone = Box<dyn FnOnce(&AppHandle, &OperationResult, &[String]) + Send>;
-
-fn context(state: &AppState) -> String {
-    let context = state.manager.status().context;
-    if context.is_empty() { contexts::DEFAULT_CONTEXT.to_string() } else { context }
-}
 
 fn now_secs() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or_default()
@@ -198,11 +193,11 @@ fn save_known(app: &AppHandle, known: &Known) -> Result<(), String> {
     std::fs::write(path, serde_json::to_vec(known).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
 }
 
-async fn all_projects(app: &AppHandle, state: &AppState) -> Result<Vec<ComposeProject>, String> {
-    let live = compose::projects(&state.engine()?).await.map_err(|e| e.to_string())?;
+async fn all_projects(app: &AppHandle, engine: &Engine) -> Result<Vec<ComposeProject>, String> {
+    let live = compose::projects(engine).await.map_err(|e| e.to_string())?;
     let _guard = KNOWN.lock().unwrap();
     let mut known = load_known(app);
-    let mine = known.entry(context(state)).or_default();
+    let mine = known.entry(engine.context.clone()).or_default();
     let (list, changed) = remember_projects(live, mine, |f| Path::new(f).is_file());
     known.retain(|_, list| !list.is_empty());
     if changed {
@@ -213,11 +208,11 @@ async fn all_projects(app: &AppHandle, state: &AppState) -> Result<Vec<ComposePr
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn compose_projects(app: AppHandle, state: State<'_, AppState>) -> Result<Vec<ComposeProject>, String> {
-    all_projects(&app, &state).await
+    all_projects(&app, &state.engine()?).await
 }
 
-async fn find_project(app: &AppHandle, state: &AppState, name: &str) -> Result<ComposeProject, String> {
-    all_projects(app, state).await?.into_iter().find(|p| p.name == name).ok_or_else(|| format!("The Compose project {name} has no containers."))
+async fn find_project(app: &AppHandle, engine: &Engine, name: &str) -> Result<ComposeProject, String> {
+    all_projects(app, engine).await?.into_iter().find(|p| p.name == name).ok_or_else(|| format!("The Compose project {name} has no containers."))
 }
 
 /// Stops listing a project that is down. A compose file the app wrote for it is deleted with its folder.
@@ -226,7 +221,7 @@ pub fn compose_forget(app: AppHandle, state: State<'_, AppState>, project: Strin
     let _guard = KNOWN.lock().unwrap();
     let mut known = load_known(&app);
     let mut removed = Vec::new();
-    if let Some(list) = known.get_mut(&context(&state)) {
+    if let Some(list) = known.get_mut(&state.engine()?.context) {
         removed = list.iter().filter(|p| p.name == project).cloned().collect();
         list.retain(|p| p.name != project);
     }
@@ -243,7 +238,7 @@ pub fn compose_forget(app: AppHandle, state: State<'_, AppState>, project: Strin
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn compose_files(app: AppHandle, state: State<'_, AppState>, project: String) -> Result<Vec<ComposeFile>, String> {
-    Ok(compose::read_files(&find_project(&app, &state, &project).await?))
+    Ok(compose::read_files(&find_project(&app, &state.engine()?, &project).await?))
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -255,7 +250,8 @@ pub async fn compose_action(
     services: Vec<String>,
     replicas: Option<u32>,
 ) -> Result<String, String> {
-    let project = find_project(&app, &state, &project).await?;
+    let engine = state.engine()?;
+    let project = find_project(&app, &engine, &project).await?;
     let (args, files) = compose::action_args(&action, &services, replicas).map_err(|e| e.to_string())?;
     if project.down && !files {
         return Err(format!("{} is down. Bring it up first.", project.name));
@@ -264,7 +260,7 @@ pub async fn compose_action(
         let where_ = project.config_files.first().cloned().unwrap_or_else(|| "an unknown location".into());
         return Err(format!("{} needs the project's compose file, which is not on this machine ({where_}).", action_label(&action)));
     }
-    let mut cmd = compose::project_command(&context(&state), &project, files);
+    let mut cmd = compose::project_command(&engine.context, &project, files);
     cmd.args(args);
     run(app, new_op("compose"), cmd, None)
 }
@@ -313,7 +309,8 @@ fn deploy_file(app: &AppHandle, spec: &ComposeDeploy, preview: bool) -> Result<S
 #[tauri::command(rename_all = "snake_case")]
 pub async fn compose_preview(app: AppHandle, state: State<'_, AppState>, spec: ComposeDeploy) -> Result<ComposePreview, String> {
     let file = deploy_file(&app, &spec, true)?;
-    let result = compose::preview(&context(&state), &file, &spec).await.map_err(|e| e.to_string());
+    // `compose config` only reads local files, including when the daemon is offline.
+    let result = compose::preview(&state.manager.status().context, &file, &spec).await.map_err(|e| e.to_string());
     if !spec.yaml.trim().is_empty() {
         let _ = std::fs::remove_file(&file);
     }
@@ -322,8 +319,9 @@ pub async fn compose_preview(app: AppHandle, state: State<'_, AppState>, spec: C
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn compose_deploy(app: AppHandle, state: State<'_, AppState>, spec: ComposeDeploy) -> Result<String, String> {
+    let engine = state.engine()?;
     let file = deploy_file(&app, &spec, false)?;
-    let cmd = compose::deploy_command(&context(&state), &file, &spec);
+    let cmd = compose::deploy_command(&engine.context, &file, &spec);
     run(app, new_op("deploy"), cmd, None)
 }
 
@@ -378,9 +376,9 @@ pub async fn build_start(app: AppHandle, state: State<'_, AppState>, spec: Build
     }
     let id = new_op("build");
     let metadata = std::env::temp_dir().join(format!("cd-{id}.json"));
-    let selected = context(&state);
-    let endpoint = state.manager.engine().filter(|e| e.context == selected).map(|e| e.endpoint).unwrap_or_default();
-    let cmd = compose::build_command(&selected, &spec, &metadata);
+    let engine = state.engine()?;
+    let endpoint = engine.endpoint;
+    let cmd = compose::build_command(&engine.context, &spec, &metadata);
     let started = now_secs();
     let record = BuildRecord { id: id.clone(), endpoint: endpoint.clone(), started, spec: spec.clone(), status: "running".into(), ..Default::default() };
     record_build(&app, record.clone());

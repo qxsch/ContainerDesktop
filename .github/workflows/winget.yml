@@ -4,7 +4,7 @@ name: winget
 # pre-release, and it is the same release the in-app updater offers; winget only installs the app,
 # which keeps itself current from then on.
 #
-# The run checks that Latest carries both MSIs with their .sha256 files, that each MSI matches its
+# The run checks both x64 MSIs and any ARM64 MSIs, with their .sha256 files, that each MSI matches its
 # checksum file and the digest GitHub recorded for the asset, and that its version matches the tag.
 # It then writes a manifest for each edition (qxsch.ContainerDesktop and
 # qxsch.ContainerDesktop.UI), validates it against winget's schema and opens a pull request in
@@ -68,7 +68,11 @@ jobs:
         run: |
           $release = gh api "repos/$env:GH_REPO/releases/tags/$env:TAG" | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $msis = 'full', 'ui' | ForEach-Object { "ContainerDesktop-$env:VERSION-x64-$_.msi" }
+          $msis = foreach ($edition in 'full', 'ui') {
+            "ContainerDesktop-$env:VERSION-x64-$edition.msi"
+            $arm = "ContainerDesktop-$env:VERSION-arm64-$edition.msi"
+            if ($arm -in $release.assets.name -or "$arm.sha256" -in $release.assets.name) { $arm }
+          }
           $names = $msis | ForEach-Object { $_; "$_.sha256" }
           $missing = @($names | Where-Object { $_ -notin $release.assets.name })
           if ($missing) { throw "$env:TAG does not carry $($missing -join ', ')" }

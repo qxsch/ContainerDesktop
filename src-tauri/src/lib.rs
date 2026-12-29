@@ -4,21 +4,27 @@ mod automation;
 mod azure;
 mod cluster;
 mod create;
+mod debug;
 mod files;
+mod gpu;
 mod host;
+mod image_ops;
 mod insights;
+mod login;
 mod ops;
+mod registry;
 mod telemetry;
 mod toast;
 mod tools;
 mod update;
+mod volumes;
 
 use cd_engine::exec::Terminal;
 use cd_engine::{backend, builders, contexts, logs, Engine, EngineManager};
 use cd_models::{
-    events, AppPrefs, BuildersReport, ContainerAction, ContainerDetail, ContainerSummary, ContextInfo,
-    DiskUsage, EngineEvent, EngineInfo, EngineStatus, ImageDetail, ImageSummary, LogBatch, LogTarget, NetworkSummary,
-    PruneResult, StatsSnapshot,
+    events, AppPrefs, BuildersReport, ConnectionsSnapshot, ContainerAction, ContainerConnections, ContainerDetail,
+    ContainerSummary, ContextInfo, DiskUsage, EngineEvent, EngineInfo, EngineStatus, ImageDetail, ImageSummary, LogBatch,
+    LogTarget, NetworkSummary, PruneResult, StatsSnapshot,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -33,6 +39,7 @@ use tokio::task::JoinHandle;
 struct AppState {
     manager: Arc<EngineManager>,
     log_streams: Mutex<HashMap<String, JoinHandle<()>>>,
+    forwards: cd_engine::kube::Forwards,
     next_stream: AtomicU64,
     terminals: Mutex<HashMap<String, Arc<Terminal>>>,
     #[cfg(feature = "sandbox")]
@@ -59,12 +66,18 @@ struct TauriEmitter(AppHandle);
 
 impl cd_engine::Emitter for TauriEmitter {
     fn status(&self, status: &EngineStatus) {
+        if !status.connected {
+            self.0.state::<AppState>().forwards.clear();
+        }
         let _ = self.0.emit(events::STATUS, status);
         host::tray_for_status(&self.0, status);
     }
     fn stats(&self, snapshot: &StatsSnapshot) {
         let _ = self.0.emit(events::STATS, snapshot);
         host::tray_for_stats(&self.0, snapshot);
+    }
+    fn connections(&self, snapshot: &ConnectionsSnapshot) {
+        let _ = self.0.emit(events::CONNECTIONS, snapshot);
     }
     fn event(&self, event: &EngineEvent) {
         if let Ok(broker) = &self.0.state::<automation::Automation>().0 {
@@ -94,6 +107,7 @@ fn selected_context(state: State<'_, AppState>) -> String {
 
 #[tauri::command(rename_all = "snake_case")]
 fn select_context(state: State<'_, AppState>, name: String) {
+    state.forwards.clear();
     state.manager.select(name);
 }
 
@@ -110,6 +124,12 @@ async fn list_containers(state: State<'_, AppState>) -> Result<Vec<ContainerSumm
 #[tauri::command(rename_all = "snake_case")]
 async fn inspect_container(state: State<'_, AppState>, id: String) -> Result<ContainerDetail, String> {
     state.engine()?.inspect(&id).await.map_err(err)
+}
+
+/// The TCP connections seen in a container during the last 48 hours; also known while the engine is away.
+#[tauri::command(rename_all = "snake_case")]
+fn container_connections(state: State<'_, AppState>, id: String) -> ContainerConnections {
+    state.manager.connections().container(&id)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -132,13 +152,17 @@ async fn inspect_image(state: State<'_, AppState>, id: String) -> Result<ImageDe
 }
 
 #[tauri::command(rename_all = "snake_case")]
-async fn remove_image(state: State<'_, AppState>, id: String, force: bool) -> Result<(), String> {
-    state.engine()?.remove_image(&id, force).await.map_err(err)
+async fn remove_image(app: AppHandle, state: State<'_, AppState>, id: String, force: bool) -> Result<(), String> {
+    let engine = state.engine()?;
+    engine.remove_image(&id, force).await.map_err(err)?;
+    image_ops::drop_stale_pins(&app, &engine).await;
+    Ok(())
 }
 
+/// Honours the pins: pinned images are never removed, and without pins this is the engine's own prune.
 #[tauri::command(rename_all = "snake_case")]
-async fn prune_images(state: State<'_, AppState>, all_unused: bool) -> Result<PruneResult, String> {
-    state.engine()?.prune_images(all_unused).await.map_err(err)
+async fn prune_images(app: AppHandle, state: State<'_, AppState>, all_unused: bool) -> Result<cd_models::ImagePrune, String> {
+    image_ops::prune(&app, &state.engine()?, all_unused).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -233,14 +257,18 @@ fn open_url(app: AppHandle, url: String) -> Result<(), String> {
 }
 
 fn cleanup(app: &AppHandle) {
+    // First: running volume jobs stop and the containers they paused or stopped are started again.
+    volumes::shutdown(app);
     if let Ok(broker) = &app.state::<automation::Automation>().0 {
         broker.shutdown();
     }
     let state = app.state::<AppState>();
+    state.forwards.clear();
     state.terminals.lock().unwrap().clear();
     #[cfg(feature = "sandbox")]
     state.agent_terminals.lock().unwrap().clear();
     cd_engine::fs::clear_image_cache();
+    state.manager.connections().save();
     if let Some(engine) = state.manager.engine() {
         tauri::async_runtime::block_on(async {
             let _ = tokio::time::timeout(Duration::from_secs(4), cd_engine::fs::sweep_helpers(&engine, Duration::ZERO)).await;
@@ -270,6 +298,7 @@ pub fn run() {
             }
         })
         .setup(|app| {
+            let started = cd_engine::stats::now_ms() / 1000;
             telemetry::init(app.handle());
             // The full edition has its own engine: the CLI context is registered up front, so the app finds the
             // pipe as soon as the backend is up.
@@ -280,11 +309,15 @@ pub fn run() {
                 contexts::AUTO.to_string()
             };
             let manager = EngineManager::new(initial_context);
+            if let Ok(dir) = app.path().app_local_data_dir() {
+                manager.connections().load(dir.join("connections.json"));
+            }
             automation::setup(app.handle(), manager.clone());
             let prefs = host::load_prefs(app.handle());
             app.manage(AppState {
                 manager: manager.clone(),
                 log_streams: Mutex::new(HashMap::new()),
+                forwards: Default::default(),
                 next_stream: AtomicU64::new(1),
                 terminals: Mutex::new(HashMap::new()),
                 #[cfg(feature = "sandbox")]
@@ -297,6 +330,8 @@ pub fn run() {
             let installer_result = update::result_from_args(&std::env::args().collect::<Vec<_>>());
             app.manage(update::Updater::new(app.package_info().version.clone(), installer_result));
             host::setup_tray(app.handle())?;
+            volumes::setup(app.handle());
+            volumes::schedule(app.handle());
             if let (Some(window), Some(theme)) = (app.get_webview_window("main"), host::load_window_theme(app.handle())) {
                 host::apply_window_theme(&window, &theme);
             }
@@ -311,22 +346,25 @@ pub fn run() {
             update::sweep(app.handle());
             update::schedule(app.handle().clone());
 
-            // Hidden volume helpers left behind by an earlier run go on the first sweep,
-            // later sweeps only remove helpers nobody has used for ten minutes.
+            // Later sweeps only remove idle volume helpers, never live sessions.
             tauri::async_runtime::spawn(async move {
                 let mut first = true;
                 loop {
                     tokio::time::sleep(Duration::from_secs(if first { 5 } else { 120 })).await;
                     if let Some(engine) = manager.engine() {
-                        let idle = if first { Duration::ZERO } else { Duration::from_secs(600) };
-                        cd_engine::fs::sweep_helpers(&engine, idle).await;
-                        first = false;
+                        if first {
+                            cd_engine::fs::sweep_previous_helpers(&engine, started).await;
+                            first = false;
+                        } else {
+                            cd_engine::fs::sweep_helpers(&engine, Duration::from_secs(600)).await;
+                        }
                     }
                 }
             });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            registry::registry_action,
             automation::mcp_dashboard,
             automation::mcp_admin,
             automation::mcp_recipes,
@@ -342,11 +380,21 @@ pub fn run() {
             engine_info,
             list_containers,
             inspect_container,
+            container_connections,
             inspect_image,
             container_action,
             list_images,
             remove_image,
             prune_images,
+            image_ops::image_pull,
+            image_ops::image_save,
+            image_ops::image_load,
+            image_ops::image_jobs,
+            image_ops::image_job_cancel,
+            image_ops::image_job_dismiss,
+            image_ops::image_retag,
+            image_ops::image_pins,
+            image_ops::image_pin,
             list_networks,
             remove_network,
             disk_usage,
@@ -371,6 +419,11 @@ pub fn run() {
             ops::build_history_remove,
             ops::pick_path,
             files::image_layers,
+            insights::image_analysis::image_efficiency,
+            insights::image_analysis::image_compare,
+            insights::image_analysis::image_path_history,
+            insights::image_analysis::image_text_pair,
+            insights::image_analysis::image_analysis_tool,
             files::fs_list,
             files::fs_read,
             files::fs_write,
@@ -385,9 +438,39 @@ pub fn run() {
             files::exec_write,
             files::exec_resize,
             files::exec_stop,
+            debug::debug_shell_check,
+            debug::debug_shell_start,
+            gpu::gpu_report,
+            gpu::gpu_watch,
+            gpu::gpu_snapshot,
+            gpu::container_gpu,
             create::list_volumes,
             create::create_volume,
             create::create_container,
+            create::container_template,
+            create::edit_container,
+            create::commit_container,
+            create::export_container,
+            volumes::volume_users,
+            volumes::volume_jobs,
+            volumes::volume_job_cancel,
+            volumes::volume_job_dismiss,
+            volumes::volume_clone,
+            volumes::volume_savepoint_create,
+            volumes::volume_savepoints,
+            volumes::volume_savepoint_delete,
+            volumes::volume_restore,
+            volumes::volume_export,
+            volumes::volume_backup_create,
+            volumes::volume_backups,
+            volumes::volume_backup_delete,
+            volumes::volume_backup_dir,
+            volumes::volume_policies,
+            volumes::volume_policy_get,
+            volumes::volume_policy_set,
+            volumes::volume_policy_delete,
+            volumes::volume_policy_run,
+            volumes::volume_keypair,
             cluster::create_network,
             cluster::inspect_network,
             cluster::connect_network,
@@ -414,10 +497,22 @@ pub fn run() {
             cluster::kube_stop,
             cluster::kube_disable,
             cluster::kube_overview,
+            cluster::kube_discover,
+            cluster::kube_browse,
+            cluster::kube_inspect,
+            cluster::kube_metrics,
+            cluster::kube_terminal,
+            cluster::kube_forward_start,
+            cluster::kube_forward_list,
+            cluster::kube_forward_stop,
             insights::kube_graph,
             insights::helm_tool_status,
             insights::helm_list,
             insights::helm_history,
+            cluster::helm_repos,
+            cluster::helm_search,
+            cluster::helm_repo_change,
+            cluster::helm_change,
             cluster::kube_delete,
             cluster::kube_restart,
             cluster::kube_scale,
@@ -450,6 +545,8 @@ pub fn run() {
             host::wsl_apply,
             host::get_prefs,
             host::set_prefs,
+            login::get_launch_at_login,
+            login::set_launch_at_login,
             host::window_theme,
             update::update_status,
             update::update_check,

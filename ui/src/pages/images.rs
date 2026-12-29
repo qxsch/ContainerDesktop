@@ -1,7 +1,9 @@
 use crate::api;
-use crate::pages::scanners;
 use crate::components::*;
 use crate::fmt;
+use crate::pages::image_dialogs::open_row_menu;
+use crate::pages::image_ops::{self, ImageOps};
+use crate::pages::scanners;
 use crate::store::*;
 use cd_models::*;
 use leptos::prelude::*;
@@ -18,10 +20,6 @@ fn display_name(i: &ImageSummary) -> (String, Vec<String>) {
         Some((first, rest)) => (first.clone(), rest.to_vec()),
         None => ("<untagged>".to_string(), Vec::new()),
     }
-}
-
-fn prune_message(prefix: &str, r: &PruneResult) -> String {
-    format!("{prefix}: removed {}, reclaimed {}", fmt::count(r.deleted as u64, "item"), fmt::bytes_si(r.reclaimed as f64))
 }
 
 /// The engine refuses to delete an image that containers use or that has several tags unless forced.
@@ -45,6 +43,7 @@ pub(crate) fn delete_images(store: Store, picked: Vec<ImageSummary>) {
         return;
     }
     let used = picked.iter().filter(|i| i.in_use > 0).count();
+    let pinned = image_ops::current().map_or(0, |ops| ops.pins.with_untracked(|p| image_ops::pinned_among(&picked, p).len()));
     let title = if n == 1 { format!("Delete {}?", image_label(&picked[0])) } else { format!("Delete {n} images?") };
     let mut message = if n == 1 { "The image is removed from the engine.".to_string() } else { "The images are removed from the engine.".to_string() };
     if picked.iter().any(|i| i.repo_tags.len() > 1) {
@@ -55,6 +54,12 @@ pub(crate) fn delete_images(store: Store, picked: Vec<ImageSummary>) {
         (1, _) => message.push_str(" Containers still use it, so it is removed by force."),
         (_, 1) => message.push_str(" Containers still use one of them, so it is removed by force."),
         (_, u) => message.push_str(&format!(" Containers still use {u} of them, so they are removed by force.")),
+    }
+    match (n, pinned) {
+        (_, 0) => {}
+        (1, _) => message.push_str(" It is pinned against pruning. Deleting it is your choice, and the pin goes with it."),
+        (_, 1) => message.push_str(" One of them is pinned against pruning. Deleting it is your choice, and the pin goes with it."),
+        (_, p) => message.push_str(&format!(" {p} of them are pinned against pruning. Deleting them is your choice, and the pins go with them.")),
     }
     let mut picked = picked;
     picked.sort_by(|a, b| b.created.cmp(&a.created));
@@ -74,6 +79,7 @@ pub(crate) fn delete_images(store: Store, picked: Vec<ImageSummary>) {
 #[component]
 pub fn Images() -> impl IntoView {
     let store = expect_context::<Store>();
+    let ops = expect_context::<ImageOps>();
     let filter = RwSignal::new(Filter::All);
     let query = RwSignal::new(String::new());
     let rows = Memo::new(move |_| {
@@ -92,28 +98,53 @@ pub fn Images() -> impl IntoView {
         list.sort_by(|a, b| b.created.cmp(&a.created));
         list
     });
-    let summary = move || store.images.with(|l| format!("{} images · {}", l.len(), fmt::bytes_si(l.iter().map(|i| i.size).sum::<u64>() as f64)));
+    let summary = move || {
+        let pinned = store.images.with(|l| ops.pins.with(|p| image_ops::pinned_among(l, p).len()));
+        let base = store.images.with(|l| format!("{} images · {}", l.len(), fmt::bytes_si(l.iter().map(|i| i.size).sum::<u64>() as f64)));
+        if pinned > 0 { format!("{base} · {pinned} pinned") } else { base }
+    };
     let unused_count = move || store.images.with(|l| l.iter().filter(|i| i.in_use == 0).count());
     // Memos, so the table (and a column drag) is only rebuilt when it switches between loading, empty and filled.
     let loading = Memo::new(move |_| !store.images_loaded.get() && store.connected());
     let no_rows = Memo::new(move |_| rows.with(|r| r.is_empty()));
     // Preferred and minimum widths: image (also takes any spare room), ID, size, created, used by, security, actions.
-    let cols = ColumnSizes::new(&[(300.0, 160.0), (134.0, 124.0), (92.0, 76.0), (112.0, 92.0), (124.0, 104.0), (186.0, 150.0), (188.0, 188.0)]);
+    let cols = ColumnSizes::new(&[(300.0, 160.0), (134.0, 124.0), (92.0, 76.0), (112.0, 92.0), (124.0, 104.0), (186.0, 150.0), (218.0, 218.0)]);
     let selection = Selection::new(move || rows.with(|r| r.iter().map(|i| i.id.clone()).collect()));
-    let delete_selected = move || {
+    let selected = move || {
         let ids = selection.keys();
-        delete_images(store, store.images.with_untracked(|l| ids.iter().filter_map(|id| l.iter().find(|i| &i.id == id).cloned()).collect()));
+        store.images.with_untracked(|l| ids.iter().filter_map(|id| l.iter().find(|i| &i.id == id).cloned()).collect::<Vec<_>>())
     };
+    let delete_selected = move || delete_images(store, selected());
+
+    // The pins are the engine's own: read them again whenever the page refreshes.
+    Effect::new(move |_| {
+        store.refresh_tick.track();
+        ops.refresh_pins(store);
+    });
 
     let prune = move |all_unused: bool| {
+        let held = store.images.with_untracked(|l| ops.pins.with_untracked(|p| image_ops::held_by_pins(l, p, all_unused).len()));
         let (title, text, label) = if all_unused {
             ("Remove all unused images?", "Every image that no container uses is deleted, tagged or not. They can be pulled or rebuilt later.", "Remove unused")
         } else {
             ("Remove dangling images?", "Untagged leftover layers are deleted. Tagged images are untouched.", "Remove dangling")
         };
+        let mut text = text.to_string();
+        match held {
+            0 => {}
+            1 => text.push_str(" One pinned image stays."),
+            n => text.push_str(&format!(" {n} pinned images stay.")),
+        }
         store.confirm(title, text, label, true, move || {
-            store.run(async move {
-                api::prune_images(all_unused).await.map(|r| prune_message("Images", &r))
+            leptos::task::spawn_local(async move {
+                match api::prune_images(all_unused).await {
+                    Ok(done) => {
+                        let (kind, text) = image_ops::prune_report("Images", &done);
+                        store.toast(kind, text);
+                    }
+                    Err(e) => store.toast(ToastKind::Bad, e),
+                }
+                store.reload();
             });
         });
     };
@@ -124,27 +155,34 @@ pub fn Images() -> impl IntoView {
                 "Images",
                 summary,
                 view! {
-                    <div class="input-wrap">
-                        <Icon name="search" size=16/>
-                        <input class="input" placeholder="Search images…" prop:value=move || query.get() on:input=move |ev| query.set(event_target_value(&ev))/>
-                    </div>
-                    <div class="seg">
-                        <button class=move || if filter.get() == Filter::All { "on" } else { "" } on:click=move |_| filter.set(Filter::All)>"All"</button>
-                        <button class=move || if filter.get() == Filter::InUse { "on" } else { "" } on:click=move |_| filter.set(Filter::InUse)>"In use"</button>
-                        <button class=move || if filter.get() == Filter::Unused { "on" } else { "" } on:click=move |_| filter.set(Filter::Unused)>"Unused"<span class="count">{unused_count}</span></button>
-                    </div>
+                    <button class="btn primary" title="Download an image from a registry" on:click=move |_| ops.open_pull("")><Icon name="download" size=15/>"Pull image"</button>
+                    <button class="btn" title="Import images from a TAR archive" on:click=move |_| ops.load(store)><Icon name="upload" size=15/>"Load TAR"</button>
                     <button class="btn" title="Charts and reports from Syft, Trivy and Grype across all images" on:click=move |_| store.go(Page::Security)><Icon name="shield" size=15/>"Security report"</button>
-                    <button class="btn" on:click=move |_| prune(false)><Icon name="trash" size=15/>"Prune dangling"</button>
-                    <button class="btn danger" on:click=move |_| prune(true)><Icon name="trash" size=15/>"Prune unused"</button>
                 },
             )}
-            <div class="table-wrap" node_ref=cols.wrap()>
+            <div class="page-actions iop-tools">
+                <div class="input-wrap">
+                    <Icon name="search" size=16/>
+                    <input class="input" placeholder="Search images…" prop:value=move || query.get() on:input=move |ev| query.set(event_target_value(&ev))/>
+                </div>
+                <div class="seg">
+                    <button class=move || if filter.get() == Filter::All { "on" } else { "" } on:click=move |_| filter.set(Filter::All)>"All"</button>
+                    <button class=move || if filter.get() == Filter::InUse { "on" } else { "" } on:click=move |_| filter.set(Filter::InUse)>"In use"</button>
+                    <button class=move || if filter.get() == Filter::Unused { "on" } else { "" } on:click=move |_| filter.set(Filter::Unused)>"Unused"<span class="count">{unused_count}</span></button>
+                </div>
+                <button class="btn" on:click=move |_| prune(false)><Icon name="trash" size=15/>"Prune dangling"</button>
+                <button class="btn danger" on:click=move |_| prune(true)><Icon name="trash" size=15/>"Prune unused"</button>
+            </div>
+            {move || ops.pins_error.get().map(|e| view! {
+                <div class="form-error pin-error"><strong>"The pinned images could not be read, so nothing is pruned until they can. "</strong>{e}</div>
+            })}
+            <div class="table-wrap iop-table" node_ref=cols.wrap()>
                 {move || {
                     if loading.get() {
                         return skeleton_rows(5).into_any();
                     }
                     if no_rows.get() {
-                        return empty_state("layers", "No images", "Pull one with docker pull, or build with docker buildx build.").into_any();
+                        return empty_state("layers", "No images", "Use Pull image to download one, load a TAR archive, or build one with docker buildx build.").into_any();
                     }
                     view! {
                         <table class=cols.table_class() style=cols.table_style()>
@@ -162,8 +200,8 @@ pub fn Images() -> impl IntoView {
                                 <For each=move || rows.get() key=|i| format!("{}|{}|{}", i.id, i.repo_tags.join(","), i.in_use) let:image>
                                     {
                                         let (name, extra) = display_name(&image);
-                                        let (open_id, files_id, shield_id, sec_id) = (image.id.clone(), image.id.clone(), image.id.clone(), image.id.clone());
-                                        let kube_image = image.repo_tags.first().cloned();
+                                        let (open_id, files_id, shield_id, sec_id, pin_id, menu_id, menu_click_id) =
+                                            (image.id.clone(), image.id.clone(), image.id.clone(), image.id.clone(), image.id.clone(), image.id.clone(), image.id.clone());
                                         let run_image = image.repo_tags.first().cloned();
                                         let in_use = image.in_use;
                                         let full_name = std::iter::once(name.clone()).chain(extra.iter().cloned()).collect::<Vec<_>>().join("\n");
@@ -193,6 +231,9 @@ pub fn Images() -> impl IntoView {
                                                             {(!extra.is_empty()).then(|| view! { <span>{extra.join(" · ")}</span> })}
                                                         </span>
                                                         {image.dangling.then(|| view! { <span class="badge warn">"dangling"</span> })}
+                                                        {move || ops.is_pinned(&pin_id).then(|| view! {
+                                                            <span class="badge accent iop-pinmark" title="Pinned: the app's prune leaves this image alone" aria-label="Pinned"><Icon name="pin" size=12/></span>
+                                                        })}
                                                     </div>
                                                 </td>
                                                 <td><span class="chip tone-violet">{short_id(&image.id)}</span></td>
@@ -200,20 +241,15 @@ pub fn Images() -> impl IntoView {
                                                 <td class="muted">{fmt::ago_unix(image.created)}</td>
                                                 <td>{if in_use > 0 { view! { <span class="badge ok">{format!("{}", fmt::count(in_use as u64, "container"))}</span> }.into_any() } else { view! { <span class="faint">"Unused"</span> }.into_any() }}</td>
                                                 <td>{scanners::security_cell(store, sec_id)}</td>
-                                                <td class="right"><span class="row-actions" on:click=|ev| ev.stop_propagation()>
+                                                <td class="right"><span class="row-actions" class:pinned=move || ops.menu.with(|m| m.as_ref().is_some_and(|m| m.image == menu_id)) on:click=|ev| ev.stop_propagation()>
+                                                    <crate::pages::registries::PushButton image=image.clone()/>
                                                     {run_image.map(|reference| view! {
-                                                        <button class="btn ghost icon-only sm" title="Run a container from this image" on:click=move |_| store.container_create.set(Some(reference.clone()))><Icon name="play" size=15/></button>
-                                                    })}
-                                                    {kube_image.map(|reference| view! {
-                                                        <button class="btn ghost icon-only sm" title="Load into the Kubernetes cluster" disabled=move || store.kube.with(|k| k.state != KubeState::Running) on:click=move |_| {
-                                                            let reference = reference.clone();
-                                                            store.toast(ToastKind::Info, format!("Loading {reference} into the cluster…"));
-                                                            store.run(async move { api::kube_load_image(&reference).await.map(|_| format!("{reference} is available in the cluster")) });
-                                                        }><Icon name="kube" size=15/></button>
+                                                        <button class="btn ghost icon-only sm" title="Run a container from this image" on:click=move |_| store.container_create.set(Some(ContainerDialog::New(reference.clone())))><Icon name="play" size=15/></button>
                                                     })}
                                                     <button class="btn ghost icon-only sm" title="Vulnerabilities: scan with Trivy or Grype" on:click=move |_| store.open_image(shield_id.clone(), Some("vulnerabilities"))><Icon name="shield" size=15/></button>
                                                     <button class="btn ghost icon-only sm" title="Browse files and layers" on:click=move |_| store.open_image(files_id.clone(), Some("files"))><Icon name="folder" size=15/></button>
                                                     <button class="btn ghost icon-only sm" title="Delete" on:click=move |_| delete_images(store, vec![delete_one.clone()])><Icon name="trash" size=15/></button>
+                                                    <button class="btn ghost icon-only sm" title="More: pull again, retag, save, pin" aria-haspopup="menu" on:click=move |ev| open_row_menu(ops, &menu_click_id, &ev)><Icon name="more" size=15/></button>
                                                 </span></td>
                                             </tr>
                                         }
@@ -224,7 +260,20 @@ pub fn Images() -> impl IntoView {
                     }.into_any()
                 }}
             </div>
-            {bulk_bar(selection, "image", delete_selected)}
+            {bulk_bar_with(selection, "image", delete_selected, move |n| {
+                let all_pinned = ops.pins.with(|p| selected().iter().all(|i| image_ops::is_pinned(p, &i.id)));
+                view! {
+                    {(n == 2).then(|| view! {
+                        <button class="btn sm" title="Compare in table order" on:click=move |_| {
+                            if let [base, target] = selection.keys().as_slice() {
+                                store.open_image_comparison(base.clone(), target.clone());
+                            }
+                        }><Icon name="layers" size=15/>"Compare"</button>
+                    })}
+                    <button class="btn sm" title="Save the selected images into one TAR archive" on:click=move |_| ops.save(store, selection.keys())><Icon name="save" size=15/>"Save TAR"</button>
+                    <button class="btn sm" title="Pinned images are never removed by the app's prune" on:click=move |_| ops.set_pinned(store, selected(), !all_pinned)><Icon name="pin" size=15/>{if all_pinned { "Unpin" } else { "Pin" }}</button>
+                }
+            })}
         </div>
     }
 }

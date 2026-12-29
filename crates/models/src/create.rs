@@ -106,6 +106,9 @@ impl VolumeCreate {
         if !name.is_empty() && !valid_object_name(name) {
             return Err("A volume name uses letters, digits and _ . - (at least 2 characters, starting with a letter or digit).".to_string());
         }
+        if crate::is_save_point_volume(name) || self.labels.contains_key(crate::labels::SAVEPOINT) {
+            return Err("That volume name or label is reserved for save points.".into());
+        }
         if self.driver.trim().chars().any(char::is_whitespace) {
             return Err("A driver name has no spaces.".to_string());
         }
@@ -186,6 +189,9 @@ pub struct ContainerCreate {
     /// Pull the image even when it is on this machine already.
     pub pull_always: bool,
     pub labels: BTreeMap<String, String>,
+    /// GPUs for the container; none by default.
+    #[serde(default)]
+    pub gpus: crate::GpuRequest,
 }
 
 impl ContainerCreate {
@@ -256,6 +262,9 @@ impl ContainerCreate {
                     MountKind::Bind => format!("Give the folder to mount at {target}."),
                 });
             }
+            if mount.kind == MountKind::Volume && crate::is_save_point_volume(mount.source.trim()) {
+                return Err("Restore the save point into a new volume before mounting it.".into());
+            }
             if targets.contains(&target) {
                 return Err(format!("Two mounts use {target}."));
             }
@@ -280,6 +289,7 @@ impl ContainerCreate {
         if self.labels.keys().any(|k| k.trim().is_empty()) {
             return Err("A label needs a key.".to_string());
         }
+        self.gpus.validate()?;
         Ok(())
     }
 }
@@ -368,6 +378,20 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_volumes_and_containers_cannot_claim_save_point_storage() {
+        let reserved = "cdsp-0123456789abcdef";
+        let mut volume = VolumeCreate { name: reserved.into(), ..Default::default() };
+        assert!(volume.validate().is_err());
+        volume.name = "cdsp-project".into();
+        assert!(volume.validate().is_ok());
+        volume.labels.insert(crate::labels::SAVEPOINT.into(), "1".into());
+        assert!(volume.validate().is_err());
+        let mut c = run("busybox");
+        c.mounts.push(MountSpec { source: reserved.into(), target: "/data".into(), ..Default::default() });
+        assert!(c.validate().unwrap_err().contains("save point"));
+    }
+
+    #[test]
     fn a_plain_run_is_valid_and_asks_for_the_image() {
         assert!(run("nginx").validate().is_ok());
         assert_eq!(run(" ").validate().unwrap_err(), "Pick an image to run.");
@@ -422,6 +446,18 @@ mod tests {
         c.command.clear();
         c.entrypoint = "sh -c 'x".into();
         assert!(c.validate().unwrap_err().contains("entrypoint"));
+    }
+
+    #[test]
+    fn a_gpu_request_is_part_of_the_check() {
+        let mut c = run("nvidia/cuda");
+        c.gpus = crate::GpuRequest { selection: crate::GpuSelection::All, ..Default::default() };
+        assert!(c.validate().is_ok());
+        c.gpus.selection = crate::GpuSelection::Count(0);
+        assert!(c.validate().unwrap_err().contains("at least one GPU"));
+        // A request from before GPUs existed has no field for them.
+        let old: ContainerCreate = serde_json::from_str(&serde_json::to_string(&run("nginx")).unwrap().replace(r#","gpus":{"selection":{"kind":"none"},"capabilities":[],"path":"runtime"}"#, "")).unwrap();
+        assert!(!old.gpus.is_requested());
     }
 
     #[test]

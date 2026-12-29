@@ -142,6 +142,10 @@ impl Broker {
             host.execution_id(&name)? == execution_id,
             "Sandbox changed; refresh the list"
         );
+        ensure!(
+            !host.inspect(&name)?.config.tools_inside_off,
+            "Tools inside is turned off in this sandbox's profile"
+        );
         ensure!(adapter.is_file(), "{ADAPTER} is missing");
         let token = random::<32>()?;
         let config = client.config(

@@ -1,12 +1,12 @@
 # cdsbx: Windows microVMs (experimental)
 
-> **Experimental.** `cdsbx.exe` comes bundled with the full edition of Container Desktop only, never with the UI-only edition. Commands, options, profiles and on-disk state may change between releases without a migration path.
+> **Experimental.** `cdsbx.exe` comes bundled with the Windows x64 full edition of Container Desktop only, never with the UI-only edition or Windows ARM64. Commands, options, profiles and on-disk state may change between releases without a migration path.
 
 `cdsbx.exe` runs Linux commands in their own Windows Hypervisor Platform (WHP) partitions. It does not call Docker Desktop, `nvx.exe`, the Container Desktop UI or a WSL distribution at runtime. There is no account, background service or automatic download on the launch path. The VMM is a separate process; the CLI is **not** a single-file distribution.
 
 Use an ordinary container when a shared Linux kernel, shared engine and the normal container network are acceptable. A microVM costs more memory and startup time but gives each environment its own kernel, writable state, network boundary and optionally its own Docker daemon. A writable Windows share still grants access to real files. Prefer copying a small project or mounting it read-only.
 
-## Installed with the full edition
+## Installed with the Windows x64 full edition
 
 The desktop UI and CLI use the same per-user inventory. In **Sandboxes > Profiles**, extend `base`, `dev` or `docker`, choose resource limits and optionally add [profile YAML](cdsbx-profiles.md) for packages, commands and networking. Review the resolved runtime and builder permissions before saving. Built-ins are read-only. Editing a custom profile saves a local recipe without rewriting an external YAML file or changing existing instances. Deleting the registration does not erase disks or prune cached images.
 
@@ -14,14 +14,17 @@ Use **Sandboxes > Instances** to search and filter VMs, create a private disk fr
 
 Open **Sandboxes > Agents** for [three agent workflows](mcp.md#three-ways-to-sandbox-an-agent-full-edition). Launch an agent from a profile recipe in an interactive terminal, allow a paired agent to create disposable jobs from specific profiles, or choose **Tools inside** to [export a private MCP file](mcp.md#hand-over-one-sandbox-to-an-agent-full-edition) for a persistent sandbox. The latter is also available under **Instances > Inspect**. Command execution in that VM is always enabled. Grant other tools individually, including uploads and downloads with separate host base directories. Forward the MCP servers installed in that VM; all discovered tools are enabled until you opt out. Revoke the key from the same view.
 
-The full MSI installs `cdsbx.exe` in `<install>\bin` (usually `C:\Program Files\Container Desktop\bin`), which it adds to the system `PATH`, and its runtime in `<install>\bin\cdsbx-runtime`. The runtime's third-party notices are in `<install>\licenses\cdsbx`, and its source links are in `<install>\licenses\sources.txt`. The full MSI enables Windows Hypervisor Platform (`HypervisorPlatform`) if needed, even when WSL 2 is already installed. Restart Windows before using `cdsbx` if setup requests it.
+The x64 full MSI installs `cdsbx.exe` in `<install>\bin` (usually `C:\Program Files\Container Desktop\bin`), which it adds to the system `PATH`, and its runtime in `<install>\bin\cdsbx-runtime`. The runtime's third-party notices are in `<install>\licenses\cdsbx`, and its source links are in `<install>\licenses\sources.txt`. This MSI enables Windows Hypervisor Platform (`HypervisorPlatform`) if needed, even when WSL 2 is already installed. Restart Windows before using `cdsbx` if setup requests it.
 
 Then, in a new console:
 
 ```powershell
+cdsbx --help
 cdsbx doctor --boot
 cdsbx run -- /bin/echo hello
 ```
+
+Use `--help` after a command or subcommand, for example `cdsbx network --help` or `cdsbx network apply --help`.
 
 Each user's sandboxes, templates and pool state live in `%LOCALAPPDATA%\cdsbx`. Stop named sandboxes and `cdsbx pool serve` before upgrading or uninstalling, because the installer cannot replace a running `openvmm.exe`. An update changes the runtime, so the next `--launch auto` cold boots and `cdsbx prepare` captures new templates. Before uninstalling, use the full reset to remove all sandboxes, active guests, Docker images and volumes, templates, snapshots and pool state:
 
@@ -98,6 +101,8 @@ For the lowest first-command latency, run `& $sbx pool serve` in a separate term
 `pause` freezes the workload cgroup, including an active command, the private engine and its normal containers. The kernel, control agent and assigned RAM remain live. `resume` continues those processes; it cannot prevent network timeouts. This is a resource control, not a security boundary against guest root. `stop` releases the VM and RAM, retaining the disk but not processes, `/tmp` or `/run`. `rm --yes` permanently deletes the stopped sandbox and its unexported work.
 
 `start` launches an on-demand supervisor for the named sandbox, including its network gateway and [published ports](cdsbx-ports.md). It returns after startup; no permanent Windows service is installed. Use `exec`, `shell`, `pause`, `resume` or `stop` from another console. After abrupt termination, `inspect` checks the saved worker identity; `stop` or the next `start` reconciles an exited worker.
+
+`shell NAME` opens an interactive `/bin/sh` in the running sandbox. Type `exit` to leave the shell without stopping the sandbox.
 
 `exec` allocates a guest terminal when both its stdin and stdout are consoles, so full-screen programs such as `top`, `htop` or `vi` work and follow window resizes. Redirect or pipe either stream to get plain pipes with separate stdout and stderr instead.
 

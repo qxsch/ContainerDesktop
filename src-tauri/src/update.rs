@@ -68,7 +68,9 @@ struct Release {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Platform {
     /// `-x64-<edition>.msi`
-    Windows,
+    WindowsX64,
+    /// `-arm64-<edition>.msi`
+    WindowsArm64,
     /// `-macos-<arm64|x64>-<edition>.dmg`
     Mac { arm: bool },
 }
@@ -77,8 +79,10 @@ impl Platform {
     fn current() -> Platform {
         if cfg!(target_os = "macos") {
             Platform::Mac { arm: cfg!(target_arch = "aarch64") }
+        } else if cfg!(target_arch = "aarch64") {
+            Platform::WindowsArm64
         } else {
-            Platform::Windows
+            Platform::WindowsX64
         }
     }
 }
@@ -155,23 +159,25 @@ fn parse_release_for(json: &str, edition: Edition, platform: Platform) -> Result
     }))
 }
 
-/// `ContainerDesktop-<version>-x64-ui.msi` (or, before 0.8.0, `ContainerDesktop-<version>-x64.msi`) for the UI-only
-/// edition and `ContainerDesktop-<version>-x64-full.msi` for the full one, made of characters that are safe in a file
+/// `ContainerDesktop-<version>-<arm64|x64>-ui.msi` (or, before 0.8.0, `ContainerDesktop-<version>-x64.msi`) for the UI-only
+/// edition and `ContainerDesktop-<version>-<arm64|x64>-full.msi` for the full one, made of characters that are safe in a file
 /// name. Updaters before 0.8.0 take the first `ContainerDesktop-*-x64.msi` of a release; neither edition's name ends
 /// that way any more, so they cannot pick the full edition by mistake.
 ///
 /// On macOS, `ContainerDesktop-<version>-macos-<arm64|x64>-<ui|full>.dmg`, for the Mac's processor.
 #[cfg(test)]
 fn installer_version(name: &str, edition: Edition) -> Option<Version> {
-    installer_version_for(name, edition, Platform::Windows)
+    installer_version_for(name, edition, Platform::WindowsX64)
 }
 
 fn installer_version_for(name: &str, edition: Edition, platform: Platform) -> Option<Version> {
     let lower = name.to_ascii_lowercase();
     let rest = lower.strip_prefix("containerdesktop-")?;
     let version = match (platform, edition) {
-        (Platform::Windows, Edition::UiOnly) => rest.strip_suffix("-x64-ui.msi").or_else(|| rest.strip_suffix("-x64.msi")),
-        (Platform::Windows, Edition::Full) => rest.strip_suffix("-x64-full.msi"),
+        (Platform::WindowsX64, Edition::UiOnly) => rest.strip_suffix("-x64-ui.msi").or_else(|| rest.strip_suffix("-x64.msi")),
+        (Platform::WindowsX64, Edition::Full) => rest.strip_suffix("-x64-full.msi"),
+        (Platform::WindowsArm64, Edition::UiOnly) => rest.strip_suffix("-arm64-ui.msi"),
+        (Platform::WindowsArm64, Edition::Full) => rest.strip_suffix("-arm64-full.msi"),
         (Platform::Mac { arm }, edition) => {
             let arch = if arm { "arm64" } else { "x64" };
             let kind = if edition == Edition::Full { "full" } else { "ui" };
@@ -732,7 +738,32 @@ mod tests {
 
     /// The Windows installers, which most of these tests are about.
     fn parse_release(json: &str, edition: Edition) -> Result<Option<Release>, String> {
-        parse_release_for(json, edition, Platform::Windows)
+        parse_release_for(json, edition, Platform::WindowsX64)
+    }
+
+    #[test]
+    fn windows_arm64_requires_its_own_edition_msi_and_checksum() {
+        let assets = [
+            "ContainerDesktop-1.2.0-x64.msi",
+            "ContainerDesktop-1.2.0-x64.msi.sha256",
+            "ContainerDesktop-1.2.0-x64-ui.msi",
+            "ContainerDesktop-1.2.0-x64-ui.msi.sha256",
+            "ContainerDesktop-1.2.0-arm64-full.msi",
+            "ContainerDesktop-1.2.0-arm64-full.msi.sha256",
+            "ContainerDesktop-1.2.0-arm64-ui.msi",
+            "ContainerDesktop-1.2.0-arm64-ui.msi.sha256",
+        ];
+        let arm = |edition, files: &[&str]| parse_release_for(&release_json("v1.2", files), edition, Platform::WindowsArm64).unwrap();
+        assert!(arm(Edition::UiOnly, &assets[..6]).is_none());
+        assert!(arm(Edition::UiOnly, &assets[..7]).is_none());
+        assert!(arm(Edition::Full, &assets[6..]).is_none());
+        assert_eq!(arm(Edition::Full, &assets).unwrap().msi_name, assets[4]);
+        let release = arm(Edition::UiOnly, &assets).unwrap();
+        assert_eq!(release.msi_name, assets[6]);
+        assert!(release.checksum_url.ends_with(assets[7]));
+        for edition in [Edition::UiOnly, Edition::Full] {
+            assert!(parse_release(&release_json("v1.2", &assets[4..]), edition).unwrap().is_none());
+        }
     }
 
     #[test]

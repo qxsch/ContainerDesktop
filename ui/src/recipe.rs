@@ -12,10 +12,12 @@ pub mod policy;
 pub const FORM_KEYS: [&str; 5] = ["version", "kind", "name", "extends", "resources"];
 const KEYS: [&str; 8] =
     ["description", "runtime", "network", "requiredHttps", "lockdown", "build", "environment", "mcpServers"];
-const RUNTIME_KEYS: [&str; 5] = ["command", "agent", "user", "workdir", "liveMounts"];
+const RUNTIME_KEYS: [&str; 7] = ["command", "agent", "user", "workdir", "liveMounts", "disposableJobs", "toolsInside"];
 const BUILD_KEYS: [&str; 4] = ["packages", "npm", "network", "environment"];
 const SERVER_KEYS: [&str; 5] = ["description", "command", "args", "env", "cwd"];
 pub const MAX_SERVERS: usize = 16;
+/// The backend's error for MCP servers in a profile with ③ Tools inside turned off.
+pub const TOOLS_OFF_SERVERS: &str = "mcpServers need Tools inside; remove them or runtime.toolsInside: false";
 
 /// A network block that the visual editor can show; anything else stays as written.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -26,6 +28,9 @@ pub enum Net {
     Offline,
     Allowlist,
     Denylist,
+    /// Every public destination: a firewall that allows by default, with DNS. Only for the build
+    /// network; private networks stay blocked.
+    Open,
     /// A policy with rules, kept in [`Recipe::policy`]; only for the runtime network.
     Policy(policy::Mode),
     /// Another mode, or a policy the editor cannot keep losslessly. The text is the mode.
@@ -69,6 +74,10 @@ pub struct Recipe {
     pub workdir: String,
     /// `None` keeps the parent's level.
     pub live_mounts: Option<LiveMounts>,
+    /// `runtime.disposableJobs` for ② Disposable jobs; `None` keeps the parent's setting.
+    pub disposable_jobs: Option<bool>,
+    /// `runtime.toolsInside` for ③ Tools inside; `None` keeps the parent's setting.
+    pub tools_inside: Option<bool>,
     pub network: Net,
     /// The listed names, or for hybrid and brokered the `domains` HTTPS shorthand.
     pub domains: Vec<String>,
@@ -123,6 +132,14 @@ fn mapping<'a>(value: Option<&'a Value>, path: &str) -> Result<Option<&'a Mappin
     }
 }
 
+fn flag(value: Option<&Value>, path: &str) -> Result<Option<bool>, String> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(on)) => Ok(Some(*on)),
+        Some(_) => Err(format!("{path} must be true or false")),
+    }
+}
+
 fn net(value: Option<&Value>) -> (Net, Vec<String>) {
     let Some(value) = value else { return (Net::Inherit, Vec::new()) };
     let Value::Mapping(map) = value else { return (Net::Advanced("custom".into()), Vec::new()) };
@@ -143,6 +160,22 @@ fn net(value: Option<&Value>) -> (Net, Vec<String>) {
     }
 }
 
+/// The build network, which may also allow every public destination.
+fn build_net(value: Option<&Value>) -> (Net, Vec<String>) {
+    match value.and_then(Value::as_mapping) {
+        Some(map) if *map == open_policy() => (Net::Open, Vec::new()),
+        _ => net(value),
+    }
+}
+
+fn open_policy() -> Mapping {
+    let mut map = Mapping::new();
+    map.insert("mode".into(), "firewall".into());
+    map.insert("default".into(), "allow".into());
+    map.insert("dns".into(), true.into());
+    map
+}
+
 /// The runtime network, which may also be a policy with rules.
 fn runtime_net(value: Option<&Value>) -> (Net, Vec<String>, Policy) {
     let rules = value.and_then(Value::as_mapping).and_then(|map| {
@@ -161,6 +194,7 @@ fn net_value(net: &Net, domains: &[String], rules: &Policy) -> Option<Value> {
         Net::Offline => "none",
         Net::Allowlist => "allowlist",
         Net::Denylist => "denylist",
+        Net::Open => return Some(Value::Mapping(open_policy())),
         Net::Policy(mode) => return Some(rules.to_value(*mode, domains)),
         Net::Inherit | Net::Advanced(_) => return None,
     };
@@ -243,18 +277,16 @@ impl Recipe {
                     _ => return Err("runtime.liveMounts must be deny, read-only or read-write".into()),
                 }),
             };
+            r.disposable_jobs = flag(runtime.get("disposableJobs"), "runtime.disposableJobs")?;
+            r.tools_inside = flag(runtime.get("toolsInside"), "runtime.toolsInside")?;
         }
         (r.network, r.domains, r.policy) = runtime_net(raw.get("network"));
         r.required_https = list(raw.get("requiredHttps"), "requiredHttps")?;
-        r.lockdown = match raw.get("lockdown") {
-            None | Some(Value::Null) => false,
-            Some(Value::Bool(on)) => *on,
-            Some(_) => return Err("lockdown must be true or false".into()),
-        };
+        r.lockdown = flag(raw.get("lockdown"), "lockdown")?.unwrap_or(false);
         if let Some(build) = mapping(raw.get("build"), "build")? {
             r.packages = list(build.get("packages"), "build.packages")?;
             r.npm = list(build.get("npm"), "build.npm")?;
-            (r.build_network, r.build_domains) = net(build.get("network"));
+            (r.build_network, r.build_domains) = build_net(build.get("network"));
             r.build_env = pairs(build.get("environment"), "build.environment")?;
         }
         r.environment = pairs(raw.get("environment"), "environment")?;
@@ -286,6 +318,8 @@ impl Recipe {
         put(&mut runtime, "user", some_text(&self.user));
         put(&mut runtime, "workdir", some_text(&self.workdir));
         put(&mut runtime, "liveMounts", self.live_mounts.map(|level| live_name(level).into()));
+        put(&mut runtime, "disposableJobs", self.disposable_jobs.map(Value::Bool));
+        put(&mut runtime, "toolsInside", self.tools_inside.map(Value::Bool));
         put(&mut out, "runtime", filled(runtime));
         if !matches!(self.network, Net::Advanced(_)) {
             put(&mut out, "network", net_value(&self.network, &self.domains, &self.policy));
@@ -412,6 +446,9 @@ impl Recipe {
         if self.servers.len() > MAX_SERVERS {
             return Err(format!("Declare at most {MAX_SERVERS} MCP servers"));
         }
+        if self.tools_inside == Some(false) && !self.servers.is_empty() {
+            return Err(TOOLS_OFF_SERVERS.into());
+        }
         for server in &self.servers {
             server.spec().validate().map_err(|e| format!("mcpServers.{}: {e}", server.name))?;
         }
@@ -488,9 +525,23 @@ impl Recipe {
                 self.agent = "GitHub Copilot CLI".into();
                 merge(&mut self.packages, &["nodejs", "npm", "git"]);
                 merge(&mut self.npm, &["@github/copilot"]);
-                if !matches!(self.build_network, Net::Advanced(_)) {
+                if !matches!(self.build_network, Net::Advanced(_) | Net::Open) {
                     self.build_network = Net::Allowlist;
                     merge(&mut self.build_domains, &[ALPINE_MIRROR, NPM_REGISTRY]);
+                }
+                // Lockdown forbids networking; every other mode must reach the required hosts.
+                if !self.lockdown {
+                    merge(&mut self.required_https, &COPILOT_HOSTS);
+                    match self.network {
+                        Net::Offline => {
+                            self.network = Net::Allowlist;
+                            merge(&mut self.domains, &COPILOT_HOSTS);
+                        }
+                        Net::Allowlist | Net::Policy(policy::Mode::Hybrid | policy::Mode::Brokered) => {
+                            merge(&mut self.domains, &COPILOT_HOSTS)
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
@@ -505,10 +556,21 @@ pub enum Preset {
 
 pub const ALPINE_MIRROR: &str = "dl-cdn.alpinelinux.org";
 pub const NPM_REGISTRY: &str = "registry.npmjs.org";
+/// What GitHub Copilot CLI needs at runtime, per GitHub's Copilot allowlist: device-flow sign-in on
+/// github.com, account and token APIs on api.github.com, and inference on the Copilot API host for
+/// each plan. Telemetry hosts are left out.
+pub const COPILOT_HOSTS: [&str; 6] = [
+    "github.com",
+    "api.github.com",
+    "api.githubcopilot.com",
+    "api.individual.githubcopilot.com",
+    "api.business.githubcopilot.com",
+    "api.enterprise.githubcopilot.com",
+];
 
 /// Build hosts that the chosen packages need but the build network does not allow yet.
 pub fn build_suggestions(r: &Recipe) -> Vec<&'static str> {
-    if matches!(r.build_network, Net::Advanced(_)) {
+    if matches!(r.build_network, Net::Advanced(_) | Net::Open) {
         return Vec::new();
     }
     let allowed = |host: &str| r.build_network == Net::Allowlist && r.build_domains.iter().any(|d| d == host);
@@ -824,6 +886,53 @@ custom: kept
         recipe.preset(Preset::Shell);
         assert_eq!((recipe.agent.as_str(), recipe.command.len()), ("Shell", 2));
         assert!(recipe.to_yaml().contains("  network:\n    mode: allowlist\n    domains: [dl-cdn.alpinelinux.org, registry.npmjs.org]"));
+        assert_eq!(recipe.required_https, COPILOT_HOSTS);
+        assert_eq!(recipe.network, Net::Inherit);
+    }
+
+    #[test]
+    fn the_copilot_preset_opens_the_runtime_network_to_its_hosts() {
+        let copilot = |yaml: &str| {
+            let mut recipe = Recipe::parse(yaml).unwrap();
+            recipe.preset(Preset::Copilot);
+            assert!(recipe.check().is_ok(), "{yaml}");
+            recipe
+        };
+        let offline = copilot("network: {mode: none}");
+        assert_eq!((offline.network, offline.domains), (Net::Allowlist, COPILOT_HOSTS.map(String::from).to_vec()));
+        let listed = copilot("network: {mode: allowlist, domains: [example.org]}");
+        assert_eq!(listed.domains.len(), 1 + COPILOT_HOSTS.len());
+        let hybrid = copilot("network: {mode: hybrid, default: deny}");
+        assert_eq!(hybrid.domains, COPILOT_HOSTS);
+        let locked = copilot("lockdown: true");
+        assert!(locked.required_https.is_empty() && locked.network == Net::Inherit);
+    }
+
+    #[test]
+    fn workflow_opt_outs_round_trip_and_block_servers() {
+        let mut recipe = Recipe::parse("runtime:\n  disposableJobs: false\n  toolsInside: false").unwrap();
+        assert_eq!((recipe.disposable_jobs, recipe.tools_inside), (Some(false), Some(false)));
+        assert!(recipe.preserved().is_empty() && recipe.check().is_ok());
+        assert_eq!(recipe.to_yaml(), "runtime:\n  disposableJobs: false\n  toolsInside: false");
+        recipe.servers.push(Server { name: "repo".into(), command: "repo-mcp".into(), ..Server::default() });
+        assert_eq!(recipe.check().unwrap_err(), TOOLS_OFF_SERVERS);
+        recipe.tools_inside = None;
+        assert!(recipe.check().is_ok());
+        assert_eq!(Recipe::parse("runtime:\n  toolsInside: no").unwrap_err(), "runtime.toolsInside must be true or false");
+    }
+
+    #[test]
+    fn build_network_can_allow_everything() {
+        let mut recipe = Recipe::parse("build:\n  packages: [git]\n  network: {dns: true, default: allow, mode: firewall}").unwrap();
+        assert_eq!(recipe.build_network, Net::Open);
+        assert!(build_suggestions(&recipe).is_empty() && recipe.preserved().is_empty() && recipe.check().is_ok());
+        recipe.preset(Preset::Copilot);
+        assert_eq!(recipe.build_network, Net::Open);
+        let yaml = recipe.to_yaml();
+        assert!(yaml.contains("  network:\n    mode: firewall\n    default: allow\n    dns: true"), "{yaml}");
+        assert_eq!(Recipe::parse(&yaml).unwrap().build_network, Net::Open);
+        let narrower = Recipe::parse("build:\n  network: {mode: firewall, default: allow}").unwrap();
+        assert_eq!(narrower.build_network, Net::Advanced("firewall".into()));
     }
 
     #[test]

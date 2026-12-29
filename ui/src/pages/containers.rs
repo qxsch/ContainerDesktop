@@ -22,7 +22,7 @@ enum Row {
 fn row_key(row: &Row) -> String {
     match row {
         Row::Group { project, total, running, collapsed, .. } => format!("g|{project}|{total}|{running}|{collapsed}"),
-        Row::Item { c, grouped } => format!("c|{}|{}|{}|{grouped}", c.id, c.state, c.status),
+        Row::Item { c, grouped } => format!("c|{}|{}|{}|{}|{grouped}", c.id, c.name, c.state, c.status),
     }
 }
 
@@ -143,19 +143,12 @@ fn tab_btn(store: Store, id: String, icon: &'static str, title: &'static str, ta
     }
 }
 
-fn delete_btn(store: Store, id: String, name: String) -> impl IntoView {
+fn more_btn(store: Store, container: ContainerSummary) -> impl IntoView {
     view! {
-        <button class="btn ghost icon-only sm" title="Delete" on:click=move |ev| {
+        <button class="btn ghost icon-only sm" title="More actions" aria-label=format!("More actions for {}", container.name) on:click=move |ev| {
             ev.stop_propagation();
-            let id = id.clone();
-            store.confirm(
-                format!("Delete {name}?"),
-                "The container and its writable layer are removed. Named volumes are kept.",
-                "Delete",
-                true,
-                move || store.container_action(id.clone(), ContainerAction::Remove),
-            );
-        }><Icon name="trash" size=15/></button>
+            store.container_create.set(Some(ContainerDialog::Menu { container: container.clone(), x: ev.client_x(), y: ev.client_y() }));
+        }>"•••"</button>
     }
 }
 
@@ -190,7 +183,7 @@ fn render_row(store: Store, row: Row, collapsed: RwSignal<HashSet<String>>, sele
                         s.insert(toggle_project.clone());
                     }
                 })>
-                    <td colspan="6">
+                    <td colspan="7">
                         <div class="row-between">
                             <span class="cell-main">
                                 {tick_box(move || selection.tick_of(&tick_ids), format!("Select every container of {project}"), move |_| selection.toggle(&toggle_ids))}
@@ -254,11 +247,35 @@ fn render_row(store: Store, row: Row, collapsed: RwSignal<HashSet<String>>, sele
             };
 
             let id_busy = id.clone();
+            let id_conn = id.clone();
+            let conns = move || {
+                store.connections.with(|m| match m.get(&id_conn) {
+                    Some(n) => {
+                        let open = id_conn.clone();
+                        let title = format!(
+                            "{} incoming and {} outgoing connections open now\n{} incoming and {} outgoing peer and protocol pairs seen in the last {CONNECTION_RETENTION_HOURS} h\nClick for details",
+                            n.incoming_open, n.outgoing_open, n.incoming, n.outgoing
+                        );
+                        let class = if n.incoming_open + n.outgoing_open == 0 { "conn-cell idle" } else { "conn-cell" };
+                        view! {
+                            <button class=class title=title on:click=move |ev| {
+                                ev.stop_propagation();
+                                store.open_container(open.clone(), Some("connections"));
+                            }>
+                                <span class="conn-in"><Icon name="arrow-down" size=12/>{n.incoming_open}</span>
+                                <span class="conn-out"><Icon name="arrow-up" size=12/>{n.outgoing_open}</span>
+                            </button>
+                        }
+                        .into_any()
+                    }
+                    None => view! { <span class="faint">"—"</span> }.into_any(),
+                })
+            };
             let busy = move || store.busy.with(|b| b.contains(&id_busy));
             let state = c.state.clone();
             let actions = {
                 let id = id.clone();
-                let name = c.name.clone();
+                let container = c.clone();
                 move || {
                     if busy() {
                         return view! { <button class="btn ghost icon-only sm spinning" disabled=true><Icon name="refresh" size=15/></button> }.into_any();
@@ -270,20 +287,20 @@ fn render_row(store: Store, row: Row, collapsed: RwSignal<HashSet<String>>, sele
                             {act_btn(store, id.clone(), "pause", "Pause", ContainerAction::Pause)}
                             {act_btn(store, id.clone(), "stop", "Stop", ContainerAction::Stop)}
                             {act_btn(store, id.clone(), "restart", "Restart", ContainerAction::Restart)}
-                            {delete_btn(store, id.clone(), name.clone())}
+                            {more_btn(store, container.clone())}
                         }
                         .into_any(),
                         "paused" => view! {
                             {tab_btn(store, id.clone(), "folder", "Browse files", "files")}
                             {act_btn(store, id.clone(), "play", "Resume", ContainerAction::Unpause)}
                             {act_btn(store, id.clone(), "stop", "Stop", ContainerAction::Stop)}
-                            {delete_btn(store, id.clone(), name.clone())}
+                            {more_btn(store, container.clone())}
                         }
                         .into_any(),
                         _ => view! {
                             {tab_btn(store, id.clone(), "folder", "Browse files", "files")}
                             {act_btn(store, id.clone(), "play", "Start", ContainerAction::Start)}
-                            {delete_btn(store, id.clone(), name.clone())}
+                            {more_btn(store, container.clone())}
                         }
                         .into_any(),
                     }
@@ -310,7 +327,6 @@ fn render_row(store: Store, row: Row, collapsed: RwSignal<HashSet<String>>, sele
                                 <span>{sub}</span>
                             </span>
                             {c.is_devcontainer.then(|| view! { <span class="badge accent" title="VS Code dev container"><Icon name="code" size=12/>"dev container"</span> })}
-                            {c.is_s2s.then(|| view! { <span class="badge accent" title="Site-to-site gateway and DNS forwarding"><Icon name="network" size=12/>"S2S"</span> })}
                         </div>
                     </td>
                     <td>
@@ -321,6 +337,7 @@ fn render_row(store: Store, row: Row, collapsed: RwSignal<HashSet<String>>, sele
                     </td>
                     <td>{cpu}</td>
                     <td>{mem}</td>
+                    <td>{conns}</td>
                     <td>{port_chips(&c.ports, 2)}</td>
                     <td class="right"><span class="row-actions">{actions}</span></td>
                 </tr>
@@ -351,9 +368,9 @@ pub fn Containers() -> impl IntoView {
     let loading = Memo::new(move |_| !store.containers_loaded.get() && store.connected());
     let no_containers = Memo::new(move |_| store.containers.with(|c| c.is_empty()));
     let no_rows = Memo::new(move |_| rows.with(|r| r.is_empty()));
-    // Preferred and minimum widths: name (also takes any spare room), status, CPU, memory, ports, and
-    // the actions (six buttons for a running container).
-    let cols = ColumnSizes::new(&[(300.0, 160.0), (160.0, 118.0), (150.0, 120.0), (150.0, 120.0), (140.0, 112.0), (216.0, 216.0)]);
+    // Preferred and minimum widths: name (also takes any spare room), status, CPU, memory, connections, ports,
+    // and the actions (six buttons for a running container).
+    let cols = ColumnSizes::new(&[(300.0, 160.0), (160.0, 118.0), (150.0, 120.0), (150.0, 120.0), (118.0, 96.0), (140.0, 112.0), (216.0, 216.0)]);
     let selection = Selection::new(move || store.containers.with(|cs| listed_ids(cs, filter.get(), &query.get())));
     let delete_selected = move || {
         let ids = selection.keys();
@@ -382,7 +399,7 @@ pub fn Containers() -> impl IntoView {
                         <button class=move || if filter.get() == Filter::Running { "on" } else { "" } on:click=move |_| filter.set(Filter::Running)>"Running"<span class="count">{move || counts().1}</span></button>
                         <button class=move || if filter.get() == Filter::Stopped { "on" } else { "" } on:click=move |_| filter.set(Filter::Stopped)>"Stopped"<span class="count">{move || { let (t, r) = counts(); t - r }}</span></button>
                     </div>
-                    <button class="btn primary" on:click=move |_| store.container_create.set(Some(String::new()))><Icon name="plus" size=15/>"New container"</button>
+                    <button class="btn primary" on:click=move |_| store.container_create.set(Some(ContainerDialog::New(String::new())))><Icon name="plus" size=15/>"New container"</button>
                 },
             )}
 
@@ -394,7 +411,7 @@ pub fn Containers() -> impl IntoView {
                     if no_containers.get() {
                         return empty_state("box", "No containers yet", view! {
                             "Start one from an image, or try " <span class="chip">"docker run -d -p 8080:80 nginx"</span> " in a terminal. It shows up here instantly."
-                            <div class="empty-action"><button class="btn primary" on:click=move |_| store.container_create.set(Some(String::new()))><Icon name="plus" size=15/>"New container"</button></div>
+                            <div class="empty-action"><button class="btn primary" on:click=move |_| store.container_create.set(Some(ContainerDialog::New(String::new())))><Icon name="plus" size=15/>"New container"</button></div>
                         }).into_any();
                     }
                     if no_rows.get() {
@@ -409,7 +426,8 @@ pub fn Containers() -> impl IntoView {
                                     <th>"Status"{cols.handle(1)}</th>
                                     <th>"CPU"{cols.handle(2)}</th>
                                     <th>"Memory"{cols.handle(3)}</th>
-                                    <th>"Ports"{cols.handle(4)}</th>
+                                    <th title="TCP connections open now: incoming ↓ and outgoing ↑">"Connections"{cols.handle(4)}</th>
+                                    <th>"Ports"{cols.handle(5)}</th>
                                     <th class="right">"Actions"</th>
                                 </tr>
                             </thead>

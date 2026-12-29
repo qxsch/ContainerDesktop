@@ -678,8 +678,14 @@ table.table.cols {
   justify-content: flex-end;
 }
 tr.row:hover .row-actions,
+tr.row:focus-within .row-actions,
 .row-actions.pinned {
   opacity: 1;
+}
+@media (hover: none) {
+  .row-actions {
+    opacity: 1;
+  }
 }
 .meter {
   display: flex;

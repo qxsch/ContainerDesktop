@@ -27,6 +27,8 @@ pub(super) fn workflows(config: &Config, instance: bool, managed: bool) -> Workf
         ports: !config.publish.is_empty(),
         workspace: config.workspace.is_some(),
         git_clone: config.git_clone,
+        jobs_off: config.disposable_jobs_off,
+        tools_off: config.tools_inside_off,
         managed,
         instance,
     })
@@ -72,6 +74,12 @@ fn item(name: String, config: &Config) -> Item {
         cdsbx::LiveMounts::ReadOnly => lines.push("Agents may use read-only live mounts".into()),
         cdsbx::LiveMounts::ReadWrite => lines.push("Agents may use writable live mounts".into()),
     }
+    if config.disposable_jobs_off {
+        lines.push("Disposable jobs turned off".into());
+    }
+    if config.tools_inside_off {
+        lines.push("Tools inside turned off".into());
+    }
     if !config.mcp_servers.is_empty() {
         lines.push(format!(
             "MCP servers: {}",
@@ -89,6 +97,8 @@ fn item(name: String, config: &Config) -> Item {
         command: config.command.clone(),
         agent: config.agent.clone(),
         live_mounts: live_mounts(config),
+        jobs_off: config.disposable_jobs_off,
+        tools_off: config.tools_inside_off,
         mcp_servers: config.mcp_servers.keys().cloned().collect(),
         workflows: workflows(config, false, false),
         image: config
@@ -432,6 +442,12 @@ impl Broker {
                     "\nAgents may read and change live host mounts, including files that run on Windows"
                 }
             }
+        }
+        if plan.config.disposable_jobs_off {
+            extra += "\nDisposable jobs turned off";
+        }
+        if plan.config.tools_inside_off {
+            extra += "\nTools inside turned off";
         }
         for (name, server) in &plan.config.mcp_servers {
             extra += &format!(

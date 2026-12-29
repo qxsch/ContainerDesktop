@@ -5,10 +5,15 @@ use std::collections::BTreeMap;
 
 mod insights;
 pub use insights::*;
+mod kube;
+pub use kube::*;
 mod security;
 pub use security::*;
+mod image_analysis;
+pub use image_analysis::*;
 
 pub mod mcp;
+pub mod registry;
 pub mod sandbox;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -199,6 +204,9 @@ pub struct VolumeSummary {
     pub size: Option<u64>,
     pub ref_count: Option<i64>,
     pub compose_project: Option<String>,
+    /// A save point the app keeps (see [`SavePoint`]); the volume list hides these.
+    #[serde(default)]
+    pub managed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -314,11 +322,15 @@ pub mod events {
     pub const MCP_PENDING: &str = "cd://mcp-pending";
     pub const MCP_NAVIGATE: &str = "cd://mcp-navigate";
     pub const STATS: &str = "cd://stats";
+    /// A `ConnectionsSnapshot` after every sample of the containers' TCP connections.
+    pub const CONNECTIONS: &str = "cd://connections";
     pub const STATUS: &str = "cd://status";
     pub const ENGINE_EVENT: &str = "cd://engine-event";
     pub const CHANGED: &str = "cd://changed";
     pub const LOGS: &str = "cd://logs";
     pub const EXEC: &str = "cd://exec";
+    /// A `GpuSnapshot` every few seconds while a GPU view is open.
+    pub const GPU: &str = "cd://gpu";
     pub const KUBE: &str = "cd://kube";
     pub const RD: &str = "cd://rd";
     /// `true` while live statistics are paused because the window is in the tray.
@@ -329,28 +341,44 @@ pub mod events {
     pub const UPDATE_PROMPT: &str = "cd://update-prompt";
     /// An `S2sStatus` while an Azure connection is being set up, changed or removed.
     pub const S2S: &str = "cd://s2s";
-    /// A `PullProgress` while an image is pulled for a new container.
+    /// A `(request_id, PullProgress)` for a container dialog or debug helper.
     pub const PULL: &str = "cd://pull";
+    /// An `ImageJob` snapshot whenever a pull, a save or a load of images moves on.
+    pub const IMAGE_JOB: &str = "cd://image-job";
     /// A `ToolInstallProgress` while a scanner is downloaded and unpacked.
     pub const TOOL_INSTALL: &str = "cd://tool-install";
     /// An `OperationOutput` while a Compose or build command runs.
     pub const OPERATION: &str = "cd://operation";
+    /// An `(endpoint, VolumeJob)` when a volume operation starts, progresses or ends.
+    pub const VOLUME_JOB: &str = "cd://volume-job";
 }
 
 mod azure;
+mod conn;
 mod create;
+mod debug;
 mod fs;
+mod gpu;
+mod image_ops;
+mod lifecycle;
 mod net;
 mod ops;
 mod system;
 mod update;
+mod volumes;
 pub use azure::*;
+pub use conn::*;
 pub use create::*;
+pub use debug::*;
 pub use fs::*;
+pub use gpu::*;
+pub use image_ops::*;
+pub use lifecycle::*;
 pub use net::*;
 pub use ops::*;
 pub use system::*;
 pub use update::*;
+pub use volumes::*;
 
 pub fn short_id(id: &str) -> String {
     id.trim_start_matches("sha256:").chars().take(12).collect()

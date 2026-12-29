@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Extras for the Container Desktop MSI on top of Tauri's WiX template. -->
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <?include $(sys.SOURCEFILEDIR)target.wxi?>
   <Fragment>
     <!-- Container Desktop keeps running in the notification area when its window is closed.
          Close it quietly before its files are replaced or removed, so neither an interactive nor a
@@ -27,7 +28,7 @@
     <Property Id="DISABLEAUTOUPDATECHECK" Value="0" Secure="yes" />
     <DirectoryRef Id="INSTALLDIR">
       <Component Id="CdMcpAdapter" Guid="C49E591C-F876-4BA5-8090-8565B38A4504" Win64="yes">
-        <File Id="CdMcpExe" Source="$(sys.SOURCEFILEDIR)..\..\target\release\cd-mcp.exe" KeyPath="yes" />
+        <File Id="CdMcpExe" Source="$(sys.SOURCEFILEDIR)..\..\target\$(var.CdTarget)\release\cd-mcp.exe" KeyPath="yes" />
       </Component>
       <Component Id="CdUpdateDefault" Guid="A31E564D-810D-47A8-9142-CCB5010279E5" Win64="yes">
         <RegistryValue Root="HKLM" Key="Software\qxsch\Container Desktop" Name="DisableAutoUpdateCheck" Type="integer" Value="[DISABLEAUTOUPDATECHECK]" KeyPath="yes" />

@@ -23,7 +23,7 @@
 param(
     [Parameter(Mandatory)] [string]$Tag,
     [Parameter(Mandatory)] [string]$Version,
-    # Holds ContainerDesktop-<Version>-x64-full.msi and -ui.msi, each with its .sha256 file.
+    # Holds the two x64 MSIs and any ARM64 MSIs, each with its .sha256 file.
     [Parameter(Mandatory)] [string]$Installers,
     [string]$Output = 'target/winget',
     [string]$ReleaseDate = (Get-Date -AsUTC -Format 'yyyy-MM-dd')
@@ -73,6 +73,7 @@ function Get-MsiProperties([string]$Path) {
     $db = $msi.OpenDatabase($Path, 0)
     try {
         $properties = @{}
+        $properties.Architecture = ($db.SummaryInformation(0).Property(7) -split ';')[0]
         foreach ($property in 'ProductName', 'ProductVersion', 'Manufacturer', 'ProductCode', 'ALLUSERS') {
             $view = $db.OpenView("SELECT ``Value`` FROM ``Property`` WHERE ``Property`` = '$property'")
             $view.Execute()
@@ -129,9 +130,8 @@ foreach ($type in $schemaSha256.Keys) {
     $schemas[$type] = Get-Content $file -Raw
 }
 
-$packages = foreach ($edition in $editions) {
-    $id = $edition.Id
-    $asset = "ContainerDesktop-$Version-x64-$($edition.Asset).msi"
+function Get-Installer($edition, [string]$arch) {
+    $asset = "ContainerDesktop-$Version-$arch-$($edition.Asset).msi"
     $msiPath = Join-Path $Installers $asset
     if (!(Test-Path -LiteralPath $msiPath)) { throw "$asset is missing in $Installers" }
     $sha256 = (Get-FileHash -LiteralPath $msiPath -Algorithm SHA256).Hash
@@ -141,6 +141,7 @@ $packages = foreach ($edition in $editions) {
         throw "$asset does not match $asset.sha256"
     }
     $msiInfo = Get-MsiProperties $msiPath
+    if ($msiInfo.Architecture -ne $arch) { throw "$asset targets $($msiInfo.Architecture), not $arch" }
     if ($msiInfo.ProductVersion -ne $Version) { throw "$asset is version $($msiInfo.ProductVersion), not $Version" }
     if ($msiInfo.ProductName -cne $name -or $msiInfo.Manufacturer -cne $publisher) {
         throw "$asset registers as '$($msiInfo.ProductName)' by '$($msiInfo.Manufacturer)', not '$name' by '$publisher'"
@@ -148,7 +149,26 @@ $packages = foreach ($edition in $editions) {
     if ($msiInfo.ALLUSERS -ne '1') { throw "$asset is not a per-machine installer" }
     if ($msiInfo.ProductCode -notmatch '^\{[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}\}$') { throw "$asset has no valid ProductCode" }
     $url = "https://github.com/$repo/releases/download/$Tag/$asset"
+    Write-Host "$asset (ProductCode $($msiInfo.ProductCode), SHA-256 $sha256)"
+    [ordered]@{
+        Architecture           = $arch
+        InstallerUrl           = $url
+        InstallerSha256        = $sha256
+        ProductCode            = $msiInfo.ProductCode
+        AppsAndFeaturesEntries = @([ordered]@{
+                DisplayName = $name
+                Publisher   = $publisher
+                ProductCode = $msiInfo.ProductCode
+            })
+    }
+}
 
+$packages = foreach ($edition in $editions) {
+    $id = $edition.Id
+    $entries = @(Get-Installer $edition 'x64')
+    if (Test-Path -LiteralPath (Join-Path $Installers "ContainerDesktop-$Version-arm64-$($edition.Asset).msi")) {
+        $entries += Get-Installer $edition 'arm64'
+    }
     $installer = [ordered]@{
         PackageIdentifier      = $id
         PackageVersion         = $Version
@@ -158,17 +178,7 @@ $packages = foreach ($edition in $editions) {
         UpgradeBehavior        = 'install'
         RequireExplicitUpgrade = $true
         ReleaseDate            = $ReleaseDate
-        Installers             = @([ordered]@{
-                Architecture           = 'x64'
-                InstallerUrl           = $url
-                InstallerSha256        = $sha256
-                ProductCode            = $msiInfo.ProductCode
-                AppsAndFeaturesEntries = @([ordered]@{
-                        DisplayName = $name
-                        Publisher   = $publisher
-                        ProductCode = $msiInfo.ProductCode
-                    })
-            })
+        Installers             = $entries
         ManifestType           = 'installer'
         ManifestVersion        = $manifestVersion
     }
@@ -225,7 +235,7 @@ $packages = foreach ($edition in $editions) {
         ) -join "`n"
         [IO.File]::WriteAllText((Join-Path $dir $file), "$text`n", [Text.UTF8Encoding]::new($false))
     }
-    Write-Host "$id $Version`: $dir (ProductCode $($msiInfo.ProductCode), SHA-256 $sha256)"
-    [ordered]@{ id = $id; version = $Version; path = "$id/$Version"; url = $url; sha256 = $sha256 }
+    Write-Host "$id $Version`: $dir"
+    [ordered]@{ id = $id; version = $Version; path = "$id/$Version"; url = $entries[0].InstallerUrl; sha256 = $entries[0].InstallerSha256 }
 }
 ConvertTo-Json @($packages) -Depth 3 | Set-Content (Join-Path $Output 'packages.json') -Encoding utf8NoBOM
