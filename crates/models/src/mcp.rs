@@ -7,7 +7,11 @@ pub const MAX_RESPONSE: usize = 512 * 1024;
 pub const LOCAL: &str = "desktop";
 
 /// The stdio adapter, next to the app's executable.
-pub const ADAPTER: &str = if cfg!(target_os = "macos") { "cd-mcp" } else { "cd-mcp.exe" };
+pub const ADAPTER: &str = if cfg!(target_os = "macos") {
+    "cd-mcp"
+} else {
+    "cd-mcp.exe"
+};
 
 /// The broker's Unix socket, in the app's data folder.
 #[cfg(target_os = "macos")]
@@ -54,10 +58,104 @@ pub enum Call {
         project: String,
         image: String,
     },
+    ProjectStats {
+        project: String,
+    },
+    ProjectEvents {
+        project: String,
+        service: Option<String>,
+        limit: Option<u32>,
+        since: Option<u64>,
+    },
+    ProjectPreflight {
+        project: String,
+    },
+    ProjectTopology {
+        project: String,
+    },
+    ProjectNetworkFindings {
+        project: String,
+    },
+    ProjectStorage {
+        project: String,
+    },
+    ProjectBuilds {
+        project: String,
+    },
+    BuildInspect {
+        project: String,
+        build: String,
+    },
+    ShowInDesktop {
+        project: String,
+        page: String,
+    },
+    ImagePackages {
+        project: String,
+        image: String,
+    },
+    ImageSbom {
+        project: String,
+        image: String,
+    },
+    ImageScanReport {
+        project: String,
+        image: String,
+    },
+    ImageCompare {
+        project: String,
+        image: String,
+        other: String,
+    },
+    ImageEfficiency {
+        project: String,
+        image: String,
+    },
+    StorageReport {
+        project: String,
+    },
+    RegistryManifest {
+        project: String,
+        image: String,
+    },
+    ContainerStart {
+        project: String,
+        container: String,
+    },
+    ContainerStop {
+        project: String,
+        container: String,
+    },
+    ContainerRestart {
+        project: String,
+        container: String,
+    },
+    ServiceRestart {
+        project: String,
+        service: String,
+    },
+    ComposePreview {
+        project: String,
+    },
+    ComposeApply {
+        project: String,
+        preview: String,
+    },
+    ImagePull {
+        project: String,
+        image: String,
+    },
+    ImageBuild {
+        project: String,
+        image: String,
+    },
+    SandboxCreateFromProfile {
+        project: String,
+        profile: String,
+    },
     SandboxCreate {
         project: String,
         profile: String,
-        domains: Option<Vec<String>>,
     },
     SandboxStart {
         sandbox: String,
@@ -65,10 +163,55 @@ pub enum Call {
     SandboxStop {
         sandbox: String,
     },
+    SandboxCapabilities {
+        sandbox: String,
+    },
+    SandboxStatus {
+        sandbox: String,
+    },
+    SandboxUpload {
+        sandbox: String,
+        local: String,
+        guest: String,
+    },
+    SandboxDownload {
+        sandbox: String,
+        guest: String,
+        local: String,
+    },
+    SandboxNetworkStatus {
+        sandbox: String,
+    },
+    SandboxNetworkEvents {
+        sandbox: String,
+        cursor: Option<u64>,
+    },
+    SandboxSnapshotCreate {
+        sandbox: String,
+    },
+    SandboxSnapshotRestore {
+        sandbox: String,
+    },
     SandboxExec {
         sandbox: String,
         argv: Vec<String>,
         timeout: Option<u64>,
+    },
+    /// Forwarded guest MCP tools of a handed-over sandbox: `{"revision","tools":[..]}`.
+    SandboxGuestTools {
+        sandbox: String,
+        /// Background polls set this so they never keep the sandbox busy: the guest is only
+        /// contacted for its first listing after a start and for servers that announced changes.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        passive: bool,
+    },
+    /// Call one forwarded guest MCP tool. Returns the guest's `CallToolResult`.
+    SandboxGuestCall {
+        sandbox: String,
+        server: String,
+        tool: String,
+        #[serde(default)]
+        arguments: serde_json::Map<String, Value>,
     },
     SandboxInspect {
         sandbox: String,
@@ -104,7 +247,7 @@ pub enum Source {
     Head,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum Decision {
     Once,
@@ -130,6 +273,8 @@ pub enum Admin {
         project: String,
         root: String,
         logs: bool,
+        #[serde(default)]
+        access: ProjectAccess,
     },
     Unshare {
         client: String,
@@ -167,6 +312,57 @@ pub struct Share {
     pub root: String,
     pub endpoint: String,
     pub logs: bool,
+    #[serde(default)]
+    pub access: ProjectAccess,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProjectAccess {
+    pub reports: bool,
+    pub operations: bool,
+    pub registry: bool,
+    pub run_recipes: bool,
+    pub jobs_only: bool,
+    /// Installed profile name to approved effective configuration and runtime identity.
+    pub job_profiles: std::collections::BTreeMap<String, String>,
+    pub idle_minutes: u32,
+}
+
+impl Default for ProjectAccess {
+    fn default() -> Self {
+        Self {
+            reports: false,
+            operations: false,
+            registry: false,
+            run_recipes: false,
+            jobs_only: false,
+            job_profiles: Default::default(),
+            idle_minutes: 15,
+        }
+    }
+}
+
+impl ProjectAccess {
+    pub fn validate(&self, root: &str) -> Result<(), &'static str> {
+        if self.run_recipes && root.trim().is_empty() {
+            return Err("Choose a Git root for verification recipes");
+        }
+        if self.jobs_only && (self.run_recipes || self.reports || self.registry || self.operations)
+        {
+            return Err("A disposable job grant cannot include project permissions");
+        }
+        if self.jobs_only && self.job_profiles.is_empty() {
+            return Err("Choose at least one allowed profile");
+        }
+        if self.job_profiles.len() > 32 {
+            return Err("Choose at most 32 profiles");
+        }
+        if !(1..=120).contains(&self.idle_minutes) {
+            return Err("Idle timeout must be 1 to 120 minutes");
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

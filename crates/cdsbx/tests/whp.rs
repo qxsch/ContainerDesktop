@@ -319,6 +319,161 @@ fn pause_resume_and_cancel_active_command() -> Result<()> {
     result
 }
 
+/// Piped stdin without a terminal, as used for guest MCP servers.
+struct Piped {
+    inputs: std::sync::mpsc::Receiver<Input>,
+    out: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    background: bool,
+    closed: bool,
+}
+impl Piped {
+    fn new(background: bool) -> (Self, std::sync::mpsc::Sender<Input>) {
+        let (send, inputs) = std::sync::mpsc::channel();
+        let io = Self {
+            inputs,
+            out: Default::default(),
+            background,
+            closed: false,
+        };
+        (io, send)
+    }
+}
+impl Streams for Piped {
+    fn stdin(&self) -> bool {
+        true
+    }
+    fn background(&self) -> bool {
+        self.background
+    }
+    fn poll(&mut self) -> Result<Option<Input>> {
+        use std::sync::mpsc::TryRecvError;
+        Ok(match self.inputs.try_recv() {
+            Ok(input) => Some(input),
+            Err(TryRecvError::Empty) => None,
+            // Never leave a failed test blocked on a reader waiting for EOF.
+            Err(TryRecvError::Disconnected) => {
+                (!std::mem::replace(&mut self.closed, true)).then_some(Input::Close)
+            }
+        })
+    }
+    fn output(&mut self, stderr: bool, bytes: &[u8]) -> Result<()> {
+        if !stderr {
+            self.out.lock().unwrap().extend(bytes);
+        }
+        Ok(())
+    }
+}
+
+fn pattern(len: usize, seed: usize) -> Vec<u8> {
+    (0..len).map(|i| ((i * 7 + seed) % 251) as u8).collect()
+}
+
+#[test]
+#[ignore = "requires Windows WHP and a built guest"]
+fn piped_stdin_without_a_supervisor() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let host = host(&dir)?;
+    host.create("direct", Config::default())?;
+    ensure!(host.start("direct", Launch::Cold)?.is_none(), "supervised");
+    let result = (|| -> Result<()> {
+        let (mut io, _input) = Piped::new(true);
+        let err = host
+            .exec("direct", &["/bin/cat".into()], &mut io)
+            .expect_err("background exec without a supervisor");
+        ensure!(format!("{err:#}").contains("Container Desktop"), "{err:#}");
+
+        // Larger than the guest window, followed by end of input.
+        let (mut io, input) = Piped::new(false);
+        let mut expected: Vec<u8> = Vec::new();
+        for (len, seed) in [(5, 1), (100 * 1024, 2), (3, 3), (200 * 1024, 4)] {
+            let data = pattern(len, seed);
+            expected.extend(&data);
+            input.send(Input::Keys(data))?;
+        }
+        input.send(Input::Close)?;
+        let out = io.out.clone();
+        ensure!(
+            host.exec("direct", &["/bin/cat".into()], &mut io)? == 0,
+            "cat failed"
+        );
+        ensure!(*out.lock().unwrap() == expected, "echo mismatch");
+
+        // A reader that exits early must not stall or fail the remaining input.
+        let (mut io, input) = Piped::new(false);
+        input.send(Input::Keys(pattern(300 * 1024, 5)))?;
+        input.send(Input::Close)?;
+        let out = io.out.clone();
+        let argv = shell("head -c 10");
+        ensure!(host.exec("direct", &argv, &mut io)? == 0, "head failed");
+        ensure!(*out.lock().unwrap() == pattern(10, 5), "head mismatch");
+        Ok(())
+    })();
+    host.stop("direct")?;
+    result
+}
+
+#[test]
+#[ignore = "requires Windows WHP and a built guest"]
+fn background_piped_exec_echoes_resumes_and_lets_the_sandbox_idle() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let host = host(&dir)?;
+    host.create(
+        "mcp",
+        Config {
+            idle_pause_secs: Some(2),
+            idle_stop_secs: Some(6),
+            ..Default::default()
+        },
+    )?;
+    let guard = host.start_supervised("mcp", Launch::Cold)?;
+    let state = || host.inspect("mcp").map(|i| i.state).ok();
+    let result = std::thread::scope(|scope| -> Result<()> {
+        let (mut io, input) = Piped::new(true);
+        let out = io.out.clone();
+        let other = &host;
+        let exec = scope.spawn(move || other.exec("mcp", &["/bin/cat".into()], &mut io));
+        let mut expected: Vec<u8> = Vec::new();
+        for (len, seed) in [(6, 1), (90 * 1024, 2), (1, 3), (150 * 1024, 4), (17, 5)] {
+            let data = pattern(len, seed);
+            expected.extend(&data);
+            input.send(Input::Keys(data))?;
+        }
+        wait_for(|| out.lock().unwrap().len() >= expected.len())?;
+        ensure!(*out.lock().unwrap() == expected, "echo mismatch");
+
+        // A connected background exec does not keep the sandbox awake ...
+        wait_for(|| state() == Some(State::Paused))?;
+        // ... and its input transparently resumes it.
+        let data = pattern(70 * 1024, 6);
+        expected.extend(&data);
+        input.send(Input::Keys(data))?;
+        wait_for(|| out.lock().unwrap().len() >= expected.len())?;
+        ensure!(
+            *out.lock().unwrap() == expected,
+            "echo after resume mismatch"
+        );
+        ensure!(state() == Some(State::Running), "not resumed");
+        input.send(Input::Close)?;
+        ensure!(exec.join().unwrap()? == 0, "cat did not exit cleanly");
+
+        // An idle background exec ends when the sandbox idles out.
+        let (mut io, _input) = Piped::new(true);
+        let idle = scope.spawn(move || other.exec("mcp", &["/bin/cat".into()], &mut io));
+        wait_for(|| state() == Some(State::Paused))?;
+        wait_for(|| state() == Some(State::Stopped))?;
+        ensure!(
+            idle.join().unwrap().is_err(),
+            "background exec outlived the VM"
+        );
+        Ok(())
+    });
+    if state() != Some(State::Stopped) {
+        host.stop("mcp")?;
+    }
+    guard.wait()?;
+    result
+}
+
 #[test]
 #[ignore = "requires Windows WHP, Git and a built guest"]
 fn copied_workspace_is_private_and_export_is_explicit() -> Result<()> {

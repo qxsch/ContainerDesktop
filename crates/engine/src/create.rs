@@ -11,13 +11,20 @@ use futures_util::StreamExt;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+mod lifecycle;
+
 /// The engine's own words, without the transport details bollard puts around them.
-fn said(e: DockerError) -> anyhow::Error {
+pub(crate) fn said(e: DockerError) -> anyhow::Error {
     match e {
         DockerError::DockerResponseServerError { message, .. } => anyhow!(message),
         DockerError::DockerStreamError { error } => anyhow!(error),
         other => anyhow!("{other}"),
     }
+}
+
+/// A start error of a container that asked for GPUs, said as what to do about it.
+fn gpu_error(req: &m::ContainerCreate, e: anyhow::Error) -> anyhow::Error {
+    if req.gpus.is_requested() { crate::gpu::explain_start_error(e) } else { e }
 }
 
 /// A folder on this machine as the engine sees it: on Windows the engine runs in a Linux VM that has the Windows
@@ -82,22 +89,15 @@ fn container_body(req: &m::ContainerCreate) -> Result<bm::ContainerCreateBody> {
         })
         .collect();
 
-    let restart_policy = match req.restart.as_str() {
-        "always" => Some(bm::RestartPolicyNameEnum::ALWAYS),
-        "unless-stopped" => Some(bm::RestartPolicyNameEnum::UNLESS_STOPPED),
-        "on-failure" => Some(bm::RestartPolicyNameEnum::ON_FAILURE),
-        _ => None,
-    }
-    .map(|name| bm::RestartPolicy { name: Some(name), maximum_retry_count: None });
-
     let host_config = bm::HostConfig {
         port_bindings: (!bindings.is_empty()).then_some(bindings),
         mounts: (!mounts.is_empty()).then_some(mounts),
         network_mode: opt(&req.network),
-        restart_policy,
+        restart_policy: (!matches!(req.restart.as_str(), "" | "no")).then(|| restart_policy(&req.restart)),
         auto_remove: req.auto_remove.then_some(true),
         memory: (req.memory_mb > 0).then(|| i64::try_from(req.memory_mb).unwrap_or(i64::MAX).saturating_mul(1 << 20)),
         nano_cpus: (req.cpus > 0.0).then(|| (req.cpus * 1e9).round() as i64),
+        device_requests: crate::gpu::device_requests(&req.gpus),
         ..Default::default()
     };
 
@@ -115,6 +115,16 @@ fn container_body(req: &m::ContainerCreate) -> Result<bm::ContainerCreateBody> {
         host_config: Some(host_config),
         ..Default::default()
     })
+}
+
+fn restart_policy(value: &str) -> bm::RestartPolicy {
+    let name = match value {
+        "always" => bm::RestartPolicyNameEnum::ALWAYS,
+        "unless-stopped" => bm::RestartPolicyNameEnum::UNLESS_STOPPED,
+        "on-failure" => bm::RestartPolicyNameEnum::ON_FAILURE,
+        _ => bm::RestartPolicyNameEnum::NO,
+    };
+    bm::RestartPolicy { name: Some(name), maximum_retry_count: None }
 }
 
 /// How far one layer of a pull has come.
@@ -196,10 +206,14 @@ impl Engine {
         Ok(self.docker().create_volume(body).await.map_err(said)?.name)
     }
 
-    async fn pull_image(&self, reference: &str, report: &(impl Fn(m::PullProgress) + Send + Sync)) -> Result<()> {
+    pub async fn pull_image(&self, reference: &str, report: &(impl Fn(m::PullProgress) + Send + Sync)) -> Result<()> {
+        self.pull_with_auth(reference, None, report).await
+    }
+
+    pub(crate) async fn pull_with_auth(&self, reference: &str, credentials: Option<bollard::auth::DockerCredentials>, report: &(impl Fn(m::PullProgress) + Send + Sync)) -> Result<()> {
         let (repository, tag) = m::split_image(reference);
         let options = qp::CreateImageOptionsBuilder::default().from_image(&repository).tag(&tag).build();
-        let mut stream = self.docker().create_image(Some(options), None, None);
+        let mut stream = self.docker().create_image(Some(options), None, credentials);
 
         let mut layers: HashMap<String, Layer> = HashMap::new();
         let mut status = "Starting".to_string();
@@ -209,6 +223,9 @@ impl Engine {
             let info = item.map_err(said)?;
             if let Some(error) = info.error.as_deref().filter(|e| !e.is_empty()) {
                 return Err(anyhow!("{error}"));
+            }
+            if let Some(detail) = info.error_detail {
+                return Err(anyhow!("{}", detail.message.as_deref().unwrap_or("The engine could not pull the image")));
             }
             let line = info.status.unwrap_or_default();
             match info.id {
@@ -234,6 +251,9 @@ impl Engine {
     /// again, so the same request can be tried once the problem is fixed.
     pub async fn container_create(&self, req: &m::ContainerCreate, report: impl Fn(m::PullProgress) + Send + Sync) -> Result<m::ContainerCreated> {
         req.validate().map_err(|e| anyhow!(e))?;
+        if let Some(known) = crate::gpu::cached_report(self).filter(|r| r.ready()) {
+            req.gpus.check_against(&known).map_err(|e| anyhow!(e))?;
+        }
         let mut body = container_body(req)?;
         if !matches!(req.network.as_str(), "" | "none" | "bridge" | "host" | "default") {
             if let Some(dns) = self.s2s_dns(&req.network).await? {
@@ -241,25 +261,16 @@ impl Engine {
             }
         }
         let image = req.image.trim();
+        let pulled = self.ensure_image(image, req.pull_always, &report).await?;
         let docker = self.docker();
 
-        let missing = match docker.inspect_image(image).await {
-            Ok(_) => false,
-            Err(DockerError::DockerResponseServerError { status_code: 404, .. }) => true,
-            Err(e) => return Err(said(e)),
-        };
-        let pulled = missing || req.pull_always;
-        if pulled {
-            self.pull_image(image, &report).await?;
-        }
-
         let options = opt(&req.name).map(|name| qp::CreateContainerOptionsBuilder::default().name(&name).build());
-        let created = docker.create_container(options, body).await.map_err(said)?;
+        let created = docker.create_container(options, body).await.map_err(said).map_err(|e| gpu_error(req, e))?;
         if req.start {
             if let Err(e) = docker.start_container(&created.id, None::<qp::StartContainerOptions>).await {
                 let remove = qp::RemoveContainerOptionsBuilder::default().force(true).v(true).build();
                 let _ = docker.remove_container(&created.id, Some(remove)).await;
-                return Err(said(e));
+                return Err(gpu_error(req, said(e)));
             }
         }
         let name = docker
@@ -270,6 +281,19 @@ impl Engine {
             .map(|n| n.trim_start_matches('/').to_string())
             .unwrap_or_else(|| m::short_id(&created.id));
         Ok(m::ContainerCreated { id: created.id, name, started: req.start, pulled })
+    }
+
+    async fn ensure_image(&self, image: &str, always: bool, report: &(impl Fn(m::PullProgress) + Send + Sync)) -> Result<bool> {
+        let missing = match self.docker().inspect_image(image).await {
+            Ok(_) => false,
+            Err(DockerError::DockerResponseServerError { status_code: 404, .. }) => true,
+            Err(e) => return Err(said(e)),
+        };
+        let pulled = missing || always;
+        if pulled {
+            self.registry_pull(image, report).await?;
+        }
+        Ok(pulled)
     }
 }
 
@@ -307,6 +331,18 @@ mod tests {
         assert!(body.cmd.is_none() && body.env.is_none() && body.tty.is_none() && body.exposed_ports.is_none());
         let host = body.host_config.unwrap();
         assert!(host.port_bindings.is_none() && host.mounts.is_none() && host.restart_policy.is_none() && host.memory.is_none());
+        assert!(host.device_requests.is_none(), "no GPU unless asked");
+    }
+
+    #[test]
+    fn gpus_reach_the_engine_as_device_requests() {
+        let mut req = run("nvidia/cuda:12.6.0-base-ubuntu24.04");
+        req.gpus = m::GpuRequest { selection: m::GpuSelection::Devices(vec!["0".into()]), ..Default::default() };
+        let requests = container_body(&req).unwrap().host_config.unwrap().device_requests.unwrap();
+        assert_eq!((requests.len(), requests[0].device_ids.clone()), (1, Some(vec!["0".to_string()])));
+        let hint = gpu_error(&req, anyhow!(r#"could not select device driver "" with capabilities: [[gpu]]"#)).to_string();
+        assert!(hint.contains("NVIDIA container toolkit"), "{hint}");
+        assert_eq!(gpu_error(&run("nginx"), anyhow!("port is already allocated")).to_string(), "port is already allocated");
     }
 
     #[test]

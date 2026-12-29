@@ -1,8 +1,8 @@
 use crate::components::*;
 use crate::data;
 use crate::pages::{
-    build_run::BuildDialog, builds::Builds, compose::{Compose, DeployDialog}, containers::Containers, create_dialogs::CreateDialogs, dialogs::FilesDialog, drawer::ContainerDrawer, images::Images, kubernetes::Kubernetes,
-    net_dialogs::NetworkDialogs, networks::Networks, overview::Overview, resources::{DataDiskBanner, GrowDiskDialog, Resources}, settings::Settings, update::{UpdateBanner, UpdateDialog}, volumes::Volumes,
+    build_run::BuildDialog, builds::Builds, compose::{Compose, DeployDialog}, containers::Containers, create_dialogs::CreateDialogs, drawer::ContainerDrawer, images::Images, kubernetes::Kubernetes,
+    net_dialogs::NetworkDialogs, networks::Networks, overview::Overview, resources::{DataDiskBanner, GrowDiskDialog, Resources}, settings::Settings, update::{UpdateBanner, UpdateDialog}, volume_drawer::{VolumeDialogs, VolumeDrawer}, volumes::Volumes,
 };
 use crate::store::*;
 use cd_models::WindowTheme;
@@ -52,6 +52,14 @@ pub fn App() -> impl IntoView {
     let store = Store::new();
     provide_context(store);
     data::init(store);
+    let image_ops = crate::pages::image_ops::init(store);
+
+    // Page-local selections, forms and previews belong to one engine, not just a resource name.
+    let engine = Memo::new(move |_| store.status.with(|s| (s.context.clone(), s.endpoint.clone())));
+    let active_page = move || {
+        engine.track();
+        store.page.get()
+    };
 
     Effect::new(move |_| apply_theme(store.theme.get(), store.accent.get()));
 
@@ -93,6 +101,8 @@ pub fn App() -> impl IntoView {
             store.prompt.set(None);
         } else if store.confirm.get_untracked().is_some() {
             store.confirm.set(None);
+        } else if image_ops.close_top() {
+            // A row menu, or the Pull or Retag dialog, was open and is closed now.
         } else if store.update_open.get_untracked() {
             if !store.update.with_untracked(|s| s.installing()) {
                 store.update_open.set(false);
@@ -103,6 +113,8 @@ pub fn App() -> impl IntoView {
             store.compose_deploy.set(false);
         } else if store.disk_grow.get_untracked() {
             store.disk_grow.set(false);
+        } else if store.volume_dialog.get_untracked().is_some() {
+            store.volume_dialog.set(None);
         } else if store.volume_create.get_untracked().is_some() {
             store.volume_create.set(None);
         } else if store.container_create.get_untracked().is_some() {
@@ -131,11 +143,11 @@ pub fn App() -> impl IntoView {
                 <EngineBanner/>
                 <UpdateBanner/>
                 <DataDiskBanner/>
-                {move || match store.page.get() {
+                {move || match active_page() {
                     Page::Overview => view! { <Overview/> }.into_any(),
                     Page::Containers => view! { <Containers/> }.into_any(),
                     Page::Compose => view! { <Compose/> }.into_any(),
-                    Page::Images => view! { <Images/> }.into_any(),
+                    Page::Images => view! { <crate::pages::registries::ImagesWorkspace><Images/></crate::pages::registries::ImagesWorkspace> }.into_any(),
                     Page::Security => view! { <crate::pages::security::Security/> }.into_any(),
                     Page::Volumes => view! { <Volumes/> }.into_any(),
                     Page::Networks => view! { <Networks/> }.into_any(),
@@ -143,6 +155,7 @@ pub fn App() -> impl IntoView {
                     Page::Kubernetes => view! { <Kubernetes/> }.into_any(),
                     Page::Diagnostics => view! { <crate::pages::diagnostics::Diagnostics/> }.into_any(),
                     Page::Mcp => view! { <crate::pages::mcp::Mcp/> }.into_any(),
+                    Page::Agents => view! { <crate::pages::sandboxes::Agents/> }.into_any(),
                     Page::Sandboxes => view! { <crate::pages::sandboxes::Sandboxes profiles=false/> }.into_any(),
                     Page::Profiles => view! { <crate::pages::sandboxes::Sandboxes profiles=true/> }.into_any(),
                     Page::Resources => view! { <Resources/> }.into_any(),
@@ -152,9 +165,11 @@ pub fn App() -> impl IntoView {
             <StatusBar/>
             <ContainerDrawer/>
             <crate::pages::image_drawer::ImageDrawer/>
-            <FilesDialog/>
+            <VolumeDrawer/>
+            <VolumeDialogs/>
             <NetworkDialogs/>
             <CreateDialogs/>
+            <crate::pages::image_dialogs::ImageOpsHost/>
             <DeployDialog/>
             <BuildDialog/>
             <UpdateDialog/>

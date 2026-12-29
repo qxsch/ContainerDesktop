@@ -1,13 +1,15 @@
 //! Demo-mode backend for the file browser, terminal, networks, Kubernetes, Rancher Desktop and WSL.
 //! Only used when the UI runs outside the Tauri shell (browser preview, screenshots).
 
-use crate::demo::{arg_str, emit, ok, with};
+use crate::demo::{arg_str, emit, ok, with, DemoEngine};
 use base64::Engine as _;
 use cd_models::*;
 use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
+
+mod cluster;
 
 fn now_ms() -> f64 {
     js_sys::Date::now()
@@ -143,17 +145,21 @@ struct Term {
 
 struct Extra {
     trees: HashMap<String, Vec<Node>>,
-    terms: HashMap<String, Term>,
-    term_seq: u32,
     kube: KubeStatus,
+    cluster: cluster::DemoCluster,
     releases_checked: i64,
     deps: Vec<Dep>,
     svcs: Vec<Svc>,
+    endpoints: HashMap<String, Vec<NetworkEndpoint>>,
+    net_meta: HashMap<String, NetMeta>,
+}
+
+struct Shared {
+    terms: HashMap<String, Term>,
+    term_seq: u32,
     rd: RdStatus,
     wsl: WslResources,
     prefs: AppPrefs,
-    endpoints: HashMap<String, Vec<NetworkEndpoint>>,
-    net_meta: HashMap<String, NetMeta>,
 }
 
 #[derive(Clone, Default)]
@@ -202,12 +208,22 @@ impl Extra {
     fn new() -> Self {
         Extra {
             trees: HashMap::new(),
-            terms: HashMap::new(),
-            term_seq: 0,
             kube: fresh_kube(),
+            cluster: Default::default(),
             releases_checked: now_s() - 7 * 60,
             deps: Vec::new(),
             svcs: Vec::new(),
+            endpoints: HashMap::new(),
+            net_meta: HashMap::new(),
+        }
+    }
+}
+
+impl Shared {
+    fn new() -> Self {
+        Shared {
+            terms: HashMap::new(),
+            term_seq: 0,
             rd: if demo_full() {
                 RdStatus {
                     kind: BackendKind::Bundled,
@@ -255,21 +271,30 @@ impl Extra {
                 ..WslResources::default()
             } },
             prefs: AppPrefs::default(),
-            endpoints: HashMap::new(),
-            net_meta: HashMap::new(),
         }
     }
 }
 
 thread_local! {
-    static X: RefCell<Option<Extra>> = const { RefCell::new(None) };
+    static EXTRAS: RefCell<HashMap<DemoEngine, Extra>> = RefCell::default();
+    static SHARED: RefCell<Shared> = RefCell::new(Shared::new());
+    static LAUNCH_AT_LOGIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn x<R>(f: impl FnOnce(&mut Extra) -> R) -> R {
-    X.with(|cell| {
-        let mut cell = cell.borrow_mut();
-        f(cell.get_or_insert_with(Extra::new))
-    })
+    extra_on(DemoEngine::current(), f)
+}
+
+fn extra_on<R>(engine: DemoEngine, f: impl FnOnce(&mut Extra) -> R) -> R {
+    EXTRAS.with_borrow_mut(|states| f(states.entry(engine).or_insert_with(Extra::new)))
+}
+
+fn shared<R>(f: impl FnOnce(&mut Shared) -> R) -> R {
+    SHARED.with_borrow_mut(f)
+}
+
+pub(crate) fn clear_forwards() {
+    EXTRAS.with_borrow_mut(|states| states.values_mut().for_each(|e| e.cluster.forwards.clear()));
 }
 
 fn target_key(target: &FsTarget) -> String {
@@ -280,11 +305,39 @@ fn target_key(target: &FsTarget) -> String {
     }
 }
 
+pub(crate) fn copy_volume_tree(engine: DemoEngine, source: &str, target: &str, merge: bool) {
+    extra_on(engine, |e| {
+        let mut copy = e.trees.get(&format!("v:{source}")).cloned().unwrap_or_else(data_tree);
+        if merge {
+            let old = e.trees.remove(&format!("v:{target}")).unwrap_or_else(data_tree);
+            let kept: Vec<_> = old.into_iter().filter(|n| !copy.iter().any(|c| c.path == n.path)).collect();
+            copy.extend(kept);
+        }
+        e.trees.insert(format!("v:{target}"), copy);
+    });
+}
+
+pub(crate) fn drop_volume_tree(engine: DemoEngine, name: &str) {
+    extra_on(engine, |e| e.trees.remove(&format!("v:{name}")));
+}
+
 fn with_tree<R>(target: &FsTarget, f: impl FnOnce(&mut Vec<Node>) -> R) -> R {
     let key = target_key(target);
     x(|e| {
         let tree = e.trees.entry(key).or_insert_with(|| match target {
             FsTarget::Volume { .. } => data_tree(),
+            FsTarget::Image { id, .. } => {
+                let mut nodes = app_tree();
+                for n in &mut nodes {
+                    if n.path == "/etc/nginx/nginx.conf" && n.layer == 2 {
+                        n.text.push_str(&format!("# build {}\n", short_id(id)));
+                    }
+                    if id.starts_with("sha256:b27d40") && n.path == "/app/package.json" {
+                        n.text = n.text.replace("2.4.1", "2.4.0");
+                    }
+                }
+                nodes
+            }
             _ => app_tree(),
         });
         f(tree)
@@ -381,6 +434,11 @@ fn hex_dump(text: &str) -> String {
 
 fn fs_command(cmd: &str, args: &Value) -> Result<String, String> {
     let target: FsTarget = serde_json::from_value(args.get("target").cloned().unwrap_or(Value::Null)).map_err(|e| e.to_string())?;
+    if let FsTarget::Volume { name } = &target {
+        if matches!(cmd, "fs_write" | "fs_upload" | "fs_mkdir" | "fs_delete" | "fs_rename") {
+            crate::demo_volumes::before_edit(name)?;
+        }
+    }
     let writable = target.is_writable_kind();
     let layer = match &target {
         FsTarget::Image { layer, .. } => *layer,
@@ -494,10 +552,12 @@ fn fs_command(cmd: &str, args: &Value) -> Result<String, String> {
     }
 }
 
-fn image_layers(id: &str) -> ImageLayers {
+pub(super) fn image_layers(id: &str) -> ImageLayers {
     let step = |index: Option<u32>, size: u64, files: u32, cmd: &str, age: i64| ImageLayer {
         index,
-        digest: index.map(|i| format!("sha256:{}", tag(i as u64 + 7, 24))).unwrap_or_default(),
+        digest: index.map(|i| if i >= 2 {
+            format!("sha256:{i}{}", short_id(id))
+        } else { format!("sha256:{}", tag(i as u64 + 7, 24)) }).unwrap_or_default(),
         size,
         files,
         created_by: cmd.into(),
@@ -506,7 +566,7 @@ fn image_layers(id: &str) -> ImageLayers {
     ImageLayers {
         id: id.into(),
         platform: "linux/amd64".into(),
-        total_size: 312_400_000,
+        total_size: 312_302_400,
         layers: vec![
             step(Some(0), 8_100_000, 482, "/bin/sh -c #(nop) ADD file:7b2c5d in / ", 21),
             step(None, 0, 0, "/bin/sh -c #(nop)  CMD [\"/bin/sh\"]", 21),
@@ -518,6 +578,18 @@ fn image_layers(id: &str) -> ImageLayers {
             step(None, 0, 0, "/bin/sh -c #(nop)  CMD [\"nginx\" \"-g\" \"daemon off;\"]", 1),
         ],
     }
+}
+
+fn demo_text(id: String, path: &str, layer: Option<u32>) -> Result<Option<String>, String> {
+    with_tree(&FsTarget::Image { id, layer }, |tree| {
+        let Some(n) = visible(tree, layer).into_iter().find(|n| n.path == path && n.change != Some(FsChange::Deleted)) else {
+            return Ok(None);
+        };
+        if n.binary || n.dir || n.link.is_some() || n.huge.is_some() {
+            return Err("Only UTF-8 text files up to 1 MiB can be compared.".into());
+        }
+        Ok(Some(n.text.clone()))
+    })
 }
 
 // ------------------------------------------------------------------ terminal
@@ -533,12 +605,12 @@ fn prompt(t: &Term) -> String {
 fn run_line(session: &str, line: &str) {
     let mut words = line.split_whitespace();
     let Some(name) = words.next() else {
-        let p = x(|e| e.terms.get(session).map(prompt)).unwrap_or_default();
+        let p = shared(|e| e.terms.get(session).map(prompt)).unwrap_or_default();
         term_send(session, &format!("\r\n{p}"), false);
         return;
     };
     let rest: Vec<&str> = words.collect();
-    let (key, cwd, host) = x(|e| e.terms.get(session).map(|t| (t.key.clone(), t.cwd.clone(), t.host.clone()))).unwrap_or_default();
+    let (key, cwd, host) = shared(|e| e.terms.get(session).map(|t| (t.key.clone(), t.cwd.clone(), t.host.clone()))).unwrap_or_default();
     let target = if let Some(id) = key.strip_prefix("c:") { FsTarget::Container { id: id.into() } } else { FsTarget::Volume { name: key.clone() } };
     let mut out = String::from("\r\n");
     let mut end = false;
@@ -557,7 +629,7 @@ fn run_line(session: &str, line: &str) {
             let dest = rest.first().map(|p| resolve(&cwd, p)).unwrap_or_else(|| "/root".into());
             let exists = dest == "/" || with_tree(&target, |t| t.iter().any(|n| n.path == dest || n.path.starts_with(&format!("{dest}/"))));
             if exists {
-                x(|e| {
+                shared(|e| {
                     if let Some(t) = e.terms.get_mut(session) {
                         t.cwd = dest;
                     }
@@ -600,7 +672,7 @@ fn run_line(session: &str, line: &str) {
         term_send(session, "\r\nlogout\r\n", true);
         return;
     }
-    let p = x(|e| e.terms.get(session).map(prompt)).unwrap_or_default();
+    let p = shared(|e| e.terms.get(session).map(prompt)).unwrap_or_default();
     term_send(session, &format!("{out}{p}"), false);
 }
 
@@ -611,7 +683,7 @@ fn exec_write(session: &str, data: &str) {
     let mut echo = String::new();
     let mut lines: Vec<String> = Vec::new();
     let mut interrupted = false;
-    x(|e| {
+    shared(|e| {
         let Some(t) = e.terms.get_mut(session) else { return };
         for ch in data.chars() {
             match ch {
@@ -634,7 +706,7 @@ fn exec_write(session: &str, data: &str) {
         }
     });
     if interrupted {
-        let p = x(|e| e.terms.get(session).map(prompt)).unwrap_or_default();
+        let p = shared(|e| e.terms.get(session).map(prompt)).unwrap_or_default();
         term_send(session, &format!("^C\r\n{p}"), false);
         return;
     }
@@ -728,15 +800,22 @@ fn kube_overview() -> KubeOverview {
 }
 
 fn kube_publish(f: impl FnOnce(&mut Extra)) {
-    let status = x(|e| {
+    kube_update(DemoEngine::current(), f);
+}
+
+fn kube_update(engine: DemoEngine, f: impl FnOnce(&mut Extra)) {
+    let status = extra_on(engine, |e| {
         f(e);
         e.kube.clone()
     });
-    emit(events::KUBE, &status);
+    if engine == DemoEngine::current() {
+        emit(events::KUBE, &status);
+    }
 }
 
 fn kube_after(ms: u64, f: impl FnOnce(&mut Extra) + 'static) {
-    leptos::prelude::set_timeout(move || kube_publish(f), Duration::from_millis(ms));
+    let engine = DemoEngine::current();
+    leptos::prelude::set_timeout(move || kube_update(engine, f), Duration::from_millis(ms));
 }
 
 fn kube_boot(e: &mut Extra) {
@@ -750,47 +829,6 @@ fn kube_boot(e: &mut Extra) {
         e.deps = system_deps();
         e.svcs = system_svcs();
     }
-}
-
-fn parse_manifests(yaml: &str) -> (Vec<Dep>, Vec<Svc>, Vec<String>) {
-    let mut deps = Vec::new();
-    let mut svcs = Vec::new();
-    let mut applied = Vec::new();
-    for doc in yaml.split("\n---") {
-        let value = |key: &str| doc.lines().find_map(|l| l.trim().strip_prefix(key).map(|v| v.trim().trim_matches('"').to_string()));
-        let kind = value("kind:").unwrap_or_default();
-        let name = value("name:").unwrap_or_default();
-        if name.is_empty() {
-            continue;
-        }
-        let ns = value("namespace:").unwrap_or_else(|| "default".into());
-        let created = now_s();
-        match kind.as_str() {
-            "Deployment" => {
-                let replicas = value("replicas:").and_then(|v| v.parse().ok()).unwrap_or(1);
-                let image = value("- image:").or_else(|| value("image:")).unwrap_or_else(|| "nginx:alpine".into());
-                applied.push(format!("deployment.apps/{name} created"));
-                deps.push(Dep { ns, name: name.clone(), replicas, image, created, salt: created as u64 % 997 });
-            }
-            "Service" => {
-                let node_port = value("nodePort:").and_then(|v| v.parse::<u16>().ok());
-                let port = value("- port:").or_else(|| value("port:")).unwrap_or_else(|| "80".into());
-                applied.push(format!("service/{name} created"));
-                svcs.push(Svc {
-                    ns,
-                    name: name.clone(),
-                    kind: if node_port.is_some() { "NodePort".into() } else { "ClusterIP".into() },
-                    ip: format!("10.43.{}.{}", 20 + created % 200, 1 + created % 250),
-                    ports: node_port.map(|np| format!("{port}:{np}/TCP")).unwrap_or_else(|| format!("{port}/TCP")),
-                    node_ports: node_port.into_iter().collect(),
-                    created,
-                });
-            }
-            other if !other.is_empty() => applied.push(format!("{} {name} created", other.to_lowercase())),
-            _ => {}
-        }
-    }
-    (deps, svcs, applied)
 }
 
 fn kube_command(cmd: &str, args: &Value) -> Result<String, String> {
@@ -821,6 +859,7 @@ fn kube_command(cmd: &str, args: &Value) -> Result<String, String> {
             let image = format!("rancher/k3s:{version}");
             let pulling = format!("Upgrading to {to}: pulling {image}");
             kube_publish(move |e| {
+                e.cluster.forwards.clear();
                 e.kube.state = KubeState::Starting;
                 e.kube.node_ready = false;
                 e.kube.error = None;
@@ -863,6 +902,7 @@ fn kube_command(cmd: &str, args: &Value) -> Result<String, String> {
         }
         "kube_stop" => {
             kube_publish(|e| {
+                e.cluster.forwards.clear();
                 e.kube.state = KubeState::Stopped;
                 e.kube.node_ready = false;
             });
@@ -870,6 +910,7 @@ fn kube_command(cmd: &str, args: &Value) -> Result<String, String> {
         }
         "kube_disable" => {
             kube_publish(|e| {
+                e.cluster = Default::default();
                 e.kube = fresh_kube();
                 e.deps.clear();
                 e.svcs.clear();
@@ -917,30 +958,13 @@ fn kube_command(cmd: &str, args: &Value) -> Result<String, String> {
             let pod = arg_str(args, "pod");
             ok(format!("[{}] starting {pod}\n[{}] listening on :80\n[{}] GET / 200 2ms\n[{}] GET /health 200 1ms\n", iso_ago(40), iso_ago(32), iso_ago(8), iso_ago(2)))
         }
-        "kube_apply" => {
-            let (deps, svcs, applied) = parse_manifests(&arg_str(args, "yaml"));
-            if applied.is_empty() {
-                return Err("error: no objects passed to apply".into());
-            }
-            x(|e| {
-                for d in deps {
-                    e.deps.retain(|x| !(x.ns == d.ns && x.name == d.name));
-                    e.deps.push(d);
-                }
-                for s in svcs {
-                    e.svcs.retain(|x| !(x.ns == s.ns && x.name == s.name));
-                    e.svcs.push(s);
-                }
-            });
-            ok(applied.join("\n"))
-        }
         "kube_load_image" => ok(format!("{} imported into the cluster", arg_str(args, "image"))),
         "kube_kubeconfig" => {
             let merge = args.get("merge").and_then(|v| v.as_bool()).unwrap_or(false);
             kube_publish(|e| e.kube.kubeconfig_merged = merge);
             ok(())
         }
-        _ => unreachable!(),
+        _ => cluster::handle(cmd, args),
     }
 }
 
@@ -1013,7 +1037,7 @@ fn rd_engine_name() -> &'static str {
 }
 
 fn rd_publish(f: impl FnOnce(&mut RdStatus)) {
-    let status = x(|e| {
+    let status = shared(|e| {
         f(&mut e.rd);
         e.rd.clone()
     });
@@ -1332,6 +1356,17 @@ fn update_command(cmd: &str, args: &Value) -> Result<String, String> {
     }
 }
 
+#[test]
+fn demo_login_is_opt_in_and_round_trips_without_the_host() {
+    assert_eq!(handle("get_launch_at_login", &Value::Null).unwrap(), "false");
+    for enabled in [true, false] {
+        let args = serde_json::json!({ "enabled": enabled });
+        assert_eq!(handle("set_launch_at_login", &args).unwrap(), enabled.to_string());
+        assert_eq!(handle("get_launch_at_login", &Value::Null).unwrap(), enabled.to_string());
+    }
+    assert!(handle("set_launch_at_login", &Value::Null).is_err());
+}
+
 // ------------------------------------------------------------------ dispatcher
 
 pub fn handle(cmd: &str, args: &Value) -> Result<String, String> {
@@ -1348,29 +1383,9 @@ pub fn handle(cmd: &str, args: &Value) -> Result<String, String> {
             ],
             summary: "DNS, TCP and HTTP probes succeeded.".into(),
         }),
-        "kube_graph" => ok(ResourceGraph {
-            nodes: vec![
-                GraphNode { id: "namespace:default".into(), kind: "namespace".into(), title: "default".into(), detail: "Namespace".into(), state: "ready".into() },
-                GraphNode { id: "service:default/hello".into(), kind: "service".into(), title: "hello".into(), detail: "NodePort".into(), state: "published".into() },
-                GraphNode { id: "workload:default/hello".into(), kind: "workload".into(), title: "hello".into(), detail: "2 replicas".into(), state: "running".into() },
-                GraphNode { id: "pod:default/hello-1".into(), kind: "pod".into(), title: "hello-1".into(), detail: "nginx:alpine".into(), state: "running".into() },
-            ],
-            edges: vec![
-                GraphEdge { source: "namespace:default".into(), target: "service:default/hello".into(), label: "contains".into(), kind: "namespace".into() },
-                GraphEdge { source: "service:default/hello".into(), target: "workload:default/hello".into(), label: "selects".into(), kind: "selector".into() },
-                GraphEdge { source: "workload:default/hello".into(), target: "pod:default/hello-1".into(), label: "owns".into(), kind: "owner".into() },
-            ],
-            warnings: vec![],
-        }),
+        "kube_graph" => ok(cluster::graph()),
         "helm_tool_status" => ok(HelmToolStatus { installed: true, version: "v3.17.1".into(), error: String::new() }),
-        "helm_list" => ok(vec![HelmRelease {
-            name: "hello".into(), namespace: "default".into(), revision: 2, updated: "5 minutes ago".into(),
-            status: "deployed".into(), chart: "hello-1.2.0".into(), app_version: "2.4.1".into(),
-        }]),
-        "helm_history" => ok(vec![HelmReleaseRevision {
-            revision: 2, updated: "5 minutes ago".into(), status: "deployed".into(), chart: "hello-1.2.0".into(),
-            app_version: "2.4.1".into(), description: "Upgrade complete".into(),
-        }]),
+        c if c.starts_with("helm_") => cluster::handle(c, args),
         "diagnostics_overview" => ok(DiagnosticsOverview {
             app_version: env!("CARGO_PKG_VERSION").into(), engine_connected: true,
             engine_version: "29.1.0".into(), backend_status: "Demo engine".into(),
@@ -1395,18 +1410,41 @@ pub fn handle(cmd: &str, args: &Value) -> Result<String, String> {
         c if c.starts_with("az_") || c.starts_with("s2s_") => crate::demo_azure::handle(c, args),
         c if c.starts_with("update_") => update_command(c, args),
         "image_layers" => ok(image_layers(&arg_str(args, "id"))),
+        "image_efficiency" => ok((image_layers(&arg_str(args, "id")), 272_802_400u64)),
+        "image_compare" => crate::demo_images::comparison(&arg_str(args, "id"), &arg_str(args, "other")).and_then(ok),
+        "image_path_history" => {
+            let path = norm(&arg_str(args, "path"));
+            let target = FsTarget::Image { id: arg_str(args, "id"), layer: None };
+            ok(with_tree(&target, |tree| tree.iter().filter(|n| n.path == path).map(|n| PathRevision {
+                layer: n.layer, size: n.huge.unwrap_or(n.text.len() as u64), change: n.change.unwrap_or(FsChange::Added),
+                kind: if n.dir { FsKind::Dir } else if n.link.is_some() { FsKind::Symlink } else { FsKind::File },
+            }).collect::<Vec<_>>()))
+        }
+        "image_text_pair" => {
+            let path = norm(&arg_str(args, "path"));
+            let layer = |key: &str| args[key].as_u64().map(|v| v as u32);
+            ok((demo_text(arg_str(args, "id"), &path, layer("left_layer"))?,
+                demo_text(arg_str(args, "other"), &path, layer("right_layer"))?))
+        }
+        "image_analysis_tool" => match arg_str(args, "tool").as_str() {
+            "dive" => ok("Demo Dive report · 87.4% efficiency\n39500000 bytes · 2 references · /var/cache/apk"),
+            "dredge" if args["other"].is_string() => ok("Demo Dredge comparison\nModified: /etc/nginx/nginx.conf"),
+            "dredge" => ok("Demo Dredge root listing\netc/  i=0  m=2\napp/  i=3\nbin/  i=0"),
+            _ => Err("Unsupported image analysis tool.".into()),
+        },
         "reveal_path" | "window_theme" => ok(()),
-        "exec_start" => {
-            let id = arg_str(args, "id");
-            let session = x(|e| {
+        "exec_start" | "kube_terminal" => {
+            let id = if cmd == "kube_terminal" { arg_str(&args["target"], "pod") } else { arg_str(args, "id") };
+            let session = shared(|e| {
                 e.term_seq += 1;
                 let session = format!("demo-term-{}", e.term_seq);
                 let host: String = id.chars().take(12).collect();
                 e.terms.insert(session.clone(), Term { key: format!("c:{id}"), cwd: "/".into(), line: String::new(), host });
                 session
             });
-            let banner = x(|e| e.terms.get(&session).map(prompt)).unwrap_or_default();
-            term_send(&session, &format!("\x1b[2mdemo shell · type help for commands\x1b[0m\r\n{banner}"), false);
+            let banner = shared(|e| e.terms.get(&session).map(prompt)).unwrap_or_default();
+            let title=if args["sandbox_id"].is_string() {"Demo only · simulated agent terminal · type help"}else{"demo shell · type help for commands"};
+            term_send(&session, &format!("\x1b[2m{title}\x1b[0m\r\n{banner}"), false);
             ok(session)
         }
         "exec_write" => {
@@ -1416,13 +1454,12 @@ pub fn handle(cmd: &str, args: &Value) -> Result<String, String> {
         "exec_resize" => ok(()),
         "exec_stop" => {
             let session = arg_str(args, "session");
-            x(|e| e.terms.remove(&session));
+            shared(|e| e.terms.remove(&session));
             ok(())
         }
         "create_network" | "inspect_network" | "connect_network" | "disconnect_network" | "prune_networks" => network_command(cmd, args),
-        "kube_status" | "kube_releases" | "kube_upgrade" | "kube_enable" | "kube_start" | "kube_stop" | "kube_disable" | "kube_overview" | "kube_delete" | "kube_restart" | "kube_scale"
-        | "kube_pod_logs" | "kube_apply" | "kube_load_image" | "kube_kubeconfig" => kube_command(cmd, args),
-        "rd_status" => ok(x(|e| e.rd.clone())),
+        c if c.starts_with("kube_") => kube_command(c, args),
+        "rd_status" => ok(shared(|e| e.rd.clone())),
         "rd_start" => {
             rd_publish(|r| {
                 r.phase = RdPhase::Starting;
@@ -1486,11 +1523,11 @@ pub fn handle(cmd: &str, args: &Value) -> Result<String, String> {
         }
         "backend_grow_data_disk" => {
             let gib = args.get("gib").and_then(Value::as_u64).unwrap_or(0);
-            let current = x(|e| e.rd.data_disk.as_ref().map(|d| d.limit).unwrap_or(0));
+            let current = shared(|e| e.rd.data_disk.as_ref().map(|d| d.limit).unwrap_or(0));
             if gib << 30 <= current {
                 return Err(format!("The limit can only be raised: the data disk's limit is {} already.", cd_models::gib(current)));
             }
-            let running = x(|e| e.rd.phase == RdPhase::Running);
+            let running = shared(|e| e.rd.phase == RdPhase::Running);
             rd_publish(move |r| {
                 if running {
                     r.phase = RdPhase::Starting;
@@ -1511,7 +1548,7 @@ pub fn handle(cmd: &str, args: &Value) -> Result<String, String> {
             });
             ok(())
         }
-        "wsl_resources" => ok(x(|e| e.wsl.clone())),
+        "wsl_resources" => ok(shared(|e| e.wsl.clone())),
         "wsl_save" | "wsl_apply" => {
             let settings: WslSettings = serde_json::from_value(args.get("settings").cloned().unwrap_or(Value::Null)).map_err(|e| e.to_string())?;
             if let Some(mem) = settings.memory_mb {
@@ -1519,16 +1556,22 @@ pub fn handle(cmd: &str, args: &Value) -> Result<String, String> {
                     return Err("Memory must be at least 1 GB.".into());
                 }
             }
-            x(|e| e.wsl.settings = settings);
+            shared(|e| e.wsl.settings = settings);
             if cmd == "wsl_apply" {
                 rd_cycle(if crate::platform::is_mac() { "Stopping the VM to apply the new limits…" } else { "Shutting down WSL to apply the new limits…" }, if demo_full() { "Restarting the built-in backend…" } else { "Restarting Rancher Desktop…" });
             }
             ok(())
         }
-        "get_prefs" => ok(x(|e| e.prefs.clone())),
+        "get_launch_at_login" => ok(LAUNCH_AT_LOGIN.get()),
+        "set_launch_at_login" => {
+            let enabled = args["enabled"].as_bool().ok_or("Expected a launch at login switch value.")?;
+            LAUNCH_AT_LOGIN.set(enabled);
+            ok(enabled)
+        }
+        "get_prefs" => ok(shared(|e| e.prefs.clone())),
         "set_prefs" => {
             let prefs: AppPrefs = serde_json::from_value(args.get("prefs").cloned().unwrap_or(Value::Null)).map_err(|e| e.to_string())?;
-            x(|e| e.prefs = prefs);
+            shared(|e| e.prefs = prefs);
             ok(())
         }
         other => Err(format!("demo backend: unknown command {other}")),

@@ -63,7 +63,7 @@ async fn main() -> anyhow::Result<()> {
     engine.fs_write(&v, "/probe-note.txt", "volume write works\n").await?;
     println!("  read back: {:?}", engine.fs_read(&v, "/probe-note.txt").await?.text);
     engine.fs_delete(&v, "/probe-note.txt").await?;
-    engine.fs_close(&v).await;
+    engine.fs_close(&v).await?;
 
     println!("== image {image}");
     let t = std::time::Instant::now();

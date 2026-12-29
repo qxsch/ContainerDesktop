@@ -7,6 +7,7 @@ use bollard::container::LogOutput;
 use bollard::exec::{CreateExecOptions, ResizeExecOptions, StartExecResults};
 use cd_models::ExecOutput;
 use futures_util::StreamExt;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -146,9 +147,33 @@ pub struct Terminal {
     engine: Engine,
     input: mpsc::UnboundedSender<Vec<u8>>,
     tasks: Vec<JoinHandle<()>>,
+    cleanup: Arc<Cleanup>,
 }
 
 const SHELL_SCRIPT: &str = "if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi";
+
+/// What a terminal runs inside the container. The default is bash when the container has it, otherwise sh.
+#[derive(Debug, Clone, Default)]
+pub struct TerminalCommand {
+    pub cmd: Vec<String>,
+    /// Extra `NAME=value` entries on top of the terminal type.
+    pub env: Vec<String>,
+    pub working_dir: Option<String>,
+}
+
+/// Work that runs once when a terminal ends: when its process exits or when it is closed, whichever comes first.
+pub type CleanupFn = Box<dyn FnOnce() + Send + 'static>;
+
+struct Cleanup(Mutex<Option<CleanupFn>>);
+
+impl Cleanup {
+    fn run(&self) {
+        let work = self.0.lock().unwrap().take();
+        if let Some(work) = work {
+            work();
+        }
+    }
+}
 
 impl Terminal {
     pub async fn start<F>(
@@ -162,14 +187,40 @@ impl Terminal {
     where
         F: Fn(ExecOutput) + Send + Sync + 'static,
     {
+        Self::start_with(engine, container, session, cols, rows, TerminalCommand::default(), None, emit).await
+    }
+
+    /// Like [`Terminal::start`], with the command to run and work to do once the terminal is over.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_with<F>(
+        engine: &Engine,
+        container: &str,
+        session: String,
+        cols: u16,
+        rows: u16,
+        command: TerminalCommand,
+        cleanup: Option<CleanupFn>,
+        emit: F,
+    ) -> Result<Terminal>
+    where
+        F: Fn(ExecOutput) + Send + Sync + 'static,
+    {
         let docker = engine.docker().clone();
+        let mut env = vec!["TERM=xterm-256color".to_string(), "COLORTERM=truecolor".to_string()];
+        env.extend(command.env);
+        let cmd = if command.cmd.is_empty() {
+            vec!["sh".to_string(), "-c".to_string(), SHELL_SCRIPT.to_string()]
+        } else {
+            command.cmd
+        };
         let options = CreateExecOptions {
             attach_stdin: Some(true),
             attach_stdout: Some(true),
             attach_stderr: Some(true),
             tty: Some(true),
-            env: Some(vec!["TERM=xterm-256color".to_string(), "COLORTERM=truecolor".to_string()]),
-            cmd: Some(vec!["sh".to_string(), "-c".to_string(), SHELL_SCRIPT.to_string()]),
+            env: Some(env),
+            working_dir: command.working_dir,
+            cmd: Some(cmd),
             ..Default::default()
         };
         let created = docker.create_exec(container, options).await?;
@@ -190,6 +241,8 @@ impl Terminal {
             }
         });
 
+        let cleanup = Arc::new(Cleanup(Mutex::new(cleanup)));
+        let reader_cleanup = cleanup.clone();
         let exec_id = created.id.clone();
         let reader_docker = docker.clone();
         let reader = tokio::spawn(async move {
@@ -233,9 +286,10 @@ impl Terminal {
                 tokio::time::sleep(Duration::from_millis(40)).await;
             }
             emit(ExecOutput { session: session.clone(), data: String::new(), ended: true, exit_code });
+            reader_cleanup.run();
         });
 
-        Ok(Terminal { exec_id: created.id, engine: engine.clone(), input: tx, tasks: vec![writer, reader] })
+        Ok(Terminal { exec_id: created.id, engine: engine.clone(), input: tx, tasks: vec![writer, reader], cleanup })
     }
 
     pub fn write(&self, bytes: Vec<u8>) {
@@ -254,6 +308,7 @@ impl Terminal {
         for task in &self.tasks {
             task.abort();
         }
+        self.cleanup.run();
     }
 }
 

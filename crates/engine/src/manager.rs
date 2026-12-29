@@ -3,8 +3,8 @@
 //! and reconnects on its own.
 
 use crate::client::Engine;
-use crate::{contexts, events, stats};
-use cd_models::{EngineEvent, EngineStatus, StatsSnapshot};
+use crate::{connections, contexts, events, stats};
+use cd_models::{ConnectionsSnapshot, EngineEvent, EngineStatus, StatsSnapshot};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::sync::watch;
@@ -12,6 +12,7 @@ use tokio::sync::watch;
 pub trait Emitter: Send + Sync + 'static {
     fn status(&self, status: &EngineStatus);
     fn stats(&self, snapshot: &StatsSnapshot);
+    fn connections(&self, _snapshot: &ConnectionsSnapshot) {}
     fn event(&self, event: &EngineEvent);
     fn changed(&self);
 }
@@ -21,6 +22,7 @@ pub struct EngineManager {
     status: RwLock<EngineStatus>,
     selected: watch::Sender<String>,
     stats_active: watch::Sender<bool>,
+    connections: Arc<connections::Tracker>,
 }
 
 impl EngineManager {
@@ -32,7 +34,13 @@ impl EngineManager {
             status: RwLock::new(EngineStatus::default()),
             selected,
             stats_active,
+            connections: connections::Tracker::new(),
         })
+    }
+
+    /// The TCP connections seen in the containers; sampled together with the live statistics.
+    pub fn connections(&self) -> &Arc<connections::Tracker> {
+        &self.connections
     }
 
     pub fn engine(&self) -> Option<Engine> {
@@ -48,14 +56,18 @@ impl EngineManager {
     }
 
     pub fn select(&self, context: String) {
-        self.selected.send_if_modified(|current| {
+        let mut engine = self.engine.write().unwrap();
+        if self.selected.send_if_modified(|current| {
             if *current == context {
                 false
             } else {
                 *current = context;
                 true
             }
-        });
+        }) {
+            // Existing jobs keep their Engine clone; new jobs must wait for the selected endpoint.
+            *engine = None;
+        }
     }
 
     /// Pauses or resumes the live statistics. While paused no stats streams are open.
@@ -76,8 +88,10 @@ impl EngineManager {
     /// In automatic mode: the CLI's current context first, then the default endpoint, then the rest.
     fn candidates(selection: &str) -> Vec<(String, String)> {
         if selection != contexts::AUTO {
-            let endpoint = contexts::endpoint_for(selection).unwrap_or_else(contexts::default_endpoint);
-            return vec![(selection.to_string(), endpoint)];
+            return contexts::endpoint_for(selection)
+                .map(|endpoint| (selection.to_string(), endpoint))
+                .into_iter()
+                .collect();
         }
         let all = contexts::list_contexts();
         let current = contexts::current_context();
@@ -101,10 +115,13 @@ impl EngineManager {
 
     async fn connect_first(selection: &str) -> (String, String, Result<Engine, String>) {
         let candidates = Self::candidates(selection);
-        let (first_name, first_endpoint) = candidates
-            .first()
-            .cloned()
-            .unwrap_or_else(|| (contexts::DEFAULT_CONTEXT.to_string(), contexts::default_endpoint()));
+        let Some((first_name, first_endpoint)) = candidates.first().cloned() else {
+            return (
+                selection.to_string(),
+                String::new(),
+                Err(format!("Docker context '{selection}' was not found. Choose another engine in Settings.")),
+            );
+        };
         let mut first_error = None;
         for (name, endpoint) in &candidates {
             match Engine::connect(name, endpoint).await {
@@ -125,14 +142,31 @@ impl EngineManager {
 
     pub async fn run(self: Arc<Self>, emitter: Arc<dyn Emitter>) {
         let mut selection = self.selected.subscribe();
+        let mut previous = selection.borrow().clone();
         loop {
             let wanted = selection.borrow_and_update().clone();
-            let (context, endpoint, connected) = Self::connect_first(&wanted).await;
+            if wanted != previous {
+                self.publish(&emitter, EngineStatus { context: wanted.clone(), ..Default::default() });
+                previous.clone_from(&wanted);
+            }
+            let (context, endpoint, connected) = tokio::select! {
+                result = Self::connect_first(&wanted) => result,
+                _ = selection.changed() => continue,
+            };
 
             match connected {
                 Ok(engine) => {
-                    let info = engine.info().await.ok();
-                    *self.engine.write().unwrap() = Some(engine.clone());
+                    let info = tokio::select! {
+                        result = engine.info() => result.ok(),
+                        _ = selection.changed() => continue,
+                    };
+                    {
+                        let mut current = self.engine.write().unwrap();
+                        if *selection.borrow() != wanted {
+                            continue;
+                        }
+                        *current = Some(engine.clone());
+                    }
                     self.publish(
                         &emitter,
                         EngineStatus {
@@ -151,33 +185,45 @@ impl EngineManager {
                         self.stats_active.subscribe(),
                         Arc::new(move |s| stats_emitter.stats(&s)),
                     );
+                    let connections_emitter = emitter.clone();
+                    let connections_task = connections::spawn(
+                        engine.clone(),
+                        self.stats_active.subscribe(),
+                        self.connections.clone(),
+                        Arc::new(move |s| connections_emitter.connections(&s)),
+                    );
                     let events_task = events::spawn(engine.clone(), emitter.clone());
 
                     let context_changed = loop {
                         tokio::select! {
                             changed = selection.changed() => break changed.is_ok(),
-                            _ = tokio::time::sleep(Duration::from_secs(3)) => {
-                                if engine.ping().await.is_err() || events_task.is_finished() {
+                            ping = async {
+                                tokio::time::sleep(Duration::from_secs(3)).await;
+                                engine.ping().await
+                            } => {
+                                if ping.is_err() || events_task.is_finished() {
                                     break false;
                                 }
                             }
                         }
                     };
                     stats_task.abort();
+                    connections_task.abort();
                     events_task.abort();
                     *self.engine.write().unwrap() = None;
-                    if !context_changed {
-                        self.publish(
-                            &emitter,
-                            EngineStatus {
-                                connected: false,
-                                context,
-                                endpoint,
-                                error: Some("Lost the connection to the engine".to_string()),
-                                info: None,
-                            },
-                        );
+                    if context_changed {
+                        continue;
                     }
+                    self.publish(
+                        &emitter,
+                        EngineStatus {
+                            connected: false,
+                            context,
+                            endpoint,
+                            error: Some("Lost the connection to the engine".to_string()),
+                            info: None,
+                        },
+                    );
                 }
                 Err(err) => {
                     self.publish(
@@ -198,5 +244,19 @@ impl EngineManager {
                 _ = tokio::time::sleep(Duration::from_secs(2)) => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn missing_explicit_context_never_targets_the_default_daemon() {
+        let missing = "cd-missing-context-34a766da7882";
+        let (context, endpoint, result) = EngineManager::connect_first(missing).await;
+        assert_eq!(context, missing);
+        assert!(endpoint.is_empty());
+        assert!(result.err().unwrap().contains("not found"));
     }
 }

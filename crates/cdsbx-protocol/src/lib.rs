@@ -58,20 +58,39 @@ pub enum Message {
     Error(String),
 }
 
+/// Per-exec stream messages.
+///
+/// Output flow control: the guest sends at most `WINDOW` `Stdout`/`Stderr`
+/// chunks of up to `CHUNK` bytes before the host returns one `Ack` per chunk.
+///
+/// Piped stdin (`Start { stdin: true, terminal: None }`): the host sends at
+/// most `WINDOW` unacknowledged `Input` chunks of up to `CHUNK` bytes, and the
+/// guest returns one `Ack` per input chunk once it has been written to the
+/// process (or discarded because the process closed its stdin). An empty
+/// `Input` is a valid chunk and is acknowledged too, so it doubles as a
+/// capability probe: guests without piped stdin reply `Error` instead.
 #[derive(Serialize, Deserialize, Debug)]
 pub enum Exec {
     Start {
         argv: Vec<String>,
         terminal: Option<(u16, u16)>,
+        /// Pipe `Input` to stdin without a terminal. Omitted on the wire when false.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stdin: bool,
     },
     Input(Vec<u8>),
     Resize(u16, u16),
     Cancel,
     Stdout(Vec<u8>),
     Stderr(Vec<u8>),
+    /// Host to guest: one output chunk consumed. Guest to host (piped stdin
+    /// execs only): one input chunk written to the process.
     Ack,
     Exit(i32),
     Error(String),
+    /// End of piped stdin. Sent only for `stdin` execs, after the guest has
+    /// acknowledged at least one input chunk.
+    CloseInput,
 }
 
 impl Message {
@@ -237,5 +256,70 @@ mod tests {
         ));
         d.push(&u32::MAX.to_le_bytes()).unwrap();
         assert!(d.take().is_err());
+    }
+
+    #[test]
+    fn piped_stdin_start_stays_compatible_with_older_peers() {
+        let plain = Message::Exec(
+            1,
+            Exec::Start {
+                argv: vec!["sh".into()],
+                terminal: None,
+                stdin: false,
+            },
+        )
+        .encode()
+        .unwrap();
+        assert!(!String::from_utf8_lossy(&plain[4..]).contains("stdin"));
+
+        let old = br#"{"Exec":[2,{"Start":{"argv":["cat"],"terminal":[24,80]}}]}"#;
+        let mut d = Decoder::default();
+        d.push(&(old.len() as u32).to_le_bytes()).unwrap();
+        d.push(old).unwrap();
+        assert!(matches!(
+            d.take().unwrap(),
+            Some(Message::Exec(
+                2,
+                Exec::Start {
+                    stdin: false,
+                    terminal: Some((24, 80)),
+                    ..
+                }
+            ))
+        ));
+
+        let piped = Message::Exec(
+            3,
+            Exec::Start {
+                argv: vec!["cat".into()],
+                terminal: None,
+                stdin: true,
+            },
+        );
+        d.push(&piped.encode().unwrap()).unwrap();
+        d.push(&Message::Exec(3, Exec::CloseInput).encode().unwrap())
+            .unwrap();
+        assert!(matches!(
+            d.take().unwrap(),
+            Some(Message::Exec(
+                3,
+                Exec::Start {
+                    stdin: true,
+                    terminal: None,
+                    ..
+                }
+            ))
+        ));
+        assert!(matches!(
+            d.take().unwrap(),
+            Some(Message::Exec(3, Exec::CloseInput))
+        ));
+    }
+
+    #[test]
+    fn a_full_input_chunk_fits_in_one_frame() {
+        assert!(Message::Exec(u64::MAX, Exec::Input(vec![255; CHUNK]))
+            .encode()
+            .is_ok());
     }
 }

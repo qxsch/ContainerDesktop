@@ -399,6 +399,15 @@ pub fn tick_box(state: impl Fn() -> Tick + Send + Sync + 'static, label: String,
 
 /// The bar that floats over the bottom of the page while rows are ticked.
 pub fn bulk_bar(selection: Selection, noun: &'static str, on_delete: impl Fn() + Send + Sync + 'static) -> impl IntoView {
+    bulk_bar_with(selection, noun, on_delete, |_| ())
+}
+
+pub fn bulk_bar_with<V: IntoView + 'static>(
+    selection: Selection,
+    noun: &'static str,
+    on_delete: impl Fn() + Send + Sync + 'static,
+    actions: impl Fn(usize) -> V + Send + Sync + 'static,
+) -> impl IntoView {
     let on_delete = Callback::new(move |_: ()| on_delete());
     move || {
         let n = selection.count();
@@ -407,6 +416,7 @@ pub fn bulk_bar(selection: Selection, noun: &'static str, on_delete: impl Fn() +
                 <div class="bulk-bar" role="toolbar" aria-label="Selected rows">
                     <span class="bulk-count"><strong>{n}</strong>{format!(" {} selected", if n == 1 { noun.to_string() } else { format!("{noun}s") })}</span>
                     <button class="btn ghost sm" on:click=move |_| selection.clear()>"Clear"</button>
+                    {actions(n)}
                     <button class="btn danger sm" on:click=move |_| on_delete.run(())><Icon name="trash" size=15/>{format!("Delete {n}")}</button>
                 </div>
             }
@@ -547,7 +557,8 @@ pub fn Sidebar() -> impl IntoView {
                     {nav_item(store, Page::Builds, "hammer", "Builds & cache", None)}
                     {nav_item(store, Page::Kubernetes, "kube", "Kubernetes", Some(kube_badge))}
                 })}
-                {move || store.sandbox_supported.get().then(|| nav_section(store, "Sandboxes", &[Page::Sandboxes, Page::Profiles], view! {
+                {move || store.sandbox_supported.get().then(|| nav_section(store, "Sandboxes", &[Page::Agents, Page::Sandboxes, Page::Profiles], view! {
+                    {nav_item(store, Page::Agents, "terminal", "Agents", None)}
                     {nav_item(store, Page::Sandboxes, "box", "Instances", None)}
                     {nav_item(store, Page::Profiles, "sliders", "Profiles", None)}
                 }))}

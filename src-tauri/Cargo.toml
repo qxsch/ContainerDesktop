@@ -31,9 +31,11 @@ base64 = "0.23"
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "system-proxy"] }
 semver = "1"
 sha2 = "0.10"
+tempfile = "3"
 zip = { version = "9.10.0", default-features = false, features = ["deflate-flate2"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+objc2-service-management = { version = "0.3.2", default-features = false, features = ["std", "objc2", "objc2-foundation", "SMAppService"] }
 tauri-plugin-notification = "2"
 flate2 = "1"
 tar = { version = "0.4", default-features = false }

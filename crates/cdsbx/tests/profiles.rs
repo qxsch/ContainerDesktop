@@ -1,5 +1,5 @@
 use anyhow::Result;
-use cdsbx::{plan_id, Config, Host, Policy, Profile};
+use cdsbx::{plan_id, policy::Action, Config, Host, LiveMounts, Mount, Policy, Profile};
 use std::fs;
 
 fn host(dir: &tempfile::TempDir) -> Result<Host> {
@@ -91,6 +91,139 @@ fn deny_wins_over_required_endpoints_and_no_implicit_build_access() -> Result<()
     );
     assert!(matches!(plan.builder.network, Policy::None));
     assert!(plan.config.network.allows_https("login.example.org"));
+
+    // The profile editor's "Allow all" build network.
+    fs::write(
+        &path,
+        format!("{header}build:\n  packages: [git]\n  network:\n    mode: firewall\n    default: allow\n    dns: true\n"),
+    )?;
+    let plan = host.plan_profile(&path, None, None)?;
+    assert!(matches!(
+        &plan.builder.network,
+        Policy::Firewall(f) if f.default == Action::Allow && f.dns && f.rules.is_empty()
+    ));
+    assert!(plan.config.network.allows_https("login.example.org"));
+    Ok(())
+}
+
+#[test]
+fn runtime_agent_live_mounts_and_mcp_servers_inherit() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let host = host(&dir)?;
+    let path = dir.path().join("agent.yaml");
+    let untouched = plan_id(&host.profile("dev")?)?;
+    fs::write(
+        &path,
+        r#"
+version: 1
+kind: Profile
+name: coder
+extends: dev
+runtime:
+  command: [agent, --yolo]
+  agent: Example agent
+  liveMounts: read-only
+mcpServers:
+  repo:
+    command: /usr/local/bin/repo-mcp
+    args: [--stdio]
+    env: {LOG: warn}
+"#,
+    )?;
+    let config = host.build_profile(host.plan_profile(&path, None, None)?, false)?;
+    assert_eq!(config.agent.as_deref(), Some("Example agent"));
+    assert_eq!(config.command, ["agent", "--yolo"]);
+    assert_eq!(config.live_mounts, LiveMounts::ReadOnly);
+    assert_eq!(config.mcp_servers["repo"].args, ["--stdio"]);
+    fs::write(
+        &path,
+        "version: 1\nkind: Profile\nname: child\nextends: coder\nmcpServers:\n  docs: {command: docs-mcp}\n",
+    )?;
+    let child = host.plan_profile(&path, None, None)?.config;
+    assert_eq!(
+        (child.agent.as_deref(), child.live_mounts),
+        (Some("Example agent"), LiveMounts::ReadOnly)
+    );
+    assert_eq!(
+        child.mcp_servers.keys().collect::<Vec<_>>(),
+        ["docs", "repo"]
+    );
+
+    let mut vm = config.clone();
+    assert!(vm.check_agent_mounts().is_ok());
+    let mount = |writable| Mount {
+        host: dir.path().into(),
+        guest: "/workspace".into(),
+        writable,
+    };
+    vm.mounts.push(mount(false));
+    assert!(vm.check_agent_mounts().is_ok());
+    vm.mounts.push(mount(true));
+    assert!(vm.check_agent_mounts().is_err());
+    vm.live_mounts = LiveMounts::ReadWrite;
+    assert!(vm.check_agent_mounts().is_ok());
+    vm.live_mounts = LiveMounts::Deny;
+    assert!(vm.check_agent_mounts().is_err());
+
+    let header = "version: 1\nkind: Profile\nname: bad\nextends: dev\n";
+    for extra in [
+        "agent: {name: Example}",
+        "runtime: {agent: Example}",
+        "runtime: {agent: '', command: [a]}",
+        "runtime: {command: [a], liveMounts: always}",
+        "runtime: {liveMounts: read-write}\nlockdown: true",
+        "mcpServers: {Repo: {command: x}}",
+        "mcpServers: {repo: {command: ''}}",
+        "mcpServers: {repo: {command: x, url: 'http://x'}}",
+        "mcpServers: {repo: {command: x, cwd: relative}}",
+    ] {
+        fs::write(&path, format!("{header}{extra}\n"))?;
+        assert!(host.plan_profile(&path, None, None).is_err(), "{extra}");
+    }
+    let project = dir.path().join("cdsbx.yaml");
+    fs::write(
+        &project,
+        "version: 1\nkind: Sandbox\nname: work\nprofile: dev\nruntime: {liveMounts: read-write}\n",
+    )?;
+    assert!(host.plan(&project).is_err());
+    assert_eq!(plan_id(&host.profile("dev")?)?, untouched);
+    let dev = serde_json::to_string(&host.profile("dev")?)?;
+    assert!(!dev.contains("mcp_servers") && !dev.contains("live_mounts") && !dev.contains("agent"));
+    assert!(!dev.contains("disposable_jobs_off") && !dev.contains("tools_inside_off"));
+    Ok(())
+}
+
+#[test]
+fn jobs_and_tools_opt_outs_inherit_and_reject_servers() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let host = host(&dir)?;
+    let path = dir.path().join("quiet.yaml");
+    fs::write(
+        &path,
+        "version: 1\nkind: Profile\nname: quiet\nextends: dev\nruntime: {disposableJobs: false, toolsInside: false}\n",
+    )?;
+    let config = host.build_profile(host.plan_profile(&path, None, None)?, false)?;
+    assert!(config.disposable_jobs_off && config.tools_inside_off);
+    let child = |body: &str| -> Result<Config> {
+        fs::write(
+            &path,
+            format!("version: 1\nkind: Profile\nname: child\nextends: quiet\n{body}"),
+        )?;
+        Ok(host.plan_profile(&path, None, None)?.config)
+    };
+    let inherited = child("")?;
+    assert!(inherited.disposable_jobs_off && inherited.tools_inside_off);
+    assert!(child("mcpServers: {repo: {command: x}}\n").is_err());
+    let reopened = child("runtime: {toolsInside: true}\nmcpServers: {repo: {command: x}}\n")?;
+    assert!(reopened.disposable_jobs_off && !reopened.tools_inside_off);
+    assert!(child("runtime: {toolsInside: no}\n").is_err());
+
+    let project = dir.path().join("cdsbx.yaml");
+    let sandbox = "version: 1\nkind: Sandbox\nname: work\nprofile: quiet\n";
+    fs::write(&project, format!("{sandbox}runtime: {{toolsInside: true}}\n"))?;
+    assert!(host.plan(&project).is_err());
+    fs::write(&project, sandbox)?;
+    assert!(host.plan(&project)?.config.tools_inside_off);
     Ok(())
 }
 
@@ -123,6 +256,7 @@ fn documented_profiles_and_project_are_valid() -> Result<()> {
             "hello",
             "ghcp",
             "claude",
+            "repo-agent",
             "model-client",
             "project-tools",
             "webapp"

@@ -27,7 +27,7 @@ use nvx::{
 #[cfg(windows)]
 use std::io;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     fs,
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -164,16 +164,19 @@ impl Channel {
         mut applied: impl FnMut(bool) -> Result<()>,
     ) -> Result<i32> {
         ensure!(!argv.is_empty(), "missing guest command");
+        let piped = io.stdin() && io.terminal().is_none();
         self.send(
             Message::Exec(
                 0,
                 Exec::Start {
                     argv: argv.to_vec(),
                     terminal: io.terminal(),
+                    stdin: piped,
                 },
             ),
             Instant::now() + TIMEOUT,
         )?;
+        let mut feed = piped.then(Feed::new);
         let mut cancelled = None;
         let mut next = Instant::now() + Duration::from_millis(50);
         let mut pending = None;
@@ -206,29 +209,56 @@ impl Channel {
                     "guest did not cancel the command"
                 );
             } else if let Some(event) = io.poll()?.and_then(|event| match event {
+                // Piped input is data, never dropped: the guest holds it in the
+                // pipe while the sandbox is paused.
+                Input::Keys(_) | Input::Close if piped => Some(event),
+                Input::Close => None,
                 Input::Keys(bytes) if blocked && bytes == [3] => Some(Input::Cancel),
                 Input::Cancel => Some(Input::Cancel),
                 _ if blocked => None,
                 other => Some(other),
             }) {
-                let msg = match event {
-                    Input::Keys(bytes) => Exec::Input(bytes),
-                    Input::Resize(c, r) => Exec::Resize(c, r),
-                    Input::Cancel => {
+                let msg = match (event, feed.as_mut()) {
+                    (Input::Keys(bytes), Some(feed)) => {
+                        if let Err(e) = feed.push(bytes) {
+                            let _ = self.send(
+                                Message::Exec(0, Exec::Cancel),
+                                Instant::now() + Duration::from_secs(5),
+                            );
+                            return Err(e);
+                        }
+                        None
+                    }
+                    (Input::Close, Some(feed)) => {
+                        feed.close();
+                        None
+                    }
+                    (Input::Keys(bytes), None) => Some(Exec::Input(bytes)),
+                    (Input::Resize(c, r), _) => Some(Exec::Resize(c, r)),
+                    (Input::Close, None) => None,
+                    (Input::Cancel, _) => {
                         cancelled = Some(Instant::now() + Duration::from_secs(5));
-                        Exec::Cancel
+                        Some(Exec::Cancel)
                     }
                 };
-                self.send(
-                    Message::Exec(0, msg),
-                    Instant::now() + Duration::from_secs(5),
-                )?;
+                if let Some(msg) = msg {
+                    self.send(
+                        Message::Exec(0, msg),
+                        Instant::now() + Duration::from_secs(5),
+                    )?;
+                }
+            }
+            if let (Some(feed), None) = (feed.as_mut(), cancelled) {
+                feed.check(Instant::now())?;
+                while let Some(msg) = feed.next(Instant::now()) {
+                    self.send(Message::Exec(0, msg), Instant::now() + TIMEOUT)?;
+                }
             }
             match self.read(
                 Instant::now()
                     + Duration::from_millis(if ports.active() {
                         2
-                    } else if io.terminal().is_some() {
+                    } else if io.terminal().is_some() || piped {
                         5
                     } else {
                         50
@@ -248,7 +278,13 @@ impl Channel {
                     }
                     self.send(Message::Exec(0, Exec::Ack), Instant::now() + TIMEOUT)?;
                 }
-                Some(Message::Exec(0, Exec::Error(err))) => bail!("guest: {err}"),
+                Some(Message::Exec(0, Exec::Ack)) => match feed.as_mut() {
+                    Some(feed) => feed.ack()?,
+                    None => bail!("unexpected guest response"),
+                },
+                Some(Message::Exec(0, Exec::Error(err))) => {
+                    bail!("guest: {}", Feed::explain(feed.as_ref(), err))
+                }
                 Some(Message::Exec(0, Exec::Exit(code))) if pending.is_some() => {
                     exited = Some(code)
                 }
@@ -265,6 +301,96 @@ impl Channel {
                 }
                 _ => bail!("unexpected guest response"),
             }
+        }
+    }
+}
+
+/// At most this much piped input waits on the host for the guest to read it.
+pub(crate) const MAX_QUEUED_INPUT: usize = 1024 * 1024;
+const UNSUPPORTED_INPUT: &str =
+    "this sandbox's runtime does not support piped stdin; restart the sandbox to update it";
+
+/// Host side of piped stdin flow control (see `cdsbx_protocol::Exec`): splits
+/// input into `CHUNK`s, keeps at most `WINDOW` of them unacknowledged, and
+/// probes with an empty chunk so a guest that ignores `stdin` fails cleanly
+/// instead of receiving `CloseInput`, which it cannot decode.
+pub(crate) struct Feed {
+    queue: VecDeque<u8>,
+    inflight: usize,
+    probe: Option<Instant>,
+    confirmed: bool,
+    close: bool,
+    closed: bool,
+}
+
+impl Feed {
+    pub fn new() -> Self {
+        Self {
+            queue: VecDeque::new(),
+            inflight: 0,
+            probe: None,
+            confirmed: false,
+            close: false,
+            closed: false,
+        }
+    }
+
+    pub fn push(&mut self, bytes: Vec<u8>) -> Result<()> {
+        ensure!(!self.close, "input after end of input");
+        ensure!(
+            self.queue.len() < MAX_QUEUED_INPUT,
+            "the guest command is not reading its input (more than 1 MiB queued)"
+        );
+        self.queue.extend(bytes);
+        Ok(())
+    }
+
+    pub fn close(&mut self) {
+        self.close = true;
+    }
+
+    pub fn ack(&mut self) -> Result<()> {
+        ensure!(self.inflight > 0, "unexpected guest input acknowledgement");
+        self.inflight -= 1;
+        self.confirmed = true;
+        Ok(())
+    }
+
+    /// The next message to send to the guest, if the window allows one.
+    pub fn next(&mut self, now: Instant) -> Option<Exec> {
+        if self.probe.is_none() {
+            self.probe = Some(now + TIMEOUT);
+            self.inflight += 1;
+            return Some(Exec::Input(Vec::new()));
+        }
+        if !self.queue.is_empty() && self.inflight < cdsbx_protocol::WINDOW {
+            let size = self.queue.len().min(cdsbx_protocol::CHUNK);
+            self.inflight += 1;
+            return Some(Exec::Input(self.queue.drain(..size).collect()));
+        }
+        if self.close && !self.closed && self.confirmed && self.queue.is_empty() {
+            self.closed = true;
+            return Some(Exec::CloseInput);
+        }
+        None
+    }
+
+    /// Fails if the guest never acknowledged the probe.
+    pub fn check(&self, now: Instant) -> Result<()> {
+        ensure!(
+            self.confirmed || self.probe.is_none_or(|deadline| now < deadline),
+            UNSUPPORTED_INPUT
+        );
+        Ok(())
+    }
+
+    /// Explains a guest exec error, recognizing a guest without piped stdin.
+    pub fn explain(feed: Option<&Self>, err: String) -> String {
+        match feed {
+            Some(feed) if !feed.confirmed && err == "unexpected exec input" => {
+                UNSUPPORTED_INPUT.into()
+            }
+            _ => err,
         }
     }
 }
@@ -940,8 +1066,73 @@ impl Host {
 
 #[cfg(test)]
 mod tests {
-    use super::remove_run;
-    use std::fs;
+    use super::{remove_run, Feed, MAX_QUEUED_INPUT, TIMEOUT};
+    use cdsbx_protocol::{Exec, CHUNK, WINDOW};
+    use std::{fs, time::Instant};
+
+    fn drain(feed: &mut Feed, now: Instant, echoed: &mut Vec<u8>) -> usize {
+        let mut closes = 0;
+        while let Some(msg) = feed.next(now) {
+            match msg {
+                Exec::Input(b) => {
+                    assert!(b.len() <= CHUNK);
+                    echoed.extend(b);
+                }
+                Exec::CloseInput => closes += 1,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        closes
+    }
+
+    #[test]
+    fn feed_probes_then_keeps_a_window_of_bounded_chunks() {
+        let now = Instant::now();
+        let mut feed = Feed::new();
+        let input = (0..5 * CHUNK + 7).map(|i| i as u8).collect::<Vec<_>>();
+        feed.push(input.clone()).unwrap();
+        feed.close();
+        let mut echoed = Vec::new();
+        assert_eq!(drain(&mut feed, now, &mut echoed), 0);
+        assert_eq!(echoed.len(), (WINDOW - 1) * CHUNK);
+        let mut closes = 0;
+        for _ in 0..16 {
+            feed.ack().unwrap();
+            closes += drain(&mut feed, now, &mut echoed);
+            if closes > 0 {
+                break;
+            }
+        }
+        assert_eq!(closes, 1);
+        assert_eq!(echoed, input);
+        assert!(feed.next(now).is_none());
+    }
+
+    #[test]
+    fn feed_never_closes_an_unconfirmed_guest_and_bounds_its_queue() {
+        let now = Instant::now();
+        let mut feed = Feed::new();
+        feed.close();
+        assert!(matches!(feed.next(now), Some(Exec::Input(b)) if b.is_empty()));
+        assert!(feed.next(now).is_none());
+        feed.check(now).unwrap();
+        assert!(feed.check(now + TIMEOUT).is_err());
+        assert_eq!(
+            Feed::explain(Some(&feed), "unexpected exec input".into()),
+            super::UNSUPPORTED_INPUT
+        );
+        feed.ack().unwrap();
+        assert!(feed.ack().is_err());
+        assert!(matches!(feed.next(now), Some(Exec::CloseInput)));
+        assert_eq!(
+            Feed::explain(Some(&feed), "unexpected exec input".into()),
+            "unexpected exec input"
+        );
+
+        let mut feed = Feed::new();
+        feed.push(vec![0; MAX_QUEUED_INPUT]).unwrap();
+        assert!(feed.push(vec![0]).is_err());
+    }
 
     #[test]
     fn remove_run_clears_ephemeral_tracking_file() {

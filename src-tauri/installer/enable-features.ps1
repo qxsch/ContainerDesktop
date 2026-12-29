@@ -2,7 +2,9 @@
 $ErrorActionPreference = 'Stop'
 $restart = $false
 $missing = @()
-foreach ($feature in 'VirtualMachinePlatform', 'HypervisorPlatform') {
+$features = @('VirtualMachinePlatform')
+if ($env:PROCESSOR_ARCHITECTURE -ne 'ARM64') { $features += 'HypervisorPlatform' }
+foreach ($feature in $features) {
   $state = (Get-WindowsOptionalFeature -Online -FeatureName $feature).State
   switch ($state) {
     'Enabled'        { }

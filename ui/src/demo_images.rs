@@ -364,7 +364,7 @@ fn seeded() -> HashMap<String, ImageReports> {
     for (short, trivy, grype, syft) in [
         ("a1f3c9", Some(20), Some(20), Some(20)),
         ("b27d41", Some(3), None, Some(3)),
-        ("b27d40", Some(9 * 24), Some(9 * 24), None),
+        ("b27d40", Some(9 * 24), Some(9 * 24), Some(9 * 24)),
         ("c3e058", None, Some(26), None),
         ("1b8e40", Some(50), Some(50), Some(50)),
         ("f6c294", Some(5), None, None),
@@ -511,6 +511,22 @@ fn inspect(id: &str) -> Result<ImageDetail, String> {
         Bare => {}
     }
     Ok(d)
+}
+
+pub(super) fn comparison(id: &str, other: &str) -> Result<ImageComparison, String> {
+    let snapshot = |id: &str| -> Result<ImageSnapshot, String> {
+        let d = inspect(id)?;
+        let layers = crate::demo_extra::image_layers(id);
+        Ok(ImageSnapshot {
+            id: id.into(), platform: layers.platform, size: d.size,
+            layers: layers.layers.into_iter().filter(|l| l.index.is_some()).map(|l| l.digest).collect(),
+        })
+    };
+    let (base, target) = (snapshot(id)?, snapshot(other)?);
+    reports(|m| {
+        let empty = ImageReports::default();
+        Ok(ImageComparison::new(base, target, m.get(id).unwrap_or(&empty), m.get(other).unwrap_or(&empty)))
+    })
 }
 
 pub fn handle(cmd: &str, args: &Value) -> Result<String, String> {

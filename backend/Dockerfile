@@ -13,15 +13,18 @@ ARG BINFMT_IMAGE=tonistiigi/binfmt
 FROM ${BINFMT_IMAGE} AS binfmt
 
 FROM alpine:${ALPINE_VERSION} AS engine
+ARG TARGETARCH
 ARG DOCKER_VERSION
 ARG DOCKER_LINUX_SHA256
 # Docker's official static build: dockerd, containerd, runc, docker-proxy, docker-init and the CLI.
-RUN wget -q -O /tmp/docker.tgz "https://download.docker.com/linux/static/stable/x86_64/docker-${DOCKER_VERSION}.tgz" \
+RUN case "$TARGETARCH" in amd64) arch=x86_64 ;; arm64) arch=aarch64 ;; *) exit 1 ;; esac \
+ && wget -q -O /tmp/docker.tgz "https://download.docker.com/linux/static/stable/$arch/docker-${DOCKER_VERSION}.tgz" \
  && echo "${DOCKER_LINUX_SHA256}  /tmp/docker.tgz" | sha256sum -c - \
  && mkdir /engine \
  && tar -xzf /tmp/docker.tgz -C /engine --strip-components=1
 
 FROM alpine:${ALPINE_VERSION} AS rootfs
+ARG TARGETARCH
 ARG ALPINE_VERSION
 ARG DOCKER_VERSION
 ARG BINFMT_PLATFORMS
@@ -41,7 +44,7 @@ COPY --from=engine /engine/ /usr/local/bin/
 COPY --from=binfmt /usr/bin/binfmt /usr/local/libexec/container-desktop/binfmt
 COPY --from=binfmt /usr/bin/qemu-* /usr/bin/
 RUN set -e; \
-    keep=" $(echo "${BINFMT_PLATFORMS}" | sed 's/,/ /g' | sed 's/arm64/aarch64/; s/386/i386/') "; \
+    keep=" $(echo "${BINFMT_PLATFORMS}" | sed 's/,/ /g; s/arm64/aarch64/; s/amd64/x86_64/; s/386/i386/') "; \
     for f in /usr/bin/qemu-*; do \
       arch="${f#/usr/bin/qemu-}"; \
       case "$keep" in *" $arch "*) ;; *) rm -f "$f" ;; esac; \
@@ -59,7 +62,8 @@ RUN find /etc/wsl.conf /etc/docker /usr/local/sbin -type f -exec sed -i 's/\r$//
 
 # What the app and cd-init rely on: the build fails when one of them is missing.
 RUN set -e; \
-    for c in cd-init cd-stop dockerd containerd docker socat nc mkfs.ext4 e2fsck resize2fs blkid qemu-aarch64; do \
+    case "$TARGETARCH" in amd64) emulator=qemu-aarch64 ;; arm64) emulator=qemu-x86_64 ;; esac; \
+    for c in cd-init cd-stop dockerd containerd docker socat nc mkfs.ext4 e2fsck resize2fs blkid "$emulator"; do \
       command -v "$c" > /dev/null || { echo "missing in the root file system: $c"; exit 1; }; \
     done; \
     test -f /etc/wsl.conf; \

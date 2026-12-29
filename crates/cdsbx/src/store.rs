@@ -2,11 +2,11 @@ use crate::{
     machine::{self, Channel, Machine, Purpose, TIMEOUT},
     policy::Gateway,
     ports::{PortChange, Ports},
-    supervisor::{Endpoint, Request, Server},
+    supervisor::{Command, Endpoint, Request, Server},
     Config, Host, Launch, Profile, PublishedPort, Streams,
 };
 use anyhow::{ensure, Context, Result};
-use cdsbx_protocol::{Exec, Message};
+use cdsbx_protocol::Message;
 use nvx::host::{
     process::{Opened, Process, ProcessRef},
     runtime::RuntimeIdentity,
@@ -199,6 +199,84 @@ pub(crate) fn disk(path: &Path, bytes: u64) -> Result<()> {
     Ok(())
 }
 
+fn recovery_copy(
+    from: &Path,
+    to: &Path,
+    size: u64,
+    id: &str,
+    restore: bool,
+    authorized: impl Fn() -> bool,
+) -> Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    ensure!(
+        from.symlink_metadata()
+            .context("Disk or recovery point missing")?
+            .is_file(),
+        "Expected a regular disk file"
+    );
+    let mut input = File::open(from)?;
+    let mut output_len = size;
+    if restore {
+        ensure!(
+            input.metadata()?.len() == size + id.len() as u64,
+            "Invalid recovery point size"
+        );
+        input.seek(SeekFrom::Start(size))?;
+        let mut saved = vec![0; id.len()];
+        input.read_exact(&mut saved)?;
+        ensure!(
+            saved == id.as_bytes(),
+            "Recovery point belongs to a different sandbox configuration"
+        );
+        input.rewind()?;
+    } else {
+        ensure!(input.metadata()?.len() == size, "Unexpected disk size");
+        output_len += id.len() as u64;
+    }
+    let stage = tempfile::tempdir_in(to.parent().context("Missing sandbox directory")?)?;
+    let path = stage.path().join("disk");
+    disk(&path, output_len)?;
+    let mut out = File::options().write(true).open(&path)?;
+    let mut buf = vec![0; 1024 * 1024];
+    let mut pos = 0;
+    while pos < size {
+        ensure!(authorized(), "Snapshot cancelled");
+        let n = (size - pos).min(buf.len() as u64) as usize;
+        input.read_exact(&mut buf[..n])?;
+        if buf[..n].iter().any(|&b| b != 0) {
+            out.seek(SeekFrom::Start(pos))?;
+            out.write_all(&buf[..n])?;
+        }
+        pos += n as u64;
+    }
+    // Keep the identity trailer in the same atomic replacement as the snapshot.
+    if !restore {
+        out.seek(SeekFrom::Start(size))?;
+        out.write_all(id.as_bytes())?;
+    }
+    out.sync_all()?;
+    drop(out);
+    ensure!(authorized(), "Snapshot cancelled");
+    fs::rename(path, to)?;
+    Ok(())
+}
+
+#[test]
+fn recovery_is_bound_to_grant_and_never_publishes_partial_disks() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let data = dir.path().join("data");
+    let point = dir.path().join("point");
+    fs::write(&data, b"before")?;
+    recovery_copy(&data, &point, 6, "alice", false, || true)?;
+    fs::write(&data, b"after!")?;
+    assert!(recovery_copy(&point, &data, 6, "other", true, || true).is_err());
+    assert!(recovery_copy(&point, &data, 6, "alice", true, || false).is_err());
+    assert_eq!(fs::read(&data)?, b"after!");
+    recovery_copy(&point, &data, 6, "alice", true, || true)?;
+    assert_eq!(fs::read(&data)?, b"before");
+    Ok(())
+}
+
 pub(crate) fn local_dir(path: &Path) -> Result<PathBuf> {
     #[cfg(windows)]
     {
@@ -363,6 +441,12 @@ struct ResetAware<'a> {
 impl Streams for ResetAware<'_> {
     fn terminal(&self) -> Option<(u16, u16)> {
         self.inner.terminal()
+    }
+    fn stdin(&self) -> bool {
+        self.inner.stdin()
+    }
+    fn background(&self) -> bool {
+        self.inner.background()
     }
     fn poll(&mut self) -> Result<Option<crate::Input>> {
         if self.root.join("reset.requested").exists() {
@@ -650,11 +734,44 @@ impl Host {
     pub fn execution_id(&self, name: &str) -> Result<String> {
         self.instance_id(&self.read(name)?)
     }
-    fn instance_id(&self, record: &Record) -> Result<String> {
+    /// A single cold disk recovery point. Never roll back permissions, runtime or identity.
+    pub fn recovery_checked(
+        &self,
+        name: &str,
+        expected: &str,
+        restore: bool,
+        authorized: impl Fn() -> bool,
+    ) -> Result<()> {
+        let dir = self.resolve(name)?;
+        let _lock = self.lock(&format!("vm-{name}"))?;
+        let record = self.read(name)?;
+        self.check_execution(&record, Some(expected))?;
         ensure!(
-            record.info.config.mounts.is_empty(),
-            "agent access requires a sandbox without live host mounts"
+            record.info.state == State::Stopped,
+            "Stop the sandbox first"
         );
+        ensure!(
+            record.formatted && record.generation.is_some(),
+            "A previously started sandbox with a stable identity is required"
+        );
+        let data = dir.join("data.ext4");
+        let point = dir.join("recovery.ext4");
+        let (from, to) = if restore {
+            (point, data)
+        } else {
+            (data, point)
+        };
+        recovery_copy(
+            &from,
+            &to,
+            record.info.config.disk_bytes(),
+            expected,
+            restore,
+            authorized,
+        )
+    }
+    fn instance_id(&self, record: &Record) -> Result<String> {
+        record.info.config.check_agent_mounts()?;
         let created = if record.generation.is_none() {
             Some(
                 self.resolve(&record.info.name)?
@@ -693,13 +810,22 @@ impl Host {
         if let Some(endpoint) = &current.supervisor {
             self.check_execution(&current, expected)?;
             return endpoint.request(
-                Request::Exec(Exec::Start {
+                Request::Exec(Command::Start {
                     argv: argv.to_vec(),
                     terminal: io.terminal(),
+                    stdin: io.stdin(),
+                    background: io.background(),
                 }),
                 Some(io),
             );
         }
+        // Without a supervisor an exec holds the VM lock for its whole lifetime,
+        // which a long-lived helper must not do; pause/resume and idle handling
+        // also need the supervisor.
+        ensure!(
+            !io.background(),
+            "Start the sandbox from Container Desktop to use guest MCP servers"
+        );
         let dir = self.resolve(name)?;
         let _lock = self.lock(&format!("vm-{name}"))?;
         let mut record = self.read(name)?;

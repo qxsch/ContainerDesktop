@@ -16,6 +16,7 @@ pub(super) struct Entry {
     cancel: Arc<AtomicBool>,
     request: Option<Call>,
     fingerprint: String,
+    last_used: Instant,
 }
 
 impl Entry {
@@ -30,15 +31,23 @@ impl Entry {
 }
 
 impl State {
-    pub(super) fn notify(&self) {
-        let count = self
-            .jobs
-            .iter()
-            .filter(|e| e.job.status == "pending")
-            .count();
-        self.pending
-            .send_if_modified(|old| std::mem::replace(old, count) != count);
+    fn expire_idle(&mut self, id: &str, timeout: Duration, now: Instant) -> Result<()> {
+        let executing = self.jobs.iter().any(|entry| {
+            entry.job.kind == "exec" && entry.job.active() && entry.job.report["sandbox"] == id
+        });
+        let entry = self.entry(id)?;
+        if entry.job.status == "ready"
+            && !executing
+            && now.duration_since(entry.last_used) >= timeout
+        {
+            entry.job.report["disposal"] = json!("idle");
+            entry.stop();
+            let client = entry.job.client.clone();
+            self.log(&client, id, "idle timeout");
+        }
+        Ok(())
     }
+
     fn owned(&self, client: &str, id: &str) -> Result<&Job> {
         let job = &self
             .jobs
@@ -86,6 +95,7 @@ impl State {
             cancel: cancel.clone(),
             request,
             fingerprint,
+            last_used: Instant::now(),
         });
         self.notify();
         Ok(cancel)
@@ -95,6 +105,45 @@ impl State {
 fn public(job: &Job) -> Value {
     json!({"job":job.id,"project":job.project,"kind":job.kind,"status":job.status,
         "started":job.started,"report":job.report,"untrusted":true})
+}
+
+#[test]
+fn idle_disposal_waits_for_exec_and_polling_does_not_extend_lifetime() -> Result<()> {
+    let mut state = State::default();
+    let job = |id: &str, kind: &str, status: &str, report| Job {
+        id: id.into(),
+        kind: kind.into(),
+        status: status.into(),
+        report,
+        project: "shop".into(),
+        client: "agent".into(),
+        started: 0,
+        plan: String::new(),
+    };
+    let cancel = state.insert(
+        job("vm", "sandbox", "ready", json!({})),
+        "s",
+        None,
+        String::new(),
+    )?;
+    let timeout = Duration::from_secs(900);
+    let end = state.entry("vm")?.last_used + timeout;
+    state.expire_idle("vm", timeout, end - Duration::from_secs(1))?;
+    assert!(!cancel.load(Ordering::Acquire));
+    state.insert(
+        job("command", "exec", "running", json!({"sandbox":"vm"})),
+        "s",
+        None,
+        String::new(),
+    )?;
+    state.expire_idle("vm", timeout, end)?;
+    assert!(!cancel.load(Ordering::Acquire));
+    state.entry("command")?.job.status = "passed".into();
+    assert_eq!(public(&state.entry("vm")?.job)["status"], "ready");
+    state.expire_idle("vm", timeout, end)?;
+    assert!(cancel.load(Ordering::Acquire));
+    assert_eq!(state.entry("vm")?.job.status, "stopping");
+    Ok(())
 }
 
 fn compare(a: &Job, b: &Job) -> Result<Value> {
@@ -201,9 +250,6 @@ impl Streams for Capture {
 }
 
 impl Broker {
-    pub fn pending(&self) -> tokio::sync::watch::Receiver<usize> {
-        self.state.lock().unwrap().pending.subscribe()
-    }
     pub(super) fn host(&self) -> Result<Host> {
         Host::open(&self.sandbox_home, &self.runtime)
     }
@@ -235,6 +281,18 @@ impl Broker {
             }
             Call::SandboxCreate { project, .. } | Call::VerifyRun { project, .. } => {
                 let share = state.share(client, project)?;
+                if client != LOCAL {
+                    match &call {
+                        Call::SandboxCreate { profile, .. } => ensure!(
+                            share.access.job_profiles.contains_key(profile),
+                            "Profile not granted for disposable jobs"
+                        ),
+                        _ => ensure!(
+                            share.access.run_recipes,
+                            "Verification requests not granted"
+                        ),
+                    }
+                }
                 drop(state);
                 let plan = Plan::resolve(&self.host()?, &self.runtime, &share, &call)?;
                 let mut state = self.state.lock().unwrap();
@@ -246,11 +304,12 @@ impl Broker {
                     share == state.share(client, project)?,
                     "Project permissions changed"
                 );
-                let approved = state
-                    .settings
-                    .approvals
-                    .get(client)
-                    .is_some_and(|g| g.contains(&plan.fingerprint))
+                let approved = plan.preapproved
+                    || state
+                        .settings
+                        .approvals
+                        .get(client)
+                        .is_some_and(|g| g.contains(&plan.fingerprint))
                     || state
                         .grants
                         .get(session)
@@ -314,6 +373,7 @@ impl Broker {
                             report: json!({"sandbox":sandbox}),
                         };
                         let cancel = state.insert(job, session, None, String::new())?;
+                        state.entry(sandbox)?.last_used = Instant::now();
                         let (broker, vm, argv, key) =
                             (self.clone(), sandbox.clone(), argv.clone(), id.clone());
                         thread::spawn(move || {
@@ -339,6 +399,7 @@ impl Broker {
                         Ok(json!({"job":id,"status":"running"}))
                     }
                     Call::SandboxInspect { .. } => {
+                        state.entry(sandbox)?.last_used = Instant::now();
                         drop(state);
                         let host = self.host()?;
                         let info = host.inspect(sandbox)?;
@@ -361,6 +422,7 @@ impl Broker {
                         )
                     }
                     Call::SandboxDiff { .. } => {
+                        state.entry(sandbox)?.last_used = Instant::now();
                         drop(state);
                         let changes = self.host()?.diff(sandbox)?;
                         Ok(
@@ -370,6 +432,9 @@ impl Broker {
                     _ => unreachable!(),
                 }
             }
+            Call::SandboxGuestTools { .. } | Call::SandboxGuestCall { .. } => bail!(
+                "Guest MCP tools are only available for a sandbox handed over from Container Desktop, not for job sandboxes"
+            ),
             _ => bail!("Not an execution request"),
         }
     }
@@ -473,6 +538,11 @@ impl Broker {
         }
         job.status = status.into();
         let owner = job.client.clone();
+        if let Some(parent) = job.report["sandbox"].as_str().map(str::to_owned) {
+            if let Ok(vm) = s.entry(&parent) {
+                vm.last_used = Instant::now();
+            }
+        }
         s.log(&owner, id, status);
     }
 
@@ -495,24 +565,33 @@ impl Broker {
         io.check()?;
         let host = self.host()?;
         let profile = plan.config.profile;
+        let has_workspace = plan.config.workspace.is_some();
         match plan.source {
             Source::WorkingTree => host.create(id, plan.config)?,
             Source::Head => host.create_from_head(id, plan.config)?,
         }
         let outcome = (|| -> Result<bool> {
-            let source = host.workspace_fingerprint(id)?;
-            self.report(id, |r| r["sourceId"] = json!(source));
+            if has_workspace {
+                let source = host.workspace_fingerprint(id)?;
+                self.report(id, |r| r["sourceId"] = json!(source));
+            }
             io.check()?;
             let guard = host.start_supervised(id, Launch::Auto)?;
             io.check()?;
             if plan.steps.is_empty() {
                 {
                     let mut state = self.state.lock().unwrap();
-                    let job = &mut state.entry(id)?.job;
+                    let entry = state.entry(id)?;
                     io.check()?;
-                    job.status = "ready".into();
+                    entry.last_used = Instant::now();
+                    entry.job.status = "ready".into();
                 }
                 while !guard.exited(Duration::from_millis(150))? {
+                    self.state.lock().unwrap().expire_idle(
+                        id,
+                        plan.idle_timeout,
+                        Instant::now(),
+                    )?;
                     io.check()?;
                 }
                 guard.wait()?;

@@ -4,10 +4,7 @@ use cdsbx::{
     PublishedPort, Resources, State, Streams,
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use crossterm::{
-    event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
-    terminal,
-};
+use crossterm::terminal;
 use std::{
     io::{self, IsTerminal, Write},
     path::PathBuf,
@@ -16,6 +13,11 @@ use std::{
 };
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::Terminal;
 
 #[derive(Parser)]
 #[command(
@@ -68,7 +70,7 @@ enum Action {
     },
     /// Report logical storage usage in bytes (including sparse disk capacities).
     Df,
-    /// List locally built image digests.
+    /// Manage locally built profile images.
     Image {
         #[command(subcommand)]
         action: Images,
@@ -117,6 +119,7 @@ enum Action {
         #[arg(last = true)]
         argv: Vec<String>,
     },
+    /// Create a named sandbox and private disk without starting it.
     Create {
         name: String,
         #[command(flatten)]
@@ -158,14 +161,17 @@ enum Action {
         #[arg(value_parser = clap::value_parser!(u16).range(1..))]
         host: u16,
     },
+    /// Execute a command in a running sandbox (put -- before the command).
     Exec {
         name: String,
         #[arg(last = true, required = true)]
         argv: Vec<String>,
     },
+    /// Open an interactive /bin/sh in a running sandbox.
     Shell {
         name: String,
     },
+    /// List added, modified and deleted files in a running sandbox's private workspace.
     Diff {
         name: String,
     },
@@ -175,6 +181,7 @@ enum Action {
         #[arg(long)]
         to: PathBuf,
     },
+    /// Copy a running sandbox's private workspace to a new local directory.
     Export {
         name: String,
         #[arg(long)]
@@ -196,23 +203,29 @@ enum Action {
     Pause {
         name: String,
     },
+    /// Continue a paused sandbox's workload.
     Resume {
         name: String,
     },
+    /// List named sandboxes and their current state.
     Ls {
         #[arg(long)]
         json: bool,
     },
+    /// Show a named sandbox's configuration and runtime state.
     Inspect {
         name: String,
         #[arg(long)]
         json: bool,
     },
+    /// Shut down a sandbox but keep its private disk.
     Stop {
         name: String,
     },
+    /// Permanently delete a stopped sandbox and its private disk.
     Rm {
         name: String,
+        /// Confirm deletion of all unexported work.
         #[arg(long)]
         yes: bool,
     },
@@ -235,8 +248,10 @@ struct ProjectFile {
 
 #[derive(Args)]
 struct Prune {
+    /// List unreferenced images without removing them.
     #[arg(long)]
     dry_run: bool,
+    /// Remove unreferenced images.
     #[arg(long)]
     unused: bool,
     /// Only images at least this old (e.g. 7d or 24h).
@@ -246,8 +261,11 @@ struct Prune {
 
 #[derive(Subcommand)]
 enum Images {
+    /// List locally built image digests.
     Ls,
+    /// Remove an unreferenced image by digest.
     Rm { id: String },
+    /// Preview or remove unreferenced profile images.
     Prune(Prune),
 }
 
@@ -269,7 +287,9 @@ enum Profiles {
         #[arg(long)]
         approve: Option<String>,
     },
+    /// List built-in and installed profiles with their resource limits.
     Ls,
+    /// Print the resolved profile configuration as JSON.
     Inspect {
         name: String,
     },
@@ -277,9 +297,11 @@ enum Profiles {
     Lock {
         name: String,
     },
+    /// Unregister a local profile without deleting images or sandboxes.
     Rm {
         name: String,
     },
+    /// Preview or remove unreferenced profile images.
     Prune(Prune),
 }
 
@@ -345,12 +367,15 @@ enum Networks {
         #[arg(long, required = true)]
         all: bool,
     },
+    /// Validate a network policy file and print its approval hash.
     Validate {
         file: PathBuf,
     },
+    /// Show a sandbox's saved network policy and published ports as JSON.
     Inspect {
         name: String,
     },
+    /// Replace a stopped sandbox's network policy after approval.
     Apply {
         name: String,
         file: PathBuf,
@@ -361,6 +386,7 @@ enum Networks {
 
 #[derive(Subcommand)]
 enum Pool {
+    /// Keep one offline base VM ready for disposable runs until Ctrl+C.
     Serve {
         #[arg(long,default_value="1",value_parser=clap::value_parser!(u8).range(1..=1))]
         size: u8,
@@ -698,17 +724,23 @@ fn project_up(host: &Host, project: ProjectFile, rebuild: bool) -> Result<()> {
     start_detached(host, name, Launch::Auto)
 }
 
-struct Console(bool);
-impl Drop for Console {
+#[cfg(not(windows))]
+struct Terminal;
+
+#[cfg(not(windows))]
+impl Drop for Terminal {
     fn drop(&mut self) {
-        if self.0 {
-            let _ = terminal::disable_raw_mode();
-        }
+        let _ = terminal::disable_raw_mode();
     }
 }
+
+struct Console(Option<Terminal>);
+
 impl Streams for Console {
     fn terminal(&self) -> Option<(u16, u16)> {
-        self.0.then(|| terminal::size().unwrap_or((80, 24)))
+        self.0
+            .as_ref()
+            .map(|_| terminal::size().unwrap_or((80, 24)))
     }
     fn output(&mut self, stderr: bool, bytes: &[u8]) -> Result<()> {
         let mut out: Box<dyn Write> = if stderr {
@@ -724,7 +756,24 @@ impl Streams for Console {
         if INTERRUPTED.swap(false, Ordering::Relaxed) {
             return Ok(Some(Input::Cancel));
         }
-        if !self.0 || !event::poll(Duration::ZERO)? {
+        match &mut self.0 {
+            Some(terminal) => terminal.poll(),
+            None => Ok(None),
+        }
+    }
+}
+
+#[cfg(not(windows))]
+impl Terminal {
+    fn open() -> Result<Self> {
+        terminal::enable_raw_mode()?;
+        Ok(Self)
+    }
+
+    fn poll(&mut self) -> Result<Option<Input>> {
+        use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+
+        if !event::poll(Duration::ZERO)? {
             return Ok(None);
         }
         let bytes = match event::read()? {
@@ -811,7 +860,7 @@ pub fn run() -> Result<i32> {
     let args = Cli::parse();
     let host = Host::local()?;
     ctrlc::set_handler(|| INTERRUPTED.store(true, Ordering::Relaxed))?;
-    let mut console = Console(false);
+    let mut console = Console(None);
     match args.command {
         Action::Profile { action } => profiles(&host, action)?,
         Action::Plan(project) => {
@@ -843,8 +892,7 @@ pub fn run() -> Result<i32> {
                 "no runtime.command configured; use shell or exec"
             );
             if io::stdin().is_terminal() {
-                terminal::enable_raw_mode()?;
-                console.0 = true;
+                console.0 = Some(Terminal::open()?);
             }
             return host.exec(&name, &command, &mut console);
         }
@@ -1009,8 +1057,7 @@ pub fn run() -> Result<i32> {
                     "supply -- COMMAND or select a profile with runtime.command"
                 );
                 if io::stdin().is_terminal() {
-                    terminal::enable_raw_mode()?;
-                    console.0 = true;
+                    console.0 = Some(Terminal::open()?);
                 }
                 config.command.clone()
             } else {
@@ -1058,14 +1105,12 @@ pub fn run() -> Result<i32> {
         Action::Unpublish { name, host: port } => host.unpublish(&name, port)?,
         Action::Exec { name, argv } => {
             if io::stdin().is_terminal() && io::stdout().is_terminal() {
-                terminal::enable_raw_mode()?;
-                console.0 = true;
+                console.0 = Some(Terminal::open()?);
             }
             return host.exec(&name, &argv, &mut console);
         }
         Action::Shell { name } => {
-            terminal::enable_raw_mode()?;
-            console.0 = true;
+            console.0 = Some(Terminal::open()?);
             return host.exec(&name, &["/bin/sh".into(), "-i".into()], &mut console);
         }
         Action::Pause { name } => host.pause(&name)?,
@@ -1255,4 +1300,24 @@ fn bench(
     );
     ensure!(failed == 0, "{failed} launches failed");
     Ok(())
+}
+
+#[test]
+fn visible_commands_have_help() {
+    use clap::CommandFactory;
+
+    fn check(parent: &clap::Command) {
+        for command in parent.get_subcommands().filter(|c| !c.is_hide_set()) {
+            assert!(
+                command
+                    .get_about()
+                    .is_some_and(|s| !s.to_string().trim().is_empty()),
+                "missing help for {} {}",
+                parent.get_name(),
+                command.get_name()
+            );
+            check(command);
+        }
+    }
+    check(&Cli::command());
 }

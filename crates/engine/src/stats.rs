@@ -44,6 +44,30 @@ pub fn now_ms() -> i64 {
         .unwrap_or_default()
 }
 
+/// Take two readings of just the requested containers, independently of the UI
+/// subscriptions. A single non-streaming reading cannot establish I/O rates.
+/// Missing entries indicate unavailable stats, not zero resource use.
+pub async fn sample(engine: &Engine, ids: Vec<String>) -> HashMap<String, ContainerStats> {
+    futures_util::stream::iter(ids)
+        .map(|id| async move {
+            let read = async {
+                let opts = qp::StatsOptionsBuilder::default().stream(true).one_shot(false).build();
+                let mut stream = Box::pin(engine.docker().stats(&id, Some(opts)));
+                let mut prev = None;
+                compute(&id, &stream.next().await?.ok()?, &mut prev);
+                let sample = stream.next().await?.ok()?;
+                sample.cpu_stats.as_ref()?;
+                sample.memory_stats.as_ref()?;
+                Some((id.clone(), compute(&id, &sample, &mut prev)))
+            };
+            tokio::time::timeout(Duration::from_secs(5), read).await.ok().flatten()
+        })
+        .buffer_unordered(16)
+        .filter_map(futures_util::future::ready)
+        .collect()
+        .await
+}
+
 /// Follows every running container and emits one aggregated snapshot per second.
 /// While `active` is false every stats stream is closed and nothing is emitted.
 /// Aborting the returned handle also stops all per-container streams.
