@@ -232,7 +232,10 @@ async fn run_pull(engine: DemoEngine, id: String, reference: String) {
 
 // ---------- Save and load ----------
 
-const DOWNLOADS: &str = "C:\\Users\\demo\\Downloads";
+/// A file in the demo's Downloads folder.
+fn download(name: &str) -> String {
+    crate::demo_extra::on_mac("C:\\Users\\demo\\Downloads\\", "/Users/demo/Downloads/") + name
+}
 
 fn save(args: &Value) -> Result<String, String> {
     let wanted: Vec<String> = args.get("images").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|v| v.as_str().map(normalize_image_id)).collect()).unwrap_or_default();
@@ -245,7 +248,7 @@ fn save(args: &Value) -> Result<String, String> {
     }
     let labels: Vec<String> = chosen.iter().map(|i| i.repo_tags.first().cloned().unwrap_or_else(|| i.id.clone())).collect();
     let name = archive_name(&labels);
-    let path = format!("{DOWNLOADS}\\{name}");
+    let path = download(&name);
     let total: u64 = chosen.iter().map(|i| i.size).sum();
     let job = begin(ImageJobKind::Save, &name, &path, "Writing");
     let (id, done_path) = (job.id.clone(), path);
@@ -273,7 +276,7 @@ fn load() -> Result<String, String> {
     });
     let truncated = n % 2 == 0;
     let name = if truncated { "backup-2024-truncated.tar" } else { "demo-images.tar" };
-    let job = begin(ImageJobKind::Load, name, &format!("{DOWNLOADS}\\{name}"), "Sending");
+    let job = begin(ImageJobKind::Load, name, &download(name), "Sending");
     let id = job.id.clone();
     leptos::task::spawn_local(async move {
         let total = 96_000_000u64;

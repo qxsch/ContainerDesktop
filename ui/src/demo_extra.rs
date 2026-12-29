@@ -982,7 +982,7 @@ fn demo_query(wanted: &str) -> bool {
 }
 
 /// A Windows or a macOS path, for the desktop the demo runs on.
-fn on_mac(windows: &str, mac: &str) -> String {
+pub(crate) fn on_mac(windows: &str, mac: &str) -> String {
     if crate::platform::is_mac() { mac } else { windows }.to_string()
 }
 
