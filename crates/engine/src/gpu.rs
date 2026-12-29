@@ -378,7 +378,24 @@ pub async fn status(engine: &Engine, force: bool) -> GpuReport {
             return report.clone();
         }
     }
-    report(engine, force || earlier.is_some_and(|r| r.status == GpuStatus::Ready)).await
+    let report = report(engine, force || earlier.is_some_and(|r| r.status == GpuStatus::Ready)).await;
+    #[cfg(target_os = "macos")]
+    let report = with_mac_gpu(engine, report).await;
+    report
+}
+
+/// A local engine without a GPU still runs on a Mac that has one, which is what its Overview shows.
+#[cfg(target_os = "macos")]
+async fn with_mac_gpu(engine: &Engine, mut report: GpuReport) -> GpuReport {
+    if report.ready() || !engine.endpoint.starts_with("unix://") {
+        return report;
+    }
+    report.devices = crate::mac_gpu::devices().await;
+    report.host = !report.devices.is_empty();
+    if report.host {
+        report.checks.push(GpuCheck::new("Mac GPU", State::Info, "The Overview shows this Mac's GPU. Linux containers cannot use it, because macOS gives virtual machines no access to it."));
+    }
+    finish(engine, report)
 }
 
 /// What the engine can do about GPUs. Without `force`, an engine that reports no NVIDIA runtime is not tested, so

@@ -2,7 +2,8 @@
 //!
 //! `?gpu=none` plays an engine that has no GPU support, `?gpu=noruntime` one where the test container failed for want of
 //! the NVIDIA toolkit, and `?gpu=nodevice` one with the toolkit but no working GPU. Without the parameter two GPUs are
-//! ready: `shop-api-1` has the first to itself, `shop-web-1` and `grafana` share the second.
+//! ready: `shop-api-1` has the first to itself, `shop-web-1` and `grafana` share the second. On a Mac the engine has
+//! none, and the Overview shows the Mac's own GPU, unless `?gpu=ready` plays a remote engine with GPUs.
 
 use crate::demo::{arg_str, emit, ok, rnd, with, DemoEngine};
 use base64::Engine as _;
@@ -14,6 +15,8 @@ use std::time::Duration;
 
 const MIB: u64 = 1 << 20;
 const GPUS: [(&str, &str, u64); 2] = [("NVIDIA GeForce RTX 4090", "GPU-5c1d3a7e-0b2f-4c68-9a41-6e0d2f9b8a11", 24_564), ("NVIDIA GeForce RTX 4070 Ti", "GPU-91be47c2-7d35-4f0a-8c26-1a5e3d70f4c9", 12_282)];
+const MAC_GPU: &str = "Apple M4 Pro (20 cores)";
+const MAC_MEMORY: u64 = 48 << 30;
 const SEEDED: [(&str, &str); 3] = [("shop-api-1", "0"), ("shop-web-1", "1"), ("grafana", "1")];
 const DISTROLESS: &str = "distroless-api";
 const SHELL_PREFIX: &str = "demo-debug-";
@@ -32,6 +35,7 @@ fn mode_from(search: &str) -> Mode {
         Some("none") => Mode::Missing,
         Some("noruntime") => Mode::NoRuntime,
         Some("nodevice") => Mode::NoDevice,
+        None if crate::platform::is_mac() => Mode::Missing,
         _ => Mode::Ready,
     }
 }
@@ -136,7 +140,29 @@ fn report_for(mode: Mode, forced: bool) -> GpuReport {
 fn current_report() -> GpuReport {
     let engine = DemoEngine::current();
     let forced = state(|s| s.forced.contains(&engine));
-    GpuReport { checked_ms: now_ms(), context: engine.context().name, ..report_for(mode_from(&search()), forced) }
+    let mut report = GpuReport { checked_ms: now_ms(), context: engine.context().name, ..report_for(mode_from(&search()), forced) };
+    if crate::platform::is_mac() {
+        report.wsl = false;
+        report.checks.retain(|c| c.title != "WSL 2");
+        if !report.ready() {
+            report.host = true;
+            report.devices = vec![GpuDevice { index: 0, uuid: "mac-1".into(), name: MAC_GPU.into(), memory_total: MAC_MEMORY }];
+        }
+    }
+    report
+}
+
+fn mac_sample(phase: f64) -> GpuSample {
+    let wave = ((phase * 0.6).sin() + 1.0) / 2.0;
+    GpuSample {
+        index: 0,
+        uuid: "mac-1".into(),
+        name: MAC_GPU.into(),
+        util_percent: Some(8.0 + 42.0 * wave + 3.0 * rnd()),
+        mem_used: (2_100.0 + 1_900.0 * wave) as u64 * MIB,
+        mem_total: MAC_MEMORY,
+        ..Default::default()
+    }
 }
 
 pub fn gpu_report(args: &Value) -> Result<String, String> {
@@ -190,11 +216,13 @@ fn samples(phase: f64) -> Vec<GpuSample> {
 }
 
 fn snapshot(ts_ms: i64) -> Option<GpuSnapshot> {
-    if !current_report().ready() {
+    let report = current_report();
+    if !report.measurable() {
         return None;
     }
     let phase = state(|s| s.phase);
-    Some(GpuSnapshot { endpoint: DemoEngine::current().context().endpoint, ts_ms, devices: samples(phase), assignments: assignments(), ..Default::default() })
+    let devices = if report.host { vec![mac_sample(phase)] } else { samples(phase) };
+    Some(GpuSnapshot { endpoint: DemoEngine::current().context().endpoint, ts_ms, devices, assignments: assignments(), ..Default::default() })
 }
 
 fn tick() {

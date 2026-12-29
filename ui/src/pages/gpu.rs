@@ -99,9 +99,9 @@ pub fn GpuOverviewCard() -> impl IntoView {
     let store = expect_context::<Store>();
     let gpu = use_gpu();
     sync_with_engine(store);
-    gpu::watch_while(move || gpu.ready().is_some() && !store.stats_paused.get_untracked());
+    gpu::watch_while(move || gpu.measurable() && !store.stats_paused.get_untracked());
     move || match gpu.report.get() {
-        Some(Ok(report)) if report.ready() => view! { <GpuLive report=report/> }.into_any(),
+        Some(Ok(report)) if report.measurable() => view! { <GpuLive report=report/> }.into_any(),
         // A Mac's own engines run in a VM without an NVIDIA GPU, so there is nothing to look for; a remote engine may have one.
         Some(Ok(report)) if report.status == GpuStatus::NotDetected && crate::platform::is_mac() && store.status.with(|s| s.endpoint.starts_with("unix://")) => ().into_any(),
         Some(Ok(report)) => view! { <GpuUnavailable report=report/> }.into_any(),
@@ -113,20 +113,20 @@ pub fn GpuOverviewCard() -> impl IntoView {
 #[component]
 fn GpuLive(report: GpuReport) -> impl IntoView {
     let gpu = use_gpu();
-    let wsl = report.wsl;
+    let (wsl, host) = (report.wsl, report.host);
     let hint = if report.driver_version.is_empty() { "the whole GPU".to_string() } else { format!("driver {} · the whole GPU", report.driver_version) };
     view! {
         <div class="card gpu-card" style="margin-top:16px">
-            <div class="card-head"><h3>"GPU"</h3><span class="hint">{hint}</span></div>
+            <div class="card-head"><h3>{if host { "Mac GPU" } else { "GPU" }}</h3><span class="hint">{hint}</span></div>
             {move || gpu.snapshot.with(|s| s.as_ref().filter(|s| !s.error.is_empty()).map(|s| view! { <div class="gpu-note warn">{s.error.clone()}</div> }))}
-            {report.devices.into_iter().map(|device| view! { <GpuDeviceRow gpu=gpu device=device/> }).collect_view()}
-            <p class="gpu-note">{gpu::hardware_note(wsl)}</p>
+            {report.devices.into_iter().map(|device| view! { <GpuDeviceRow gpu=gpu device=device host=host/> }).collect_view()}
+            <p class="gpu-note">{gpu::hardware_note(wsl, host)}</p>
         </div>
     }
 }
 
 #[component]
-fn GpuDeviceRow(gpu: Gpu, device: GpuDevice) -> impl IntoView {
+fn GpuDeviceRow(gpu: Gpu, device: GpuDevice, host: bool) -> impl IntoView {
     let index = device.index;
     let users = move || {
         gpu.snapshot.with(|s| match s {
@@ -160,7 +160,7 @@ fn GpuDeviceRow(gpu: Gpu, device: GpuDevice) -> impl IntoView {
                 <strong>{device.name.clone()}</strong>
                 <span class="faint">{format!("GPU {} · {}", device.index, fmt::bytes_iec(device.memory_total as f64))}</span>
                 <span class="faint num">{extras}</span>
-                <span class="gpu-users">{users}</span>
+                {(!host).then(|| view! { <span class="gpu-users">{users}</span> })}
             </div>
             {body}
         </div>
