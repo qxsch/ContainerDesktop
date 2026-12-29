@@ -4,7 +4,11 @@ Last updated: 29 December 2026
 
 This policy covers **Container Desktop** (`qxsch.ContainerDesktop`, full edition) and **Container Desktop UI** (`qxsch.ContainerDesktop.UI`, UI-only edition), published by [qxsch](https://github.com/qxsch). It applies to version 0.10.0 and later, including the macOS app where available. Features described below apply only to versions and platforms that include them.
 
-Container Desktop works with the container engine you select. The UI edition uses an existing engine. The full edition also provides an engine in a local WSL 2 distribution on Windows or a virtual machine on macOS. You do not need an account with the publisher. By default, the app does not send your logs, files, terminal sessions or credentials to the publisher. **Local management does not mean offline operation:** update checks, workloads and the services you use can make network requests.
+**Container Desktop runs locally on your workstation. It does not send usage telemetry or diagnostic reports back to the publisher.** You do not need a Container Desktop account. The app checks GitHub for updates by default. This is a request for release information, not a telemetry upload.
+
+The UI edition connects directly to your existing container engine. The full edition also provides a local engine in a WSL 2 distribution on Windows or a virtual machine on macOS. Container Desktop does not route your logs, files, terminal sessions or credentials through a publisher-operated service.
+
+Running locally does not mean working offline. Your selected engine, workloads and integrations can exchange data with other systems. For example, pulling an image contacts a registry. If you choose to export diagnostics through OpenTelemetry, you choose the destination; no collector is configured by default.
 
 ## What the app accesses and why
 
