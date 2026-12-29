@@ -22,7 +22,9 @@ Running locally does not mean working offline. Your selected engine, workloads a
 
 **The VPN is off by default.** Container Desktop connects a Docker network to Azure only when you configure and connect that network. Once configured, the gateway can reconnect automatically when the engine restarts. You can stop the gateway or disconnect the network.
 
-During setup, discovering Azure resources can contact Microsoft before a tunnel exists. The app uses your selected Az PowerShell context and caches short-lived Azure Resource Manager tokens in memory. It sends authenticated requests to list subscriptions and manage gateways, connections, IP addresses and subnets. Public IP detection can contact ipify, Amazon or Cloudflare. WireGuard enrollment can send a public key, subnet and invitation credentials to your relay.
+**Azure resource discovery runs only at your request.** Opening Azure VPN setup can automatically list subscriptions, gateways or relays using your Az PowerShell context, before you connect. The app does not scan your Azure account on startup or periodically in the background.
+
+The app caches short-lived Azure Resource Manager tokens in memory and sends authenticated requests to Microsoft for discovery and to configure gateways, connections, IP addresses and subnets. Public IP detection during setup can contact ipify, Amazon or Cloudflare. WireGuard enrollment can send a public key, subnet and invitation credentials to your relay.
 
 The gateway stores keys and configuration in a Docker volume accessible to engine administrators. Connected networks exchange traffic in both directions, and configured DNS servers receive queries.
 
