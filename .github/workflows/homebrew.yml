@@ -37,7 +37,8 @@ env:
 jobs:
   homebrew:
     name: Update the Homebrew tap
-    runs-on: macos-latest
+    # Intel Macs are free when Apple silicon ones are not; retry-macos.yml starts the second attempt.
+    runs-on: ${{ github.run_attempt == 1 && 'macos-latest' || 'macos-15-intel' }}
     steps:
       - uses: actions/checkout@v4
 
