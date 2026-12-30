@@ -277,7 +277,7 @@ Releases are built by two independent workflows, one per system. Publishing a Gi
 
 When bumping the workspace version in the repository, run `.\scripts\set-version.ps1 -Tag v1.0.0` with the intended tag, then `cargo update --workspace` and commit `Cargo.toml` and `Cargo.lock` together. CI and the Windows x64 full edition's `cdsbx` runtime build use `--locked` and cannot repair a stale lockfile.
 
-- `ci.yml` runs on pull requests and on pushes to `main`: the tests, a WebAssembly check, both backend system disks and their notices, and the Windows ARM64 installers. It inspects the packaged executables, disk and manifest and checks that neither ARM64 edition carries the x64 sandbox runtime. It publishes no release.
+- `ci.yml` runs on pull requests and on pushes to `main`: the tests, a WebAssembly check, both backend system disks and their notices, and the Windows ARM64 installers. It inspects the packaged executables, disk and manifest, checks that neither ARM64 edition carries the x64 sandbox runtime and that no packaged program needs the Visual C++ runtime, which Windows does not include (`scripts\check-msi-runtime.ps1`; `release-windows.yml` checks every MSI the same way). It publishes no release.
 - `release-windows.yml` ("Release Windows") and `release-macos.yml` ("Release macOS") ship a version when you publish a GitHub release for a semantic version tag (GitHub creates the tag if it does not exist). On Windows that is the UI and full MSIs for x64 and ARM64, each with a SHA-256 checksum, and the full editions' source links (`ContainerDesktop-1.0.0-sources.txt` for x64 and `ContainerDesktop-1.0.0-arm64-sources.txt` for ARM64); on macOS, the disk images and cdsbx (see below):
 
   ```powershell
