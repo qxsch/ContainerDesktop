@@ -158,7 +158,7 @@ The same app, built for macOS 13 or newer on Apple silicon and Intel Macs. Every
 
 Download the disk image from the [releases](https://github.com/qxsch/ContainerDesktop/releases) and drag the app to Applications.
 
-**Coming soon:** installing with [Homebrew](https://brew.sh). These commands work once the tap `qxsch/homebrew-tap` is published:
+Or install it with [Homebrew](https://brew.sh). Use the full names; Homebrew asks you to trust the tap for the short ones:
 
 ```sh
 brew install --cask qxsch/tap/container-desktop        # UI edition
