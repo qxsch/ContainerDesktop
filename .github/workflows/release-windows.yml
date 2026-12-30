@@ -304,6 +304,7 @@ jobs:
           $built = @(Get-ChildItem "$dir/bundle/msi/*.msi")
           if ($built.Count -ne 1) { throw "Expected one MSI, found: $($built.Name -join ', ')" }
           if ($env:ARCH -eq 'arm64') { ./scripts/check-arm64-msi.ps1 -Path $built[0].FullName -Edition $env:EDITION }
+          ./scripts/check-msi-runtime.ps1 -Path $built[0].FullName
           $out = New-Item -ItemType Directory -Force dist-release
           $name = "ContainerDesktop-$env:VERSION-$env:ARCH-$env:EDITION.msi"
           $msi = Join-Path $out $name

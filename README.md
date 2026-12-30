@@ -277,7 +277,7 @@ Releases are built by two independent workflows, one per system. Each attaches i
 
 When bumping the workspace version in the repository, run `.\scripts\set-version.ps1 -Tag v1.0.0` with the intended tag, then `cargo update --workspace` and commit `Cargo.toml` and `Cargo.lock` together. CI and the Windows x64 full edition's `cdsbx` runtime build use `--locked` and cannot repair a stale lockfile.
 
-- `ci.yml` runs on pull requests and on pushes to `main`: the tests, a WebAssembly check, both backend system disks and their notices, and the Windows ARM64 installers. It inspects the packaged executables, disk and manifest and checks that neither ARM64 edition carries the x64 sandbox runtime. It publishes no release. The Mac tests are skipped when a change cannot affect macOS, and on `main` when the pull request passed them with exactly the same files.
+- `ci.yml` runs on pull requests and on pushes to `main`: the tests, a WebAssembly check, both backend system disks and their notices, and the Windows ARM64 installers. It inspects the packaged executables, disk and manifest, checks that neither ARM64 edition carries the x64 sandbox runtime and that no packaged program needs the Visual C++ runtime, which Windows does not include (`scripts\check-msi-runtime.ps1`; `release-windows.yml` checks every MSI the same way). It publishes no release. The Mac tests are skipped when a change cannot affect macOS, and on `main` when the pull request passed them with exactly the same files.
 - `prepare-release.yml` ("Prepare release") checks that `Cargo.toml` and `Cargo.lock` have the version, creates the tag on `main` and a draft release with generated notes, and starts the two builds for it:
 
   ```powershell
