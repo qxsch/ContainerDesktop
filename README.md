@@ -177,7 +177,7 @@ The app updates itself either way; Homebrew will only install it. A release buil
 - **Other processors.** With Rosetta installed (`softwareupdate --install-rosetta`), `linux/amd64` containers and builds run on Apple silicon. QEMU, which the VM installs once in the background, adds `arm`, `arm64` (on Intel Macs), `riscv64`, `ppc64le` and `s390x`.
 - **Limits.** Memory and CPUs of the VM are set on the Resources page; "Automatic" is half the CPUs and a quarter of the memory (2 to 8 GiB). Quitting the app stops the VM, and with it the containers.
 
-**Notifications** about updates and low disk space need your permission; macOS asks for it the first time there is one. The update notification has an **Update now** button, and a click on it opens what's new.
+**Notifications** about updates and low disk space need your permission; macOS asks for it the first time there is one. Change it later in System Settings > Notifications > Container Desktop. The update notification has an **Update now** button, and a click on it opens what's new.
 
 **Updates** work as on Windows, with the disk image of the Mac's processor and edition: the app downloads it to its cache folder, checks its size and SHA-256 against the release, quits, and a helper copies the new app over the installed one and starts it again. When the app's folder is not writable without an administrator, the disk image opens in the Finder instead so you can drag the app to Applications.
 
