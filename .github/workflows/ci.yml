@@ -65,6 +65,7 @@ jobs:
           $built = @(Get-ChildItem target/aarch64-pc-windows-msvc/release/bundle/msi/*.msi)
           if ($built.Count -ne 1) { throw "Expected one MSI, found: $($built.Name -join ', ')" }
           ./scripts/check-arm64-msi.ps1 -Path $built[0].FullName
+          ./scripts/check-msi-runtime.ps1 -Path $built[0].FullName
       - uses: actions/download-artifact@v4
         with:
           name: backend-rootfs-arm64
@@ -78,6 +79,7 @@ jobs:
           $built = @(Get-ChildItem target/aarch64-pc-windows-msvc/release/bundle/msi/*.msi)
           if ($built.Count -ne 1) { throw "Expected one MSI, found: $($built.Name -join ', ')" }
           ./scripts/check-arm64-msi.ps1 -Path $built[0].FullName -Edition full
+          ./scripts/check-msi-runtime.ps1 -Path $built[0].FullName
 
   # The macOS editions: the same code, with the Lima backend of the full edition instead of WSL.
   macos:

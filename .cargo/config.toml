@@ -1,0 +1,5 @@
+# Link the C runtime statically on Windows. The Visual C++ runtime (vcruntime140.dll) is not part of
+# Windows, and the full installer runs cd-wsl-setup.exe during setup, before anything could install it.
+# Tauri's static_vcruntime still links the app itself against the Windows UCRT.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]
