@@ -34,7 +34,7 @@ winget install qxsch.ContainerDesktop        # full edition
 winget install qxsch.ContainerDesktop.UI     # UI edition
 ```
 
-winget only installs: the app updates itself from then on, so `winget upgrade --all` leaves it alone. The two packages correspond to the two editions. Installing one replaces the other; they are never installed side by side.
+winget only installs: the app updates itself from then on, so `winget upgrade --all` leaves it alone. The two packages correspond to the two editions. Installing one replaces the other; they are never installed side by side. When the full edition turns on Virtual Machine Platform (and Windows Hypervisor Platform on x64), winget reports success without asking for a restart; restart Windows before starting the app.
 
 ## What it does
 
