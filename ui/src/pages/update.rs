@@ -6,7 +6,7 @@ use crate::components::*;
 use crate::fmt;
 use crate::markdown;
 use crate::store::*;
-use cd_models::{UpdatePhase, UpdateStatus};
+use cd_models::{BackendKind, UpdatePhase, UpdateStatus};
 use leptos::prelude::*;
 
 /// Downloads and installs the available update; the dialog shows how it goes.
