@@ -10,6 +10,15 @@ On Windows, deploy policy to the **64-bit view** of `HKEY_LOCAL_MACHINE\SOFTWARE
 
 Sign the **exact UTF-8 encoding of the registry string**, excluding its terminating NUL. Preserve line endings, trailing newlines and whitespace. Keep the private signing key off the endpoint. Either set both signature values or omit both. A missing key means unmanaged; a present but incomplete key, wrong value type, read failure, bad signature or invalid document blocks online operation. `mode: none` remains available for lockdown even during a failed rollout.
 
+### macOS
+
+On a Mac the same three values are strings in a property list for `dev.qxsch.cdsbx`:
+
+- **Device management (MDM):** a configuration profile for the device with managed preferences (a custom settings payload) for `dev.qxsch.cdsbx`. macOS writes it to `/Library/Managed Preferences/dev.qxsch.cdsbx.plist`. A profile for a single user is not consulted.
+- **Without MDM:** an administrator writes `/Library/Preferences/dev.qxsch.cdsbx.plist`, for example `sudo defaults write /Library/Preferences/dev.qxsch.cdsbx NetworkPolicy -string "$(cat policy.yaml)"`, then `sudo chmod 644` on the file. It counts only when the managed file is absent.
+
+The file must belong to root and be writable by nobody else; a link, a wrong owner, an incomplete or an invalid file blocks online operation, as an invalid key does on Windows. `defaults` strips trailing newlines from `$(cat …)`, so sign the string as it is stored.
+
 ## Example
 
 `NetworkPolicy`:

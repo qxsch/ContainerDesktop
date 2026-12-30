@@ -138,6 +138,11 @@ pub fn use_gpu() -> Gpu {
 }
 
 impl Gpu {
+    /// Whether there is a GPU to measure, the Mac's own included.
+    pub fn measurable(&self) -> bool {
+        self.report.with(|r| r.as_ref().and_then(|r| r.as_ref().ok()).is_some_and(GpuReport::measurable))
+    }
+
     /// The report when the engine has a GPU ready.
     pub fn ready(&self) -> Option<GpuReport> {
         self.report.with(|r| r.as_ref().and_then(|r| r.as_ref().ok()).filter(|r| r.ready()).cloned())
@@ -229,8 +234,10 @@ pub fn extras_text(sample: &GpuSample) -> String {
 }
 
 /// What a device measurement covers.
-pub fn hardware_note(wsl: bool) -> &'static str {
-    if wsl {
+pub fn hardware_note(wsl: bool, host: bool) -> &'static str {
+    if host {
+        "This Mac's whole GPU, shared by all its apps. Linux containers cannot use it. Run AI models on the Mac itself, for example with Ollama, and call them from containers through host.docker.internal."
+    } else if wsl {
         "Whole GPU, shared with Windows. It includes Windows apps and every container, so no number belongs to one container."
     } else {
         "Whole GPU. It includes every container and anything else on this machine that uses it, so no number belongs to one container."
@@ -325,6 +332,6 @@ mod tests {
         let text = scope_text(&shared, false);
         assert!(text.starts_with("web, api and 2 more may also use"), "{text}");
         assert!(unknown_text(1, 2).contains("1 of the engine's 2 GPUs"));
-        assert!(hardware_note(true).contains("Windows"));
+        assert!(hardware_note(true, false).contains("Windows"));
     }
 }

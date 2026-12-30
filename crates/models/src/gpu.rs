@@ -199,11 +199,19 @@ pub struct GpuReport {
     /// The engine runs in WSL 2, where the GPU is shared with Windows.
     pub wsl: bool,
     pub checks: Vec<GpuCheck>,
+    /// The devices are the Mac's own GPU. The app can measure it, but the engine's containers cannot use it.
+    #[serde(default)]
+    pub host: bool,
 }
 
 impl GpuReport {
     pub fn ready(&self) -> bool {
         self.status == GpuStatus::Ready && !self.devices.is_empty()
+    }
+
+    /// There is a GPU to show, whether containers can use it or not.
+    pub fn measurable(&self) -> bool {
+        self.ready() || (self.host && !self.devices.is_empty())
     }
 
     /// A device by index or UUID.

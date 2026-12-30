@@ -36,6 +36,10 @@ zip = { version = "9.10.0", default-features = false, features = ["deflate-flate
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-service-management = { version = "0.3.2", default-features = false, features = ["std", "objc2", "objc2-foundation", "SMAppService"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSBundle", "NSError", "NSString"] }
+objc2-user-notifications = { version = "0.3.2", default-features = false, features = ["std", "bitflags", "block2", "UNUserNotificationCenter"] }
+block2 = "0.6"
+objc2 = "0.6"
 tauri-plugin-notification = "2"
 flate2 = "1"
 tar = { version = "0.4", default-features = false }

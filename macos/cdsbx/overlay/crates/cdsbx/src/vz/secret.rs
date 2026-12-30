@@ -1,5 +1,6 @@
 //! Secrets at rest, bound to the signed-in user, as DPAPI binds them on Windows: AES-256-GCM with a random key in
-//! `protect.key` in cdsbx's private state directory, readable by this user alone and excluded from Time Machine.
+//! `protect.key` in cdsbx's default state directory, readable by this user alone and excluded from Time Machine. The key
+//! belongs to the user, whatever state directory a sandbox is in.
 //! FileVault encrypts it at rest. Like a DPAPI blob, it is readable by any process of the same user, and by no other
 //! user. (The login Keychain would ask for the user's password on every launch of an unsigned CLI.)
 
@@ -17,13 +18,13 @@ use std::{
 const VERSION: u8 = 1;
 const KEY_LEN: usize = 32;
 
+fn user_dir() -> Result<PathBuf> {
+    Ok(PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?).join("Library/Application Support/cdsbx"))
+}
+
 /// cdsbx's state directory: `CDSBX_HOME`, or `~/Library/Application Support/cdsbx`.
 pub(crate) fn home() -> Result<PathBuf> {
-    Ok(match std::env::var_os("CDSBX_HOME") {
-        Some(path) => PathBuf::from(path),
-        None => PathBuf::from(std::env::var_os("HOME").context("set CDSBX_HOME")?)
-            .join("Library/Application Support/cdsbx"),
-    })
+    std::env::var_os("CDSBX_HOME").map_or_else(user_dir, |path| Ok(path.into()))
 }
 
 fn load_or_create(path: &PathBuf) -> Result<Vec<u8>> {
@@ -55,37 +56,53 @@ fn load_or_create(path: &PathBuf) -> Result<Vec<u8>> {
     Ok(key)
 }
 
+fn sealing_key(bytes: &[u8]) -> Result<LessSafeKey> {
+    Ok(LessSafeKey::new(UnboundKey::new(&AES_256_GCM, bytes).map_err(|_| anyhow::anyhow!("invalid key"))?))
+}
+
 fn key() -> Result<&'static LessSafeKey> {
     static KEY: OnceLock<LessSafeKey> = OnceLock::new();
     if let Some(key) = KEY.get() {
         return Ok(key);
     }
-    let bytes = load_or_create(&home()?.join("protect.key"))?;
-    let key = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &bytes).map_err(|_| anyhow::anyhow!("invalid key"))?);
+    let key = sealing_key(&load_or_create(&user_dir()?.join("protect.key"))?)?;
     Ok(KEY.get_or_init(|| key))
+}
+
+/// Before 0.25 a state directory of its own had a key of its own.
+fn former_key() -> Option<LessSafeKey> {
+    let path = PathBuf::from(std::env::var_os("CDSBX_HOME")?).join("protect.key");
+    path.is_file().then(|| sealing_key(&load_or_create(&path).ok()?).ok()).flatten()
+}
+
+fn seal(key: &LessSafeKey, bytes: &[u8]) -> Result<Vec<u8>> {
+    let mut nonce = [0u8; NONCE_LEN];
+    getrandom::fill(&mut nonce).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let mut sealed = bytes.to_vec();
+    key.seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::from([VERSION]), &mut sealed)
+        .map_err(|_| anyhow::anyhow!("cannot protect the secret"))?;
+    let mut out = vec![VERSION];
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&sealed);
+    Ok(out)
+}
+
+fn open(key: &LessSafeKey, bytes: &[u8]) -> Result<Vec<u8>> {
+    ensure!(bytes.len() > 1 + NONCE_LEN && bytes[0] == VERSION, "not a protected secret");
+    let nonce: [u8; NONCE_LEN] = bytes[1..1 + NONCE_LEN].try_into()?;
+    let mut sealed = zeroize::Zeroizing::new(bytes[1 + NONCE_LEN..].to_vec());
+    let plain = key
+        .open_in_place(Nonce::assume_unique_for_key(nonce), Aad::from([VERSION]), &mut sealed)
+        .map_err(|_| anyhow::anyhow!("the secret was not protected for this user"))?;
+    Ok(plain.to_vec())
 }
 
 pub(crate) fn protect(bytes: &[u8], encrypt: bool) -> Result<Vec<u8>> {
     let key = key()?;
     if encrypt {
-        let mut nonce = [0u8; NONCE_LEN];
-        getrandom::fill(&mut nonce).map_err(|e| anyhow::anyhow!("{e}"))?;
-        let mut sealed = bytes.to_vec();
-        key.seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::from([VERSION]), &mut sealed)
-            .map_err(|_| anyhow::anyhow!("cannot protect the secret"))?;
-        let mut out = vec![VERSION];
-        out.extend_from_slice(&nonce);
-        out.extend_from_slice(&sealed);
-        Ok(out)
-    } else {
-        ensure!(bytes.len() > 1 + NONCE_LEN && bytes[0] == VERSION, "not a protected secret");
-        let nonce: [u8; NONCE_LEN] = bytes[1..1 + NONCE_LEN].try_into()?;
-        let mut sealed = zeroize::Zeroizing::new(bytes[1 + NONCE_LEN..].to_vec());
-        let plain = key
-            .open_in_place(Nonce::assume_unique_for_key(nonce), Aad::from([VERSION]), &mut sealed)
-            .map_err(|_| anyhow::anyhow!("the secret was not protected for this user"))?;
-        Ok(plain.to_vec())
+        return seal(key, bytes);
     }
+    open(key, bytes).or_else(|error| former_key().and_then(|key| open(&key, bytes).ok()).ok_or(error))
 }
 
 #[cfg(test)]
@@ -93,16 +110,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn round_trips_and_refuses_tampering() {
+    fn round_trips_and_refuses_tampering_and_other_keys() {
         let dir = tempfile::tempdir().unwrap();
-        std::env::set_var("CDSBX_HOME", dir.path());
-        let sealed = protect(b"secret", true).unwrap();
+        let path = dir.path().join("protect.key");
+        let key = sealing_key(&load_or_create(&path).unwrap()).unwrap();
+        let sealed = seal(&key, b"secret").unwrap();
         assert_ne!(&sealed[1 + NONCE_LEN..], b"secret");
-        assert_eq!(protect(&sealed, false).unwrap(), b"secret");
+        let again = sealing_key(&load_or_create(&path).unwrap()).unwrap();
+        assert_eq!(open(&again, &sealed).unwrap(), b"secret");
         let mut tampered = sealed.clone();
         *tampered.last_mut().unwrap() ^= 1;
-        assert!(protect(&tampered, false).is_err());
-        let mode = fs::metadata(dir.path().join("protect.key")).unwrap().permissions().mode();
+        assert!(open(&key, &tampered).is_err());
+        let other = sealing_key(&load_or_create(&dir.path().join("other.key")).unwrap()).unwrap();
+        assert!(open(&other, &sealed).is_err());
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
     }
 }

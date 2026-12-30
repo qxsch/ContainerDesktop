@@ -1,13 +1,17 @@
 diff --git a/crates/cdsbx/Cargo.toml b/crates/cdsbx/Cargo.toml
 --- a/crates/cdsbx/Cargo.toml
 +++ b/crates/cdsbx/Cargo.toml
-@@ -30,6 +30,10 @@
+@@ -30,6 +30,14 @@
  tar = { version = "0.4", default-features = false }
  time = { version = "0.3", features = ["parsing", "formatting"] }
  
 +[target.'cfg(target_os = "macos")'.dependencies]
++core-foundation = "0.10"
 +libc = "0.2"
 +ring = "0.17"
++security-framework = "3"
++security-framework-sys = "2"
++x509-parser = { version = "0.18", features = ["verify"] }
 +
  [target.'cfg(windows)'.dependencies]
  windows-sys = { version = "0.61", features = ["Win32_NetworkManagement_IpHelper", "Win32_Networking_WinHttp", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authentication_Identity", "Win32_Security_Credentials", "Win32_Security_Cryptography", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_EventLog", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_JobObjects", "Win32_System_Memory", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_SystemServices", "Win32_System_Threading"] }
@@ -27,7 +31,7 @@ diff --git a/crates/cdsbx/src/lib.rs b/crates/cdsbx/src/lib.rs
  use serde::{Deserialize, Serialize};
  use sha2::{Digest, Sha256};
  use std::{
-@@ -208,6 +211,9 @@
+@@ -330,6 +333,9 @@
      }
  
      pub fn local() -> Result<Self> {
@@ -37,7 +41,7 @@ diff --git a/crates/cdsbx/src/lib.rs b/crates/cdsbx/src/lib.rs
          let root = match std::env::var_os("CDSBX_HOME") {
              Some(path) => PathBuf::from(path),
              None => PathBuf::from(std::env::var_os("LOCALAPPDATA").context("set CDSBX_HOME")?)
-@@ -215,6 +221,10 @@
+@@ -337,6 +343,10 @@
          };
          let pack = match std::env::var_os("CDSBX_RUNTIME") {
              Some(path) => PathBuf::from(path),
@@ -105,7 +109,7 @@ diff --git a/crates/cdsbx/src/machine.rs b/crates/cdsbx/src/machine.rs
  
  pub(crate) fn random() -> Result<[u8; 16]> {
      let mut bytes = [0; 16];
-@@ -415,14 +428,20 @@
+@@ -541,14 +554,20 @@
      Ok(())
  }
  
@@ -128,7 +132,7 @@ diff --git a/crates/cdsbx/src/machine.rs b/crates/cdsbx/src/machine.rs
  }
  
  #[cfg(windows)]
-@@ -444,9 +463,14 @@
+@@ -570,9 +589,14 @@
      Ok(unsafe { Job::from_raw_handle(handle) })
  }
  
@@ -144,7 +148,7 @@ diff --git a/crates/cdsbx/src/machine.rs b/crates/cdsbx/src/machine.rs
  }
  
  impl Drop for Machine {
-@@ -483,6 +507,9 @@
+@@ -609,6 +633,9 @@
  
  impl Machine {
      pub fn detach_offline(&self) -> Result<()> {
@@ -154,7 +158,7 @@ diff --git a/crates/cdsbx/src/machine.rs b/crates/cdsbx/src/machine.rs
          kill_on_close(self.job.as_ref().context("missing worker job")?, false)
      }
      pub fn channel(&mut self) -> Result<&mut Channel> {
-@@ -587,8 +614,13 @@
+@@ -713,8 +740,13 @@
          let sums: BTreeMap<String, String> = serde_json::from_slice(
              &fs::read(self.pack.join("runtime.json")).with_context(|| {
                  format!(
@@ -170,7 +174,7 @@ diff --git a/crates/cdsbx/src/machine.rs b/crates/cdsbx/src/machine.rs
                  )
              })?,
          )?;
-@@ -613,11 +645,11 @@
+@@ -739,11 +771,11 @@
          };
          let image = artifact(&format!("{}.erofs", profile.name()))?;
          Ok(Runtime {
@@ -230,7 +234,7 @@ diff --git a/crates/cdsbx/src/store.rs b/crates/cdsbx/src/store.rs
  }
  
  pub(crate) fn disk(path: &Path, bytes: u64) -> Result<()> {
-@@ -1194,6 +1200,9 @@
+@@ -1320,6 +1326,9 @@
              machine::remove_run(&active.dir)?;
              return Ok(None);
          }
@@ -327,6 +331,133 @@ diff --git a/crates/cdsbx/src/policy/gateway.rs b/crates/cdsbx/src/policy/gatewa
      #[test]
      fn hybrid_local_broker_rejects_unassigned_or_other_processes() -> Result<()> {
          let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+diff --git a/crates/cdsbx/src/policy/log.rs b/crates/cdsbx/src/policy/log.rs
+--- a/crates/cdsbx/src/policy/log.rs
++++ b/crates/cdsbx/src/policy/log.rs
+@@ -1,6 +1,8 @@
+ //! Broker events in `network.log`, plus an optional chained OCSF audit journal.
+ mod audit;
+ mod learn;
++#[cfg(target_os = "macos")]
++mod unified;
+ 
+ pub use audit::verify;
+ pub use learn::learn;
+diff --git a/crates/cdsbx/src/policy/managed.rs b/crates/cdsbx/src/policy/managed.rs
+--- a/crates/cdsbx/src/policy/managed.rs
++++ b/crates/cdsbx/src/policy/managed.rs
+@@ -106,12 +106,17 @@
+         .context("invalid HKLM cdsbx NetworkPolicy")
+ }
+ 
+-#[cfg(not(windows))]
++#[cfg(target_os = "macos")]
++mod mac;
++#[cfg(target_os = "macos")]
++use mac::read;
++
++#[cfg(not(any(windows, target_os = "macos")))]
+ fn read() -> Result<Option<Policy>> {
+     Ok(None)
+ }
+ 
+-#[cfg(any(windows, test))]
++#[cfg(any(windows, target_os = "macos", test))]
+ fn document(text: &str, pin: Option<&str>, signature: Option<&str>) -> Result<Policy> {
+     use anyhow::Context;
+     use base64::{engine::general_purpose::STANDARD, Engine};
+diff --git a/crates/cdsbx/src/policy/upstream.rs b/crates/cdsbx/src/policy/upstream.rs
+--- a/crates/cdsbx/src/policy/upstream.rs
++++ b/crates/cdsbx/src/policy/upstream.rs
+@@ -3,11 +3,18 @@
+ use anyhow::{ensure, Context, Result};
+ use std::net::{IpAddr, SocketAddr, TcpStream};
+ 
++#[cfg(target_os = "macos")]
++mod kerberos;
+ #[cfg(windows)]
++mod roots;
++#[cfg(target_os = "macos")]
++#[path = "upstream/roots_mac.rs"]
+ mod roots;
+ #[cfg(windows)]
+ mod sspi;
+-#[cfg(any(windows, test))]
++#[cfg(target_os = "macos")]
++mod system_mac;
++#[cfg(any(windows, target_os = "macos", test))]
+ mod tunnel;
+ #[cfg(windows)]
+ mod winhttp;
+@@ -46,7 +53,14 @@
+         matches!(auth, None | Some("negotiate" | "ntlm")),
+         "proxy auth must be negotiate or ntlm"
+     );
+-    ensure!(cfg!(windows), "upstream proxying requires Windows");
++    ensure!(
++        cfg!(any(windows, target_os = "macos")),
++        "upstream proxying requires Windows or macOS"
++    );
++    ensure!(
++        cfg!(windows) || auth != Some("ntlm"),
++        "proxy auth ntlm needs Windows and IPsec; use negotiate (Kerberos) on macOS"
++    );
+     Ok(())
+ }
+ 
+@@ -87,7 +101,28 @@
+             Ok((stream, destination.ip()))
+         })
+     }
+-    #[cfg(not(windows))]
++    #[cfg(target_os = "macos")]
++    {
++        let upstream = upstream.to_owned();
++        let host = host.to_owned();
++        let authenticate = auth.is_some();
++        tunnel::bounded(move |deadline| {
++            let (proxy, proxy_port) =
++                system_mac::resolve(&upstream, authenticate, &host, destination, tls)?;
++            let mut stream = tunnel::dial(&proxy, proxy_port, destination, deadline)?;
++            let mut auth = authenticate
++                .then(|| kerberos::for_proxy(&proxy))
++                .transpose()?;
++            tunnel::open(
++                &mut stream,
++                destination,
++                auth.as_mut().map(|a| a as &mut dyn tunnel::Authenticate),
++                deadline,
++            )?;
++            Ok((stream, destination.ip()))
++        })
++    }
++    #[cfg(not(any(windows, target_os = "macos")))]
+     {
+         let _ = (tls, destination);
+         anyhow::bail!("upstream proxying requires Windows")
+@@ -95,11 +130,11 @@
+ }
+ 
+ pub(super) fn enterprise_roots() -> Result<String> {
+-    #[cfg(windows)]
++    #[cfg(any(windows, target_os = "macos"))]
+     {
+         roots::export()
+     }
+-    #[cfg(not(windows))]
++    #[cfg(not(any(windows, target_os = "macos")))]
+     anyhow::bail!("enterprise root export requires Windows")
+ }
+ 
+@@ -128,7 +163,7 @@
+             assert!(check_pac(bad).is_err());
+         }
+         for mode in ["system", "pac:https://proxy.example/corp.pac"] {
+-            assert_eq!(validate(mode, Some("negotiate")).is_ok(), cfg!(windows));
++            assert!(validate(mode, Some("negotiate")).is_ok());
+             assert_eq!(validate(mode, Some("ntlm")).is_ok(), cfg!(windows));
+         }
+     }
 diff --git a/crates/cdsbx/src/policy/inspect/tls.rs b/crates/cdsbx/src/policy/inspect/tls.rs
 --- a/crates/cdsbx/src/policy/inspect/tls.rs
 +++ b/crates/cdsbx/src/policy/inspect/tls.rs
@@ -346,6 +477,22 @@ diff --git a/crates/cdsbx/src/policy/inspect/tls.rs b/crates/cdsbx/src/policy/in
  fn dpapi(_: &[u8], _: bool) -> Result<Zeroizing<Vec<u8>>> {
      anyhow::bail!("HTTPS inspection requires Windows DPAPI")
  }
+diff --git a/crates/cdsbx/src/policy/log/audit.rs b/crates/cdsbx/src/policy/log/audit.rs
+--- a/crates/cdsbx/src/policy/log/audit.rs
++++ b/crates/cdsbx/src/policy/log/audit.rs
+@@ -223,6 +223,12 @@
+         if !cfg!(test) {
+             if let Err(e) = report(line.trim_end()) {
+                 eprintln!("cdsbx proxy: cannot mirror network audit to Windows Event Log: {e}");
++            }
++        }
++        #[cfg(target_os = "macos")]
++        if !cfg!(test) {
++            if let Err(e) = super::unified::report(line.trim_end()) {
++                eprintln!("cdsbx proxy: cannot mirror network audit to the unified log: {e}");
+             }
+         }
+         Ok(())
 diff --git a/crates/cdsbx/src/policy/sets/cache.rs b/crates/cdsbx/src/policy/sets/cache.rs
 --- a/crates/cdsbx/src/policy/sets/cache.rs
 +++ b/crates/cdsbx/src/policy/sets/cache.rs
@@ -360,6 +507,27 @@ diff --git a/crates/cdsbx/src/policy/sets/cache.rs b/crates/cdsbx/src/policy/set
      let lock = File::options()
          .create(true)
          .truncate(false)
+diff --git a/crates/cdsbx/src/policy/upstream/tunnel.rs b/crates/cdsbx/src/policy/upstream/tunnel.rs
+--- a/crates/cdsbx/src/policy/upstream/tunnel.rs
++++ b/crates/cdsbx/src/policy/upstream/tunnel.rs
+@@ -17,7 +17,7 @@
+ 
+ /// WinHTTP, DNS and SSPI are synchronous and do not all honor socket timeouts. Limit the
+ /// number of outstanding calls even if Windows doesn't return before the broker gives up.
+-#[cfg(windows)]
++#[cfg(any(windows, target_os = "macos"))]
+ pub(super) fn bounded<T: Send + 'static>(
+     operation: impl FnOnce(Instant) -> Result<T> + Send + 'static,
+ ) -> Result<T> {
+@@ -45,7 +45,7 @@
+         .context("upstream proxy timed out")?
+ }
+ 
+-#[cfg(windows)]
++#[cfg(any(windows, target_os = "macos"))]
+ pub(super) fn dial(
+     proxy: &str,
+     port: u16,
 diff --git a/crates/cdsbx-init/src/guest.rs b/crates/cdsbx-init/src/guest.rs
 --- a/crates/cdsbx-init/src/guest.rs
 +++ b/crates/cdsbx-init/src/guest.rs
@@ -458,7 +626,7 @@ diff --git a/crates/cdsbx-init/src/guest.rs b/crates/cdsbx-init/src/guest.rs
          if config.format {
              checked(Command::new("mkfs.ext4").args([
                  "-q",
-@@ -552,7 +516,6 @@
+@@ -652,7 +616,6 @@
      }
  }
  
@@ -466,7 +634,7 @@ diff --git a/crates/cdsbx-init/src/guest.rs b/crates/cdsbx-init/src/guest.rs
  fn send(link: &mut Link, msg: Message) -> Result<()> {
      link.send(&msg.encode()?)?;
      Ok(())
-@@ -629,7 +592,7 @@
+@@ -729,7 +692,7 @@
      execs: BTreeMap<u64, Execution>,
      ports: BTreeMap<u64, Forward>,
      paused: bool,
@@ -475,7 +643,7 @@ diff --git a/crates/cdsbx-init/src/guest.rs b/crates/cdsbx-init/src/guest.rs
  }
  
  impl Session {
-@@ -749,33 +712,13 @@
+@@ -860,33 +823,13 @@
                  ensure!(version == ABI, "protocol mismatch");
                  let mut tx = None;
                  if let Some(restore) = &mut self.restore {
@@ -511,7 +679,7 @@ diff --git a/crates/cdsbx-init/src/guest.rs b/crates/cdsbx-init/src/guest.rs
              }
              Message::Setup(cfg) if self.config.is_none() => {
                  setup(&cfg)?;
-@@ -834,11 +777,8 @@
+@@ -945,11 +888,8 @@
      mount("devtmpfs", "/dev")?;
      mount("tmpfs", "/run")?;
      fs::write("/proc/sys/kernel/modules_disabled", "1")?;
@@ -525,7 +693,7 @@ diff --git a/crates/cdsbx-init/src/guest.rs b/crates/cdsbx-init/src/guest.rs
      let mut decoder = Decoder::default();
      let mut session = Session::default();
      loop {
-@@ -848,7 +788,7 @@
+@@ -959,7 +899,7 @@
              revents: 0,
          };
          let fd = |file: Option<&File>| file.map_or(-1, AsRawFd::as_raw_fd);
@@ -534,7 +702,7 @@ diff --git a/crates/cdsbx-init/src/guest.rs b/crates/cdsbx-init/src/guest.rs
          let mut timeout = if session.ports.is_empty() { 1000 } else { 2 };
          let ids = session.execs.keys().copied().collect::<Vec<_>>();
          for exec in session.execs.values() {
-@@ -882,7 +822,7 @@
+@@ -1000,7 +940,7 @@
                  Event::Reset => {
                      session.reset_streams()?;
                      if let Some(restore) = &mut session.restore {
@@ -543,7 +711,7 @@ diff --git a/crates/cdsbx-init/src/guest.rs b/crates/cdsbx-init/src/guest.rs
                      }
                      decoder = Decoder::default();
                      link.acknowledge()?;
-@@ -926,7 +866,7 @@
+@@ -1044,7 +984,7 @@
                  if pid <= 0 {
                      break;
                  }
@@ -552,7 +720,7 @@ diff --git a/crates/cdsbx-init/src/guest.rs b/crates/cdsbx-init/src/guest.rs
                  if session
                      .engine
                      .as_ref()
-@@ -938,3 +878,8 @@
+@@ -1056,3 +996,8 @@
          }
      }
  }

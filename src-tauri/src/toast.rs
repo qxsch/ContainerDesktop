@@ -1,10 +1,50 @@
 //! Notifications for updates and low disk space. On Windows they carry the app's name and icon through the
 //! AppUserModelID that the MSI's Start menu shortcut registers (the bundle identifier), and the update has Update now
-//! and What's new buttons. On macOS they are plain notifications of the app; the window and the menu bar icon offer
-//! the update.
+//! and What's new buttons. On macOS the update has an Update now button, and a click on the notification itself opens
+//! the app at what's new.
 
 use cd_models::{DataDisk, DiskCause, DiskLevel, HOST_DRIVE};
 use tauri::AppHandle;
+
+#[cfg(target_os = "macos")]
+const UPDATE_TYPE: &str = "update";
+
+/// Registers the update's button and what clicks do. Call it once, before the first notification.
+#[cfg(target_os = "macos")]
+pub fn setup(app: &AppHandle) {
+    use tauri_plugin_notification::{Action, ActionType, NotificationExt as _};
+    let center = app.notification();
+    let update = ActionType::builder(UPDATE_TYPE).actions(vec![Action::builder("install", "Update now").build()]).build();
+    let handle = app.clone();
+    let result = center.register_action_types(vec![update]).and_then(|()| {
+        center.on_action(move |performed| {
+            let (app, choice) = (handle.clone(), choice(performed.action_id()));
+            // Only the update has a button.
+            let is_update = choice == Choice::Install || performed.notification().is_some_and(|n| n.action_type_id() == Some(UPDATE_TYPE));
+            // The handler is on a background thread, and windows belong to the main one.
+            let _ = handle.run_on_main_thread(move || if is_update { activated(&app, choice) } else { crate::host::show_main_window(&app) });
+        })
+    });
+    if let Err(e) = result {
+        eprintln!("Cannot offer updates in notifications: {e}");
+    }
+}
+
+/// Runs `show` once macOS knows the user's answer about notifications. Without a request macOS files them silently, and
+/// no banner ever appears. It asks only the first time, when there is something to say; a refusal is respected by macOS
+/// itself, which then keeps the notification out of sight.
+#[cfg(target_os = "macos")]
+fn when_asked(show: impl Fn() + Send + 'static) {
+    use objc2_foundation::{NSBundle, NSError};
+    use objc2_user_notifications::{UNAuthorizationOptions, UNUserNotificationCenter};
+    // The notification center exists only for an app bundle, not for `cargo tauri dev`.
+    if !NSBundle::mainBundle().bundlePath().to_string().ends_with(".app") {
+        return show();
+    }
+    let answered = block2::RcBlock::new(move |_granted: objc2::runtime::Bool, _error: *mut NSError| show());
+    UNUserNotificationCenter::currentNotificationCenter()
+        .requestAuthorizationWithOptions_completionHandler(UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound, &answered);
+}
 
 /// Shows (or replaces) the update notification. Errors are ignored: without a registered
 /// shortcut, for example in a portable copy, Windows has nowhere to show it.
@@ -14,12 +54,11 @@ pub fn show_update(app: &AppHandle, version: &str, current: &str) {
     #[cfg(target_os = "macos")]
     {
         use tauri_plugin_notification::NotificationExt as _;
-        let _ = app
-            .notification()
-            .builder()
-            .title(format!("Container Desktop {version} is available"))
-            .body(format!("You have {current}. Open Container Desktop to update or to see what's new."))
-            .show();
+        let (app, title) = (app.clone(), format!("Container Desktop {version} is available"));
+        let body = format!("You have {current}. Update now, or click to see what's new.");
+        when_asked(move || {
+            let _ = app.notification().builder().title(&title).body(&body).action_type_id(UPDATE_TYPE).show();
+        });
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     let _ = (app, version, current);
@@ -51,7 +90,10 @@ pub fn sync_disk(app: &AppHandle, disk: Option<&DataDisk>) {
             DiskAction::Show { cause, reason, silent } => {
                 // A notification cannot be replaced quietly here, so only a new cause shows one.
                 if !silent {
-                    let _ = app.notification().builder().title(disk_title(cause)).body(reason).show();
+                    let (app, reason) = (app.clone(), reason.to_owned());
+                    when_asked(move || {
+                        let _ = app.notification().builder().title(disk_title(cause)).body(&reason).show();
+                    });
                 }
                 *shown = Some((cause, reason.to_owned()));
             }
@@ -96,6 +138,19 @@ pub fn choice(arguments: &str) -> Choice {
     if arguments == "install" { Choice::Install } else { Choice::Show }
 }
 
+#[cfg(any(windows, target_os = "macos"))]
+fn activated(app: &AppHandle, choice: Choice) {
+    use tauri::Emitter as _;
+    crate::host::show_main_window(app);
+    let _ = app.emit(cd_models::events::UPDATE_PROMPT, ());
+    if choice == Choice::Install {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let _ = crate::update::install(app).await;
+        });
+    }
+}
+
 fn escape(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;")
 }
@@ -129,9 +184,9 @@ fn update_xml(version: &str, current: &str) -> String {
 
 #[cfg(windows)]
 mod imp {
-    use super::{choice, disk_action, disk_xml, update_xml, Choice, DataDisk, DiskAction, DiskCause};
+    use super::{activated, choice, disk_action, disk_xml, update_xml, DataDisk, DiskAction, DiskCause};
     use std::sync::Mutex;
-    use tauri::{AppHandle, Emitter as _};
+    use tauri::AppHandle;
     use windows::core::{Interface as _, HSTRING};
     use windows::Data::Xml::Dom::XmlDocument;
     use windows::Foundation::TypedEventHandler;
@@ -217,16 +272,6 @@ mod imp {
         remove(app, UPDATE)
     }
 
-    fn activated(app: &AppHandle, choice: Choice) {
-        crate::host::show_main_window(app);
-        let _ = app.emit(cd_models::events::UPDATE_PROMPT, ());
-        if choice == Choice::Install {
-            let app = app.clone();
-            tauri::async_runtime::spawn(async move {
-                let _ = crate::update::install(app).await;
-            });
-        }
-    }
 }
 
 #[cfg(test)]

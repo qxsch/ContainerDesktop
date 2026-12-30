@@ -11,6 +11,8 @@ pub mod events;
 pub mod exec;
 pub mod fs;
 pub mod gpu;
+#[cfg(target_os = "macos")]
+pub mod mac_gpu;
 pub mod image_ops;
 pub mod image_pins;
 pub mod insights;
