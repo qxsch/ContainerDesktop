@@ -58,8 +58,12 @@ $editions = @(
         # WSL 2 needs Windows 10 version 2004.
         MinimumOSVersion = '10.0.19041.0'
         # Setup enables Virtual Machine Platform (and Hypervisor Platform on x64) where they are off and then exits
-        # with 3010. winget would report that as a warning, which fails its install validation on a clean machine.
+        # with 3010, which winget would otherwise report as a warning.
         SuccessCodes     = @(3010)
+        # Setup chains the WSL MSI, which installs a service. The MSI is unsigned, so Windows Installer asks for a
+        # second elevation for that package, which a silent install from a non-elevated process cannot grant. winget's
+        # validation installs as a standard user; elevationRequired makes winget start msiexec elevated instead.
+        Elevation        = 'elevationRequired'
         Tags             = 'containers', 'docker', 'docker-compose', 'buildx', 'kubernetes', 'moby', 'wsl', 'cdsbx', 'microvm'
     }
     @{
@@ -188,6 +192,7 @@ $packages = foreach ($edition in $editions) {
         ManifestVersion        = $manifestVersion
     }
     if ($edition.SuccessCodes) { $installer.Insert(5, 'InstallerSuccessCodes', @($edition.SuccessCodes)) }
+    if ($edition.Elevation) { $installer.Insert(4, 'ElevationRequirement', $edition.Elevation) }
     if ($edition.MinimumOSVersion) { $installer.Insert(2, 'MinimumOSVersion', $edition.MinimumOSVersion) }
     $manifests = [ordered]@{
         version       = [ordered]@{
