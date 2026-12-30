@@ -73,8 +73,13 @@ Everything for macOS lives in this directory. The repository's own sources are n
 | OpenVMM NIC with native firewall | TUN `eth0` in the guest; the VMM enforces policy (TCP via vsock 1030, UDP/DNS/ICMP via 1031) | [`vmm/network.swift`](vmm/network.swift), [`.../vz/net.rs`](overlay/crates/cdsbx-init/src/guest/platform/vz/net.rs) |
 | Host interface address check for hybrid brokers | `getifaddrs` | [`vz/interfaces.rs`](overlay/crates/cdsbx/src/vz/interfaces.rs) |
 | TCP owner table check for hybrid brokers | `proc_pidfdinfo` socket attribution of the VMM | [`vz/owner.rs`](overlay/crates/cdsbx/src/vz/owner.rs) |
-| DPAPI | AES-256-GCM with a per-user `protect.key` (0600) in the cdsbx home | [`vz/secret.rs`](overlay/crates/cdsbx/src/vz/secret.rs) |
+| DPAPI | AES-256-GCM with a per-user `protect.key` (0600) in `~/Library/Application Support/cdsbx` | [`vz/secret.rs`](overlay/crates/cdsbx/src/vz/secret.rs) |
 | Credential Manager | Login Keychain generic passwords | [`vz/credential.rs`](overlay/crates/cdsbx/src/vz/credential.rs) |
+| WinHTTP proxies and PAC | The Mac's network settings and PAC through CFNetwork | [`policy/upstream/system_mac.rs`](overlay/crates/cdsbx/src/policy/upstream/system_mac.rs) |
+| SSPI Negotiate | Kerberos through the GSS framework | [`policy/upstream/kerberos.rs`](overlay/crates/cdsbx/src/policy/upstream/kerberos.rs) |
+| `.Enterprise` and `.GroupPolicy` roots | Roots in the admin trust settings | [`policy/upstream/roots_mac.rs`](overlay/crates/cdsbx/src/policy/upstream/roots_mac.rs) |
+| Policy in `HKLM` | Managed preferences for `dev.qxsch.cdsbx` | [`policy/managed/mac.rs`](overlay/crates/cdsbx/src/policy/managed/mac.rs) |
+| Event Log | Unified log | [`policy/log/unified.rs`](overlay/crates/cdsbx/src/policy/log/unified.rs) |
 | Job objects | Owner-pid watch in the VMM | [`vmm/main.swift`](vmm/main.swift) |
 | `%LOCALAPPDATA%\cdsbx` | `~/Library/Application Support/cdsbx` or `CDSBX_HOME` | |
 | x86_64 runtime | arm64 kernel (Apple Containerization config plus cdsbx features), Alpine aarch64 EROFS images | [`scripts/`](scripts), [`versions.json`](versions.json) |
@@ -118,6 +123,7 @@ published, Homebrew installs the package with `brew install qxsch/tap/cdsbx` (`m
 ```sh
 CARGO_TARGET_DIR=target/cdsbx-macos/cargo cargo test --release --manifest-path target/cdsbx-macos/src/Cargo.toml --workspace
 macos/cdsbx/scripts/smoke.sh    # real VMs: run, mounts, warm pool and every network mode
+macos/cdsbx/scripts/vm-tests.sh # real VMs: the tests of crates/cdsbx/tests/whp.rs, written for Windows
 ```
 
 `ports::tests::inbound_open_requires_a_local_accept_and_revoke_closes_the_stream` fails on macOS: it accepts
@@ -163,8 +169,6 @@ Items created this way trust Apple's `security` tool, which cdsbx uses to read t
 
 ## Differences from Windows
 
-- Windows only, all opt-in: corporate upstream proxies (`upstream:`; WinHTTP and SSPI), enterprise root export
-  (`enterpriseRoots`), managed (registry) policy and the Event Log copy of network audit records. A policy that asks
-  for one of them is refused on macOS with a clear error.
+- `auth: ntlm` for upstream proxies is refused with a clear error: it needs Windows and IPsec.
 - A denied TCP connection is reset after the guest connects, rather than dropped; the guest never reaches the
   destination.

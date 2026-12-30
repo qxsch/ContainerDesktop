@@ -330,6 +330,8 @@ pub fn run() {
             let installer_result = update::result_from_args(&std::env::args().collect::<Vec<_>>());
             app.manage(update::Updater::new(app.package_info().version.clone(), installer_result));
             host::setup_tray(app.handle())?;
+            #[cfg(target_os = "macos")]
+            toast::setup(app.handle());
             volumes::setup(app.handle());
             volumes::schedule(app.handle());
             if let (Some(window), Some(theme)) = (app.get_webview_window("main"), host::load_window_theme(app.handle())) {

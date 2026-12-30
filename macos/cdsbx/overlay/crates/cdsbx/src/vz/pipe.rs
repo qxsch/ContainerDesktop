@@ -5,7 +5,7 @@ use super::Endpoint;
 use crate::host::process::{Opened, Process, ProcessRef};
 use anyhow::{ensure, Context, Result};
 use std::{
-    io,
+    io::{self, Read, Write},
     os::{
         fd::AsRawFd,
         unix::{
@@ -14,10 +14,37 @@ use std::{
         },
     },
     path::PathBuf,
-    time::Duration,
 };
 
-pub type Stream = UnixStream;
+/// One end of a connection. Like the nonblocking pipes on Windows, a write takes what fits and returns 0 when the
+/// buffer is full, so that a slow client never blocks the VM's pump. Read only after `readable`.
+pub struct Stream(UnixStream);
+
+impl Stream {
+    fn new(stream: UnixStream) -> io::Result<Self> {
+        stream.set_nonblocking(true)?;
+        Ok(Self(stream))
+    }
+}
+
+impl Read for Stream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl Write for Stream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self.0.write(buf) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(0),
+            result => result,
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 pub fn identity() -> Result<ProcessRef> {
     Ok(ProcessRef::of(std::process::id())?)
@@ -44,11 +71,7 @@ impl Listener {
 
     pub fn accept(&mut self) -> Result<Option<Stream>> {
         match self.listener.accept() {
-            Ok((stream, _)) => {
-                stream.set_nonblocking(false)?;
-                stream.set_write_timeout(Some(Duration::from_secs(45)))?;
-                Ok(Some(stream))
-            }
+            Ok((stream, _)) => Ok(Some(Stream::new(stream)?)),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
             Err(e) => Err(e.into()),
         }
@@ -80,14 +103,40 @@ pub fn connect(endpoint: &Endpoint) -> Result<Stream> {
         pid == endpoint.owner.pid && matches!(Process::open(&endpoint.owner)?, Opened::Running(_)),
         "supervisor process changed"
     );
-    stream.set_write_timeout(Some(Duration::from_secs(45)))?;
-    Ok(stream)
+    Ok(Stream::new(stream)?)
 }
 
 pub fn readable(stream: &Stream) -> io::Result<bool> {
-    let mut poll = libc::pollfd { fd: stream.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    let mut poll = libc::pollfd { fd: stream.0.as_raw_fd(), events: libc::POLLIN, revents: 0 };
     if unsafe { libc::poll(&mut poll, 1, 0) } < 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(poll.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_buffer_takes_nothing_instead_of_blocking() {
+        let (near, mut far) = UnixStream::pair().unwrap();
+        let mut near = Stream::new(near).unwrap();
+        assert!(!readable(&near).unwrap());
+        let chunk = [7; 64 * 1024];
+        let mut sent = 0;
+        loop {
+            match near.write(&chunk).unwrap() {
+                0 => break,
+                n => sent += n,
+            }
+        }
+        assert!(sent > 0);
+        let mut taken = vec![0; sent];
+        far.read_exact(&mut taken).unwrap();
+        assert!(near.write(&chunk).unwrap() > 0);
+        far.write_all(b"x").unwrap();
+        assert!(readable(&near).unwrap());
+        assert_eq!(near.read(&mut [0; 4]).unwrap(), 1);
+    }
 }

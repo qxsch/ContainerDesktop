@@ -183,7 +183,7 @@ fn colorref(hex: &str) -> Option<u32> {
 
 /// Makes the native window follow the app theme: light or dark caption buttons, and on Windows 11
 /// the caption, title text and border in the app's own colours. Windows 10 ignores the colours
-/// and keeps a plain light or dark caption.
+/// and keeps a plain light or dark caption. On macOS the title bar gets the caption's colour.
 pub fn apply_window_theme(window: &tauri::WebviewWindow, theme: &WindowTheme) {
     let native = match theme.mode.as_str() {
         "system" => None,
@@ -191,7 +191,11 @@ pub fn apply_window_theme(window: &tauri::WebviewWindow, theme: &WindowTheme) {
         _ => Some(tauri::Theme::Light),
     };
     let _ = window.set_theme(native);
-    if let Some((r, g, b)) = rgb(&theme.background) {
+    // On macOS the title bar is transparent and shows the window's own colour; the page covers the rest.
+    #[cfg(target_os = "macos")]
+    let _ = window.set_title_bar_style(tauri::TitleBarStyle::Transparent);
+    let background = if cfg!(target_os = "macos") { &theme.caption } else { &theme.background };
+    if let Some((r, g, b)) = rgb(background) {
         let _ = window.set_background_color(Some(tauri::window::Color(r, g, b, 255)));
     }
     #[cfg(windows)]

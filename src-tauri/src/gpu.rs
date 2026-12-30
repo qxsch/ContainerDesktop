@@ -1,7 +1,7 @@
 //! Commands for GPUs: what the engine offers, what an existing container was given, and live measurements.
 //!
 //! Measuring runs only while a window asks for it (`gpu_watch` is a heartbeat), and only on an engine whose report says
-//! a GPU is ready, so machines without GPUs never start anything.
+//! a GPU is ready, so machines without GPUs never start anything. For a Mac's own engine it reads the Mac's GPU instead.
 
 use crate::{err, AppState};
 use cd_engine::gpu::Monitor;
@@ -120,6 +120,17 @@ async fn run(app: AppHandle) {
         }
         if current.is_none() {
             let report = engine.gpu_report(false).await;
+            #[cfg(target_os = "macos")]
+            if report.host {
+                match cd_engine::mac_gpu::sample().await {
+                    Ok(devices) => publish(&app, &engine.endpoint, GpuSnapshot { ts_ms: cd_engine::stats::now_ms(), devices, ..Default::default() }),
+                    Err(e) => {
+                        publish(&app, &engine.endpoint, failed(format!("The Mac's GPU could not be measured: {e}")));
+                        pause = RETRY_AFTER;
+                    }
+                }
+                continue;
+            }
             if !report.ready() {
                 publish(&app, &engine.endpoint, failed(report.summary));
                 pause = RETRY_AFTER;
