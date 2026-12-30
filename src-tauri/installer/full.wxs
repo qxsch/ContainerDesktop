@@ -20,9 +20,10 @@
     <EmbeddedChainer Id="CdInstallWsl" BinarySource="CdWslSetup">NOT Installed AND NOT REMOVE AND NOT CDWSLSERVICE</EmbeddedChainer>
 
     <!-- WSL 2 and cdsbx need separate Windows features even if WSL is installed. Do not initiate a
-         restart in unattended deployments; let Windows Installer report 3010 instead. -->
+         restart in unattended deployments; let Windows Installer report 3010 instead. Both this and the
+         WSL chainer are optional: if they fail, setup still installs the app and logs to cd-wsl-*.log. -->
     <SetProperty Id="REBOOT" Value="ReallySuppress" Before="InstallInitialize" Sequence="execute">NOT REBOOT AND UILevel &lt;= 3</SetProperty>
-    <CustomAction Id="CdEnableFeatures" BinaryKey="CdWslSetup" ExeCommand="enable" Execute="deferred" Impersonate="no" Return="check" />
+    <CustomAction Id="CdEnableFeatures" BinaryKey="CdWslSetup" ExeCommand="enable" Execute="deferred" Impersonate="no" Return="ignore" />
     <CustomAction Id="CdCheckFeatureRestart" BinaryKey="WixCA" DllEntry="WixCheckRebootRequired" Return="check" />
     <InstallExecuteSequence>
       <Custom Action="CdEnableFeatures" Before="InstallFinalize">NOT Installed AND NOT REMOVE</Custom>

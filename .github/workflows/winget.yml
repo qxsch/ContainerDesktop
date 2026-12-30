@@ -23,6 +23,14 @@ on:
         description: Check the Latest release and write its manifests without submitting them
         type: boolean
         default: false
+      package:
+        description: Which edition to submit (both editions' manifests are always written and checked)
+        type: choice
+        options:
+          - both
+          - qxsch.ContainerDesktop
+          - qxsch.ContainerDesktop.UI
+        default: both
 
 permissions:
   contents: read
@@ -110,13 +118,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           WINGET_CREATE_GITHUB_TOKEN: ${{ !inputs.dry_run && secrets.WINGET_TOKEN || '' }}
           DRY_RUN: ${{ inputs.dry_run }}
+          PACKAGE: ${{ inputs.package }}
         run: |
+          $only = if ($env:PACKAGE -and $env:PACKAGE -ne 'both') { @{ Package = $env:PACKAGE } } else { @{} }
           if ($env:DRY_RUN -eq 'true') {
-            ./scripts/winget/submit.ps1 -Manifests target/winget -DryRun
+            ./scripts/winget/submit.ps1 -Manifests target/winget -DryRun @only
             exit
           }
           if (!$env:WINGET_CREATE_GITHUB_TOKEN) {
             Write-Host "::error::The WINGET_TOKEN secret is not set: a classic personal access token with the public_repo scope, for the account that opens the pull requests in microsoft/winget-pkgs."
             exit 1
           }
-          ./scripts/winget/submit.ps1 -Manifests target/winget
+          ./scripts/winget/submit.ps1 -Manifests target/winget @only

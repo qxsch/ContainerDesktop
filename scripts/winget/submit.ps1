@@ -16,13 +16,15 @@
   account when that has no fork yet, and that account authors the pull requests. The lookups in winget-pkgs use gh, with
   GH_TOKEN or gh's login.
 
-  -DryRun does all of that except the submission, and needs no WINGET_CREATE_GITHUB_TOKEN.
+  -DryRun does all of that except the submission, and needs no WINGET_CREATE_GITHUB_TOKEN. -Package limits the
+  submission to the given package identifiers, for example to resubmit one edition.
 
 .EXAMPLE
   $env:WINGET_CREATE_GITHUB_TOKEN = '<token>'; pwsh -File scripts\winget\submit.ps1 -Manifests target\winget
 #>
 param(
     [string]$Manifests = 'target/winget',
+    [string[]]$Package,
     [switch]$DryRun
 )
 $ErrorActionPreference = 'Stop'
@@ -32,6 +34,11 @@ $wingetcreateSha256 = '63d980ba79e97042395bd6eb5992c2db9e01e9e7a8a22958a95c288f2
 
 $packages = @(Get-Content (Join-Path $Manifests 'packages.json') -Raw | ConvertFrom-Json)
 if (!$packages) { throw "No packages in $Manifests\packages.json" }
+if ($Package) {
+    $unknown = @($Package | Where-Object { $_ -notin $packages.id })
+    if ($unknown) { throw "Not in $Manifests\packages.json: $($unknown -join ', ')" }
+    $packages = @($packages | Where-Object id -In $Package)
+}
 if (!$DryRun -and !$env:WINGET_CREATE_GITHUB_TOKEN) {
     throw 'WINGET_CREATE_GITHUB_TOKEN is not set: a classic GitHub personal access token with the public_repo scope'
 }
@@ -76,9 +83,9 @@ function Assert-WingetToken {
 }
 
 $failed = @()
-foreach ($package in $packages) {
-    $id = $package.id
-    $version = $package.version
+foreach ($entry in $packages) {
+    $id = $entry.id
+    $version = $entry.version
     $path = "manifests/$($id.Substring(0, 1).ToLowerInvariant())/$($id.Replace('.', '/'))"
     # Version folders only: qxsch.ContainerDesktop's folder also holds the UI edition's.
     $versions = @(Get-WingetPkgsDirectory $path | Where-Object { $_ -match '^\d' })
@@ -101,7 +108,7 @@ foreach ($package in $packages) {
         continue
     }
     $title = if ($versions) { "New version: $id version $version" } else { "New package: $id version $version" }
-    $dir = Join-Path $Manifests $package.path
+    $dir = Join-Path $Manifests $entry.path
     if (!(Test-Path -LiteralPath $dir -PathType Container)) { throw "The manifests of $id $version are missing in $dir" }
     if ($DryRun) {
         Write-Summary "- ${id} ${version}: would submit ""$title"" (dry run)"
