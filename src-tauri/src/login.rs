@@ -62,7 +62,8 @@ fn configure(enabled: Option<bool>) -> Result<bool, String> {
     unsafe {
         let service = SMAppService::mainAppService();
         match (enabled, service.status()) {
-            (Some(true), Status::NotRegistered) => service.registerAndReturnError().map_err(crate::err)?,
+            // macOS says "not found" about an app that was never registered, not only about a broken one.
+            (Some(true), Status::NotRegistered | Status::NotFound) => service.registerAndReturnError().map_err(crate::err)?,
             (Some(false), Status::Enabled | Status::RequiresApproval) => service.unregisterAndReturnError().map_err(crate::err)?,
             _ => {}
         }
@@ -72,6 +73,7 @@ fn configure(enabled: Option<bool>) -> Result<bool, String> {
                 Err("Allow Container Desktop in System Settings > General > Login Items.".into())
             }
             Status::NotRegistered | Status::RequiresApproval => Ok(false),
+            Status::NotFound if enabled != Some(true) => Ok(false),
             _ => Err("Could not find the login item. Run the signed Container Desktop app from Applications.".into()),
         }
     }
