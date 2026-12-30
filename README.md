@@ -177,6 +177,8 @@ The app updates itself either way; Homebrew will only install it. A release buil
 - **Other processors.** With Rosetta installed (`softwareupdate --install-rosetta`), `linux/amd64` containers and builds run on Apple silicon. QEMU, which the VM installs once in the background, adds `arm`, `arm64` (on Intel Macs), `riscv64`, `ppc64le` and `s390x`.
 - **Limits.** Memory and CPUs of the VM are set on the Resources page; "Automatic" is half the CPUs and a quarter of the memory (2 to 8 GiB). Quitting the app stops the VM, and with it the containers.
 
+**Notifications** about updates and low disk space need your permission; macOS asks for it the first time there is one. The update notification has an **Update now** button, and a click on it opens what's new.
+
 **Updates** work as on Windows, with the disk image of the Mac's processor and edition: the app downloads it to its cache folder, checks its size and SHA-256 against the release, quits, and a helper copies the new app over the installed one and starts it again. When the app's folder is not writable without an administrator, the disk image opens in the Finder instead so you can drag the app to Applications.
 
 **Build it.** The UI edition needs only `cargo tauri build`, which makes `target/release/bundle/dmg/*.dmg` (Tauri picks up `src-tauri/tauri.macos.conf.json` on a Mac). The full edition needs its tools in `backend/dist-macos` first:
@@ -373,6 +375,8 @@ Open **Terminal** on a running Linux container. If the container has no shell, t
 
 **Overview** checks the connected Linux engine for NVIDIA support. The engine needs a compatible GPU, driver and NVIDIA Container Toolkit or CDI configuration; none of these are installed by the app. Support is not guaranteed on the built-in Alpine engine. If a runtime is detected, or you choose **Check for a GPU**, the app tests `nvidia-smi` in a temporary BusyBox container. **More options > GPU** defaults to none. Select all devices, a count or specific GPUs. Changes require recreation; custom device configurations are retained rather than overwritten.
 
+On a Mac, **Overview** shows the Mac's own GPU instead when the engine runs on the same Mac: its load and the memory in use, for all apps together. macOS reports no temperature or power without administrator rights. Linux containers cannot use Apple's GPU, because macOS gives virtual machines no access to it; run AI models on the Mac itself and call them from containers through `host.docker.internal`. A remote engine with an NVIDIA GPU works as described above.
+
 GPU utilization and memory are **whole-device readings**, including other applications such as those running on the Windows host under WSL 2. **Given to** lists up to four running containers per GPU, not a ranking by usage. A hidden helper samples every two seconds while a GPU view is active. A container's **Stats** tab only shows a device chart for an unambiguous, exclusive container assignment; shared devices are explained rather than counted more than once.
 
 ## Azure site-to-site networks (experimental)
@@ -461,7 +465,7 @@ docs             cdsbx guide (cdsbx.md); docs/img holds the README screenshots (
 ## Not built yet
 
 - Full edition: `host.docker.internal` for Windows services that listen on `127.0.0.1` only, and in WSL's mirrored networking mode
-- macOS: notarized builds, and the update notification's Update now button (the window and the menu bar offer the update)
+- macOS: notarized builds
 
 ## License
 

@@ -52,6 +52,16 @@ Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='cdsbx'; Id=
 
 Event Log delivery is best effort. A Windows reporting error does not invalidate the JSON Lines journal.
 
+### macOS unified log
+
+On macOS the gateway submits each committed line to the unified log, from the process `cdsbx` or `containerdesktop`. macOS cuts messages at about 1000 bytes, so a longer line arrives in parts that start with `[number/parts id] `; the `id` is the start of the line's `hash`. Join the parts of one `id` in order to get the line back.
+
+```sh
+log show --last 1h --style ndjson --predicate 'process IN {"cdsbx", "containerdesktop"} AND (eventMessage BEGINSWITH "{" OR eventMessage BEGINSWITH "[")'
+```
+
+Delivery is best effort here too.
+
 ## Integrity and retention
 
 Run `cdsbx network verify NAME` or call `Host::verify_network_audit(name)`.

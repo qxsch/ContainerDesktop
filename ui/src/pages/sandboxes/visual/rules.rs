@@ -18,11 +18,15 @@ const UPSTREAM: [Choice<&str>; 3] = [
     ("system", "System", "The Windows proxy settings"),
     ("pac", "PAC file", "A specific proxy auto-config file"),
 ];
+const MAC_UPSTREAM: [Choice<&str>; 3] = [UPSTREAM[0], ("system", "System", "The proxy in the Mac's network settings"), UPSTREAM[2]];
 const AUTH: [Choice<&str>; 3] = [
     ("", "None", "An unauthenticated proxy"),
     ("negotiate", "Negotiate", "Kerberos via the Windows account; needs a static machine WinHTTP proxy"),
     ("ntlm", "NTLM", "Only over an authenticated, encrypted IPsec connection to the proxy"),
 ];
+/// NTLM needs Windows and IPsec; cdsbx refuses it on macOS.
+const MAC_AUTH: [Choice<&str>; 2] =
+    [AUTH[0], ("negotiate", "Kerberos", "Your Kerberos ticket; needs a fixed proxy in the Mac's network settings")];
 const DEFAULT: [Choice<&str>; 2] = [
     ("deny", "Deny", "Only what the rules grant"),
     ("allow", "Allow", "Everything except what the rules deny"),
@@ -177,9 +181,6 @@ fn hybrid_options(cx: Ctx) -> impl IntoView {
     let transparent = ed.memo(|r| r.policy.transparent);
     let roots = ed.memo(|r| r.policy.enterprise_roots);
     let audit_log = ed.memo(|r| r.policy.audit_log);
-    // cdsbx refuses both on macOS, so there they appear only when the YAML already asks for them.
-    let show_upstream = Memo::new(move |_| !is_mac() || !upstream.get().is_empty());
-    let show_roots = Memo::new(move |_| !is_mac() || roots.get());
     view! {
         <div class="vpolicy-opts">
             <div class="field"><span class="field-label">"Unmatched traffic"</span>
@@ -203,15 +204,15 @@ fn hybrid_options(cx: Ctx) -> impl IntoView {
                     })}
                 </div>
             </div>
-            {move || show_upstream.get().then(|| view! {<div class="field"><span class="field-label">"Upstream"</span>
+            <div class="field"><span class="field-label">"Upstream"</span>
                 <div class="vline">
-                    {seg("Upstream", &UPSTREAM, upstream, off, move |v| ed.set(|r| {
+                    {seg("Upstream", if is_mac() { &MAC_UPSTREAM } else { &UPSTREAM }, upstream, off, move |v| ed.set(|r| {
                         r.policy.upstream = if v == "pac" { "pac:https://".into() } else { v.into() };
                         if v.is_empty() { r.policy.auth.clear() }
                     }))}
                     {move || (!upstream.get().is_empty()).then(|| view! {
                         <span class="vlabel">"Auth"</span>
-                        {seg("Proxy authentication", &AUTH, auth, off, move |v| ed.set(|r| r.policy.auth = v.into()))}
+                        {seg("Proxy authentication", if is_mac() { &MAC_AUTH[..] } else { &AUTH[..] }, auth, off, move |v| ed.set(|r| r.policy.auth = v.into()))}
                     })}
                 </div>
                 {move || (upstream.get() == "pac").then(|| view! {
@@ -219,15 +220,16 @@ fn hybrid_options(cx: Ctx) -> impl IntoView {
                         aria-label="PAC file URL" prop:value=move || pac.get()
                         on:input=move |ev| { let v = event_target_value(&ev); ed.set(|r| r.policy.upstream = format!("pac:{}", v.trim())) }/>
                 })}
-            </div>})}
+            </div>
         </div>
         <div class="grant-grid three">
             {flag(ed, "zap", "Transparent", "Apps without proxy settings",
                 "Apps and Docker containers use ordinary DNS and TCP through the broker; selects Policy DNS",
                 transparent, |p, on| { p.transparent = on; if on { p.dns = "policy".into() } })}
-            {move || show_roots.get().then(|| flag(ed, "shield", "Enterprise roots", "Trust the organization's CAs",
-                "Adds the Windows enterprise and group policy root certificates to the guest",
-                roots, |p, on| p.enterprise_roots = on))}
+            {flag(ed, "shield", "Enterprise roots", "Trust the organization's CAs",
+                if is_mac() { "Adds the root certificates that an administrator or device management trusts on this Mac to the guest" }
+                else { "Adds the Windows enterprise and group policy root certificates to the guest" },
+                roots, |p, on| p.enterprise_roots = on)}
             {flag(ed, "file", "Audit log", "Chained journal of decisions",
                 "Records broker and firewall decisions for named sandboxes; does not relax enforcement",
                 audit_log, |p, on| p.audit_log = on)}

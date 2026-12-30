@@ -1,6 +1,6 @@
 # Corporate proxies and enterprise roots in cdsbx
 
-These are independent opt-ins for [hybrid network policies](cdsbx-firewall.md) on Windows. They grant no destinations by themselves. For example, to require a corporate proxy for one HTTPS site:
+These are independent opt-ins for [hybrid network policies](cdsbx-firewall.md). The sections below describe Windows; [macOS](#macos) lists what differs there. They grant no destinations by themselves. For example, to require a corporate proxy for one HTTPS site:
 
 ```yaml
 network:
@@ -38,3 +38,12 @@ Each `407` needs one `Content-Length` (0–65536 bytes); chunked challenges and 
 `enterpriseRoots: true` adds eligible public certificates from the Windows **Local Machine → Trusted Root Certification Authorities** physical stores `.Enterprise` and `.GroupPolicy`. The broker opens them read-only, checks self-signed CA status, validity and Windows TLS trust using cached data, and exports deduplicated PEM certificates. It does not export private keys, personal certificates, the default public root collection or the current user's roots. No eligible roots or a bundle above 180,000 bytes is an error, not a partial import.
 
 This broadens trust for guest programs that use the guest system CA bundle. Programs with a separate trust store or certificate pinning may still reject intercepted TLS. The export is a snapshot, not a live copy of Windows trust policy or revocation settings. Restart the sandbox after changes.
+
+## macOS
+
+The rules are the same: no direct fallback, numeric CONNECT, HTTP proxies only and an eight-second deadline. The sources differ:
+
+- **`system`** reads the proxy settings of the Mac's active network service (System Settings > Network > Details > Proxies, or a device management profile): the web proxy for the protocol first, then a PAC file, then automatic discovery. An entry under "Bypass proxy settings" that matches the name or the address denies the request. macOS evaluates PAC files in a separate process.
+- **`auth: negotiate`** uses Kerberos through Apple's GSS framework, with the ticket the user already has from `kinit`, Ticket Viewer or the Kerberos single sign-on extension. The proxy must be the static one in those settings, by DNS name. macOS has no separate machine and user proxy settings: changing them needs an administrator or a profile. A second challenge is refused, so there is no way to fall back to NTLM.
+- **`auth: ntlm`** is refused. It depends on Windows reporting an authenticated IPsec connection, which macOS does not offer to apps.
+- **`enterpriseRoots: true`** exports the root certificates that an administrator or a device management profile trusts for TLS on this Mac (the admin trust settings), unless the user distrusts them. Apple's own roots, the user's roots and roots trusted only for other uses are left out.
