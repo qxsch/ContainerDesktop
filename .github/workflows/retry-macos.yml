@@ -10,7 +10,7 @@ name: Retry interrupted jobs
 on:
   workflow_run:
     # The last two are the names of releases up to 0.20.2.
-    workflows: [CI, Release Windows, Release macOS, homebrew, Release, cdsbx for macOS]
+    workflows: [CI, Release Windows, Release macOS, Release, cdsbx for macOS]
     types: [completed]
 
 permissions:

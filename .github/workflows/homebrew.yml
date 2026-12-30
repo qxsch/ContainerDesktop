@@ -37,8 +37,8 @@ env:
 jobs:
   homebrew:
     name: Update the Homebrew tap
-    # Intel Macs are free when Apple silicon ones are not; retry-macos.yml starts the second attempt.
-    runs-on: ${{ github.run_attempt == 1 && 'macos-latest' || 'macos-15-intel' }}
+    # Homebrew checks packages for macOS on Linux too, where nobody waits for a runner.
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -81,6 +81,7 @@ jobs:
       - name: Check them with brew style and brew audit
         run: |
           set -euo pipefail
+          eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
           brew tap-new --no-git local/check > /dev/null
           check=$(brew --repository local/check)
           names=()
@@ -94,11 +95,13 @@ jobs:
           done
           brew trust local/check > /dev/null 2>&1 || true
           brew style "$check"
+          # Without a macOS version, brew on Linux asks for a package list that does not exist.
+          mac=(--os=tahoe --arch=arm)
           for name in ${names[@]+"${names[@]}"}; do
             if [ "${name%%:*}" = Casks ]; then
-              brew audit --strict --cask "local/check/${name#*:}"
+              brew audit --strict "${mac[@]}" --cask "local/check/${name#*:}"
             else
-              brew audit --strict --formula "local/check/${name#*:}"
+              brew audit --strict "${mac[@]}" --formula "local/check/${name#*:}"
             fi
           done
 
