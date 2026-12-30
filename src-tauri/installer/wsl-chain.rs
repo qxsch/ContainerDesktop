@@ -1,5 +1,7 @@
 //! Embedded only in the full MSI. Windows Installer runs this as a deferred feature action
 //! and, when the WSL service is absent, as the owner of the multi-package transaction.
+//! Both steps are optional: when one fails, setup still installs the app, which offers to
+//! install WSL itself (see docs/cdsbx.md for Windows Hypervisor Platform).
 #![windows_subsystem = "windows"]
 
 #[cfg(not(windows))]
@@ -9,17 +11,8 @@ fn main() {
 
 #[cfg(windows)]
 fn main() {
-    use std::io::Write;
     if let Err(error) = setup::run() {
-        // A chainer has no MSI session handle for MsiProcessMessage.
-        if let Ok(mut file) = tempfile::Builder::new()
-            .prefix("cd-wsl-")
-            .suffix(".log")
-            .tempfile()
-        {
-            let _ = writeln!(file, "{error:#}");
-            let _ = file.keep();
-        }
+        setup::log(&error);
         std::process::exit(1603);
     }
 }
@@ -123,16 +116,34 @@ mod setup {
         Ok(())
     }
 
+    /// Records why an optional step was skipped. A chainer has no MSI session handle for
+    /// MsiProcessMessage, so this goes to a cd-wsl-*.log file in the temp folder.
+    pub fn log(error: &anyhow::Error) {
+        use std::io::Write;
+        if let Ok(mut file) = tempfile::Builder::new()
+            .prefix("cd-wsl-")
+            .suffix(".log")
+            .tempfile()
+        {
+            let _ = writeln!(file, "{error:#}");
+            let _ = file.keep();
+        }
+    }
+
     pub fn run() -> Result<()> {
         let arg = std::env::args()
             .nth(1)
             .context("Missing installer argument")?;
         if arg == "enable" {
-            if platform_status(include_str!("enable-features.ps1"))? {
-                // WiX 3's WcaDeferredActionRequiresReboot protocol. Only an immediate action
-                // can set MSI's reboot mode; returning 3010 from a deferred EXE fails setup.
-                let atom = unsafe { GlobalAddAtomW(w!("WcaDeferredActionRequiresReboot")) };
-                ensure!(atom != 0, "Cannot signal a pending restart");
+            match platform_status(include_str!("enable-features.ps1")) {
+                Ok(true) => {
+                    // WiX 3's WcaDeferredActionRequiresReboot protocol. Only an immediate action
+                    // can set MSI's reboot mode; returning 3010 from a deferred EXE fails setup.
+                    let atom = unsafe { GlobalAddAtomW(w!("WcaDeferredActionRequiresReboot")) };
+                    ensure!(atom != 0, "Cannot signal a pending restart");
+                }
+                Ok(false) => {}
+                Err(error) => log(&error.context("Windows features were left unchanged")),
             }
             return Ok(());
         }
@@ -140,15 +151,12 @@ mod setup {
         let mut event = std::ptr::null_mut();
         let joined = unsafe { MsiJoinTransaction(arg.parse()?, 0, &mut event) };
         ensure!(joined == 0, "Cannot join MSI transaction: {joined}");
-        let result = install_wsl();
-        let state = if result.is_ok() {
-            MSITRANSACTIONSTATE_COMMIT
-        } else {
-            MSITRANSACTIONSTATE_ROLLBACK
-        };
-        let ended = unsafe { MsiEndTransaction(state) };
+        // A failed WSL package has already rolled itself back; commit the app regardless.
+        if let Err(error) = install_wsl() {
+            log(&error.context("WSL was not installed"));
+        }
+        let ended = unsafe { MsiEndTransaction(MSITRANSACTIONSTATE_COMMIT) };
         unsafe { CloseHandle(event) };
-        result?;
         ensure!(ended == 0, "Cannot commit MSI transaction: {ended}");
         Ok(())
     }
