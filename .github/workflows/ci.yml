@@ -79,10 +79,54 @@ jobs:
           if ($built.Count -ne 1) { throw "Expected one MSI, found: $($built.Name -join ', ')" }
           ./scripts/check-arm64-msi.ps1 -Path $built[0].FullName -Edition full
 
+  # GitHub's Macs are often busy, so the Mac tests run only when they can tell something new.
+  changes:
+    name: Mac tests needed
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: read
+    outputs:
+      macos: ${{ steps.decide.outputs.macos }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - id: decide
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          decide() { echo "$2"; echo "macos=$1" >> "$GITHUB_OUTPUT"; exit 0; }
+          case $EVENT in
+            pull_request) base=HEAD^1 ;;
+            push) base=$BEFORE ;;
+            *) decide true "Started by hand" ;;
+          esac
+          git cat-file -e "$base^{commit}" 2>/dev/null || decide true "Nothing to compare with"
+          # What the Mac tests and builds never read. The tests do read docs/cdsbx*.md.
+          windows='^(README|PRIVACY)\.md$|^docs/img/|^scripts/([^/]*\.ps1|winget/.*|cdsbx/.*)$|^src-tauri/installer/'
+          windows+='|^\.github/actions/setup-windows/|^\.github/workflows/(homebrew|pins|prepare-release|release-windows|retry-macos|winget)\.yml$'
+          files=$(git diff --name-only "$base" HEAD | grep -vE "$windows" || true)
+          [ -n "$files" ] || decide false "Only files that do not matter on macOS changed"
+          # A merge whose result is exactly what the pull request tested needs no second run.
+          if [ "$EVENT" = push ] && merged=$(git rev-parse -q --verify HEAD^2) && git diff --quiet HEAD "$merged"; then
+            passed=$(gh api "repos/$GITHUB_REPOSITORY/commits/$merged/check-runs?per_page=100" \
+              --jq '[.check_runs[] | select(.name == "Tests (macOS)" and .conclusion == "success")] | length')
+            [ "$passed" = 0 ] || decide false "The pull request passed the Mac tests with the same files"
+          fi
+          decide true "Changed: $(head -5 <<<"$files" | paste -sd ' ' -)"
+
   # The macOS editions: the same code, with the Lima backend of the full edition instead of WSL.
   macos:
     name: Tests (macOS)
-    runs-on: macos-latest
+    needs: changes
+    if: ${{ needs.changes.outputs.macos == 'true' }}
+    # Intel Macs are slower, but free when Apple silicon ones are not.
+    runs-on: ${{ github.run_attempt == 1 && 'macos-latest' || 'macos-15-intel' }}
     steps:
       - uses: actions/checkout@v4
 
