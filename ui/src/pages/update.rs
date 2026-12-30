@@ -189,9 +189,15 @@ pub fn UpdateDialog() -> impl IntoView {
                         })}
                         <div class="release-notes">{notes}</div>
                         <p class="update-how">{if crate::platform::is_mac() {
-                            "The disk image comes from the GitHub release and is checked against the SHA-256 checksum published with it. Container Desktop then closes, replaces itself with the new version and starts again. Running containers keep running."
+                            "The disk image comes from the GitHub release and is checked against the SHA-256 checksum published with it. Container Desktop then closes, replaces itself with the new version and starts again."
                         } else {
-                            "The installer comes from the GitHub release and is checked against the SHA-256 checksum published with it. Container Desktop then closes, Windows asks for permission to install, and the app starts again when the update is done. Running containers keep running."
+                            "The installer comes from the GitHub release and is checked against the SHA-256 checksum published with it. Container Desktop then closes, Windows asks for permission to install, and the app starts again when the update is done."
+                        }}
+                        // Quitting the app stops its own engine; engines of other apps are not touched.
+                        {move || if store.rd.with(|r| r.kind == BackendKind::Bundled) {
+                            " The built-in engine restarts too: its containers stop, and those with a restart policy start again."
+                        } else {
+                            " Running containers keep running."
                         }}</p>
                     </div>
                     <div class="modal-actions pad">
