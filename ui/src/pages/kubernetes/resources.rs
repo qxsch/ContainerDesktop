@@ -1,4 +1,5 @@
 use super::*;
+use crate::editor::{Schema, YamlEditor, KUBERNETES};
 use crate::pages::terminal::{TerminalTarget, TerminalView};
 use std::collections::{BTreeMap, HashMap};
 
@@ -283,8 +284,14 @@ pub(super) fn ManifestEditor(initial: String, #[prop(optional)] target: Option<K
             } else {
                 "Preview validates on the Container Desktop cluster without saving. Apply writes all documents; partial updates are possible."
             }}</p>
-            <textarea class="input area yaml" rows="16" spellcheck="false" placeholder="Paste Kubernetes manifests here (kubectl apply -f -)"
-                disabled=move || busy.get() prop:value=move || yaml.get() on:input=move |ev| change(event_target_value(&ev))></textarea>
+            <YamlEditor
+                value=yaml
+                on_change=move |text: String| change(text)
+                schema={&KUBERNETES as &'static dyn Schema}
+                label="Kubernetes manifest"
+                placeholder="Paste Kubernetes manifests here (kubectl apply -f -)"
+                disabled=busy
+                rows=16/>
             {move || result.get().map(|r| match r {
                 Ok(text) => view! { <pre class="pre kube-result ok">{text}</pre> }.into_any(),
                 Err(e) => view! { <pre class="pre kube-result bad">{e}</pre> }.into_any(),

@@ -118,14 +118,25 @@ fn objects() -> Vec<Value> {
         objects.push(json!({"apiVersion":version, "kind":kind, "metadata":meta, "spec":spec}));
     };
     for p in overview.pods {
-        add("Pod", p.namespace, p.name, json!({"nodeName":p.node, "containers":[{"name":p.containers.first()}]}));
+        let image = overview
+            .deployments
+            .iter()
+            .find(|d| d.namespace == p.namespace && p.containers.first() == Some(&d.name))
+            .and_then(|d| d.images.first().cloned())
+            .unwrap_or_else(|| "registry.k8s.io/pause:3.10".to_owned());
+        add("Pod", p.namespace, p.name, json!({"nodeName":p.node, "containers":[{"name":p.containers.first(), "image":image}]}));
     }
     for d in overview.deployments {
+        let labels = json!({"app": d.name});
         add(
             "Deployment",
             d.namespace,
             d.name,
-            json!({"replicas":d.desired, "template":{"spec":{"containers":[{"name":"web","image":d.images.first()}]}}}),
+            json!({
+                "replicas":d.desired,
+                "selector":{"matchLabels":labels},
+                "template":{"metadata":{"labels":labels}, "spec":{"containers":[{"name":"web","image":d.images.first()}]}}
+            }),
         );
     }
     for s in overview.services {

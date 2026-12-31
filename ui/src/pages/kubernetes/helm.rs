@@ -1,4 +1,5 @@
 use super::*;
+use crate::editor::YamlEditor;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -300,9 +301,15 @@ fn ChartDialog(chart: HelmChart, namespace: String) -> impl IntoView {
                             <input class="input" prop:value=move || version.get() on:input=move |ev| version.set(event_target_value(&ev))/>
                         </label>
                     </div>
-                    <label class="field"><span class="field-label">"Values (optional YAML overrides)"</span>
-                        <textarea class="input area" rows="8" spellcheck="false" placeholder="replicaCount: 2" on:input=move |ev| values.set(event_target_value(&ev))></textarea>
-                    </label>
+                    <div class="field">
+                        <span class="field-label" id="helm-values-label">"Values (optional YAML overrides)"</span>
+                        <YamlEditor
+                            value=values
+                            on_change=move |text: String| values.set(text)
+                            labelled_by="helm-values-label"
+                            placeholder="replicaCount: 2"
+                            rows=8/>
+                    </div>
                     <span class="muted">"Only install trusted charts. Helm stores values in the cluster; avoid entering credentials."</span>
                     {move || (!helm.error.get().is_empty()).then(|| view! { <div class="form-error">{helm.error.get()}</div> })}
                 </div>

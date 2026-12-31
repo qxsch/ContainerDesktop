@@ -4,6 +4,7 @@
 use crate::api;
 use crate::components::*;
 use crate::data;
+use crate::editor::{Schema, YamlEditor, COMPOSE};
 use crate::fmt;
 use crate::pages::logs::{LogSource, LogViewer};
 use crate::pages::ops::{op_strip, OperationPanel};
@@ -702,8 +703,14 @@ fn DeployForm() -> impl IntoView {
                             {move || if written.get() {
                                 view! {
                                     <div class="field">
-                                        <label class="field-label">"compose.yaml"</label>
-                                        <textarea class="input area mono deploy-yaml" rows="12" spellcheck="false" placeholder=SAMPLE prop:value=move || yaml.get() on:input=move |ev| { yaml.set(event_target_value(&ev)); changed(); }></textarea>
+                                        <label class="field-label" id="deploy-yaml-label">"compose.yaml"</label>
+                                        <YamlEditor
+                                            value=yaml
+                                            on_change=move |text: String| { yaml.set(text); changed(); }
+                                            schema={&COMPOSE as &'static dyn Schema}
+                                            labelled_by="deploy-yaml-label"
+                                            placeholder=SAMPLE
+                                            rows=12/>
                                         <div class="field-hint">"Saved in the app's data folder; relative paths in it start from there."</div>
                                     </div>
                                 }.into_any()
