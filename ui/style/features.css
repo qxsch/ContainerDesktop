@@ -4,6 +4,14 @@
 .nav-badge:empty { display: none; }
 
 .vm-fields { border: 0; margin: 0; padding: 0; min-width: 0; }
+.vm-folder {
+  display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr) 124px auto;
+  align-items: end; gap: 8px; margin-top: 12px;
+}
+@media (max-width: 650px) {
+  .vm-folder { grid-template-columns: minmax(0, 1fr) 124px auto; }
+  .vm-folder .grant-folder { grid-column: 1 / -1; }
+}
 .vm-toolbar { gap: 10px; flex-wrap: wrap; margin-bottom: 16px; }
 .vm-agent { border-top: 1px solid var(--border); margin-top: 18px; padding-top: 18px; }
 .vm-agent p { margin: 10px 0; overflow-wrap: anywhere; }

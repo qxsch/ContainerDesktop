@@ -20,6 +20,7 @@ fn sample() -> Demo {
         ("shop-ci", "docker", 4, 8192, 32768, "Rules"),
         ("docs-preview", "dev", 2, 2048, 8192, "Allowlist"),
         ("agent-dev", "dev", 2, 4096, 8192, "Allowlist"),
+        ("shared-dev", "dev", 2, 2048, 8192, "Offline"),
     ]
     .map(|(name, parent, cpus, memory_mib, disk_mib, network)| Item {
         name: name.into(),
@@ -39,7 +40,11 @@ fn sample() -> Demo {
         job_profile_id:(name!="docs-preview").then(||format!("demo-{name}")),
         command:if name=="agent-dev" {vec!["copilot".into(),"--allow-all-tools".into()]} else {vec![]},
         agent:(name=="agent-dev").then(||"GitHub Copilot CLI".into()),
-        live_mounts:if name=="agent-dev" {LiveMounts::ReadOnly} else {LiveMounts::Deny},
+        live_mounts:match name {
+            "agent-dev" => LiveMounts::ReadOnly,
+            "shared-dev" => LiveMounts::ReadWrite,
+            _ => LiveMounts::Deny,
+        },
         mcp_servers:if name=="agent-dev" {vec!["repo".into()]} else {vec![]},
         ..Item::default()
     })
@@ -60,12 +65,16 @@ fn sample() -> Demo {
         state: state.into(),
         workspace: workspace.into(),
         managed: name == "mcp-shop",
-        details: match name {
-            "agent-review" => format!("{}\n{}", profiles[index].details, r"C:\src\shop -> /workspace (read only)"),
-            "db-migration" => format!("{}\n{}", profiles[index].details, r"C:\data\ledger -> /data (writable)"),
-            _ => profiles[index].details.clone(),
+        mounts: match name {
+            "agent-review" => vec![FolderMount { host: r"C:\src\shop".into(), guest: "/workspace".into(), writable: false }],
+            "db-migration" => vec![FolderMount { host: r"C:\data\ledger".into(), guest: "/data".into(), writable: true }],
+            _ => Vec::new(),
         },
         ..profiles[index].clone()
+    })
+    .map(|mut vm| {
+        append_mounts(&mut vm.details, &vm.mounts);
+        vm
     })
     .to_vec();
     Demo {
@@ -77,6 +86,7 @@ fn sample() -> Demo {
             sandboxes,
         },
         options: BTreeMap::from([
+            ("shared-dev".into(), "runtime:\n  liveMounts: read-write".into()),
             (
                 "shop-ci".into(),
                 SHOP_CI.into(),
@@ -132,13 +142,19 @@ mcpServers:
     args: [--stdio]
 requiredHttps: [api.githubcopilot.com]";
 
+fn append_mounts(details: &mut String, mounts: &[FolderMount]) {
+    for mount in mounts {
+        details.push('\n');
+        details.push_str(&mount.description());
+    }
+}
+
 fn workflows(vm: &Item, instance: bool) -> Workflows {
-    let mounts = if instance { crate::pages::sandboxes::live_mounts(&vm.details) } else { Vec::new() };
     Workflows::evaluate(Traits {
         agent: vm.agent.is_some(),
         command: !vm.command.is_empty(),
-        mounts: !mounts.is_empty(),
-        writable_mounts: mounts.iter().any(|(_, _, writable)| *writable),
+        mounts: !vm.mounts.is_empty(),
+        writable_mounts: vm.mounts.iter().any(|m| m.writable),
         live_mounts: vm.live_mounts,
         ports: vm.details.contains("Publishes port"),
         workspace: instance && !vm.workspace.is_empty(),
@@ -493,7 +509,26 @@ pub fn handle(cmd: &str, args: Value) -> Result<String, String> {
                     return Err("Name already used or original missing".into());
                 }
                 let resolved = draft.options.as_deref().map(|options| effective(options, &base)).transpose()?;
+                let idle_pause = draft.idle_pause.unwrap_or_else(||old.and_then(|i|rows[i].idle_pause));
+                if !profile {
+                    draft.validate_instance(base.live_mounts, idle_pause)?;
+                    for m in &draft.mounts {
+                        let bytes = m.host.as_bytes();
+                        if !m.host.starts_with('/') && !matches!(bytes, [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic()) {
+                            return Err("Enter an absolute host folder path".into());
+                        }
+                    }
+                }
+                let mounts = old.map(|i|rows[i].mounts.clone()).unwrap_or(draft.mounts);
                 if approval.is_none() {
+                    let mut details = base.details.clone();
+                    append_mounts(&mut details, &mounts);
+                    if let Some(s) = idle_pause {
+                        details.push_str(&format!("\nPause after {s}s idle"));
+                    }
+                    if let Some(s) = draft.idle_stop {
+                        details.push_str(&format!("\nStop after {s}s idle"));
+                    }
                     return ok(Review {
                         approval: "demo".into(),
                         text: format!(
@@ -503,7 +538,7 @@ pub fn handle(cmd: &str, args: Value) -> Result<String, String> {
                             draft.cpus,
                             draft.memory_mib,
                             draft.disk_mib,
-                            base.details,
+                            details,
                             draft.options.unwrap_or_default()
                         ),
                         ..Review::default()
@@ -521,6 +556,8 @@ pub fn handle(cmd: &str, args: Value) -> Result<String, String> {
                 if let Some(body) = draft.options {
                     d.options.insert(draft.name.clone(), body);
                 }
+                let mut details = format!("{network} networking");
+                append_mounts(&mut details, &mounts);
                 let item = Item {
                     job_profile_id:profile.then(||format!("demo-{}",draft.name)),
                     image:base.image,
@@ -536,9 +573,11 @@ pub fn handle(cmd: &str, args: Value) -> Result<String, String> {
                     cpus: draft.cpus,
                     memory_mib: draft.memory_mib,
                     disk_mib: draft.disk_mib,
+                    idle_pause,
                     idle_stop: draft.idle_stop,
                     workspace: draft.workspace,
-                    details: format!("{network} networking"),
+                    mounts,
+                    details,
                     network,
                     managed: false,
                     ..Item::default()
@@ -650,14 +689,15 @@ mod tests {
 
     #[test]
     fn sandboxes_need_the_profile_to_allow_their_live_mounts() {
-        let vm = |details: &str, live_mounts| Item { details: details.into(), live_mounts, ..agent_dev() };
-        let read_only = r"C:\src -> /workspace (read only)";
-        let writable = r"C:\src -> /workspace (writable)";
-        assert!(workflows(&vm(read_only, LiveMounts::ReadOnly), true).tools_inside.supported);
-        let reason = |details, level| workflows(&vm(details, level), true).agent_inside.reason;
-        assert_eq!(reason(writable, LiveMounts::ReadOnly), "Writable host mounts need runtime.liveMounts: read-write");
-        assert_eq!(reason(read_only, LiveMounts::Deny), "Live host mounts need runtime.liveMounts in the profile");
-        assert!(workflows(&vm(writable, LiveMounts::ReadWrite), true).agent_inside.supported);
+        let vm = |writable, live_mounts| Item {
+            mounts: vec![FolderMount { host: r"C:\src".into(), guest: "/workspace".into(), writable }],
+            live_mounts, ..agent_dev()
+        };
+        assert!(workflows(&vm(false, LiveMounts::ReadOnly), true).tools_inside.supported);
+        let reason = |writable, level| workflows(&vm(writable, level), true).agent_inside.reason;
+        assert_eq!(reason(true, LiveMounts::ReadOnly), "Writable host mounts need runtime.liveMounts: read-write");
+        assert_eq!(reason(false, LiveMounts::Deny), "Live host mounts need runtime.liveMounts in the profile");
+        assert!(workflows(&vm(true, LiveMounts::ReadWrite), true).agent_inside.supported);
     }
     #[test]
     fn guest_tools_are_on_until_the_user_opts_out() {
