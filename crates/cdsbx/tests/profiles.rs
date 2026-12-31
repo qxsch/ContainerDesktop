@@ -438,3 +438,53 @@ fn idle_timers_read_both_spellings_and_a_bare_network_wrapper_needs_no_version()
     assert!(matches!(cdsbx::read_policy(&path)?, Policy::Hybrid(_)));
     Ok(())
 }
+
+#[test]
+fn plan_says_where_each_value_comes_from_without_changing_the_plan() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let host = host(&dir)?;
+    let recipe = dir.path().join("tools.yaml");
+    fs::write(
+        &recipe,
+        "version: 1\nkind: Profile\nname: tools\nextends: dev\nresources: {cpus: 3}\nenvironment: {FROM_PROFILE: one}\nruntime: {command: [/bin/sh, -i]}\n",
+    )?;
+    host.build_profile(host.plan_profile(&recipe, None, None)?, false)?;
+    fs::create_dir(dir.path().join("data"))?;
+    let path = dir.path().join("cdsbx.yaml");
+    let sandbox = "version: 1\nkind: Sandbox\nname: demo\nprofile: tools\nresources: {memory: 3GiB}\nenvironment: {HERE: two}\nworkspace: {source: data, mode: read-only}\nidle: {pause: 15m, stop: 2h}\n";
+    fs::write(&path, sandbox)?;
+    let explained = host.explain(&path)?;
+    assert_eq!(plan_id(&explained.plan)?, plan_id(&host.plan(&path)?)?);
+    let from = |path: &str| {
+        let s = explained.settings.iter().find(|s| s.path == path).unwrap_or_else(|| panic!("{path}"));
+        (s.value.clone(), s.from)
+    };
+    use cdsbx::Origin::{Default, Here, Profile as Inherited};
+    use serde_json::json;
+    assert_eq!(from("resources.cpus"), (json!(3), Inherited));
+    assert_eq!(from("resources.memory"), (json!("3GiB"), Here));
+    assert_eq!(from("resources.disk"), (json!("8GiB"), Default));
+    assert_eq!(from("runtime.command"), (json!(["/bin/sh", "-i"]), Inherited));
+    assert_eq!(from("environment.FROM_PROFILE"), (json!("one"), Inherited));
+    assert_eq!(from("environment.HERE"), (json!("two"), Here));
+    assert_eq!(from("workspace.mode"), (json!("read-only"), Here));
+    assert_eq!(from("network.mode"), (json!("none"), Default));
+    assert_eq!(from("idle.pause"), (json!("15m"), Here));
+    assert_eq!(from("idle.stop"), (json!("2h"), Here));
+    let yaml = explained.yaml();
+    for line in ["  cpus: 3", "  memory: 3GiB", "  disk: 8GiB", "  command: [/bin/sh, -i]", "  mode: read-only", "  pause: 15m"] {
+        assert!(yaml.lines().any(|l| l.starts_with(line)), "{line}\n{yaml}");
+    }
+    assert!(yaml.contains("# from tools\n") && yaml.contains("# set here\n") && yaml.contains("# default\n"), "{yaml}");
+    let parsed: serde_yaml::Value = serde_yaml::from_str(&yaml)?;
+    assert_eq!(parsed["resources"]["memory"].as_str(), Some("3GiB"));
+    assert_eq!(parsed["idle"]["stop"].as_str(), Some("2h"));
+    let report = explained.json(false)?;
+    assert_eq!(report["sources"]["resources.cpus"], "profile");
+    assert_eq!(report["effective"]["workspace"]["mode"], "read-only");
+    assert_eq!(report["planSha256"], plan_id(&explained.plan)?);
+    // The older spellings resolve to the same plan, so an approval carries over.
+    fs::write(&path, sandbox.replace("mode: read-only", "mode: ro").replace("idle: {pause: 15m, stop: 2h}", "lifecycle: {idle: {after: 15m, action: pause}, stopAfter: 2h}"))?;
+    assert_eq!(plan_id(&host.plan(&path)?)?, plan_id(&explained.plan)?);
+    Ok(())
+}

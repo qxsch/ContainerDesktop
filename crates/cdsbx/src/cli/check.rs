@@ -251,6 +251,22 @@ pub fn validate(args: ValidateArgs) -> Result<i32> {
     Ok(if unreadable { 3 } else { i32::from(failed) })
 }
 
+/// Before a command resolves a file: its errors as `validate` prints them, and exit code 1. `None` when the file
+/// has no errors (warnings are printed and do not stop it) or cannot be read, which the command itself reports.
+pub fn refuse_invalid(path: &PathBuf) -> Result<Option<i32>> {
+    let Ok(source) = fs::read_to_string(path) else {
+        return Ok(None);
+    };
+    let checked = validate::check(&source);
+    if checked.report.items.is_empty() {
+        return Ok(None);
+    }
+    let failed = checked.report.has_errors();
+    let out = [Outcome { file: path.display().to_string(), checked }];
+    eprint!("{}", text(&out));
+    Ok(failed.then_some(1))
+}
+
 pub fn fmt(args: FmtArgs) -> Result<i32> {
     let mut code = 0;
     for path in files(args.files) {

@@ -49,8 +49,14 @@ enum Action {
         #[command(subcommand)]
         action: Profiles,
     },
-    /// Inspect a resolved project without running it.
-    Plan(ProjectFile),
+    /// Show the sandbox a file resolves to, each value marked as set here, inherited or default, without running it.
+    Plan {
+        #[command(flatten)]
+        project: ProjectFile,
+        /// Print the effective values, where each comes from, the full plan and its hash as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Start the approved project, creating its private disk on first use.
     Up(ProjectFile),
     /// Stop a project without deleting its private disk.
@@ -878,6 +884,11 @@ pub fn run() -> Result<i32> {
         Action::Init(args) => return check::init(args),
         other => other,
     };
+    if let Action::Plan { project, .. } = &command {
+        if let Some(code) = check::refuse_invalid(&project.file)? {
+            return Ok(code);
+        }
+    }
     let host = Host::local()?;
     ctrlc::set_handler(|| INTERRUPTED.store(true, Ordering::Relaxed))?;
     let mut console = Console(None);
@@ -886,10 +897,24 @@ pub fn run() -> Result<i32> {
             unreachable!("handled above")
         }
         Action::Profile { action } => profiles(&host, action)?,
-        Action::Plan(project) => {
-            let plan = host.plan(&project.file)?;
-            describe(&plan.config);
-            show_plan(&plan)?;
+        Action::Plan { project, json } => {
+            let explained = host.explain(&project.file)?;
+            let approved = host.approved(&explained.plan)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&explained.json(approved)?)?);
+            } else {
+                print!("{}", explained.yaml());
+                warn_runtime_risks(&explained.plan.config);
+                eprintln!("Plan SHA256: {}", plan_id(&explained.plan)?);
+                eprintln!(
+                    "{}",
+                    if approved {
+                        "Approved: `cdsbx up` starts it without asking."
+                    } else {
+                        "Not approved yet: `cdsbx up` shows this plan and asks, or pass --approve with the hash."
+                    }
+                );
+            }
         }
         Action::Up(project) => project_up(&host, project, false)?,
         Action::Rebuild { project, yes } => {
