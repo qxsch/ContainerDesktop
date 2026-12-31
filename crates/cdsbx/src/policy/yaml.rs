@@ -225,7 +225,7 @@ pub(super) fn parse(mut value: serde_yaml::Value) -> Result<Policy> {
     {
         bail!("network.presets is not supported; list each required endpoint as a rule");
     }
-    // Shorthand, scalar lists, `internet`, `call` and the mode names become the one form that is parsed below.
+    // Shorthand, scalar lists, `any`, `call` and the mode names become the one form that is parsed below.
     let report = cdsbx_spec::network::canonicalize(&mut value, "network");
     if let Some(error) = report.first_error() {
         bail!("{}", error.text());
@@ -725,8 +725,8 @@ rules:
     }
 
     #[test]
-    fn internet_is_every_public_address_and_nothing_private() -> Result<()> {
-        let p = yaml("mode: rules\nrules:\n  - deny: tcp://93.184.216.10:25\n  - allow: internet")?;
+    fn any_still_stops_at_private_and_reserved_ranges() -> Result<()> {
+        let p = yaml("mode: rules\nrules:\n  - deny: tcp://93.184.216.10:25\n  - allow: any")?;
         let native = p.native_rules()?.unwrap();
         assert!(native.allow.iter().any(|a| a.contains("0.0.0.0/0")), "{native:?}");
         for (request, expect) in [
@@ -742,7 +742,7 @@ rules:
 
     #[test]
     fn rules_mode_mistakes_name_the_rule() {
-        refused("mode: rules\ndefault: allow\ndomains: [a.org]", "allow: internet");
+        refused("mode: rules\ndefault: allow\ndomains: [a.org]", "allow: any");
         refused("mode: rules\nrules: [{allow: a.org}]", "network.rules[0].allow: expected a URL");
         refused(
             "mode: rules\nrules: [{allow: https://a.org}, {allow: tcp://b.org}, {deny: x}]",

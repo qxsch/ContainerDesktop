@@ -3,7 +3,7 @@
 //! ```text
 //! https://api.github.com            https://*.github.com:8443
 //! tcp://db.example.org:5432         tcp://10.20.0.0/16:5432,5433      udp://162.159.200.1:123
-//! internet                          tcp://internet:443
+//! any                               tcp://any:443
 //! tcp://host.cdsbx.internal:8080    tcp://web.peer.cdsbx.internal:8080
 //! ```
 //!
@@ -13,8 +13,9 @@ use serde_yaml::{Mapping, Value};
 
 pub const HOST_NAME: &str = "host.cdsbx.internal";
 pub const PEER_SUFFIX: &str = ".peer.cdsbx.internal";
-/// What `internet` stands for: every public address. Private and reserved ranges stay unreachable.
-pub const INTERNET: [&str; 2] = ["0.0.0.0/0", "::/0"];
+/// What `any` stands for: every IPv4 and IPv6 address. Whatever a rule says, the host still blocks its reserved
+/// ranges first, and the private networks unless a rule grants them with `private: true`.
+pub const ANY: [&str; 2] = ["0.0.0.0/0", "::/0"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scheme {
@@ -56,8 +57,8 @@ pub enum Host {
     Name(String),
     /// An address or network: matched by the native firewall.
     Net(String),
-    /// Every public address.
-    Internet,
+    /// Every address: 0.0.0.0/0 and ::/0.
+    Any,
     /// The Windows host (`host.cdsbx.internal`).
     Local,
     /// A sibling sandbox (`NAME.peer.cdsbx.internal`).
@@ -146,8 +147,8 @@ fn is_net(text: &str) -> bool {
 }
 
 fn classify(text: &str) -> Result<Host, String> {
-    if text.eq_ignore_ascii_case("internet") {
-        return Ok(Host::Internet);
+    if text.eq_ignore_ascii_case("any") {
+        return Ok(Host::Any);
     }
     if is_net(text) {
         return Ok(Host::Net(text.to_owned()));
@@ -176,15 +177,15 @@ fn classify(text: &str) -> Result<Host, String> {
 impl Target {
     pub fn parse(text: &str) -> Result<Self, String> {
         let text = text.trim();
-        if text.eq_ignore_ascii_case("internet") {
+        if text.eq_ignore_ascii_case("any") {
             return Ok(Self {
                 scheme: Scheme::Any,
-                host: Host::Internet,
+                host: Host::Any,
                 ports: Vec::new(),
             });
         }
         let (scheme, rest) = text.split_once("://").ok_or_else(|| {
-            format!("expected a URL such as https://api.example.org or tcp://10.0.0.5:5432, or `internet`; got {text:?}")
+            format!("expected a URL such as https://api.example.org or tcp://10.0.0.5:5432, or `any`; got {text:?}")
         })?;
         let scheme = Scheme::parse(&scheme.to_ascii_lowercase()).ok_or_else(|| {
             format!("unknown scheme {scheme:?}; use https, http, tcp, udp, icmp or any")
@@ -220,7 +221,7 @@ impl Target {
         let name = self.scheme.name();
         match (&self.scheme, &self.host) {
             (Scheme::Https | Scheme::Http, Host::Name(_)) => Ok(()),
-            (Scheme::Https | Scheme::Http, Host::Net(_) | Host::Internet) => Err(format!(
+            (Scheme::Https | Scheme::Http, Host::Net(_) | Host::Any) => Err(format!(
                 "{name}:// matches DNS names; for addresses use tcp://ADDRESS:PORT"
             )),
             (Scheme::Https | Scheme::Http, Host::Local | Host::Peer(_)) => {
@@ -232,7 +233,7 @@ impl Target {
             (Scheme::Tcp, _) => Ok(()),
             // Only a deny can name a host for every protocol; `desugar` refuses it for an allow.
             (Scheme::Any, Host::Name(_)) => Ok(()),
-            (_, Host::Net(_) | Host::Internet) => Ok(()),
+            (_, Host::Net(_) | Host::Any) => Ok(()),
             (_, Host::Name(_)) => Err(format!(
                 "{name}:// needs IP addresses; names are matched by the broker, which relays https, http and tcp"
             )),
@@ -252,10 +253,10 @@ impl Target {
             )
         };
         let host = match &self.host {
-            Host::Internet if self.scheme == Scheme::Any && ports.is_empty() => {
-                return "internet".into()
+            Host::Any if self.scheme == Scheme::Any && ports.is_empty() => {
+                return "any".into()
             }
-            Host::Internet => "internet".to_owned(),
+            Host::Any => "any".to_owned(),
             Host::Name(n) | Host::Net(n) if n.contains(':') => format!("[{n}]"),
             Host::Name(n) | Host::Net(n) => n.clone(),
             Host::Local => HOST_NAME.to_owned(),
@@ -276,7 +277,7 @@ enum Family {
 fn family(host: &Host) -> Family {
     match host {
         Host::Name(_) => Family::Names,
-        Host::Net(_) | Host::Internet => Family::Nets,
+        Host::Net(_) | Host::Any => Family::Nets,
         Host::Local => Family::Local,
         Host::Peer(_) => Family::Peers,
     }
@@ -321,7 +322,7 @@ pub fn expand(targets: &[Target]) -> Result<Mapping, String> {
             for t in targets {
                 match &t.host {
                     Host::Net(n) => nets.push(n.clone()),
-                    _ => nets.extend(INTERNET.map(String::from)),
+                    _ => nets.extend(ANY.map(String::from)),
                 }
             }
             nets.dedup();
@@ -400,8 +401,8 @@ pub fn shorten(rule: &Mapping) -> Option<Mapping> {
     } else if let Some(v) = get("destinations") {
         let nets = strings(v)?;
         let scheme = protocol.unwrap_or(Scheme::Any);
-        if nets.len() == 2 && nets.iter().map(String::as_str).eq(INTERNET) {
-            vec![(scheme, Host::Internet)]
+        if nets.len() == 2 && nets.iter().map(String::as_str).eq(ANY) {
+            vec![(scheme, Host::Any)]
         } else {
             nets.into_iter().map(|n| (scheme, Host::Net(n))).collect()
         }
@@ -496,8 +497,8 @@ mod tests {
         assert_eq!(long("tcp://10.20.0.0/16:5432,8000-8100"), rule("{protocol: tcp, destinations: [10.20.0.0/16], ports: [5432, '8000-8100']}"));
         assert_eq!(long("udp://162.159.200.1:123"), rule("{protocol: udp, destinations: [162.159.200.1], ports: [123]}"));
         assert_eq!(long("tcp://[2001:db8::/32]:443"), rule("{protocol: tcp, destinations: ['2001:db8::/32'], ports: [443]}"));
-        assert_eq!(long("internet"), rule("{destinations: [0.0.0.0/0, '::/0']}"));
-        assert_eq!(long("tcp://internet:443"), rule("{protocol: tcp, destinations: [0.0.0.0/0, '::/0'], ports: [443]}"));
+        assert_eq!(long("any"), rule("{destinations: [0.0.0.0/0, '::/0']}"));
+        assert_eq!(long("tcp://any:443"), rule("{protocol: tcp, destinations: [0.0.0.0/0, '::/0'], ports: [443]}"));
         assert_eq!(long("tcp://host.cdsbx.internal:8080"), rule("{protocol: tcp, host: true, ports: [8080]}"));
         assert_eq!(long("tcp://web.peer.cdsbx.internal:8080"), rule("{protocol: tcp, peers: [web], ports: [8080]}"));
         assert_eq!(long("https://$feeds"), rule("{protocol: https, domains: ['$feeds']}"));
@@ -515,7 +516,7 @@ mod tests {
             ("tcp://a.org:0", "port"),
             ("tcp://a.org:9-1", "backwards"),
             ("tcp://a.org:", "expected ports"),
-            ("https://internet", "for addresses"),
+            ("https://any", "for addresses"),
             ("tcp://x.y.peer.cdsbx.internal:1", "NAME.peer"),
         ] {
             let err = Target::parse(text).unwrap_err();
@@ -596,9 +597,9 @@ mod tests {
             "tcp://db:5432,5433",
             "tcp://10.0.0.0/8:443",
             "tcp://[2001:db8::/32]:443",
-            "internet",
-            "tcp://internet:443",
-            "udp://internet:123",
+            "any",
+            "tcp://any:443",
+            "udp://any:123",
             "tcp://host.cdsbx.internal:80",
             "tcp://web.peer.cdsbx.internal:80-90",
         ] {

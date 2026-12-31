@@ -1,11 +1,11 @@
 //! The canonical form of a `network:` block.
 //!
 //! Authors write the readable forms: `mode: rules`, one string per rule, scalars where a list of one would do,
-//! `internet`, `call:` rules. The engine reads one canonical form, so everything that is not canonical is rewritten
+//! `any`, `call:` rules. The engine reads one canonical form, so everything that is not canonical is rewritten
 //! here, before the strict parser sees it. The visual editor uses the same function, which is what keeps the two
 //! editors saying the same thing.
 use crate::diag::{closest, Diagnostic, Report, Severity};
-use crate::target::{self, Target, INTERNET, TARGET_KEYS};
+use crate::target::{self, Target, ANY, TARGET_KEYS};
 use serde_yaml::{Mapping, Value};
 
 /// The modes to write in new files.
@@ -51,7 +51,7 @@ fn split_ports(value: &mut Value) {
     }
 }
 
-/// Lists written as single items, and `internet` among the destinations, in the long form of a rule.
+/// Lists written as single items, and `any` among the destinations, in the long form of a rule.
 fn normalise_rule(rule: &mut Mapping) {
     for key in RULE_LISTS {
         if let Some(value) = rule.get_mut(key) {
@@ -62,11 +62,11 @@ fn normalise_rule(rule: &mut Mapping) {
         split_ports(value);
     }
     if let Some(Value::Sequence(items)) = rule.get_mut("destinations") {
-        if items.iter().any(|v| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("internet"))) {
+        if items.iter().any(|v| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("any"))) {
             let mut expanded: Vec<Value> = Vec::new();
             for item in items.drain(..) {
-                if item.as_str().is_some_and(|s| s.eq_ignore_ascii_case("internet")) {
-                    for net in INTERNET {
+                if item.as_str().is_some_and(|s| s.eq_ignore_ascii_case("any")) {
+                    for net in ANY {
                         if !expanded.iter().any(|v| v.as_str() == Some(net)) {
                             expanded.push(net.into());
                         }
@@ -276,7 +276,7 @@ pub fn canonicalize(value: &mut Value, at: &str) -> Report {
     if rules_mode && map.get("default").and_then(Value::as_str) == Some("allow") {
         report
             .error("default-allow", &format!("{at}.default"), "rules mode denies everything that no rule allows; `default: allow` does not exist here")
-            .hint("write `allow: internet` as a rule to open the public internet, and add deny rules before it for exceptions");
+            .hint("write `allow: any` as a rule to open every address, and add deny rules for the exceptions");
     }
     let mut services = Vec::new();
     if let Some(rules) = map.get_mut("rules") {
@@ -378,11 +378,11 @@ mod tests {
             "mode: hybrid\nrules:\n  - {action: allow, protocol: https, domains: [api.github.com], methods: [GET]}\n  - {name: db, action: deny, protocol: tcp, destinations: [10.0.0.0/8], ports: [5432, 5433]}",
         );
         same(
-            "mode: rules\nrules: [{allow: internet}]",
+            "mode: rules\nrules: [{allow: any}]",
             "mode: hybrid\nrules: [{action: allow, destinations: [0.0.0.0/0, '::/0']}]",
         );
         same(
-            "mode: rules\nrules: [{action: allow, protocol: tcp, destinations: internet, ports: '80,443'}]",
+            "mode: rules\nrules: [{action: allow, protocol: tcp, destinations: any, ports: '80,443'}]",
             "mode: hybrid\nrules: [{action: allow, protocol: tcp, destinations: [0.0.0.0/0, '::/0'], ports: [80, 443]}]",
         );
     }
@@ -390,7 +390,7 @@ mod tests {
     #[test]
     fn mistakes_name_the_rule_and_say_what_to_write() {
         for (text, code, needle) in [
-            ("mode: rules\ndefault: allow", "default-allow", "allow: internet"),
+            ("mode: rules\ndefault: allow", "default-allow", "allow: any"),
             ("mode: rules\nrules: [{allow: https://a.org, deny: https://b.org}]", "two-actions", "two rules"),
             ("mode: rules\nrules: [{allow: https://a.org, protocol: https}]", "shorthand-clash", "remove `protocol`"),
             ("mode: rules\nrules: [{allow: a.org}]", "bad-target", "expected a URL"),

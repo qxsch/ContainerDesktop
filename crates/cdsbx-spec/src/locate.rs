@@ -197,7 +197,7 @@ network:
     - name: second
       deny: tcp://10.0.0.0/8
     -
-      allow: internet
+      allow: any
   tests: [{request: 'https://a.org', expect: allow}]
 mounts:
 - source: .

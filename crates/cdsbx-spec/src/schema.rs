@@ -74,7 +74,7 @@ impl Kind {
 
 pub const RULE: &[Field] = &[
     field("name", "A label for logs and `cdsbx network explain`.", TEXT),
-    field("allow", "Let the sandbox reach this. A URL such as https://api.example.org or tcp://10.0.0.5:5432, a list of them, or `internet`.", Node::Many(&TEXT)),
+    field("allow", "Let the sandbox reach this. A URL such as https://api.example.org or tcp://10.0.0.5:5432, a list of them, or `any` for every address.", Node::Many(&TEXT)),
     field("deny", "Block this, even if another rule allows it. Same forms as `allow`.", Node::Many(&TEXT)),
     field("call", "A fixed request the host performs for the sandbox: `POST https://api.example.org/v1/run`. The sandbox never sees the credential.", TEXT),
     field("as", "With `call`: the name of the call; the sandbox gets CDSBX_NAME_URL.", TEXT),
@@ -82,7 +82,7 @@ pub const RULE: &[Field] = &[
     field("action", "Long form of `allow`/`deny`: allow or deny.", Node::Scalar(Ty::Enum(&["allow", "deny"]))),
     field("protocol", "Long form: https, http, tcp, udp, icmp or any.", Node::Scalar(Ty::Enum(&["https", "http", "tcp", "udp", "icmp", "any"]))),
     field("domains", "Long form: DNS names, `*.example.org` or `$set` references.", Node::Many(&TEXT)),
-    field("destinations", "Long form: IP addresses or CIDR networks, or `internet`.", Node::Many(&TEXT)),
+    field("destinations", "Long form: IP addresses or CIDR networks, or `any` for every address.", Node::Many(&TEXT)),
     field("except", "Networks carved out of `destinations`.", Node::Many(&TEXT)),
     field("ports", "Ports or ranges: 443, \"8000-8100\".", Node::Many(&ANY)),
     field("methods", "HTTP methods, for http rules and inspected https.", Node::Many(&TEXT)),
@@ -103,7 +103,7 @@ pub const NETWORK: &[Field] = &[
     required("mode", "none (no network), allowlist, denylist, or rules (everything else).", Node::Scalar(Ty::Enum(&["none", "allowlist", "denylist", "rules", "advanced", "hybrid", "brokered", "firewall", "services"]))),
     field("domains", "For allowlist and denylist: the DNS names; `*.example.org` matches subdomains. With `rules`: names allowed over https.", Node::Many(&TEXT)),
     field("rules", "For `rules`: grants and denies, each an `allow:`, `deny:` or `call:`.", Node::List(&Node::Map(RULE))),
-    field("default", "Retired: allowlist implies deny and denylist implies allow. In `rules`, use `allow: internet`.", Node::Scalar(Ty::Enum(&["allow", "deny"]))),
+    field("default", "Retired: allowlist implies deny and denylist implies allow. In `rules`, use `allow: any`.", Node::Scalar(Ty::Enum(&["allow", "deny"]))),
     field("dns", "For `rules`: off (default), policy (the broker answers from the rules) or open (the gateway resolves).", ANY),
     field("transparent", "For `rules`: route all TCP through the broker without proxy settings; needs dns: policy.", FLAG),
     field("enforce", "For `rules`: `enforce` or `audit` (allow and log what would be denied).", Node::Scalar(Ty::Enum(&["enforce", "audit"]))),

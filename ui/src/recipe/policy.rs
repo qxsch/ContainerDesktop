@@ -3,13 +3,13 @@
 //! keys modelled here, so sets, inspection details and unknown keys stay as written.
 //!
 //! Rules mode is read through [`cdsbx_spec::network::canonicalize`], the function that the engine runs too, so the
-//! one-line `allow:` and `deny:` rules, scalars and `internet` mean here exactly what they mean to the engine. A rule that
+//! one-line `allow:` and `deny:` rules, scalars and `any` mean here exactly what they mean to the engine. A rule that
 //! was written that way is written that way again.
 
 use super::{domain, list, put, seq, some_text, text};
 use cdsbx_spec::diag::Severity;
 use cdsbx_spec::network as spec;
-use cdsbx_spec::target::{self, INTERNET};
+use cdsbx_spec::target::{self, ANY};
 use serde_yaml::{Mapping, Value};
 use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -460,13 +460,17 @@ impl Rule {
     /// One line in plain language, e.g. "Allow HTTPS to github.com via broker".
     pub fn summary(&self, mode: Mode) -> String {
         let kind = self.kind(mode);
-        let mut line = format!("{} {}", if self.deny { "Deny" } else { "Allow" }, self.protocol_label());
+        let what = match self.protocol_label().as_str() {
+            "any" => "all traffic".to_owned(),
+            label => label.to_owned(),
+        };
+        let mut line = format!("{} {what}", if self.deny { "Deny" } else { "Allow" });
         let to = match (kind, self.target()) {
             (Kind::Broker, Target::Host) => format!("the {} host", crate::platform::host()),
             (Kind::Broker, Target::Peers) if self.peers.len() == 1 => format!("sandbox {}", self.peers[0]),
             (Kind::Broker, Target::Peers) if !self.peers.is_empty() => format!("sandboxes {}", few(&self.peers)),
             (Kind::Broker, Target::Domains) if !self.domains.is_empty() => few(&self.domains),
-            (Kind::Native, _) if self.internet() => "the internet".into(),
+            (Kind::Native, _) if self.any_address() => "any address".into(),
             (Kind::Native, _) if !self.destinations.is_empty() => few(&self.destinations),
             _ => "…".into(),
         };
@@ -496,9 +500,9 @@ impl Rule {
         !self.deny && !self.private && self.destinations.iter().any(|d| class(d) == Some(Class::Private))
     }
 
-    /// Whether the destinations are exactly what `internet` stands for: every public address.
-    pub fn internet(&self) -> bool {
-        self.destinations.iter().map(String::as_str).eq(INTERNET)
+    /// Whether the destinations are exactly what `any` stands for: every address.
+    pub fn any_address(&self) -> bool {
+        self.destinations.iter().map(String::as_str).eq(ANY)
     }
 
     fn plain_https(&self) -> bool {
@@ -659,7 +663,7 @@ impl Rule {
                     error(format!("{at}.ports cannot be used with icmp"));
                 }
                 if hybrid && self.destinations.is_empty() {
-                    error(format!("{at}: IP rules need destinations; list addresses or networks, or write `internet`"));
+                    error(format!("{at}: IP rules need destinations; list addresses or networks, or write `any`"));
                 }
                 let scope: Vec<Cidr> = self.destinations.iter().filter(literal).filter_map(|d| Cidr::parse(d).ok()).collect();
                 if !scope.is_empty() && scope.len() == self.destinations.len() {
@@ -706,8 +710,8 @@ impl Rule {
             error(format!("{at}.limits require a grant and positive limits"));
         }
         if !self.deny && self.kind(mode) == Kind::Native {
-            if self.internet() && matches!(self.protocol.as_str(), "" | "any" | "tcp") && self.ports.is_empty() {
-                found.push((true, "Opens every public address and port directly, with no name checks; deny rules still win".into()));
+            if self.any_address() && matches!(self.protocol.as_str(), "" | "any" | "tcp") && self.ports.is_empty() {
+                found.push((true, "Opens every address and port directly, with no name checks; reserved ranges stay blocked and deny rules still win".into()));
             } else if let Some(d) = self.bypass() {
                 found.push((true, format!("Direct TCP to {d} skips the broker's name checks; prefer an HTTPS rule with domains")));
             }
@@ -1070,7 +1074,7 @@ impl Policy {
             global("network.default must be allow or deny".into(), false);
         }
         if hybrid && self.default == "allow" {
-            global("network.default: rules mode denies what no rule allows; add an `allow: internet` rule instead".into(), false);
+            global("network.default: rules mode denies what no rule allows; add an `allow: any` rule instead".into(), false);
         }
         if self.rules.len() > MAX_RULES {
             global(format!("network.rules has more than {MAX_RULES} rules"), false);
@@ -1383,7 +1387,7 @@ impl std::fmt::Display for Cidr {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Template {
     Https,
-    Internet,
+    Any,
     Tcp,
     Udp,
     DenySubnet,
@@ -1397,7 +1401,7 @@ impl Template {
         match mode {
             Mode::Hybrid => &[
                 Template::Https,
-                Template::Internet,
+                Template::Any,
                 Template::Tcp,
                 Template::Udp,
                 Template::DenyDomains,
@@ -1414,7 +1418,7 @@ impl Template {
     pub fn label(self) -> (&'static str, &'static str, &'static str) {
         match self {
             Template::Https => ("Allow HTTPS domains", "globe", "DNS names that the broker checks"),
-            Template::Internet => ("Allow internet", "network", "Every public address and port; private networks stay blocked, and deny rules still win"),
+            Template::Any => ("Allow any", "network", "Every address and port; reserved ranges stay blocked, private networks need a rule marked private, and deny rules still win"),
             Template::Tcp => ("Allow TCP to IP:port", "database", "A direct connection to addresses and ports"),
             Template::Udp => ("Allow UDP", "activity", "Direct UDP, e.g. NTP on port 123; DNS stays filtered"),
             Template::DenySubnet => ("Deny subnet", "x-circle", "Block addresses; denies win over grants"),
@@ -1428,7 +1432,7 @@ impl Template {
     pub fn rule(self) -> Rule {
         match self {
             Template::Https => Rule::new(false, "https", Hint::Broker),
-            Template::Internet => Rule { destinations: INTERNET.map(String::from).to_vec(), ..Rule::new(false, "", Hint::Native) },
+            Template::Any => Rule { destinations: ANY.map(String::from).to_vec(), ..Rule::new(false, "", Hint::Native) },
             Template::Tcp => Rule::new(false, "tcp", Hint::Native),
             Template::Udp => Rule::new(false, "udp", Hint::Native),
             Template::DenySubnet => Rule::new(true, "", Hint::Native),

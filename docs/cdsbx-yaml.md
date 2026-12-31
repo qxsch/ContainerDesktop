@@ -51,23 +51,23 @@ A target is `scheme://host[:ports]`:
 | Part | Values |
 |---|---|
 | scheme | `https`, `http`, `tcp`, `udp`, `icmp` or `any` (`any` is for deny rules). |
-| host | A DNS name (`api.example.org`, `*.example.org` for subdomains), an IP address, a CIDR (`10.20.0.0/16`), `internet` for every public address, `host.cdsbx.internal` for the Windows host, or `NAME.peer.cdsbx.internal` for another sandbox's published port. |
+| host | A DNS name (`api.example.org`, `*.example.org` for subdomains), an IP address, a CIDR (`10.20.0.0/16`), `any` for every address, `host.cdsbx.internal` for the Windows host, or `NAME.peer.cdsbx.internal` for another sandbox's published port. |
 | ports | `443`, a range such as `8000-8100`, or a list such as `80,443`. HTTPS defaults to 443 and HTTP to 80. |
 
 Names go through the Windows broker, which can check the TLS name, filter HTTP methods and paths, inspect HTTPS, add credentials and meter traffic. Addresses are enforced natively by OpenVMM, which cannot see names but is the strongest barrier. Rules can carry the same modifiers as before: `name`, `private`, `except`, `inspect`, `methods`, `paths`, `inject`, `limits` and `expires`. See [network policies and firewall](cdsbx-firewall.md) for what each does.
 
 **The shorthand and the long form are the same rule.** `allow: https://github.com` equals `{action: allow, protocol: https, domains: [github.com]}`. Write whichever you prefer: the visual editor keeps a rule in the form you used and shows the one-line version on every rule card.
 
-### Opening the internet
+### Allowing every address
 
 ```yaml
 rules:
   - deny: any://192.168.0.0/16
   - deny: any://tracker.example
-  - allow: internet
+  - allow: any
 ```
 
-`allow: internet` opens every public address and port directly, with no name checks, so put the denies you need next to it. Private and reserved ranges stay unreachable unless a rule grants them with `private: true`. There is no `default: allow` in rules mode, which is why the policy always reads as what it permits.
+`allow: any` opens every IPv4 and IPv6 address and port directly (`0.0.0.0/0` and `::/0`), with no name checks, so put the denies you need next to it. It never overrides the host's own limits: loopback, link-local, cloud metadata, multicast and the other reserved ranges stay blocked, and private networks stay unreachable unless a rule grants them with `private: true`. There is no `default: allow` in rules mode, which is why the policy always reads as what it permits.
 
 ### Calling one HTTPS operation
 
@@ -102,8 +102,8 @@ To get completion and inline errors in an editor, write the schema once with `cd
 |---|---|
 | `mode: hybrid` | `mode: rules`. Nothing else changes. |
 | `mode: brokered` with rules | `mode: rules`. Keep the rules; `default: deny` is implied and can be removed. |
-| `mode: brokered` with `default: allow` | `allow: tcp://internet:80,443` as the last rule, with the denies before it. It connects directly instead of through the broker. |
-| `mode: firewall` | `mode: rules`, and give every IP rule explicit `destinations` (`internet` for all public addresses). `dns: true` becomes `dns: open`. |
+| `mode: brokered` with `default: allow` | `allow: tcp://any:80,443` as the last rule, with the denies before it. It connects directly instead of through the broker. |
+| `mode: firewall` | `mode: rules`, and give every IP rule explicit `destinations` (`any` for all addresses). `dns: true` becomes `dns: open`. |
 | `mode: services` | `call:` rules. |
 
 `cdsbx fmt --write` renames the mode. It stops and says why when a rule needs a decision from you, such as a firewall rule without destinations.

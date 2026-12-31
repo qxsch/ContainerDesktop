@@ -1075,7 +1075,7 @@ custom: kept
         let db = hybrid_rule("{action: allow, protocol: tcp, destinations: [10.0.0.5], ports: [5432], private: true}");
         assert_eq!((db.kind(Mode::Hybrid), db.fixed(Mode::Hybrid)), (Kind::Native, true));
         let lan = hybrid_rule("{action: deny, destinations: [192.168.0.0/16]}");
-        assert_eq!(lan.summary(Mode::Hybrid), "Deny any to 192.168.0.0/16 natively");
+        assert_eq!(lan.summary(Mode::Hybrid), "Deny all traffic to 192.168.0.0/16 natively");
         let host = hybrid_rule("{action: allow, protocol: tcp, host: true, ports: [8080]}");
         assert_eq!((host.kind(Mode::Hybrid), host.target()), (Kind::Broker, Target::Host));
         let peer = hybrid_rule("{action: allow, protocol: tcp, peers: [webapp], ports: [80]}");
@@ -1170,7 +1170,7 @@ custom: kept
         ]);
     }
 
-    /// The fluent forms of rules mode: one line per rule, `internet`, and `deny` for every protocol.
+    /// The fluent forms of rules mode: one line per rule, `any`, and `deny` for every protocol.
     const FLUENT: &str = "network:
   mode: rules
   rules:
@@ -1182,7 +1182,7 @@ custom: kept
     - allow: tcp://10.20.0.15:5432
       private: true
     - deny: any://*.tracker.example
-    - allow: internet
+    - allow: any
 ";
 
     #[test]
@@ -1197,13 +1197,13 @@ custom: kept
         assert_eq!(rules[1].domains, ["registry.npmjs.org", "pypi.org"]);
         assert_eq!((rules[2].destinations.as_slice(), rules[2].ports.as_slice(), rules[2].private), (["10.20.0.15".to_owned()].as_slice(), ["5432".to_owned()].as_slice(), true));
         assert!(rules[3].deny && rules[3].protocol.is_empty() && rules[3].domains == ["*.tracker.example"]);
-        assert!(rules[4].internet() && !rules[4].deny);
+        assert!(rules[4].any_address() && !rules[4].deny);
         assert_eq!(rules[2].line().as_deref(), Some("allow: tcp://10.20.0.15:5432"));
-        assert_eq!(rules[4].summary(Mode::Hybrid), "Allow any to the internet natively");
+        assert_eq!(rules[4].summary(Mode::Hybrid), "Allow all traffic to any address natively");
 
         let written = recipe.to_yaml();
         assert_eq!(yaml(&written), yaml(FLUENT), "{written}");
-        for line in ["    - allow: https://api.github.com\n", "      allow: [https://registry.npmjs.org, https://pypi.org]\n", "    - allow: internet"] {
+        for line in ["    - allow: https://api.github.com\n", "      allow: [https://registry.npmjs.org, https://pypi.org]\n", "    - allow: any"] {
             assert!(written.contains(line), "{line}\n{written}");
         }
 
@@ -1245,7 +1245,7 @@ custom: kept
             "udp://162.159.200.1:123",
             "tcp://host.cdsbx.internal:8080",
             "tcp://web.peer.cdsbx.internal:80",
-            "tcp://internet:443",
+            "tcp://any:443",
             "any://ads.example.org",
         ] {
             let verb = if target.starts_with("any") { "deny" } else { "allow" };
@@ -1328,20 +1328,20 @@ custom: kept
     }
 
     #[test]
-    fn new_rules_are_written_the_short_way_and_the_internet_has_its_own_template() {
+    fn new_rules_are_written_the_short_way_and_any_has_its_own_template() {
         use policy::{Mode, Template};
         let mut recipe = Recipe::parse("network:\n  mode: rules\n  domains: [github.com]\n").unwrap();
         let mut ads = Template::DenyDomains.rule();
         ads.domains.push("ads.example.org".into());
         recipe.policy.rules.push(ads);
-        recipe.policy.rules.push(Template::Internet.rule());
+        recipe.policy.rules.push(Template::Any.rule());
         let written = recipe.to_yaml();
-        assert!(written.contains("    - deny: any://ads.example.org\n    - allow: internet"), "{written}");
+        assert!(written.contains("    - deny: any://ads.example.org\n    - allow: any"), "{written}");
         assert_eq!(recipe.check(), Ok(()));
         let warnings: Vec<_> = recipe.policy.issues(Mode::Hybrid, &recipe.domains).into_iter().filter(|i| i.warning).collect();
         assert_eq!(warnings.len(), 1);
-        assert!(warnings[0].text.contains("every public address"), "{}", warnings[0].text);
+        assert!(warnings[0].text.contains("every address"), "{}", warnings[0].text);
         assert!(Recipe::parse(&written).unwrap().policy.rules.iter().all(|r| r.short));
-        assert!(Template::for_mode(Mode::Hybrid).contains(&Template::Internet));
+        assert!(Template::for_mode(Mode::Hybrid).contains(&Template::Any));
     }
 }

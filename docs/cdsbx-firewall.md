@@ -36,7 +36,7 @@ network:
     - deny: any://192.168.0.0/16
 ```
 
-Every `allow:` and `deny:` line is shorthand for the long form. The first rule above is `{action: allow, protocol: https, domains: [github.com]}`, and the last is `{action: deny, destinations: [192.168.0.0/16]}`. The long form is still accepted and is what the rest of this page uses where it needs every key. The target grammar is in [cdsbx YAML at a glance](cdsbx-yaml.md#a-rule-is-one-line). There is no `default` key: everything that no rule allows is blocked, and `allow: internet` is the way to open every public address.
+Every `allow:` and `deny:` line is shorthand for the long form. The first rule above is `{action: allow, protocol: https, domains: [github.com]}`, and the last is `{action: deny, destinations: [192.168.0.0/16]}`. The long form is still accepted and is what the rest of this page uses where it needs every key. The target grammar is in [cdsbx YAML at a glance](cdsbx-yaml.md#a-rule-is-one-line). There is no `default` key: everything that no rule allows is blocked, and `allow: any` is the way to open every address.
 
 ```powershell
 cdsbx network validate .\firewall.yaml
@@ -61,7 +61,7 @@ Standalone files accept a raw policy, `version: 1` plus `network:`, or just the 
 |---|---|
 | `allow: https://name` (or `domains` only) | Brokered HTTPS, HTTP or TCP. Top-level `domains` is an HTTPS/443 shorthand. |
 | `domains` **and** `destinations` in one allow rule | The name **and every returned IPv4 address** must match. No direct IP grant. Use `private: true` for a private address. |
-| `allow: tcp://10.20.0.15:5432` (or `destinations` only) | Native TCP, UDP, ICMP or `any`. Explicit destinations are mandatory; `internet` stands for every public address. `except` subtracts subnets from that rule. |
+| `allow: tcp://10.20.0.15:5432` (or `destinations` only) | Native TCP, UDP, ICMP or `any`. Explicit destinations are mandatory; `any` stands for every address; reserved ranges stay blocked, and private networks need `private: true`. `except` subtracts subnets from that rule. |
 | IP deny | Takes precedence on the native path and rejects broker connections if any resolved address matches the deny's protocol and port. |
 | Domain deny | Takes precedence for that name at the broker. It cannot identify a name in an independently allowed IP connection. `deny: any://name` denies the name for every protocol. |
 
@@ -217,7 +217,7 @@ network:
   - `domains`, `methods` and `paths` apply to the broker.
   - `except` applies to addresses.
   - `destinations`, `ports` and `private` apply to both.
-- `default` does not exist in rules mode. Everything no rule allows is blocked. Use `allow: internet` to open every public address.
+- `default` does not exist in rules mode. Everything no rule allows is blocked. Use `allow: any` to open every address.
 - `presets` is not supported. List every endpoint a profile requires as its own rule.
 - Limits: 256 rules, and 256 entries per list.
 - Names are case-insensitive DNS names. An exact name matches only itself. `*.example.org` matches subdomains, not the apex; add the apex separately. Literal IP addresses are not names. Use `destinations` to restrict the addresses a name may resolve to.
@@ -289,7 +289,7 @@ Raw TCP still needs the proxy. The guest's proxy is `10.0.0.1` on the port in `H
 
 ## How native rules are compiled
 
-Addresses (`tcp://10.20.0.15:5432`, `udp://…`, `icmp://…`, `any://…` and `internet`) are enforced by OpenVMM, which checks every packet the guest sends. Deny rules always take precedence over allow rules, whatever their order. cdsbx compiles the native rules in this order:
+Addresses (`tcp://10.20.0.15:5432`, `udp://…`, `icmp://…`, `any://…`, or `any` for every address) are enforced by OpenVMM, which checks every packet the guest sends. Deny rules always take precedence over allow rules, whatever their order. cdsbx compiles the native rules in this order:
 
 1. Deny every reserved range.
 2. Deny every private range except the networks of `private: true` grants.
@@ -300,7 +300,7 @@ Addresses (`tcp://10.20.0.15:5432`, `udp://…`, `icmp://…`, `any://…` and `
 
 Anything left is blocked.
 
-- A rule needs explicit destinations: a list of addresses or CIDRs, or `internet` for every public address. `except` must lie strictly inside one of the rule's destinations.
+- A rule needs explicit destinations: a list of addresses or CIDRs, or `any` for every address. `except` must lie strictly inside one of the rule's destinations.
 - `any://` without ports matches all IP protocols. With ports, it matches TCP and UDP.
 - ICMP rules cannot have ports.
 - A private grant may restrict protocols and ports.
@@ -314,7 +314,7 @@ network:
   dns: open
   rules:
     - name: web
-      allow: tcp://internet:80,443
+      allow: tcp://any:80,443
     - name: development-postgres
       allow: tcp://10.20.30.15:5432
       private: true
@@ -380,7 +380,7 @@ The `cdsbx::policy` module is public. These are the main entry points:
 
 - **HTTPS tunnels are opaque by default.** Unless a rule explicitly enables inspection, the broker checks the name and SNI, not URLs, headers, bodies or the remote certificate. The application must verify TLS.
 - **Raw TCP is opaque.** A `tcp` rule relays any protocol on its ports to its names.
-- **Permitted services can still receive data.** No mode prevents data transfer to a destination it allows, and shared hosting, CDNs, relays and VPN endpoints can make one allowed name or address reach more than intended. `allow: internet` is the widest case.
+- **Permitted services can still receive data.** No mode prevents data transfer to a destination it allows, and shared hosting, CDNs, relays and VPN endpoints can make one allowed name or address reach more than intended. `allow: any` is the widest case.
 - **The broker is IPv4-only.** Use destination rules (addresses) for IPv6.
 - **The broker listens on Windows loopback.** Rules mode checks the VM worker's TCP ownership. Legacy proxy-only modes do not provide this isolation. The host account and its writable files must be trusted.
 - **Native rule changes need a restart.** Native connections are not logged individually.
