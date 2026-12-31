@@ -5,6 +5,7 @@ Every cdsbx file is plain YAML that you can write by hand, generate from an agen
 ```powershell
 cdsbx init webapp --profile dev -o cdsbx.yaml   # a sandbox starter that already validates
 cdsbx validate cdsbx.yaml             # errors and warnings with file:line:column, and a hint for each
+cdsbx fmt cdsbx.yaml                  # only list them; exits 1 when there are any, so CI can use it as a check
 cdsbx fmt --write cdsbx.yaml          # rewrite older spellings, keeping comments
 cdsbx plan                            # the sandbox cdsbx.yaml resolves to, and where each value comes from
 cdsbx schema profile > profile.schema.json   # JSON Schema for editors and agents
