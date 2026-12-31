@@ -1035,3 +1035,88 @@ impl Host {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cdsbx_spec::schema::{Field, Node, PROFILE, SANDBOX};
+    use serde::de::{self, Visitor};
+    use std::fmt;
+
+    /// The serde field names of the first struct a type asks for, carried out as the error.
+    #[derive(Debug)]
+    struct Names(&'static [&'static str]);
+    impl fmt::Display for Names {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "{:?}", self.0)
+        }
+    }
+    impl std::error::Error for Names {}
+    impl de::Error for Names {
+        fn custom<T: fmt::Display>(_: T) -> Self {
+            Names(&[])
+        }
+    }
+
+    struct Probe;
+    impl<'de> de::Deserializer<'de> for Probe {
+        type Error = Names;
+        fn deserialize_any<V: Visitor<'de>>(self, _: V) -> Result<V::Value, Names> {
+            Err(Names(&[]))
+        }
+        fn deserialize_struct<V: Visitor<'de>>(
+            self,
+            _: &'static str,
+            fields: &'static [&'static str],
+            _: V,
+        ) -> Result<V::Value, Names> {
+            Err(Names(fields))
+        }
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf option unit
+            unit_struct newtype_struct seq tuple tuple_struct map enum identifier ignored_any
+        }
+    }
+
+    fn serde_keys<T: DeserializeOwned>() -> BTreeSet<&'static str> {
+        match T::deserialize(Probe) {
+            Err(Names(fields)) => fields.iter().copied().collect(),
+            Ok(_) => unreachable!("the probe has no data"),
+        }
+    }
+
+    /// The keys the schema lists at `path`, such as `["lifecycle", "idle"]`.
+    fn schema_keys(mut fields: &'static [Field], path: &[&str]) -> BTreeSet<&'static str> {
+        for key in path {
+            let field = fields.iter().find(|f| f.name == *key).unwrap_or_else(|| panic!("no {key}"));
+            fields = match field.node {
+                Node::Map(inner) | Node::List(&Node::Map(inner)) | Node::Dict(&Node::Map(inner)) => inner,
+                _ => panic!("{key} is not a mapping"),
+            };
+        }
+        fields.iter().map(|f| f.name).collect()
+    }
+
+    /// The schema that `cdsbx validate` and `cdsbx schema` use is written as tables; every table lists exactly the
+    /// keys the Rust type behind it reads, so the two cannot drift apart.
+    #[test]
+    fn the_schema_lists_exactly_the_keys_the_rust_types_read() {
+        let cases = [
+            (schema_keys(SANDBOX, &[]), serde_keys::<Project>(), "Sandbox"),
+            (schema_keys(PROFILE, &[]), serde_keys::<Recipe>(), "Profile"),
+            (schema_keys(SANDBOX, &["resources"]), serde_keys::<Resources>(), "resources"),
+            (schema_keys(SANDBOX, &["runtime"]), serde_keys::<Runtime>(), "runtime"),
+            (schema_keys(SANDBOX, &["workspace"]), serde_keys::<Workspace>(), "workspace"),
+            (schema_keys(SANDBOX, &["mounts"]), serde_keys::<Workspace>(), "mounts"),
+            (schema_keys(SANDBOX, &["publish"]), serde_keys::<Port>(), "publish"),
+            (schema_keys(SANDBOX, &["idle"]), serde_keys::<IdleTimers>(), "idle"),
+            (schema_keys(SANDBOX, &["lifecycle"]), serde_keys::<Lifecycle>(), "lifecycle"),
+            (schema_keys(SANDBOX, &["lifecycle", "idle"]), serde_keys::<Idle>(), "lifecycle.idle"),
+            (schema_keys(PROFILE, &["build"]), serde_keys::<Build>(), "build"),
+            (schema_keys(PROFILE, &["mcpServers"]), serde_keys::<crate::McpServer>(), "mcpServers"),
+        ];
+        for (schema, rust, at) in cases {
+            assert_eq!(schema, rust, "{at}");
+        }
+    }
+}
