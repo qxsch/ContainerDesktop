@@ -19,8 +19,9 @@ pub fn check(text: &str) -> Option<Finding> {
     let lines: Vec<&str> = text.split('\n').collect();
     let primary = error.location().map(|l| (l.line(), l.column()));
 
-    // A quote or a bracket that is left open is fixed where it opens, not where the parser gave up at the end.
-    let opens = ["while scanning a quoted scalar", "while parsing a flow sequence", "while parsing a flow mapping"]
+    // A quote or a bracket that is left open, or a key that never gets its colon, is fixed where it starts, not where
+    // the parser gave up.
+    let opens = ["while scanning a quoted scalar", "while parsing a flow sequence", "while parsing a flow mapping", "while scanning a simple key"]
         .iter()
         .any(|context| message.contains(context));
     let mut at = if opens { marks.last().copied().or(primary) } else { primary };
@@ -137,6 +138,7 @@ fn explain(message: &str, line: &str, column: usize) -> Option<&'static str> {
         _ if has("unexpected end of stream") || has("quoted scalar") => "a quote is not closed",
         _ if has("block sequence entries are not allowed") => "a list item (`- `) belongs on its own line under a key",
         _ if has("did not find expected '-' indicator") => "every item of this list starts with `- `",
+        _ if has("could not find expected ':'") => "a line of a mapping is `key: value`: this one has no `:`",
         _ if has("unknown anchor") => "an alias (`*name`) needs an anchor (`&name`) defined above it",
         _ => return None,
     })
@@ -198,6 +200,11 @@ mod tests {
         assert!(message.ends_with("while scanning a quoted scalar"), "{message}");
         assert_eq!(hint, "a quote is not closed");
         assert_eq!(found("a: 'it''s\n").0, (1, 4));
+        // A key without its colon is reported on its own line, not on the one where the parser noticed.
+        let (at, message, hint) = found("image:\n  tag: 1\n  pullPolicy Always\n\n");
+        assert_eq!(at, (3, 3));
+        assert_eq!(message, "could not find expected ':', while scanning a simple key");
+        assert!(hint.contains("has no `:`"), "{hint}");
     }
 
     #[test]

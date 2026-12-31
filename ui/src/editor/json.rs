@@ -14,7 +14,7 @@ use super::locate::{path_text, Index, Seg};
 use super::schema::{Finding, Level};
 use serde_json::Value;
 
-pub use check::{check, has_interpolation, key_text, Rules};
+pub use check::{check, key_text, Rules};
 pub use shapes::Shaper;
 
 /// The kinds of value that a schema allows, or that a value is.

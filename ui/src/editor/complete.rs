@@ -443,13 +443,23 @@ pub fn complete(src: &dyn Source, text: &str, caret: usize, explicit: bool) -> O
     if rest.is_empty() && before.ends_with('-') {
         return None;
     }
+    // An item that can be written as text or as a mapping is offered the names of the source, then the keys.
+    let mut names = None;
     if scan.last_dash.is_some() {
         let top = scan.top();
-        if let Some(item @ Node::Scalar(ty)) = top.node {
-            let opens_keys = matches!(ty, Ty::Any) && src.keys(&format!("{}[]", top.path)).is_some();
-            if !opens_keys {
-                return value_items(src, Some(item), &top.path.clone(), rest, caret, false, explicit);
+        match top.node {
+            Some(item @ Node::Scalar(ty)) => {
+                let opens_keys = matches!(ty, Ty::Any) && src.keys(&format!("{}[]", top.path)).is_some();
+                if !opens_keys {
+                    return value_items(src, Some(item), &top.path.clone(), rest, caret, false, explicit);
+                }
             }
+            Some(Node::Either(forms)) => {
+                if let Some(text) = forms.iter().copied().find(|form| matches!(form, Node::Scalar(_))) {
+                    names = value_items(src, Some(text), &top.path.clone(), rest, caret, false, explicit);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -461,7 +471,7 @@ pub fn complete(src: &dyn Source, text: &str, caret: usize, explicit: bool) -> O
 
     // A key: only plain words are keys, and an empty one needs a request, unless it follows a dash.
     if rest.chars().any(|c| !(c.is_alphanumeric() || matches!(c, '_' | '-'))) {
-        return None;
+        return names;
     }
     if rest.is_empty() && !explicit && scan.last_dash.is_none() {
         return None;
@@ -471,5 +481,12 @@ pub fn complete(src: &dyn Source, text: &str, caret: usize, explicit: bool) -> O
     let mut taken = frame.keys.clone();
     taken.extend(later_keys(text, caret, frame.indent));
     let colon_follows = after.trim_start().starts_with(':');
-    key_items(src, &frame, taken, rest, caret, colon_follows)
+    let keys = key_items(src, &frame, taken, rest, caret, colon_follows);
+    match (names, keys) {
+        (Some(mut names), Some(keys)) => {
+            names.items.extend(keys.items);
+            Some(names)
+        }
+        (names, keys) => names.or(keys),
+    }
 }

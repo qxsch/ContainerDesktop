@@ -7,16 +7,20 @@
 //! The text area is laid over a coloured copy of its text, in the same font and line height, so the text, the
 //! numbers and the marks scroll together in one scroll container.
 mod complete;
+mod compose;
 mod docs;
 mod edit;
 mod highlight;
 mod json;
+mod kube;
 mod lex;
 mod locate;
 mod schema;
 mod shape;
 mod syntax;
 
+pub use compose::COMPOSE;
+pub use kube::KUBERNETES;
 pub use schema::{ends_with, FieldSchema, Finding, Level, Named, Schema};
 
 use crate::components::Icon;
@@ -80,6 +84,9 @@ pub fn YamlEditor(
     /// The id of the element that labels the editor.
     #[prop(optional)]
     labelled_by: &'static str,
+    /// What a screen reader calls the editor, when no element labels it.
+    #[prop(optional)]
+    label: &'static str,
     /// How many lines are visible before the editor scrolls.
     #[prop(default = 14)]
     rows: usize,
@@ -450,6 +457,7 @@ pub fn YamlEditor(
                                 placeholder=(!placeholder.is_empty()).then_some(placeholder)
                                 disabled=move || disabled.get()
                                 aria-labelledby=(!labelled_by.is_empty()).then_some(labelled_by)
+                                aria-label=(labelled_by.is_empty() && !label.is_empty()).then_some(label)
                                 aria-autocomplete=schema.map(|_| "list")
                                 aria-controls=format!("ce{n}-list")
                                 aria-activedescendant=active
