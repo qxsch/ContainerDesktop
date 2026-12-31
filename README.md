@@ -161,10 +161,12 @@ Download the disk image from the [releases](https://github.com/qxsch/ContainerDe
 Or install it with [Homebrew](https://brew.sh). Use the full names; Homebrew asks you to trust the tap for the short ones:
 
 ```sh
-brew install --cask qxsch/tap/container-desktop        # UI edition
+brew install --cask qxsch/tap/container-desktop-ui     # UI edition
 brew install --cask qxsch/tap/container-desktop-full   # full edition
 brew install qxsch/tap/cdsbx                           # cdsbx, Apple silicon, macOS 14 or newer
 ```
+
+The UI edition used to be called `qxsch/tap/container-desktop`. If you installed it under that name, run `brew trust --cask qxsch/tap/container-desktop-ui` once, so that Homebrew can update it.
 
 The app updates itself either way; Homebrew will only install it. A release built with the Apple secrets (see [CI and releases](#ci-and-releases)) is signed with a Developer ID and notarized, so it opens without a warning. Without them the app is signed ad hoc and Gatekeeper refuses it the first time: open System Settings > Privacy & Security and click Open Anyway, or run `xattr -dr com.apple.quarantine "/Applications/Container Desktop.app"`. macOS no longer offers right-click > Open for this.
 

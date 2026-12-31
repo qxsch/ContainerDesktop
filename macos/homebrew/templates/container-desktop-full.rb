@@ -16,7 +16,7 @@ cask "container-desktop-full" do
   end
 
   auto_updates true
-  conflicts_with cask: "container-desktop"
+  conflicts_with cask: "container-desktop-ui"
   depends_on macos: :ventura
 
   app "Container Desktop.app"
