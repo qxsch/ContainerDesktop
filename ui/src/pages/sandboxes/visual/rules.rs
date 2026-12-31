@@ -192,9 +192,6 @@ fn hybrid_options(cx: Ctx) -> impl IntoView {
                             <Icon name="alert" size=12/>"Widens access"</span>
                     })}
                 </div>
-                {move || (enforce.get() == "audit").then(|| view! {
-                    <p class="field-hint">"Unmatched requests are let through and recorded as Audited. Read them per profile and sandbox under Sandboxes › Logs."</p>
-                })}
             </div>
             <div class="field"><span class="field-label">"Guest DNS"</span>
                 <div class="vline">
