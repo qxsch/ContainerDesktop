@@ -706,6 +706,14 @@ impl Host {
                 ..Config::default()
             });
         }
+        if !self.profile_file(name)?.try_exists()? {
+            let names = self.profile_names()?;
+            let mut message = format!("profile `{name}` is not installed; available: {}", names.join(", "));
+            if let Some(near) = cdsbx_spec::closest(name, names.iter().map(String::as_str)) {
+                message.push_str(&format!(". Did you mean `{near}`?"));
+            }
+            bail!("{message}. Build a profile with `cdsbx profile build FILE`");
+        }
         let record = self.registered(name)?;
         let mut config = record.plan.config;
         config.image = record.image;
@@ -813,7 +821,7 @@ impl Host {
         self.validate(&mut builder)?;
         let runtime_sha256 = format!(
             "{:x}",
-            Sha256::digest(fs::read(self.pack.join("runtime.json"))?)
+            Sha256::digest(fs::read(self.pack.join("runtime.json")).with_context(|| self.missing_pack())?)
         );
         Ok(BuildPlan {
             source,
