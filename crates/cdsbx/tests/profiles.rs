@@ -240,6 +240,8 @@ fn documented_profiles_and_project_are_valid() -> Result<()> {
             continue;
         }
         fs::write(&file, yaml)?;
+        let found = cdsbx::validate::check(yaml);
+        assert!(!found.report.has_errors(), "{yaml}\n{:?}", found.report);
         if yaml.contains("kind: Profile") {
             let plan = host.plan_profile(&file, None, None)?;
             checked.push(plan.name);
@@ -279,9 +281,11 @@ fn documented_hybrid_policies_and_assertions_are_valid() -> Result<()> {
         let mut checked = false;
         for example in guide.split("```yaml").skip(1) {
             let yaml = example.split("```").next().unwrap().trim();
-            if yaml.contains("mode: hybrid") {
+            if yaml.contains("mode: hybrid") || yaml.contains("mode: rules") {
                 fs::write(&file, yaml)?;
                 assert!(matches!(cdsbx::read_policy(&file)?, Policy::Hybrid(_)));
+                let found = cdsbx::validate::check(yaml);
+                assert!(!found.report.has_errors(), "{yaml}\n{:?}", found.report);
                 checked = true;
             }
         }
@@ -392,5 +396,40 @@ fn old_records_remain_offline() -> Result<()> {
     assert_eq!(config.cpus(), 4);
     assert!(matches!(config.network, Policy::None));
     assert!(config.publish.is_empty());
+    Ok(())
+}
+
+#[test]
+fn idle_timers_read_both_spellings_and_a_bare_network_wrapper_needs_no_version() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let host = host(&dir)?;
+    let path = dir.path().join("cdsbx.yaml");
+    let header = "version: 1\nkind: Sandbox\nname: idle\nprofile: dev\n";
+    for (lifecycle, pause, stop) in [
+        ("lifecycle: {idle: {pause: 30m, stop: 2h}}", Some(1800), Some(7200)),
+        ("lifecycle: {idle: {after: 30m, action: pause}}", Some(1800), None),
+        ("lifecycle: {idle: {after: 2h, action: stop}}", None, Some(7200)),
+        ("lifecycle: {stopAfter: 8h}", None, Some(28800)),
+        ("lifecycle: {idle: {pause: 10m}, stopAfter: 1h}", Some(600), Some(3600)),
+    ] {
+        fs::write(&path, format!("{header}{lifecycle}\n"))?;
+        let plan = host.plan(&path)?;
+        assert_eq!(
+            (plan.config.idle_pause_secs, plan.config.idle_stop_secs),
+            (pause, stop),
+            "{lifecycle}"
+        );
+    }
+    for bad in [
+        "lifecycle: {idle: {stop: 2h}, stopAfter: 1h}",
+        "lifecycle: {idle: {after: 30m}}",
+        "lifecycle: {idle: {pause: 30m, after: 1h, action: pause}}",
+        "lifecycle: {idle: {pause: soon}}",
+    ] {
+        fs::write(&path, format!("{header}{bad}\n"))?;
+        assert!(host.plan(&path).is_err(), "{bad}");
+    }
+    fs::write(&path, "network:\n  mode: rules\n  rules:\n    - allow: https://api.example.org\n")?;
+    assert!(matches!(cdsbx::read_policy(&path)?, Policy::Hybrid(_)));
     Ok(())
 }

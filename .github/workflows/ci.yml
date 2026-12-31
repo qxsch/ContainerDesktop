@@ -29,7 +29,7 @@ jobs:
         run: cargo test --locked -p cd-wsl-setup
 
       - name: Sandbox host and protocol
-        run: cargo test --locked -p cdsbx -p cdsbx-protocol
+        run: cargo test --locked -p cdsbx -p cdsbx-protocol -p cdsbx-spec
 
       - name: Sandbox library without CLI dependencies
         run: cargo check --locked -p cdsbx --lib --no-default-features
@@ -104,7 +104,7 @@ jobs:
       - name: cdsbx for macOS
         run: |
           macos/cdsbx/scripts/build.sh -Sources
-          cargo test --manifest-path target/cdsbx-macos/src/Cargo.toml -p cdsbx -p cdsbx-protocol -- --skip ports::tests::inbound_open_requires_a_local_accept_and_revoke_closes_the_stream
+          cargo test --manifest-path target/cdsbx-macos/src/Cargo.toml -p cdsbx -p cdsbx-protocol -p cdsbx-spec -- --skip ports::tests::inbound_open_requires_a_local_accept_and_revoke_closes_the_stream
 
       - name: Check the UI (wasm)
         run: cargo check -p cd-ui --target wasm32-unknown-unknown --locked

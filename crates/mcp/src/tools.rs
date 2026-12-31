@@ -30,6 +30,10 @@ const GUIDES: &[(&str, &str)] = &[
         "cdsbx-yaml",
         include_str!("../../../docs/cdsbx-profiles.md"),
     ),
+    (
+        "cdsbx-yaml-quickstart",
+        include_str!("../../../docs/cdsbx-yaml.md"),
+    ),
 ];
 
 pub fn documentation(topic: &str) -> Option<&'static str> {
@@ -211,6 +215,9 @@ mod tests {
         assert!(documentation("cdsbx-yaml")
             .unwrap()
             .contains("kind: Sandbox"));
+        assert!(documentation("cdsbx-yaml-quickstart")
+            .unwrap()
+            .contains("mode: rules"));
         assert!(documentation("../Cargo.toml").is_none());
         assert!(!catalog(false)
             .iter()

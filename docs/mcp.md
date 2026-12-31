@@ -60,6 +60,7 @@ Merge into `%USERPROFILE%\.claude.json` (`~/.claude.json` on macOS) at user scop
 | `wireguard-gateway` | [WireGuard gateway (Azure relay) setup](azure-wireguard-relay.md) |
 | `wireguard-spoke` | [WireGuard spoke VNet setup](wireguard-spoke-guide.md) |
 | `cdsbx-yaml` | [Profile and project YAML, including cdsbx.yaml](cdsbx-profiles.md) |
+| `cdsbx-yaml-quickstart` | [YAML at a glance: the four network modes, one-line rules and `cdsbx validate`](cdsbx-yaml.md) |
 
 | Paired tools | Scope |
 | --- | --- |
@@ -168,8 +169,7 @@ For a Compose project with a `tests` service, add another recipe under `verifica
     workspace: copy
     timeout: 15m
     network:
-      mode: hybrid
-      default: deny
+      mode: rules
       domains: [registry-1.docker.io, auth.docker.io, production.cloudfront.docker.com]
     steps:
       - name: Build

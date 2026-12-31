@@ -8,6 +8,7 @@ mod services;
 mod store;
 mod supervisor;
 mod transfer;
+pub mod validate;
 mod workspace;
 
 use anyhow::{ensure, Context, Result};

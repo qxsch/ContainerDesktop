@@ -8,6 +8,7 @@ license.workspace = true
 anyhow = "1"
 base64 = "0.22"
 cdsbx-protocol = { path = "../cdsbx-protocol" }
+cdsbx-spec = { path = "../cdsbx-spec" }
 clap = { version = "4", features = ["derive"], optional = true }
 crossterm = { version = "0.29", optional = true }
 ctrlc = { version = "3", optional = true }

@@ -75,9 +75,9 @@ const NETWORK: [Choice<Mode>; 7] = [
     (Mode::Offline, "Offline", "No network access"),
     (Mode::Allowlist, "Allowlist", "HTTPS only to the listed domains"),
     (Mode::Denylist, "Denylist", "Everything except the listed domains"),
-    (Mode::Hybrid, "Hybrid", "Default deny with rules: domains through the broker, IP addresses through the native firewall"),
-    (Mode::Brokered, "Brokered", "Domain rules through the broker"),
-    (Mode::Firewall, "Firewall", "IP rules through the native firewall"),
+    (Mode::Hybrid, "Rules", "Default deny; write allow and deny rules for sites, addresses, host services, sandboxes and calls"),
+    (Mode::Brokered, "Brokered", "Retired: migrate to rules"),
+    (Mode::Firewall, "Firewall", "Retired: migrate to rules"),
 ];
 const BUILD_NETWORK: [Choice<Mode>; 3] = [
     (Mode::Inherit, "Offline", "The image builds without network access"),
@@ -537,7 +537,32 @@ fn mode_label(m: Mode) -> &'static str {
     NETWORK.iter().find(|c| c.0 == m).map_or("Custom", |c| c.1)
 }
 
-fn network(ed: Ed, visual: RwSignal<bool>, error: Memo<String>) -> impl IntoView {
+/// What `cdsbx validate` says about the network, with the line to look at; the same findings as the command line.
+pub(super) fn findings(draft: RwSignal<Draft>) -> impl IntoView {
+    let found = Memo::new(move |_| draft.with(|d| d.options.as_deref().map(recipe::diagnose).unwrap_or_default()));
+    move || {
+        let all = found.get();
+        (!all.is_empty()).then(|| view! {
+            <ul class="vfindings" aria-label="Network checks">
+                {all.into_iter().map(|d| {
+                    let error = d.severity == cdsbx_spec::Severity::Error;
+                    view! {
+                        <li class:error=error class:warn=!error>
+                            <Icon name=if error {"alert"} else {"info"} size=14/>
+                            <span>
+                                {d.line.map(|line| view! {<code>{format!("line {line}")}</code>})}
+                                {d.message}
+                                {d.hint.map(|hint| view! {<small>{hint}</small>})}
+                            </span>
+                        </li>
+                    }
+                }).collect_view()}
+            </ul>
+        })
+    }
+}
+
+fn network(ed: Ed, visual: RwSignal<bool>, error: Memo<String>, draft: RwSignal<Draft>) -> impl IntoView {
     let current = ed.memo(|r| mode(&r.network));
     let advanced = ed.memo(|r| match &r.network {
         Net::Advanced(mode) => Some(mode.clone()),
@@ -547,6 +572,7 @@ fn network(ed: Ed, visual: RwSignal<bool>, error: Memo<String>) -> impl IntoView
         Net::Policy(m) => Some(m),
         _ => None,
     });
+    let retired = ed.memo(|r| matches!(r.network, Net::Policy(rp::Mode::Brokered | rp::Mode::Firewall)));
     let lockdown = ed.memo(|r| r.lockdown);
     // A switch that would drop rules waits for confirmation: (target, also lock down).
     let pending = RwSignal::new(None::<(Mode, bool)>);
@@ -576,7 +602,18 @@ fn network(ed: Ed, visual: RwSignal<bool>, error: Memo<String>) -> impl IntoView
                 Net::Allowlist => format!("Allowlist · {}", fmt::count(r.domains.len() as u64, "domain")),
                 Net::Denylist => format!("Denylist · {}", fmt::count(r.domains.len() as u64, "domain")),
                 Net::Open => "Allow all".into(),
-                Net::Policy(m) => format!("{} · {}", mode_label(mode(&Net::Policy(*m))), fmt::count(r.policy.rules.len() as u64, "rule")),
+                Net::Policy(m) => {
+                    let rules = r.policy.rules.len() as u64;
+                    let calls = r.policy.calls.len() as u64;
+                    let mut text = mode_label(mode(&Net::Policy(*m))).to_owned();
+                    if rules > 0 || calls == 0 {
+                        text += &format!(" · {}", fmt::count(rules, "rule"));
+                    }
+                    if calls > 0 {
+                        text += &format!(" · {}", fmt::count(calls, "call"));
+                    }
+                    text
+                }
                 Net::Advanced(mode) => mode.clone(),
             }];
             if !r.required_https.is_empty() {
@@ -593,11 +630,17 @@ fn network(ed: Ed, visual: RwSignal<bool>, error: Memo<String>) -> impl IntoView
         <div class="field">
             <span class="field-label">"Runtime network"</span>
             {seg_with("Runtime network", &NETWORK, current, Signal::derive(move || lockdown.get()), pick, Look {
-                // Brokered and firewall policies are edited where they exist; hybrid covers both.
+                // The retired brokered and firewall modes are shown only where they exist.
                 shown: |m, now| !matches!(m, Mode::Brokered | Mode::Firewall) || m == now,
                 ..Look::PLAIN
             })}
         </div>
+        {move || retired.get().then(|| view! {
+            <div class="recipe-note warn" role="note"><Icon name="alert" size=14/>
+                <span>"Brokered and firewall networks are retired. Rules does everything they did, in one list."</span>
+                <button type="button" class="btn sm" on:click=move |_| pick(Mode::Hybrid)>"Migrate to rules"</button>
+            </div>
+        })}
         {move || pending.get().map(|(to, lock)| view! {
             <div class="recipe-note warn" role="alert"><Icon name="alert" size=14/>
                 <span>{if lock {
@@ -625,6 +668,7 @@ fn network(ed: Ed, visual: RwSignal<bool>, error: Memo<String>) -> impl IntoView
             _ => None,
         }}
         {move || policy.get().map(|m| rules::editor(ed, m, error, visual))}
+        {findings(draft)}
         <div class="field" title="Hosts the agent needs over HTTPS. Without a network block they become the allowlist.">
             <span class="field-label">"Required HTTPS hosts"</span>
             {chips(ed, Field::RequiredHttps, "Required HTTPS hosts", "api.example.org", Signal::derive(move || lockdown.get()))}
@@ -863,7 +907,7 @@ pub(super) fn visual(draft: RwSignal<Draft>, visual: RwSignal<bool>, check: RwSi
             })}
             {general(ed)}
             {runtime(ed, line)}
-            {network(ed, visual, error)}
+            {network(ed, visual, error, draft)}
             {build(ed, visual)}
             {environment(ed)}
             {servers(ed, check)}

@@ -17,7 +17,7 @@ fn sample() -> Demo {
         ("base", "base", 1, 512, 2048, "Offline"),
         ("dev", "dev", 2, 2048, 8192, "Offline"),
         ("docker", "docker", 4, 8192, 32768, "Offline"),
-        ("shop-ci", "docker", 4, 8192, 32768, "Hybrid"),
+        ("shop-ci", "docker", 4, 8192, 32768, "Rules"),
         ("docs-preview", "dev", 2, 2048, 8192, "Allowlist"),
         ("agent-dev", "dev", 2, 4096, 8192, "Allowlist"),
     ]
@@ -94,36 +94,27 @@ fn sample() -> Demo {
     }
 }
 
-/// A hybrid CI policy: broker grants for names, a direct grant for the staging database, and tests.
+/// A rules network in the fluent form: one line per rule, with modifiers only where they are needed, and tests.
 const SHOP_CI: &str = "description: Shop CI with Docker Hub pulls and the staging database
 network:
-  mode: hybrid
-  default: deny
+  mode: rules
   dns: policy
   transparent: true
   enterpriseRoots: true
   rules:
     - name: docker-hub
-      action: allow
-      protocol: https
-      domains: [registry-1.docker.io, auth.docker.io, production.cloudflare.docker.com]
+      allow: [https://registry-1.docker.io, https://auth.docker.io, https://production.cloudflare.docker.com]
     - name: github-read
-      action: allow
-      protocol: https
-      domains: [github.com, codeload.github.com]
-      methods: [GET, HEAD]
+      allow: [https://github.com, https://codeload.github.com]
       inspect: true
+      methods: [GET, HEAD]
       limits:
         requestsPerMinute: 600
     - name: staging-db
-      action: allow
-      protocol: tcp
-      destinations: [10.20.0.15]
-      ports: [5432]
+      allow: tcp://10.20.0.15:5432
       private: true
     - name: no-office-lan
-      action: deny
-      destinations: [192.168.0.0/16]
+      deny: any://192.168.0.0/16
   tests:
     - request: https://registry-1.docker.io/v2/
       expect: allow
@@ -196,7 +187,7 @@ fn effective(options: &str, base: &Item) -> Result<Effective, String> {
         Net::Open => "Allow all".into(),
         Net::Advanced(mode) => mode.chars().take(1).flat_map(char::to_uppercase).chain(mode.chars().skip(1)).collect(),
         Net::Policy(mode) => match mode {
-            crate::recipe::policy::Mode::Hybrid => "Hybrid",
+            crate::recipe::policy::Mode::Hybrid => "Rules",
             crate::recipe::policy::Mode::Brokered => "Brokered",
             crate::recipe::policy::Mode::Firewall => "Firewall",
         }
@@ -607,8 +598,8 @@ mod tests {
         let dev = Item { name: "dev".into(), network: "Offline".into(), ..Item::default() };
         let agent = effective(AGENT_DEV, &dev).unwrap();
         assert_eq!(agent, Effective { network: "Allowlist".into(), ..Effective::from(agent_dev()) });
-        let hybrid = effective("network:\n  mode: hybrid\n  domains: [a.example.org]\n  rules: []", &dev).unwrap();
-        assert_eq!(hybrid.network, "Hybrid");
+        let hybrid = effective("network:\n  mode: rules\n  domains: [a.example.org]\n  rules: []", &dev).unwrap();
+        assert_eq!(hybrid.network, "Rules");
         let shop = check(&draft(SHOP_CI), Some(&dev));
         assert!(shop.error.is_empty(), "{}", shop.error);
         let recipe = Recipe::parse(SHOP_CI).unwrap();

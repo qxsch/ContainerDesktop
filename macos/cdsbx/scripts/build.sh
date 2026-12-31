@@ -1,7 +1,7 @@
 #!/bin/bash
 # Builds cdsbx for macOS (Apple silicon), without touching the Windows sources:
 #
-# * assembles target/cdsbx-macos/src: an unmodified copy of crates/cdsbx, cdsbx-init and cdsbx-protocol, plus the
+# * assembles target/cdsbx-macos/src: an unmodified copy of crates/cdsbx, cdsbx-init, cdsbx-protocol and cdsbx-spec, plus the
 #   macOS-only files in macos/cdsbx/overlay, with macos/cdsbx/patches/macos.patch applied to the copy. When the
 #   Windows sources change in a way the patch no longer fits, this script stops and says so;
 # * builds the arm64 guest kernels and Alpine images (in an arm64 Linux container through Apple's `container` tool),
@@ -68,14 +68,14 @@ fetch() { # url sha256 path
 src="$cache/src"
 rm -rf "$src"
 mkdir -p "$src/crates"
-cp -R crates/cdsbx crates/cdsbx-init crates/cdsbx-protocol "$src/crates/"
+cp -R crates/cdsbx crates/cdsbx-init crates/cdsbx-protocol crates/cdsbx-spec "$src/crates/"
 # The tests read the documentation's examples.
 cp -R docs "$src/docs"
 cp Cargo.lock "$src/Cargo.lock"
 python3 - Cargo.toml "$src/Cargo.toml" <<'EOF'
 import re, sys
 text = open(sys.argv[1]).read()
-members = '["crates/cdsbx", "crates/cdsbx-protocol", "crates/cdsbx-init"]'
+members = '["crates/cdsbx", "crates/cdsbx-spec", "crates/cdsbx-protocol", "crates/cdsbx-init"]'
 text = re.sub(r'^members = \[.*?\]$', f'members = {members}', text, count=1, flags=re.M)
 text = re.sub(r'^default-members = \[.*?\]$', 'default-members = ["crates/cdsbx"]', text, count=1, flags=re.M)
 open(sys.argv[2], "w").write(text)

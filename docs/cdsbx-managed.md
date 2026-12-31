@@ -26,8 +26,7 @@ The file must belong to root and be writable by nobody else; a link, a wrong own
 ```yaml
 version: 1
 network:
-  mode: hybrid
-  default: deny
+  mode: rules
   rules:
     - action: allow
       protocol: https
@@ -49,7 +48,7 @@ A profile may request just this subset:
 
 ```yaml
 network:
-  mode: hybrid
+  mode: rules
   domains: [api.example.org, git.example.org]
 ```
 
@@ -57,10 +56,10 @@ The profile gets HTTPS to those two names, **not** the database grant. A project
 
 ## Resolution and changes
 
-- **Organization → hybrid profile → project → CLI.** Each hybrid layer is an upper bound, not a list of default grants. Denies are inherited; allows must be requested, and each must fit within a single higher-level grant. Omitted grants are not added back. An implicit offline profile default does not itself establish a hybrid ceiling.
-- For a machine-wide empty ceiling use `version: 1` and `network: {mode: none}`. Hybrid documents require at least one allow rule. A deny-only hybrid document is invalid, never an unlimited ceiling. Machine documents are self-contained: use literal rules rather than `sets`, feeds or `tests`.
-- Under a hybrid ceiling the only alternatives are enforced, default-deny hybrid networking or no network. Switching to a legacy backend, `services` or audit-only enforcement is refused. DNS can narrow from `open` to `policy` or `off`, or from `policy` to `off`. Required logging cannot be disabled. Transparent routing, enterprise roots, upstream and proxy authentication must match.
+- **Organization → rules-mode profile → project → CLI.** Each rules-mode layer is an upper bound, not a list of default grants. Denies are inherited; allows must be requested, and each must fit within a single higher-level grant. Omitted grants are not added back. An implicit offline profile default does not itself establish a rules-mode ceiling.
+- For a machine-wide empty ceiling use `version: 1` and `network: {mode: none}`. Rules-mode documents require at least one allow rule. A deny-only rules document is invalid, never an unlimited ceiling. Machine documents are self-contained: use literal rules rather than `sets`, feeds or `tests`.
+- Under a rules-mode ceiling the only alternatives are enforced rules-mode networking or no network. Switching to a legacy backend, calls or audit-only enforcement is refused. DNS can narrow from `open` to `policy` or `off`, or from `policy` to `off`. Required logging cannot be disabled. Transparent routing, enterprise roots, upstream and proxy authentication must match.
 - The comparison is deliberately conservative. It accepts, for example, narrowing a wildcard to a subdomain or a direct subnet and port range to a host and port. It does not combine partial grants. Keep protocols, private access, host/peer settings, inspection, methods, paths and limits unchanged. A grant may expire sooner but never later. Keep destination/exclusion lists together when the parent uses `except`. Splitting a broker grant or changing overlapping grants can expose a different first match or multiply a quota, so ambiguous changes are refused. Use disjoint grants where independent narrowing is needed.
-- Resolution records a SHA-256 fingerprint of the machine document, its pin and parsed hybrid settings. This field and inherited rules are part of the serialized effective policy used for hashing and approvals. The host re-reads machine policy at online launch and live validation, checks the actual grants and denies, and rejects stale or incomplete stored policies rather than trusting their hash. Resolve and approve again after a policy or pin change, including removal. Registry edits do not by themselves revoke connections in a running VM; stop or restart affected sandboxes.
+- Resolution records a SHA-256 fingerprint of the machine document, its pin and parsed rules-mode settings. This field and inherited rules are part of the serialized effective policy used for hashing and approvals. The host re-reads machine policy at online launch and live validation, checks the actual grants and denies, and rejects stale or incomplete stored policies rather than trusting their hash. Resolve and approve again after a policy or pin change, including removal. Registry edits do not by themselves revoke connections in a running VM; stop or restart affected sandboxes.
 
 See [network policy and firewall](cdsbx-firewall.md) for enforcement details.

@@ -331,11 +331,50 @@ struct Lifecycle {
     stop_after: Option<String>,
 }
 
+/// `idle: {pause: 30m, stop: 2h}`, or the older `idle: {after: 30m, action: pause}`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Idle {
-    after: String,
-    action: String,
+    pause: Option<String>,
+    stop: Option<String>,
+    after: Option<String>,
+    action: Option<String>,
+}
+
+impl Lifecycle {
+    /// The pause and stop timers in seconds.
+    fn timers(&self) -> Result<(Option<u64>, Option<u64>)> {
+        let (mut pause, mut stop) = (None, None);
+        if let Some(idle) = &self.idle {
+            ensure!(
+                idle.after.is_some() == idle.action.is_some(),
+                "idle.after and idle.action go together; or write idle.pause and idle.stop"
+            );
+            if let (Some(after), Some(action)) = (&idle.after, &idle.action) {
+                ensure!(
+                    idle.pause.is_none() && idle.stop.is_none(),
+                    "write idle.pause and idle.stop, or idle.after and idle.action, not both"
+                );
+                let duration = seconds(after)?;
+                match action.as_str() {
+                    "pause" => pause = Some(duration),
+                    "stop" if self.stop_after.is_none() => stop = Some(duration),
+                    _ => bail!("use idle.action: pause or stop (only one stop timer)"),
+                }
+            }
+            if let Some(text) = &idle.pause {
+                pause = Some(seconds(text)?);
+            }
+            if let Some(text) = &idle.stop {
+                ensure!(self.stop_after.is_none(), "only one stop timer");
+                stop = Some(seconds(text)?);
+            }
+        }
+        if let Some(duration) = &self.stop_after {
+            stop = Some(seconds(duration)?);
+        }
+        Ok((pause, stop))
+    }
 }
 
 pub fn seconds(text: &str) -> Result<u64> {
@@ -442,12 +481,11 @@ fn read_yaml<T: DeserializeOwned>(path: &Path) -> Result<T> {
 }
 
 pub(crate) fn network_block(mut value: serde_yaml::Value) -> Result<serde_yaml::Value> {
-    if let Some(inner) = value.get("network") {
+    if value.get("network").is_some() {
         ensure!(
-            value.as_mapping().is_some_and(|m| (m.len() == 2
-                && value.get("version").and_then(|v| v.as_u64()) == Some(1))
-                || (m.len() == 1 && inner.get("mode").and_then(|v| v.as_str()) == Some("hybrid"))),
-            "expected version: 1 and network only"
+            value.as_mapping().is_some_and(|m| m.len() == 1
+                || (m.len() == 2 && value.get("version").and_then(|v| v.as_u64()) == Some(1))),
+            "expected `network:` alone, or with version: 1"
         );
         return Ok(std::mem::take(&mut value["network"]));
     }
@@ -456,6 +494,78 @@ pub(crate) fn network_block(mut value: serde_yaml::Value) -> Result<serde_yaml::
 
 pub fn read_policy(path: &Path) -> Result<Policy> {
     Policy::from_yaml(network_block(read_yaml(path)?)?)
+}
+
+/// What a `kind: Sandbox` or `kind: Profile` file says, as far as it can be checked without a runtime pack.
+pub(crate) fn check_offline(kind: &str, value: serde_yaml::Value) -> Result<()> {
+    let mut config = Config::default();
+    match kind {
+        "Sandbox" => {
+            let project: Project = serde_yaml::from_value(value)?;
+            ensure!(project.version == 1, "expected version: 1");
+            store::valid(&project.name)?;
+            store::valid(&project.profile)?;
+            ensure!(
+                project.runtime.live_mounts.is_none(),
+                "runtime.liveMounts can only be set in a profile"
+            );
+            ensure!(
+                project.runtime.disposable_jobs.is_none() && project.runtime.tools_inside.is_none(),
+                "runtime.disposableJobs and runtime.toolsInside can only be set in a profile"
+            );
+            config.resources.overlay(project.resources);
+            project.runtime.apply(&mut config)?;
+            if let Some(workspace) = &project.workspace {
+                ensure!(
+                    workspace.target.as_deref().is_none_or(|t| t == "/workspace"),
+                    "workspace target must be /workspace"
+                );
+                ensure!(
+                    matches!(workspace.mode.as_str(), "copy" | "clone" | "ro" | "rw"),
+                    "workspace mode must be copy, clone, ro or rw"
+                );
+            }
+            for mount in &project.mounts {
+                ensure!(
+                    matches!(mount.mode.as_str(), "ro" | "rw"),
+                    "mount mode must be ro or rw"
+                );
+                ensure!(mount.target.is_some(), "missing mount target");
+            }
+            for port in &project.publish {
+                ensure!(
+                    port.protocol.as_deref().is_none_or(|p| p == "tcp"),
+                    "only TCP can be published"
+                );
+                config.publish.push(PublishedPort {
+                    host: port.host,
+                    guest: port.guest,
+                });
+            }
+            for (host, alias) in project.publish_auth {
+                config.add_publish_auth(host, alias)?;
+            }
+            project.lifecycle.timers()?;
+            config.check_grants()
+        }
+        "Profile" => {
+            let recipe: Recipe = serde_yaml::from_value(value)?;
+            ensure!(recipe.version == 1, "expected version: 1");
+            store::valid(&recipe.name)?;
+            if let Some(parent) = &recipe.extends {
+                store::valid(parent)?;
+                ensure!(*parent != recipe.name, "a profile cannot extend itself");
+            }
+            config.resources.overlay(recipe.resources);
+            recipe.runtime.apply(&mut config)?;
+            for (name, server) in recipe.mcp_servers {
+                server.validate(&name)?;
+            }
+            recipe.build.commands()?;
+            config.check_grants()
+        }
+        other => bail!("kind must be Sandbox or Profile, not {other}"),
+    }
 }
 
 fn persist(path: &Path, value: &impl Serialize) -> Result<()> {
@@ -819,19 +929,9 @@ impl Host {
         for (host, alias) in project.publish_auth {
             config.add_publish_auth(host, alias)?;
         }
-        if let Some(idle) = project.lifecycle.idle {
-            let duration = seconds(&idle.after)?;
-            match idle.action.as_str() {
-                "pause" => config.idle_pause_secs = Some(duration),
-                "stop" if project.lifecycle.stop_after.is_none() => {
-                    config.idle_stop_secs = Some(duration)
-                }
-                _ => bail!("use idle.action: pause or stop (only one stop timer)"),
-            }
-        }
-        if let Some(duration) = project.lifecycle.stop_after {
-            config.idle_stop_secs = Some(seconds(&duration)?);
-        }
+        let (pause, stop) = project.lifecycle.timers()?;
+        config.idle_pause_secs = pause.or(config.idle_pause_secs);
+        config.idle_stop_secs = stop.or(config.idle_stop_secs);
         self.validate(&mut config)?;
         Ok(ProjectPlan {
             name: project.name,

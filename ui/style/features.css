@@ -254,21 +254,39 @@
 .vrules { display: grid; gap: 8px; }
 .vrules:empty { display: none; }
 .vrule {
-  display: grid; gap: 10px; padding: 10px 10px 10px 12px; border: 1px solid var(--border); border-left: 3px solid rgba(52, 211, 153, 0.5);
-  border-radius: var(--radius-sm); background: var(--panel); animation: fade-in .16s var(--ease); transition: border-color .16s var(--ease);
+  --v: 52, 211, 153;
+  display: grid; gap: 10px; padding: 10px; border: 1px solid rgba(var(--v), 0.2); border-radius: var(--radius-sm);
+  background: linear-gradient(180deg, rgba(var(--v), 0.07), rgba(var(--v), 0.02)), var(--panel);
+  animation: fade-in .16s var(--ease); transition: border-color .16s var(--ease);
 }
-.vrule.deny { border-left-color: rgba(248, 113, 113, 0.55); }
+.vrule.deny { --v: 248, 113, 113; }
+.vrule.vcall { --v: var(--accent-rgb); }
+.vrule:hover, .vrule:focus-within { border-color: rgba(var(--v), 0.4); }
 .vrule.invalid { border-color: rgba(248, 113, 113, 0.6); }
 .vrule .field { margin: 0; }
 .vrule .chip-error { margin: 0; }
 .vrule-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .vrule-head > .input { flex: 1 1 140px; min-width: 0; width: auto; height: 32px; padding-left: 10px; }
+/* The verdict mark: the identity tile of the VM panels, tinted by what the rule does and carrying the rule's place in the order. */
 .vrule-num {
-  display: inline-grid; place-items: center; flex: none; min-width: 22px; height: 22px; padding: 0 5px; border-radius: 999px;
-  background: var(--active); color: var(--text-3); font-size: 11px; font-weight: 600; cursor: help;
+  display: inline-grid; place-items: center; flex: none; width: 28px; height: 28px; border-radius: var(--radius-sm); cursor: help;
+  border: 1px solid rgba(var(--v), 0.28); background: rgba(var(--v), 0.12); font-size: 12px; font-weight: 650; font-variant-numeric: tabular-nums;
+  color: color-mix(in srgb, rgb(var(--v)) 60%, var(--text));
 }
 .vrule-tools { display: flex; gap: 2px; margin-left: auto; }
-.vrule-sum { font-size: 12px; color: var(--text-2); overflow-wrap: anywhere; }
+.vrule-sum { display: flex; align-items: flex-start; gap: 6px; font-size: 12px; color: var(--text-2); overflow-wrap: anywhere; }
+.vrule-sum > .icon { flex: none; margin-top: 1px; color: color-mix(in srgb, rgb(var(--v)) 70%, var(--text)); }
+.vrule-yaml { justify-self: start; max-width: 100%; overflow-wrap: anywhere; font-family: var(--mono); font-size: 12px; color: var(--text-2); padding: 2px 8px; border-radius: 6px; background: var(--active); }
+button.vrule-yaml { font-family: inherit; }
+.vrule.vcall .vcall-method { flex: none; width: 92px; padding-left: 10px; }
+.vfindings { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.vfindings li { display: flex; align-items: flex-start; gap: 8px; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--panel); font-size: 12.5px; }
+.vfindings li.error { border-color: rgba(248, 113, 113, 0.5); }
+.vfindings li.error > .icon { color: var(--bad); }
+.vfindings li.warn > .icon { color: var(--warn, #fbbf24); }
+.vfindings li > .icon { flex: none; margin-top: 2px; }
+.vfindings li code { margin-right: 8px; padding: 1px 6px; border-radius: 6px; background: var(--active); color: var(--text-3); font-size: 11.5px; }
+.vfindings li small { display: block; margin-top: 2px; color: var(--text-3); font-size: 12px; }
 .vrule-to { display: inline-flex; }
 .seg.verdict button.on:first-child { color: var(--ok); background: rgba(52, 211, 153, 0.14); }
 .seg.verdict button.on:last-child { color: var(--bad); background: rgba(248, 113, 113, 0.14); }

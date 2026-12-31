@@ -52,6 +52,11 @@ pub struct Plan {
     pub report: Value,
 }
 
+fn reason(e: &serde_yaml::Error) -> String {
+    let text = e.to_string();
+    text.split(" at line ").next().unwrap_or(&text).to_string()
+}
+
 fn read(root: &str) -> Result<File> {
     let path = Path::new(root).join("containerdesktop.yaml");
     ensure!(
@@ -67,9 +72,7 @@ fn read(root: &str) -> Result<File> {
     ensure!(data.len() <= 65536, "Recipe file exceeds 64 KiB");
     let file: File = serde_yaml::from_slice(&data).map_err(|e| {
         let line = e.location().map(|l| l.line()).unwrap_or_default();
-        anyhow::anyhow!(
-            "Invalid containerdesktop.yaml at line {line}; check the verification schema"
-        )
+        anyhow::anyhow!("Invalid containerdesktop.yaml at line {line}: {}", reason(&e))
     })?;
     ensure!(
         file.version == 1
@@ -123,7 +126,7 @@ fn validate(r: &Recipe) -> Result<u64> {
     );
     if let Some(net) = &r.network {
         ensure!(
-            matches!(net.mode.as_str(), "none" | "hybrid" | "allowlist")
+            matches!(net.mode.as_str(), "none" | "rules" | "hybrid" | "allowlist")
                 && net.default.as_deref().is_none_or(|d| d == "deny")
                 && net.domains.len() <= 32,
             "Only offline or default-deny HTTPS networking is supported"
@@ -293,5 +296,12 @@ mod tests {
         r.timeout = "5d".into();
         assert!(validate(&r).is_err());
         assert!(serde_yaml::from_str::<Network>("mode: hybrid\nenforce: audit").is_err());
+        r.network = Some(
+            serde_yaml::from_str("mode: rules\ndomains: [github.com, registry.npmjs.org]").unwrap(),
+        );
+        r.timeout = "15m".into();
+        assert!(validate(&r).is_ok());
+        r.network = Some(serde_yaml::from_str("mode: rules\ndefault: allow").unwrap());
+        assert!(validate(&r).is_err());
     }
 }

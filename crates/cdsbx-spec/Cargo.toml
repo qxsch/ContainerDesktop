@@ -1,0 +1,11 @@
+[package]
+name = "cdsbx-spec"
+description = "The cdsbx sandbox YAML as data: shorthand rules, canonical form, schema, diagnostics. Shared by the CLI, the engine and the UI."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml = "0.9.34"

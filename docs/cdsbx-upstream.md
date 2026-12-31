@@ -1,10 +1,10 @@
 # Corporate proxies and enterprise roots in cdsbx
 
-These are independent opt-ins for [hybrid network policies](cdsbx-firewall.md). The sections below describe Windows; [macOS](#macos) lists what differs there. They grant no destinations by themselves. For example, to require a corporate proxy for one HTTPS site:
+These are independent opt-ins for [rules-mode network policies](cdsbx-firewall.md). The sections below describe Windows; [macOS](#macos) lists what differs there. They grant no destinations by themselves. For example, to require a corporate proxy for one HTTPS site:
 
 ```yaml
 network:
-  mode: hybrid
+  mode: rules
   upstream: system
   auth: negotiate
   enterpriseRoots: true

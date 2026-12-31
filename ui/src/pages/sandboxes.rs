@@ -884,6 +884,7 @@ fn editor(p: Page, initial: Draft) -> impl IntoView {
                                         prop:value=move ||draft.with(|d|d.options.clone().unwrap_or_default())
                                         on:input=move |ev|draft.update(|d|d.options=Some(event_target_value(&ev)))/>
                                     {move ||invalid.get().map(|e|view!{<div class="form-error">{e}</div>})}
+                                    {visual::findings(draft)}
                                     <p class="field-hint">"Do not put secrets here. Saves a local recipe without overwriting external files or updating existing VMs."</p>
                                 </div>
                             </div>

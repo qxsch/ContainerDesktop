@@ -18,6 +18,7 @@ static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 mod windows;
 #[cfg(windows)]
 use windows::Terminal;
+mod check;
 
 #[derive(Parser)]
 #[command(
@@ -31,6 +32,25 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Check sandbox, profile and network YAML files without starting anything. Needs no runtime.
+    Validate(check::ValidateArgs),
+    /// Rewrite retired spellings (mode: hybrid, brokered, firewall) to the current ones, keeping comments.
+    Fmt(check::FmtArgs),
+    /// Print the JSON Schema of a file kind, for editors and agents.
+    Schema {
+        #[arg(value_enum, default_value = "sandbox")]
+        kind: check::SchemaKind,
+    },
+    /// Print a starter file that validates cleanly.
+    Init {
+        #[arg(value_enum, default_value = "sandbox")]
+        kind: check::Template,
+        #[arg(long)]
+        name: Option<String>,
+        /// Write the file instead of printing it; an existing file is never replaced.
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+    },
     /// Build and manage local profiles. No agent is bundled.
     Profile {
         #[command(subcommand)]
@@ -858,10 +878,21 @@ fn start_detached(host: &Host, name: &str, launch: Launch) -> Result<()> {
 
 pub fn run() -> Result<i32> {
     let args = Cli::parse();
+    // These read files and nothing else, so they work without a runtime and on any machine.
+    let command = match args.command {
+        Action::Validate(args) => return check::validate(args),
+        Action::Fmt(args) => return check::fmt(args),
+        Action::Schema { kind } => return check::schema(kind),
+        Action::Init { kind, name, out } => return check::init(kind, name, out),
+        other => other,
+    };
     let host = Host::local()?;
     ctrlc::set_handler(|| INTERRUPTED.store(true, Ordering::Relaxed))?;
     let mut console = Console(None);
-    match args.command {
+    match command {
+        Action::Validate(_) | Action::Fmt(_) | Action::Schema { .. } | Action::Init { .. } => {
+            unreachable!("handled above")
+        }
         Action::Profile { action } => profiles(&host, action)?,
         Action::Plan(project) => {
             let plan = host.plan(&project.file)?;

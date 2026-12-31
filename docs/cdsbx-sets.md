@@ -1,11 +1,11 @@
-# Hybrid network sets and pinned feeds
+# Rules-mode network sets and pinned feeds
 
-Use `network.sets` to reuse lists in a [hybrid network policy](cdsbx-firewall.md). `$name` stands for a whole list entry, not a substring. The rule still determines what is allowed, denied, logged and shown for approval.
+Use `network.sets` to reuse lists in a [rules-mode network policy](cdsbx-firewall.md). `$name` stands for a whole list entry, not a substring. The rule still determines what is allowed, denied, logged and shown for approval.
 
 ```yaml
 version: 1
 network:
-  mode: hybrid
+  mode: rules
   sets:
     github: {feed: github-meta, domains: true}
     corp-db: {destinations: [10.20.40.15]}
@@ -29,13 +29,13 @@ The **unpinned** `github-meta` example is a fixed built-in pair: `github.com` an
 ## Refresh a pinned snapshot
 
 1. Obtain and review the exact input bytes through a trusted channel. Compute their SHA-256 (e.g. `(Get-FileHash .\deny.txt -Algorithm SHA256).Hash` in PowerShell). Put the quoted 64 hexadecimal digits in `sha256`. A checksum from an untrusted policy is not evidence that a grant is safe.
-2. Run `cdsbx network refresh .\firewall.yaml` on a network-only file: either `version: 1` and `network`, or the raw `mode: hybrid` mapping. For a profile or project, export that block to a separate policy file first. The Rust entry point is `cdsbx::policy::refresh_feeds(&path)`.
+2. Run `cdsbx network refresh .\firewall.yaml` on a network-only file: either `version: 1` and `network`, or the raw `mode: rules` mapping. For a profile or project, export that block to a separate policy file first. The Rust entry point is `cdsbx::policy::refresh_feeds(&path)`.
 3. Review the returned policy description (or run `cdsbx network explain .\firewall.yaml`) and apply through the normal approval process. Refresh does not edit YAML, approve a policy or change a running sandbox. For a different snapshot, review and replace the pin and refresh again. Pins never advance automatically.
 
 For example, replace the placeholder with the real hash of a UTF-8 `deny.txt` next to the policy:
 
 ```yaml
-mode: hybrid
+mode: rules
 sets:
   bad:
     feed: threat-intel

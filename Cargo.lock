@@ -806,6 +806,7 @@ version = "0.25.0"
 dependencies = [
  "base64 0.23.1",
  "cd-models",
+ "cdsbx-spec",
  "console_error_panic_hook",
  "futures-util",
  "js-sys",
@@ -837,6 +838,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "cdsbx-protocol",
+ "cdsbx-spec",
  "clap",
  "crossterm",
  "ctrlc",
@@ -879,6 +881,15 @@ version = "0.25.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "cdsbx-spec"
+version = "0.25.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "serde_yaml",
 ]
 
 [[package]]

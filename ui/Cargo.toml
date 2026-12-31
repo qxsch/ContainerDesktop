@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 cd-models = { path = "../crates/models" }
+cdsbx-spec = { path = "../crates/cdsbx-spec" }
 leptos = { version = "0.8", features = ["csr"] }
 futures-util = "0.3"
 wasm-bindgen = "0.2"

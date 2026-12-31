@@ -195,7 +195,7 @@ For a development build of the full edition without bundling, set `CD_BACKEND_DI
 
 ## Standalone microVM CLI (experimental)
 
-[cdsbx.exe](docs/cdsbx.md) runs a separate Linux kernel per sandbox on Windows Hypervisor Platform. It supports disposable or persistent guests, fast restores, pause/resume, explicit filesystem sharing, [host-enforced firewall policies](docs/cdsbx-firewall.md) and an optional private 8 GiB Docker guest. Networking is off by default. [Build your own YAML profiles](docs/cdsbx-profiles.md) on top of any installed profile, including Docker. No agent software or vendor allowlists are preinstalled. It is experimental: commands, options and on-disk state may change between releases.
+[cdsbx.exe](docs/cdsbx.md) runs a separate Linux kernel per sandbox on Windows Hypervisor Platform. It supports disposable or persistent guests, fast restores, pause/resume, explicit filesystem sharing, [host-enforced firewall policies](docs/cdsbx-firewall.md) and an optional private 8 GiB Docker guest. Networking is off by default. [Write the YAML in one line per rule](docs/cdsbx-yaml.md) and check it with `cdsbx validate`, or edit it visually in the desktop. [Build your own YAML profiles](docs/cdsbx-profiles.md) on top of any installed profile, including Docker. No agent software or vendor allowlists are preinstalled. It is experimental: commands, options and on-disk state may change between releases.
 
 `cdsbx.exe` comes bundled with the Windows x64 full edition only. That MSI installs it in `<install>\bin`, on the system `PATH`, with its runtime in `<install>\bin\cdsbx-runtime`; neither the UI-only MSI nor the Windows ARM64 MSI includes it. It uses the `HypervisorPlatform` feature enabled by the x64 full installer, not WSL or the app at run time. The desktop embeds the same Rust library for sandbox and verification jobs instead of forking the CLI.
 
@@ -440,6 +440,8 @@ The Kubernetes page requests the release feed directly. Image pulls, including t
 crates/models    shared serde types
 crates/cdsbx     the experimental cdsbx microVM CLI and the library behind it (full edition only);
                  cdsbx-protocol is its host-guest protocol, cdsbx-init its Linux guest agent
+crates/cdsbx-spec the sandbox YAML as data: rule shorthand, canonical network form, schema and findings
+                 shared by the CLI (validate, fmt, schema, init), the engine and the visual editor
 crates/engine    Docker Engine API client, stats, logs, events, buildx discovery, files, exec, networks,
                  container and volume creation, Azure site-to-site tunnel, k3s cluster and release feed,
                  Rancher Desktop control, .wslconfig, the full edition's backend (backend/: WSL distro,
