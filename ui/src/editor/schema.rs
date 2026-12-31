@@ -1,5 +1,5 @@
 //! What the editor asks of a schema, and a schema built from the field tables of `cdsbx_spec`.
-use super::complete;
+use super::{complete, shape};
 use cdsbx_spec::schema::Field;
 use cdsbx_spec::Severity;
 
@@ -97,6 +97,11 @@ pub trait Schema: Send + Sync {
         let _ = (text, caret, explicit);
         None
     }
+
+    /// Whether the text may hold several YAML documents, each starting with `---`. By default it holds one.
+    fn documents(&self) -> bool {
+        false
+    }
 }
 
 /// A list of `(name, description)` pairs: the values of a key, or the keys of a mapping.
@@ -123,6 +128,36 @@ pub struct FieldSchema {
 /// Whether `path` ends with `tail` at a segment boundary: `network.rules[].allow` ends with `rules[].allow`.
 pub fn ends_with(path: &str, tail: &str) -> bool {
     path == tail || path.strip_suffix(tail).is_some_and(|head| head.ends_with('.'))
+}
+
+fn owned(named: Named) -> Vec<(String, String)> {
+    named.iter().map(|&(name, doc)| (name.to_owned(), doc.to_owned())).collect()
+}
+
+impl complete::Source for FieldSchema {
+    fn root(&self) -> &'static [shape::Field] {
+        shape::lifted(self.root)
+    }
+
+    fn hidden(&self, name: &str) -> bool {
+        self.hidden.contains(&name)
+    }
+
+    fn retired(&self, name: &str) -> bool {
+        self.retired.contains(&name)
+    }
+
+    fn excluded(&self, name: &str, taken: &[String]) -> bool {
+        self.exclusive.iter().any(|group| group.contains(&name) && group.iter().any(|k| taken.iter().any(|t| t == k)))
+    }
+
+    fn values(&self, path: &str) -> Option<Vec<(String, String)>> {
+        (self.values)(path).map(owned)
+    }
+
+    fn keys(&self, path: &str) -> Option<Vec<(String, String)>> {
+        (self.keys)(path).map(owned)
+    }
 }
 
 impl Schema for FieldSchema {

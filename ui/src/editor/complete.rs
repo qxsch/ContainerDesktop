@@ -1,7 +1,50 @@
-//! Suggestions for the word at the caret: where the caret sits in the document, and what the field tables say fits there.
+//! Suggestions for the word at the caret: where the caret sits in the document, and what the shapes say fits there.
 use super::lex::{block_header, brackets, dash, in_quote, indent, line_end, line_start, split_comment, split_key, unquote};
-use super::schema::{Completion, FieldSchema, Kind, Suggestion};
-use cdsbx_spec::schema::{Field, Node, Ty, NETWORK};
+use super::schema::{Completion, Kind, Suggestion};
+use super::shape::{Field, Node, Ty};
+
+/// What the suggestions ask of a schema, besides the shapes of its document.
+pub trait Source {
+    /// The fields of the mapping at the top of the document.
+    fn root(&self) -> &'static [Field];
+
+    /// Whether `name` is not offered at the top, because something else sets it.
+    fn hidden(&self, name: &str) -> bool {
+        let _ = name;
+        false
+    }
+
+    /// Whether `name` is not offered anywhere, because it is retired.
+    fn retired(&self, name: &str) -> bool {
+        let _ = name;
+        false
+    }
+
+    /// Whether one of the keys that are `taken` excludes `name`.
+    fn excluded(&self, name: &str, taken: &[String]) -> bool {
+        let _ = (name, taken);
+        false
+    }
+
+    /// The values that a key takes, by the path of the key (`network.rules[].allow`); they replace what the shape of
+    /// the field allows.
+    fn values(&self, path: &str) -> Option<Vec<(String, String)>> {
+        let _ = path;
+        None
+    }
+
+    /// The keys of a mapping that the shapes leave open, by the path of the mapping.
+    fn keys(&self, path: &str) -> Option<Vec<(String, String)>> {
+        let _ = path;
+        None
+    }
+
+    /// The names that a mapping of any keys takes, by the path of the mapping: the services that one depends on.
+    fn names(&self, path: &str) -> Vec<(String, String)> {
+        let _ = path;
+        Vec::new()
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Shape {
@@ -56,21 +99,32 @@ fn join(path: &str, name: &str) -> String {
 fn child_of(frame: &Frame, name: &str) -> (Option<Node>, String) {
     let node = match frame.node {
         Some(Node::Map(fields)) => fields.iter().find(|f| f.name == name).map(|f| f.node),
-        Some(Node::Network) => NETWORK.iter().find(|f| f.name == name).map(|f| f.node),
         Some(Node::Dict(item)) => Some(*item),
         _ => None,
     };
     (node, join(&frame.path, name))
 }
 
+/// What `node` holds when its block is written as `shape`: the node of the container, and whether its items are
+/// missing their dashes.
+fn resolve(node: Option<Node>, shape: Shape) -> Option<(Node, bool)> {
+    Some(match (node?, shape) {
+        (Node::List(item) | Node::Many(item), Shape::Seq) => (*item, false),
+        (Node::List(item), Shape::Map) => (*item, true),
+        (node @ (Node::Map(_) | Node::Dict(_)), Shape::Map) => (node, false),
+        // Of the forms a value can take, the one written decides.
+        (Node::Either(forms), shape) => forms.iter().find_map(|form| resolve(Some(*form), shape).filter(|(_, dash)| !dash))?,
+        _ => return None,
+    })
+}
+
 /// The node, path and dash flag of a container that opens under `open`.
 fn container(open: Option<Open>, shape: Shape) -> (Option<Node>, String, bool) {
     let Some(Open { node, path, .. }) = open else { return (None, String::new(), false) };
-    match (node, shape) {
-        (Some(Node::List(item) | Node::Many(item)), Shape::Seq) => (Some(*item), path, false),
-        (Some(Node::List(item)), Shape::Map) => (Some(*item), format!("{path}[]"), true),
-        (Some(node @ (Node::Map(_) | Node::Network | Node::Dict(_))), Shape::Map) => (Some(node), path, false),
-        _ => (None, path, false),
+    match resolve(node, shape) {
+        Some((node, true)) => (Some(node), format!("{path}[]"), true),
+        Some((node, false)) => (Some(node), path, false),
+        None => (None, path, false),
     }
 }
 
@@ -177,24 +231,26 @@ impl Scan {
 
 /// A key that a mapping offers.
 struct Key {
-    name: &'static str,
-    doc: &'static str,
+    name: String,
+    doc: String,
     node: Node,
+    required: bool,
 }
 
 impl From<&Field> for Key {
     fn from(f: &Field) -> Self {
-        Self { name: f.name, doc: f.doc, node: f.node }
+        Self { name: f.name.to_owned(), doc: f.doc.to_owned(), node: f.node, required: f.required }
     }
 }
 
-fn keys_of(schema: &FieldSchema, frame: &Frame) -> Vec<Key> {
+fn keys_of(src: &dyn Source, frame: &Frame) -> Vec<Key> {
+    let open = |named: Vec<(String, String)>, node: Node| {
+        named.into_iter().map(|(name, doc)| Key { name, doc, node, required: false }).collect()
+    };
     match frame.node {
         Some(Node::Map(fields)) => fields.iter().map(Key::from).collect(),
-        Some(Node::Network) => NETWORK.iter().map(Key::from).collect(),
-        Some(Node::Scalar(Ty::Any)) | None => (schema.keys)(&frame.path)
-            .map(|named| named.iter().map(|&(name, doc)| Key { name, doc, node: Node::Scalar(Ty::Any) }).collect())
-            .unwrap_or_default(),
+        Some(Node::Dict(item)) => open(src.names(&frame.path), *item),
+        Some(Node::Scalar(Ty::Any)) | None => src.keys(&frame.path).map(|named| open(named, Node::Scalar(Ty::Any))).unwrap_or_default(),
         Some(_) => Vec::new(),
     }
 }
@@ -205,7 +261,7 @@ fn type_label(node: Node) -> String {
         Node::Scalar(Ty::Int) => "number".into(),
         Node::Scalar(Ty::Bool) => "true | false".into(),
         Node::Scalar(Ty::Size) => "size".into(),
-        Node::Scalar(Ty::Enum(values) | Ty::Words(values, _)) => {
+        Node::Scalar(Ty::Enum(values)) => {
             let all = values.join(" | ");
             if all.len() <= 26 {
                 all
@@ -214,9 +270,23 @@ fn type_label(node: Node) -> String {
             }
         }
         Node::Scalar(Ty::Any) => "value".into(),
-        Node::Map(_) | Node::Network | Node::Dict(_) => "mapping".into(),
+        Node::Map(_) | Node::Dict(_) => "mapping".into(),
         Node::List(_) => "list".into(),
         Node::Many(_) => "item or list".into(),
+        Node::Either(forms) => {
+            let mut labels: Vec<String> = Vec::new();
+            for label in forms.iter().map(|form| type_label(*form)) {
+                if !labels.contains(&label) {
+                    labels.push(label);
+                }
+            }
+            let all = labels.join(" | ");
+            if all.len() <= 26 {
+                all
+            } else {
+                "several forms".into()
+            }
+        }
     }
 }
 
@@ -228,8 +298,10 @@ fn key_insert(name: &str, node: Node, mapping: bool, column: usize, dash: bool, 
     let lead = if dash { "- " } else { "" };
     let inner = " ".repeat(column + if dash { 2 } else { 0 } + 2);
     match node {
-        Node::Map(_) | Node::Network | Node::Dict(_) => format!("{lead}{name}:\n{inner}"),
+        Node::Map(_) | Node::Dict(_) => format!("{lead}{name}:\n{inner}"),
         Node::List(_) => format!("{lead}{name}:\n{inner}- "),
+        // The form listed first is the one the key starts with.
+        Node::Either(forms) => key_insert(name, forms[0], mapping, column, dash, colon_follows),
         _ if mapping => format!("{lead}{name}:\n{inner}"),
         _ => format!("{lead}{name}: "),
     }
@@ -258,7 +330,7 @@ fn later_keys(text: &str, caret: usize, column: usize) -> Vec<String> {
 }
 
 fn key_items(
-    schema: &FieldSchema,
+    src: &dyn Source,
     frame: &Frame,
     taken: Vec<String>,
     word: &str,
@@ -266,45 +338,56 @@ fn key_items(
     colon_follows: bool,
 ) -> Option<Completion> {
     let lower = word.to_lowercase();
-    let group_taken = |name: &str| {
-        schema.exclusive.iter().any(|group| group.contains(&name) && group.iter().any(|k| taken.iter().any(|t| t == k)))
-    };
-    let mut items: Vec<Suggestion> = keys_of(schema, frame)
+    let mut items: Vec<(bool, Suggestion)> = keys_of(src, frame)
         .into_iter()
-        .filter(|k| !taken.iter().any(|t| t == k.name) && !group_taken(k.name))
-        .filter(|k| !schema.retired.contains(&k.name) && !(frame.path.is_empty() && schema.hidden.contains(&k.name)))
+        .filter(|k| !taken.contains(&k.name) && !src.excluded(&k.name, &taken))
+        .filter(|k| !src.retired(&k.name) && !(frame.path.is_empty() && src.hidden(&k.name)))
         .filter(|k| k.name.to_lowercase().starts_with(&lower))
         .map(|k| {
-            let child = join(&frame.path, k.name);
-            let mapping = (schema.keys)(&child).is_some();
-            Suggestion {
-                label: k.name.into(),
+            let child = join(&frame.path, &k.name);
+            let mapping = src.keys(&child).is_some();
+            let suggestion = Suggestion {
+                insert: key_insert(&k.name, k.node, mapping, frame.indent, frame.dash, colon_follows),
                 detail: if mapping { "mapping".into() } else { type_label(k.node) },
-                doc: k.doc.into(),
-                insert: key_insert(k.name, k.node, mapping, frame.indent, frame.dash, colon_follows),
+                doc: if k.required { format!("Required. {}", k.doc) } else { k.doc },
+                label: k.name,
                 kind: Kind::Key,
-            }
+            };
+            (k.required, suggestion)
         })
         .collect();
-    items.sort_by_key(|i| i.label != word);
+    // What was typed in full comes first, then what the document needs; the rest keeps the order of the shapes.
+    items.sort_by_key(|(required, i)| (i.label != word, !required));
+    let items: Vec<Suggestion> = items.into_iter().map(|(_, i)| i).collect();
     (!items.is_empty()).then(|| Completion { from: caret - word.len(), to: caret, items })
 }
 
-/// What a value of `node` can be: a flag, a choice, or what the schema lists for the path.
-fn value_names(schema: &FieldSchema, node: Option<Node>, path: &str) -> Option<Vec<(String, String)>> {
-    if let Some(named) = (schema.values)(path) {
-        return Some(named.iter().map(|&(v, d)| (v.to_owned(), d.to_owned())).collect());
-    }
-    match node? {
+/// The values that a node allows, by what its shape says.
+fn shape_values(node: Node) -> Option<Vec<(String, String)>> {
+    match node {
         Node::Scalar(Ty::Bool) => Some(vec![("true".into(), String::new()), ("false".into(), String::new())]),
-        Node::Scalar(Ty::Enum(values) | Ty::Words(values, _)) => Some(values.iter().map(|v| ((*v).to_owned(), String::new())).collect()),
-        Node::List(inner) | Node::Many(inner) => value_names(schema, Some(*inner), path),
+        Node::Scalar(Ty::Enum(values)) => Some(values.iter().map(|v| ((*v).to_owned(), String::new())).collect()),
+        Node::List(inner) | Node::Many(inner) => shape_values(*inner),
+        Node::Either(forms) => {
+            let mut all: Vec<(String, String)> = Vec::new();
+            for (value, doc) in forms.iter().filter_map(|form| shape_values(*form)).flatten() {
+                if !all.iter().any(|(v, _)| *v == value) {
+                    all.push((value, doc));
+                }
+            }
+            (!all.is_empty()).then_some(all)
+        }
         _ => None,
     }
 }
 
+/// What a value of `node` can be: a flag, a choice, or what the schema lists for the path.
+fn value_names(src: &dyn Source, node: Option<Node>, path: &str) -> Option<Vec<(String, String)>> {
+    src.values(path).or_else(|| shape_values(node?))
+}
+
 fn value_items(
-    schema: &FieldSchema,
+    src: &dyn Source,
     node: Option<Node>,
     path: &str,
     word: &str,
@@ -314,7 +397,7 @@ fn value_items(
 ) -> Option<Completion> {
     let lower = word.to_lowercase();
     let lead = if after_colon { " " } else { "" };
-    let mut items: Vec<Suggestion> = value_names(schema, node, path)?
+    let mut items: Vec<Suggestion> = value_names(src, node, path)?
         .into_iter()
         .filter(|(label, _)| label.to_lowercase().starts_with(&lower))
         .map(|(label, detail)| Suggestion {
@@ -334,7 +417,7 @@ fn value_items(
     (!items.is_empty()).then(|| Completion { from: caret - word.len(), to: caret, items })
 }
 
-pub fn complete(schema: &FieldSchema, text: &str, caret: usize, explicit: bool) -> Option<Completion> {
+pub fn complete(src: &dyn Source, text: &str, caret: usize, explicit: bool) -> Option<Completion> {
     if caret > text.len() || !text.is_char_boundary(caret) {
         return None;
     }
@@ -348,7 +431,7 @@ pub fn complete(schema: &FieldSchema, text: &str, caret: usize, explicit: bool) 
     if after.chars().next().is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '$')) {
         return None;
     }
-    let mut scan = Scan::new(schema.root);
+    let mut scan = Scan::new(src.root());
     for line in text[..start].lines() {
         scan.feed(line);
     }
@@ -363,9 +446,9 @@ pub fn complete(schema: &FieldSchema, text: &str, caret: usize, explicit: bool) 
     if scan.last_dash.is_some() {
         let top = scan.top();
         if let Some(item @ Node::Scalar(ty)) = top.node {
-            let opens_keys = matches!(ty, Ty::Any) && (schema.keys)(&format!("{}[]", top.path)).is_some();
+            let opens_keys = matches!(ty, Ty::Any) && src.keys(&format!("{}[]", top.path)).is_some();
             if !opens_keys {
-                return value_items(schema, Some(item), &top.path.clone(), rest, caret, false, explicit);
+                return value_items(src, Some(item), &top.path.clone(), rest, caret, false, explicit);
             }
         }
     }
@@ -373,7 +456,7 @@ pub fn complete(schema: &FieldSchema, text: &str, caret: usize, explicit: bool) 
     if let Some((key, tail)) = split_key(rest) {
         scan.ensure(col, Shape::Map);
         let (node, path) = child_of(scan.top(), &unquote(key));
-        return value_items(schema, node, &path, tail.trim_start(), caret, tail.is_empty(), explicit);
+        return value_items(src, node, &path, tail.trim_start(), caret, tail.is_empty(), explicit);
     }
 
     // A key: only plain words are keys, and an empty one needs a request, unless it follows a dash.
@@ -388,5 +471,5 @@ pub fn complete(schema: &FieldSchema, text: &str, caret: usize, explicit: bool) 
     let mut taken = frame.keys.clone();
     taken.extend(later_keys(text, caret, frame.indent));
     let colon_follows = after.trim_start().starts_with(':');
-    key_items(schema, &frame, taken, rest, caret, colon_follows)
+    key_items(src, &frame, taken, rest, caret, colon_follows)
 }

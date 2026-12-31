@@ -11,6 +11,7 @@ mod edit;
 mod highlight;
 mod lex;
 mod schema;
+mod shape;
 mod syntax;
 
 pub use schema::{ends_with, FieldSchema, Finding, Level, Named, Schema};
