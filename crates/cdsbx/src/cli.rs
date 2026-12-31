@@ -41,16 +41,9 @@ enum Action {
         #[arg(value_enum, default_value = "sandbox")]
         kind: check::SchemaKind,
     },
-    /// Print a starter file that validates cleanly.
-    Init {
-        #[arg(value_enum, default_value = "sandbox")]
-        kind: check::Template,
-        #[arg(long)]
-        name: Option<String>,
-        /// Write the file instead of printing it; an existing file is never replaced.
-        #[arg(short, long)]
-        out: Option<PathBuf>,
-    },
+    /// Print a starter file that validates cleanly: `cdsbx init NAME --profile dev` for a sandbox, or
+    /// `cdsbx init profile|network NAME`.
+    Init(check::InitArgs),
     /// Build and manage local profiles. No agent is bundled.
     Profile {
         #[command(subcommand)]
@@ -291,7 +284,7 @@ enum Images {
 
 #[derive(Subcommand)]
 enum Profiles {
-    /// Print an editable YAML recipe.
+    /// Print an editable YAML recipe with its common options as comments.
     Init {
         name: String,
         #[arg(long, default_value = "dev")]
@@ -454,22 +447,21 @@ struct Options {
     /// Authenticate a published port with a scoped Windows credential alias.
     #[arg(long, value_name = "HOST:ALIAS", requires = "publish")]
     publish_auth: Vec<String>,
-    /// Host directory, guest directory, and optional access, e.g. C:\src,/workspace,ro.
-    #[arg(long,value_name="HOST,GUEST[,ro|rw]",value_parser=parse_mount)]
+    /// Host directory, guest directory, and optional access, e.g. C:\src,/workspace,read-only.
+    #[arg(long,value_name="HOST,GUEST[,read-only|read-write]",value_parser=parse_mount)]
     mount: Vec<Mount>,
     /// Copy tracked Git files into private storage, or mount the selected directory live.
     #[arg(long)]
     workspace: Option<std::path::PathBuf>,
-    #[arg(long,requires="workspace",value_parser=["copy","clone","ro","rw"])]
+    #[arg(long,requires="workspace",value_parser=["copy","clone","read-only","read-write","ro","rw"])]
     mode: Option<String>,
 }
 fn parse_mount(s: &str) -> Result<Mount> {
-    let (s, writable) = if let Some(s) = s.strip_suffix(",rw") {
-        (s, true)
-    } else {
-        (s.strip_suffix(",ro").unwrap_or(s), false)
+    let (s, writable) = match s.rsplit_once(',') {
+        Some((rest, access)) if cdsbx::writable(access).is_some() => (rest, cdsbx::writable(access) == Some(true)),
+        _ => (s, false),
     };
-    let (host, guest) = s.rsplit_once(',').context("expected HOST,GUEST[,ro|rw]")?;
+    let (host, guest) = s.rsplit_once(',').context("expected HOST,GUEST[,read-only|read-write]")?;
     ensure!(
         !host.is_empty() && !guest.is_empty(),
         "both mount paths are required"
@@ -644,7 +636,7 @@ fn confirm(value: &impl serde::Serialize, approved: Option<&str>) -> Result<()> 
 fn profiles(host: &Host, action: Profiles) -> Result<()> {
     let (plan, approval, refresh) = match action {
         Profiles::Init { name, extends } => {
-            println!("{}", cdsbx::profile_example(&name, &extends)?);
+            print!("{}", cdsbx::profile_example(&name, &extends)?);
             return Ok(());
         }
         Profiles::Plan(args) => {
@@ -883,14 +875,14 @@ pub fn run() -> Result<i32> {
         Action::Validate(args) => return check::validate(args),
         Action::Fmt(args) => return check::fmt(args),
         Action::Schema { kind } => return check::schema(kind),
-        Action::Init { kind, name, out } => return check::init(kind, name, out),
+        Action::Init(args) => return check::init(args),
         other => other,
     };
     let host = Host::local()?;
     ctrlc::set_handler(|| INTERRUPTED.store(true, Ordering::Relaxed))?;
     let mut console = Console(None);
     match command {
-        Action::Validate(_) | Action::Fmt(_) | Action::Schema { .. } | Action::Init { .. } => {
+        Action::Validate(_) | Action::Fmt(_) | Action::Schema { .. } | Action::Init(_) => {
             unreachable!("handled above")
         }
         Action::Profile { action } => profiles(&host, action)?,

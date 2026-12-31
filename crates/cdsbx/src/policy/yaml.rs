@@ -458,7 +458,6 @@ tests:
     fn hybrid_rejects_unsafe_combinations_and_inspection_overlap() {
         for extra in [
             "default: allow",
-            "dns: true",
             "transparent: true\ndns: off",
             "quic: allow",
             "rules: [{action: deny, domains: [a.example], expires: 2030-01-01}]",
@@ -476,6 +475,11 @@ tests:
             );
         }
         assert!(yaml("mode: brokered\nrules: [{action: allow, protocol: udp, destinations: [10.20.40.20], ports: [123], private: true}]").is_err());
+        // `dns: true` and `false` are the older spellings of `open` and `off`.
+        for (old, new) in [("true", "open"), ("false", "off")] {
+            let text = |dns: &str| format!("mode: rules\ndomains: ['*.example.org']\ndns: {dns}");
+            assert_eq!(yaml(&text(old)).unwrap(), yaml(&text(new)).unwrap());
+        }
     }
 
     #[test]

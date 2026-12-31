@@ -406,6 +406,8 @@ fn idle_timers_read_both_spellings_and_a_bare_network_wrapper_needs_no_version()
     let path = dir.path().join("cdsbx.yaml");
     let header = "version: 1\nkind: Sandbox\nname: idle\nprofile: dev\n";
     for (lifecycle, pause, stop) in [
+        ("idle: {pause: 15m, stop: 2h}", Some(900), Some(7200)),
+        ("idle: {stop: 8h}", None, Some(28800)),
         ("lifecycle: {idle: {pause: 30m, stop: 2h}}", Some(1800), Some(7200)),
         ("lifecycle: {idle: {after: 30m, action: pause}}", Some(1800), None),
         ("lifecycle: {idle: {after: 2h, action: stop}}", None, Some(7200)),
@@ -421,6 +423,9 @@ fn idle_timers_read_both_spellings_and_a_bare_network_wrapper_needs_no_version()
         );
     }
     for bad in [
+        "idle: {pause: 2h, stop: 15m}",
+        "idle: {after: 15m, action: pause}",
+        "idle: {pause: 15m}\nlifecycle: {stopAfter: 2h}",
         "lifecycle: {idle: {stop: 2h}, stopAfter: 1h}",
         "lifecycle: {idle: {after: 30m}}",
         "lifecycle: {idle: {pause: 30m, after: 1h, action: pause}}",
