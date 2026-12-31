@@ -2,6 +2,15 @@
 use super::lex::{dash, indent, split_key, unquote};
 use super::schema::{Finding, Level};
 
+/// The first syntax error of a text of several documents, on its line of the whole text.
+pub fn check_documents(text: &str) -> Option<Finding> {
+    super::docs::split(text).into_iter().find_map(|doc| {
+        let mut error = check(doc.text)?;
+        error.line = error.line.map(|line| line + doc.line - 1);
+        Some(error)
+    })
+}
+
 /// The first syntax error of `text`, or `None` when it is valid YAML.
 pub fn check(text: &str) -> Option<Finding> {
     let error = serde_yaml::from_str::<serde_yaml::Value>(text).err()?;
@@ -206,6 +215,20 @@ mod tests {
         let (at, _, hint) = found("a: 1\n---\nb: 2\n");
         assert_eq!(at, (2, 1));
         assert!(hint.contains("remove the second `---`"), "{hint}");
+    }
+
+    #[test]
+    fn every_document_of_a_text_is_checked_on_its_own_lines() {
+        assert_eq!(check_documents("a: 1\n---\nb: 2\n---\n- c\n"), None);
+        assert_eq!(check_documents("---\n---\n# nothing\n"), None);
+        let error = check_documents("a: 1\n---\nb: [1\nc: 2\n").expect("an open bracket");
+        assert_eq!((error.line, error.column), (Some(3), Some(4)));
+        let error = check_documents("a: 1\n---\n---\nx:\n\ty: 1\n").expect("a tab");
+        assert_eq!(error.line, Some(5));
+        assert_eq!(error.hint.as_deref(), Some("YAML indents with spaces, never tabs"));
+        // The first error decides, as in a single document.
+        let error = check_documents("a:\n\tb: 1\n---\nc: [\n").expect("two errors");
+        assert_eq!(error.line, Some(2));
     }
 
     #[test]

@@ -7,9 +7,12 @@
 //! The text area is laid over a coloured copy of its text, in the same font and line height, so the text, the
 //! numbers and the marks scroll together in one scroll container.
 mod complete;
+mod docs;
 mod edit;
 mod highlight;
+mod json;
 mod lex;
+mod locate;
 mod schema;
 mod shape;
 mod syntax;
@@ -80,6 +83,12 @@ pub fn YamlEditor(
     /// How many lines are visible before the editor scrolls.
     #[prop(default = 14)]
     rows: usize,
+    /// Shown while the editor is empty.
+    #[prop(optional)]
+    placeholder: &'static str,
+    /// Stops the editing for as long as it is true.
+    #[prop(optional, into)]
+    disabled: Signal<bool>,
 ) -> impl IntoView {
     let n = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let root = NodeRef::<leptos::html::Div>::new();
@@ -103,7 +112,10 @@ pub fn YamlEditor(
 
     let findings = Memo::new(move |_| {
         value.with(|text| {
-            let mut found = match syntax::check(text) {
+            // A schema that reads several documents (`---`) gets each one checked on its own.
+            let several = schema.is_some_and(|s| s.documents());
+            let syntax_error = if several { syntax::check_documents(text) } else { syntax::check(text) };
+            let mut found = match syntax_error {
                 Some(error) => vec![error],
                 None => schema.map(|s| s.validate(text)).unwrap_or_default(),
             };
@@ -174,6 +186,9 @@ pub fn YamlEditor(
 
     // Changes the text the way the user would, so that undo works, and selects what the edit says.
     let apply = move |change: edit::Edit| {
+        if disabled.get_untracked() {
+            return;
+        }
         let Some(el) = textarea.get_untracked() else { return };
         let before = el.value();
         let from = lex::byte_to_utf16(&before, change.from) as u32;
@@ -232,6 +247,10 @@ pub fn YamlEditor(
             pop.set(None);
             return;
         };
+        if disabled.get_untracked() {
+            pop.set(None);
+            return;
+        }
         let text = el.value();
         let (start, end, _) = selection(&el);
         let at = lex::utf16_to_byte(&text, start);
@@ -288,7 +307,7 @@ pub fn YamlEditor(
     };
 
     let on_keydown = move |ev: web_sys::KeyboardEvent| {
-        if ev.is_composing() || ev.key_code() == 229 {
+        if ev.is_composing() || ev.key_code() == 229 || disabled.get_untracked() {
             return;
         }
         let key = ev.key();
@@ -404,7 +423,7 @@ pub fn YamlEditor(
     let active = move || pop.with(|p| p.as_ref().filter(|c| !c.items.is_empty()).map(|_| option_id(picked.get())));
 
     view! {
-        <div class="ce" node_ref=root style=frame_style>
+        <div class="ce" class:disabled=move || disabled.get() node_ref=root style=frame_style>
             <div class="ce-frame">
                 <div class="ce-scroll" node_ref=scroll on:scroll=list_scroll>
                     <div class="ce-inner">
@@ -428,6 +447,8 @@ pub fn YamlEditor(
                                 autocomplete="off"
                                 autocapitalize="off"
                                 wrap="off"
+                                placeholder=(!placeholder.is_empty()).then_some(placeholder)
+                                disabled=move || disabled.get()
                                 aria-labelledby=(!labelled_by.is_empty()).then_some(labelled_by)
                                 aria-autocomplete=schema.map(|_| "list")
                                 aria-controls=format!("ce{n}-list")
@@ -545,6 +566,7 @@ pub fn YamlEditor(
                         type="button"
                         class="ce-link"
                         title="Ctrl+Space"
+                        disabled=move || disabled.get()
                         on:mousedown=|ev| ev.prevent_default()
                         on:click=move |_| {
                             if let Some(el) = textarea.get_untracked() {

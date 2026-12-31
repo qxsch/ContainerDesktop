@@ -72,6 +72,11 @@
   white-space: pre; color: transparent; -webkit-text-fill-color: transparent; caret-color: var(--text); user-select: text;
 }
 .ce-input::selection { background: rgba(var(--accent-rgb), 0.3); }
+/* The text is transparent so that the coloured copy shows through; a hint has to say so for itself. */
+.ce-input::placeholder { color: var(--text-3); -webkit-text-fill-color: var(--text-3); opacity: 0.75; }
+.ce.disabled .ce-frame { opacity: 0.6; }
+.ce.disabled .ce-frame:hover { border-color: var(--border-strong); }
+.ce-input:disabled { cursor: not-allowed; }
 .ce-ruler { position: absolute; left: 0; top: 0; visibility: hidden; pointer-events: none; white-space: pre; }
 
 /* The tokens that only the editor tells apart: what a rule does, where it goes, and the punctuation between. */
