@@ -1,0 +1,71 @@
+name: Prepare release
+
+# Builds a release before anyone sees it. Start it on main (Actions > Prepare release > Run workflow, or
+# gh workflow run prepare-release.yml -f tag=v1.0.0) once the version is raised there. It
+#
+#   1. checks that Cargo.toml and Cargo.lock have the version of the tag, and that main can be built with them,
+#   2. creates the tag on this commit and a draft release with generated notes,
+#   3. starts Release Windows and Release macOS, which attach their files to the draft.
+#
+# When all files are there, edit the notes of the draft and publish it. Both release workflows start once more then, see
+# that nothing is missing and stop. Publishing a release without this workflow still builds it afterwards.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Version tag, for example v1.0.0
+        required: true
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: prepare-release
+
+jobs:
+  draft:
+    name: Draft and builds
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the version
+        shell: pwsh
+        run: |
+          ./scripts/set-version.ps1 -Tag $env:TAG
+          git diff --exit-code --stat -- Cargo.toml
+          if ($LASTEXITCODE) { throw "Cargo.toml has another version than $env:TAG. Raise it on main first." }
+          cargo metadata --locked --format-version 1 | Out-Null
+          if ($LASTEXITCODE) { throw 'Cargo.lock does not match Cargo.toml. Run cargo update --workspace and commit it.' }
+
+      - name: Create the tag and the draft
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF" != refs/heads/main ]; then echo "::error::Start this workflow on main"; exit 1; fi
+          if draft=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null) && [ "$draft" != true ]; then
+            echo "::error::$TAG is published already"
+            exit 1
+          fi
+          if tagged=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs%2Ftags%2F$TAG" --jq .sha 2>/dev/null); then
+            if [ "$tagged" != "$GITHUB_SHA" ]; then echo "::error::The tag $TAG is on another commit ($tagged)"; exit 1; fi
+          else
+            gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA" --silent
+          fi
+          if [ -z "${draft:-}" ]; then
+            gh release create "$TAG" --verify-tag --draft --generate-notes --title "Container Desktop $TAG"
+          fi
+
+      - name: Start the builds
+        run: |
+          set -euo pipefail
+          for system in windows macos; do
+            gh workflow run "release-$system.yml" --ref main -f tag="$TAG" -f attach=true
+          done
+          {
+            echo "The draft of $TAG is on the [releases page](https://github.com/$GITHUB_REPOSITORY/releases)."
+            echo "Publish it when Release Windows and Release macOS have finished."
+          } >> "$GITHUB_STEP_SUMMARY"

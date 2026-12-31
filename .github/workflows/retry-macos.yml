@@ -2,8 +2,8 @@ name: Retry interrupted jobs
 
 # GitHub cancels a job that gets no hosted runner within about 15 minutes, which happens to macOS jobs when its Macs are
 # busy. Now and then it also stops running jobs with an internal error. A release then lacks downloads and a check turns
-# red, although nothing is wrong. This reruns only the unfinished jobs, up to 12 attempts in all: after 10 minutes when
-# there was no runner, soon after an internal error.
+# red, although nothing is wrong. This reruns only the unfinished jobs after a minute, up to 12 attempts in all. From the
+# second attempt on, the Mac jobs ask for Intel Macs, which are rarely busy.
 #
 # It acts only when GitHub gives one of these reasons for every job that did not succeed. A real failure, a run that
 # someone cancelled and one that a newer push replaced stay as they are. Jobs that already succeeded are not repeated.
@@ -27,7 +27,7 @@ jobs:
       contains(fromJSON('["failure", "cancelled"]'), github.event.workflow_run.conclusion)
       && github.event.workflow_run.run_attempt < 12
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 10
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
@@ -41,13 +41,11 @@ jobs:
           jobs=$(gh api "repos/$GH_REPO/actions/runs/$RUN/attempts/$ATTEMPT/jobs?per_page=100" --paginate \
             --jq '.jobs[] | select(.conclusion != "success" and .conclusion != "skipped") | "\(.id) \(.conclusion)"')
           retry=false
-          wait=60
           while read -r id conclusion; do
             [ -n "$id" ] || continue
             notes=$(gh api "repos/$GH_REPO/check-runs/$id/annotations" --jq '.[].message')
             if grep -q 'not acquired by Runner' <<<"$notes"; then
               echo "Job $id got no runner"
-              wait=600
             elif grep -q 'GitHub Actions has encountered an internal error' <<<"$notes"; then
               echo "Job $id was stopped by an internal error of GitHub"
             else
@@ -58,15 +56,12 @@ jobs:
             retry=true
           done <<<"$jobs"
           echo "retry=$retry" >> "$GITHUB_OUTPUT"
-          echo "wait=$wait" >> "$GITHUB_OUTPUT"
 
       - name: Wait, then rerun them
         if: steps.check.outputs.retry == 'true'
-        env:
-          WAIT: ${{ steps.check.outputs.wait }}
         run: |
           set -euo pipefail
-          sleep "$WAIT"
+          sleep 60
           # Someone may have rerun it by hand in the meantime.
           now=$(gh api "repos/$GH_REPO/actions/runs/$RUN" --jq '"\(.status) \(.run_attempt)"')
           if [ "$now" != "completed $ATTEMPT" ]; then

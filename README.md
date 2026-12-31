@@ -161,10 +161,12 @@ Download the disk image from the [releases](https://github.com/qxsch/ContainerDe
 Or install it with [Homebrew](https://brew.sh). Use the full names; Homebrew asks you to trust the tap for the short ones:
 
 ```sh
-brew install --cask qxsch/tap/container-desktop        # UI edition
+brew install --cask qxsch/tap/container-desktop-ui     # UI edition
 brew install --cask qxsch/tap/container-desktop-full   # full edition
 brew install qxsch/tap/cdsbx                           # cdsbx, Apple silicon, macOS 14 or newer
 ```
+
+The UI edition used to be called `qxsch/tap/container-desktop`. If you installed it under that name, run `brew trust --cask qxsch/tap/container-desktop-ui` once, so that Homebrew can update it.
 
 The app updates itself either way; Homebrew will only install it. A release built with the Apple secrets (see [CI and releases](#ci-and-releases)) is signed with a Developer ID and notarized, so it opens without a warning. Without them the app is signed ad hoc and Gatekeeper refuses it the first time: open System Settings > Privacy & Security and click Open Anyway, or run `xattr -dr com.apple.quarantine "/Applications/Container Desktop.app"`. macOS no longer offers right-click > Open for this.
 
@@ -273,12 +275,18 @@ Nothing is installed until you choose Update now. Each edition updates only to t
 
 ## CI and releases
 
-Releases are built by two independent workflows, one per system. Publishing a GitHub release starts both; each attaches its own files, and either can be started or repeated alone. The Windows toolchain setup is in `.github\actions\setup-windows`, the macOS one in `.github/actions/setup-macos`.
+Releases are built by two independent workflows, one per system. Each attaches its own files, and either can be started or repeated alone. **To release**, raise the version on `main` (below), then run Actions > Prepare release with the tag, wait until both builds have attached their files to the draft, edit its notes and publish it. That way nobody sees a release without its downloads. The Windows toolchain setup is in `.github\actions\setup-windows`, the macOS one in `.github/actions/setup-macos`.
 
 When bumping the workspace version in the repository, run `.\scripts\set-version.ps1 -Tag v1.0.0` with the intended tag, then `cargo update --workspace` and commit `Cargo.toml` and `Cargo.lock` together. CI and the Windows x64 full edition's `cdsbx` runtime build use `--locked` and cannot repair a stale lockfile.
 
-- `ci.yml` runs on pull requests and on pushes to `main`: the tests, a WebAssembly check, both backend system disks and their notices, and the Windows ARM64 installers. It inspects the packaged executables, disk and manifest, checks that neither ARM64 edition carries the x64 sandbox runtime and that no packaged program needs the Visual C++ runtime, which Windows does not include (`scripts\check-msi-runtime.ps1`; `release-windows.yml` checks every MSI the same way). It publishes no release.
-- `release-windows.yml` ("Release Windows") and `release-macos.yml` ("Release macOS") ship a version when you publish a GitHub release for a semantic version tag (GitHub creates the tag if it does not exist). On Windows that is the UI and full MSIs for x64 and ARM64, each with a SHA-256 checksum, and the full editions' source links (`ContainerDesktop-1.0.0-sources.txt` for x64 and `ContainerDesktop-1.0.0-arm64-sources.txt` for ARM64); on macOS, the disk images and cdsbx (see below):
+- `ci.yml` runs on pull requests and on pushes to `main`: the tests, a WebAssembly check, both backend system disks and their notices, and the Windows ARM64 installers. It inspects the packaged executables, disk and manifest, checks that neither ARM64 edition carries the x64 sandbox runtime and that no packaged program needs the Visual C++ runtime, which Windows does not include (`scripts\check-msi-runtime.ps1`; `release-windows.yml` checks every MSI the same way). It publishes no release. The Mac tests are skipped when a change cannot affect macOS, and on `main` when the pull request passed them with exactly the same files.
+- `prepare-release.yml` ("Prepare release") checks that `Cargo.toml` and `Cargo.lock` have the version, creates the tag on `main` and a draft release with generated notes, and starts the two builds for it:
+
+  ```powershell
+  gh workflow run prepare-release.yml -f tag=v1.0.0
+  ```
+
+- `release-windows.yml` ("Release Windows") and `release-macos.yml` ("Release macOS") build a release. They also start when a GitHub release is published, and stop at once when all its files are there. So a release published directly for a semantic version tag (GitHub creates the tag if it does not exist) is built too, after everyone can see it. On Windows that is the UI and full MSIs for x64 and ARM64, each with a SHA-256 checksum, and the full editions' source links (`ContainerDesktop-1.0.0-sources.txt` for x64 and `ContainerDesktop-1.0.0-arm64-sources.txt` for ARM64); on macOS, the disk images and cdsbx (see below):
 
   ```powershell
   gh release create v1.0.0 --generate-notes
@@ -308,7 +316,7 @@ When bumping the workspace version in the repository, run `.\scripts\set-version
   | `APPLE_API_ISSUER` | The issuer ID shown above the keys table |
 
   The repository variable `APPLE_SIGNING_IDENTITY` picks one identity when the certificate holds several. The full edition's bundled tools (Lima, the docker CLI, Compose, buildx) are signed by `macos/release/sign-tools.sh`, keeping their entitlements, and each disk image is notarized and stapled by `macos/release/notarize.sh`.
-- `retry-macos.yml` restarts jobs that GitHub interrupted, only those and up to 12 attempts: about 10 minutes later when it had no free Mac, soon after an internal error of GitHub. Until they succeed, a release can lack its macOS downloads. Real failures and cancelled or replaced runs are left alone.
+- `retry-macos.yml` restarts jobs that GitHub interrupted, only those and up to 12 attempts: a minute after GitHub had no free Mac or an internal error. Apple silicon Macs are the scarce ones, so from the second attempt on the Mac jobs run on Intel Macs, which build the same files. Until they succeed, a release can lack its macOS downloads. Real failures and cancelled or replaced runs are left alone.
 - `homebrew.yml` updates the Homebrew tap (the repository variable `HOMEBREW_TAP`, by default `qxsch/homebrew-tap`) to the Latest release, and only when you run it by hand, after the macOS assets are attached. It writes the casks and the formula from `macos/homebrew/templates`, checks them with `brew style` and `brew audit`, and pushes them with the `HOMEBREW_TAP_DEPLOY_KEY` secret, the private half of an SSH key whose public half is a deploy key with write access on the tap. A dry run writes them as a workflow artifact. The casks pass Gatekeeper only when the disk images are notarized, and Homebrew's own cask list (`brew install --cask container-desktop`, without the tap) accepts only notarized apps.
 - `pins.yml` runs `scripts\check-pins.ps1` on pull requests: it compares the WSL, Trivy, Grype and Syft releases pinned in `backend\versions.json` with their latest stable releases and warns, with the new asset and SHA-256, when a pin is behind. It never fails the check.
 - `winget.yml` submits the Latest release to [winget](#install-with-winget), and only when you run it by hand (Actions, winget, Run workflow, or `gh workflow run winget.yml`). It takes the release GitHub marks as Latest, the same one the in-app updater offers, so never a draft, a pre-release or a stable release published with `--latest=false`. It requires both x64 editions and includes each ARM64 edition present, so older x64-only releases still work. It checks each MSI against its `.sha256` file, the digest GitHub recorded for the asset and the tag's version. `scripts\winget\manifests.ps1` then writes the manifests of `qxsch.ContainerDesktop` and `qxsch.ContainerDesktop.UI` and validates them against winget's manifest schema, and `scripts\winget\submit.ps1` opens a pull request in [microsoft/winget-pkgs](https://github.com/microsoft/winget-pkgs) for each with a pinned `wingetcreate`. It skips any version winget-pkgs already has, has an open pull request for or has a newer version than, so a second run submits nothing twice. The winget-pkgs moderators review each pull request, a package's first one more closely. Select `dry_run` to check everything and upload the manifests as an artifact without submitting. Set `package` to one edition to submit only that one, for example `gh workflow run winget.yml -f package=qxsch.ContainerDesktop`.

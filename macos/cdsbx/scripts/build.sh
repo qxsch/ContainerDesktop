@@ -43,7 +43,8 @@ host="$(uname -s)-$(uname -m)"
 if [ $linux_only = 1 ] || [ $key_only = 1 ]; then
     case $host in Darwin-arm64 | Linux-aarch64) ;; *) echo "build the Linux parts on an Apple silicon Mac or arm64 Linux" >&2; exit 1 ;; esac
 else
-    [ "$host" = Darwin-arm64 ] || { echo "build cdsbx for macOS on an Apple silicon Mac" >&2; exit 1; }
+    # An Intel Mac can compile it for Apple silicon, from Linux parts that were built elsewhere.
+    case $host in Darwin-*) ;; *) echo "build cdsbx for macOS on a Mac" >&2; exit 1 ;; esac
 fi
 
 pin() { # file key
@@ -176,8 +177,9 @@ rustup target add aarch64-unknown-linux-musl >/dev/null
 RUSTFLAGS="-C linker=rust-lld -C target-feature=+crt-static" \
     cargo build --release --manifest-path "$src/Cargo.toml" -p cdsbx-init --target aarch64-unknown-linux-musl
 "$mac/scripts/initramfs.sh" "$CARGO_TARGET_DIR/aarch64-unknown-linux-musl/release/cdsbx-init"
-cargo build --release --manifest-path "$src/Cargo.toml" -p cdsbx --bin cdsbx
-cp "$CARGO_TARGET_DIR/release/cdsbx" "$release/cdsbx"
+rustup target add aarch64-apple-darwin >/dev/null
+cargo build --release --manifest-path "$src/Cargo.toml" -p cdsbx --bin cdsbx --target aarch64-apple-darwin
+cp "$CARGO_TARGET_DIR/aarch64-apple-darwin/release/cdsbx" "$release/cdsbx"
 
 # ---- the VMM, signed (ad hoc unless CDSBX_SIGN_IDENTITY names a certificate) with the virtualization entitlement ----
 # It is signed before runtime.json records its digest, so a release signs here, not when packaging.
