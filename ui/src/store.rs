@@ -37,6 +37,7 @@ pub enum Page {
     Agents,
     Sandboxes,
     Profiles,
+    SandboxLogs,
     Resources,
     Settings,
 }
@@ -437,6 +438,7 @@ impl Store {
             Some("agents") => Page::Agents,
             Some("sandboxes") => Page::Sandboxes,
             Some("profiles") => Page::Profiles,
+            Some("sandbox-logs") => Page::SandboxLogs,
             Some("resources") => Page::Resources,
             Some("settings") => Page::Settings,
             _ => Page::Overview,
@@ -536,6 +538,7 @@ impl Store {
             Page::Agents => "agents",
             Page::Sandboxes => "sandboxes",
             Page::Profiles => "profiles",
+            Page::SandboxLogs => "sandbox-logs",
             Page::Resources => "resources",
             Page::Settings => "settings",
         };

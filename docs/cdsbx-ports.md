@@ -37,7 +37,7 @@ publishAuth: {8080: web-key}
 
 Each alias must match a published **host** port. A guest port cannot have both protected and unprotected mappings, including through live `publish`. The listener loads credentials on start or resume and fails closed if they are unavailable or invalid. Stop the sandbox before rotating the credential, then start it again. Resetting cdsbx does not delete external credentials. Anyone who can read the credential, including other software running as that Windows user, can authenticate.
 
-For an allowed hybrid `peers` rule, the connecting sandbox uses `webapp.peer.cdsbx.internal:8080` (**host** port). The host checks that `webapp` is running and has an authenticated mapping there, authenticates both ends and forwards the application stream. Neither guest receives the token or handshake. No unauthenticated fallback is attempted.
+For an allowed rules-mode `peers` rule, the connecting sandbox uses `webapp.peer.cdsbx.internal:8080` (**host** port). The host checks that `webapp` is running and has an authenticated mapping there, authenticates both ends and forwards the application stream. Neither guest receives the token or handshake. No unauthenticated fallback is attempted.
 
 ### Connecting from Windows
 

@@ -18,8 +18,11 @@ pub struct Item {
     pub cpus: u32,
     pub memory_mib: u64,
     pub disk_mib: u64,
+    pub idle_pause: Option<u64>,
     pub idle_stop: Option<u64>,
     pub workspace: String,
+    #[serde(default)]
+    pub mounts: Vec<FolderMount>,
     pub network: String,
     pub details: String,
     pub managed: bool,
@@ -43,6 +46,9 @@ pub struct Item {
     /// The profile's `runtime.liveMounts` opt-in for agent access.
     #[serde(default)]
     pub live_mounts: LiveMounts,
+    /// The profile's `runtime.liveMountPaths`: live folders have to be one of these or inside one. Empty allows any.
+    #[serde(default)]
+    pub mount_paths: Vec<String>,
     /// The profile turned off ② with `runtime.disposableJobs: false`.
     #[serde(default)]
     pub jobs_off: bool,
@@ -54,9 +60,15 @@ pub struct Item {
     pub mcp_servers: Vec<String>,
     #[serde(default)]
     pub workflows: Workflows,
+    /// `network.enforce: audit`: unmatched public HTTP and HTTPS passes the broker and is recorded as `would-deny`.
+    #[serde(default)]
+    pub audit_traffic: bool,
+    /// `network.auditLog`: a named sandbox also keeps a hash-chained audit journal of its network events.
+    #[serde(default)]
+    pub audit_journal: bool,
 }
 
-/// Whether agents may use a sandbox that has live host mounts.
+/// Live folders allowed at desktop creation and for agent access.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum LiveMounts {
@@ -118,13 +130,12 @@ pub struct Traits {
     pub instance: bool,
 }
 
-impl Traits {
-    /// Live host mounts the profile has not opted in to, for agent workflows ① and ③.
-    fn mount_problem(&self) -> Option<&'static str> {
-        match self.live_mounts {
-            _ if !self.mounts => None,
+impl LiveMounts {
+    fn problem(self, mounts: bool, writable: bool) -> Option<&'static str> {
+        match self {
+            _ if !mounts => None,
             LiveMounts::Deny => Some("Live host mounts need runtime.liveMounts in the profile"),
-            LiveMounts::ReadOnly if self.writable_mounts => {
+            LiveMounts::ReadOnly if writable => {
                 Some("Writable host mounts need runtime.liveMounts: read-write")
             }
             _ => None,
@@ -134,7 +145,7 @@ impl Traits {
 
 impl Workflows {
     pub fn evaluate(t: Traits) -> Self {
-        let mounts = t.mount_problem();
+        let mounts = t.live_mounts.problem(t.mounts, t.writable_mounts);
         Self {
             agent_inside: Fit::check(&[
                 (
@@ -440,6 +451,105 @@ pub enum AgentAction {
     },
 }
 
+/// Where a log read continues in one sandbox. A cursor of 0 starts with the oldest retained event.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LogCursor {
+    pub name: String,
+    #[serde(default)]
+    pub cursor: u64,
+}
+
+/// Desktop-only reads of sandbox logs. Like the other management commands, these are not MCP tools.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Logs {
+    /// Broker events of each sandbox after its cursor.
+    Network { sandboxes: Vec<LogCursor> },
+    /// The tail of the VM log of a sandbox.
+    Machine { name: String },
+    /// Check the hash chain of the audit journal of a sandbox.
+    Verify { name: String },
+}
+
+/// One broker decision from a sandbox's `network.log`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct NetEvent {
+    pub sandbox: String,
+    /// Milliseconds since the Unix epoch.
+    pub time: u64,
+    /// `allow`, `deny`, `would-deny`, `dns`, `apply`, `revoke`, `error` or `close`.
+    pub action: String,
+    #[serde(default)]
+    pub protocol: Option<String>,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub address: Option<String>,
+    #[serde(default)]
+    pub sni: Option<String>,
+    #[serde(default)]
+    pub resolved: Vec<String>,
+    #[serde(default)]
+    pub bytes_in: u64,
+    #[serde(default)]
+    pub bytes_out: u64,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub method: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    /// The deciding rule: `rules[N]`, `default`, `allowlist` or `denylist`.
+    #[serde(default)]
+    pub rule: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// The events of one sandbox since its cursor.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct NetLog {
+    pub name: String,
+    /// Where to continue.
+    pub cursor: u64,
+    pub events: Vec<NetEvent>,
+    /// Older events were left out to keep the answer small.
+    #[serde(default)]
+    pub truncated: bool,
+    /// Why the log cannot be read, if it cannot.
+    #[serde(default)]
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Logged {
+    /// One entry per requested sandbox, in the order asked.
+    #[serde(default)]
+    pub network: Vec<NetLog>,
+    /// The VM log tail, or the result of a verification.
+    #[serde(default)]
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FolderMount {
+    pub host: String,
+    pub guest: String,
+    #[serde(default)]
+    pub writable: bool,
+}
+
+impl FolderMount {
+    pub fn description(&self) -> String {
+        let mode = if self.writable { "WRITE" } else { "READ" };
+        format!("{mode} {} -> {}", self.host, self.guest)
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Draft {
@@ -448,11 +558,86 @@ pub struct Draft {
     pub cpus: u32,
     pub memory_mib: u64,
     pub disk_mib: u64,
+    /// Missing in older clients (keep the current pause); explicit null turns it off.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "pause_change"
+    )]
+    pub idle_pause: Option<Option<u64>>,
     pub idle_stop: Option<u64>,
     pub workspace: String,
+    #[serde(default)]
+    pub mounts: Vec<FolderMount>,
     /// Profile YAML options, or None for an instance.
     pub options: Option<String>,
     pub editing: bool,
+}
+
+fn pause_change<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Option<u64>>, D::Error> {
+    Option::<u64>::deserialize(de).map(Some)
+}
+
+impl Draft {
+    /// What is wrong with a new sandbox's settings: `level` and `folders` are the profile's `runtime.liveMounts` and
+    /// `runtime.liveMountPaths`.
+    pub fn validate_instance(
+        &self,
+        level: LiveMounts,
+        folders: &[String],
+        pause: Option<u64>,
+    ) -> Result<(), String> {
+        if [pause, self.idle_stop]
+            .into_iter()
+            .flatten()
+            .any(|n| !(1..=86400 * 365).contains(&n))
+        {
+            return Err("Choose positive idle timeouts within one year".into());
+        }
+        if matches!((pause, self.idle_stop), (Some(p), Some(s)) if p >= s) {
+            return Err("Idle pause must precede idle stop".into());
+        }
+        if self.editing && !self.mounts.is_empty() {
+            return Err("Host folders can only be mapped when creating a sandbox".into());
+        }
+        if let Some(problem) = level.problem(
+            !self.mounts.is_empty(),
+            self.mounts.iter().any(|m| m.writable),
+        ) {
+            return Err(problem.into());
+        }
+        for (i, mount) in self.mounts.iter().enumerate() {
+            let guest = mount.guest.as_str();
+            if mount.host.trim().is_empty() || mount.host.contains(char::is_control) {
+                return Err("Enter a host folder".into());
+            }
+            if let Some(problem) = cdsbx_spec::paths::problem(folders, mount.host.trim()) {
+                return Err(problem);
+            }
+            if guest != "/workspace"
+                && !guest.strip_prefix("/mnt/").is_some_and(|path| {
+                    path.split('/').all(|part| !matches!(part, "" | "." | ".."))
+                        && !path.contains('\\')
+                        && !path.contains(char::is_control)
+                })
+            {
+                return Err("Use /workspace or a path below /mnt without . or .. components".into());
+            }
+            if !self.workspace.trim().is_empty()
+                && matches!(guest, "/workspace" | "/mnt/cdsbx-input")
+            {
+                return Err("Host folder conflicts with the Git workspace".into());
+            }
+            if self.mounts[..i].iter().any(|other| {
+                let path = std::path::Path::new(guest);
+                path.starts_with(&other.guest)
+                    || std::path::Path::new(&other.guest).starts_with(path)
+            }) {
+                return Err("Overlapping mount targets".into());
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -514,6 +699,79 @@ pub struct Check {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folder_targets_are_distinct_and_cannot_shadow_the_workspace() {
+        let mut draft = Draft {
+            mounts: vec![FolderMount {
+                host: "input".into(),
+                guest: "/mnt/data".into(),
+                writable: false,
+            }],
+            workspace: "repo".into(),
+            ..Draft::default()
+        };
+        let check = |draft: &Draft| draft.validate_instance(LiveMounts::ReadOnly, &[], None);
+        assert!(check(&draft).is_ok());
+        draft.mounts.push(draft.mounts[0].clone());
+        for target in [
+            "/etc",
+            "/mnt/",
+            "/mnt/../etc",
+            "/workspace",
+            "/mnt/cdsbx-input",
+            "/mnt/data",
+            "/mnt/data/logs",
+        ] {
+            draft.mounts[1].guest = target.into();
+            assert!(check(&draft).is_err(), "{target}");
+        }
+        draft.mounts[1].guest = "/mnt/data2".into();
+        assert!(check(&draft).is_ok());
+    }
+
+    #[test]
+    fn host_folders_must_be_inside_the_folders_a_profile_allows() {
+        let mut draft = Draft {
+            mounts: vec![FolderMount {
+                host: "C:\\work\\shop".into(),
+                guest: "/mnt/shop".into(),
+                writable: true,
+            }],
+            ..Draft::default()
+        };
+        let roots = ["C:\\work".to_owned(), "D:\\reference".to_owned()];
+        let check = |draft: &Draft, roots: &[String]| {
+            draft.validate_instance(LiveMounts::ReadWrite, roots, None)
+        };
+        assert!(check(&draft, &roots).is_ok());
+        for inside in ["c:/WORK/shop/", "D:\\reference", "C:\\work\\a\\b"] {
+            draft.mounts[0].host = inside.into();
+            assert!(check(&draft, &roots).is_ok(), "{inside}");
+        }
+        for outside in ["C:\\workshop", "C:\\works", "c:\\workstation\\a", "E:\\work", "C:\\work\\..\\data", "shop"] {
+            draft.mounts[0].host = outside.into();
+            let why = check(&draft, &roots).unwrap_err();
+            assert!(
+                why.starts_with(outside) && why.ends_with("C:\\work, D:\\reference"),
+                "{why}"
+            );
+            assert!(check(&draft, &[]).is_ok(), "{outside}: no folders listed");
+        }
+    }
+
+    #[test]
+    fn older_drafts_keep_idle_pause_and_explicit_null_clears_it() {
+        let mut data = serde_json::to_value(Draft::default()).unwrap();
+        data.as_object_mut().unwrap().remove("mounts");
+        let old: Draft = serde_json::from_value(data.clone()).unwrap();
+        assert!(old.mounts.is_empty() && old.idle_pause.is_none());
+        data["idle_pause"] = serde_json::Value::Null;
+        assert_eq!(
+            serde_json::from_value::<Draft>(data).unwrap().idle_pause,
+            Some(None)
+        );
+    }
 
     #[test]
     fn profiles_default_to_jobs_and_tools_and_live_mounts_need_an_opt_in() {

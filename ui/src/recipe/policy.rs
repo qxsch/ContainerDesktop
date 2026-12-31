@@ -1,8 +1,15 @@
-//! Network policies with rules (hybrid, brokered and firewall) as the visual editor sees them.
+//! Network policies with rules (`mode: rules`, and the retired brokered and firewall modes) as the visual editor sees them.
 //! Like the rest of the recipe, writing starts from the parsed mapping and replaces only the
 //! keys modelled here, so sets, inspection details and unknown keys stay as written.
+//!
+//! Rules mode is read through [`cdsbx_spec::network::canonicalize`], the function that the engine runs too, so the
+//! one-line `allow:` and `deny:` rules, scalars and `any` mean here exactly what they mean to the engine. A rule that
+//! was written that way is written that way again.
 
 use super::{domain, list, put, seq, some_text, text};
+use cdsbx_spec::diag::Severity;
+use cdsbx_spec::network as spec;
+use cdsbx_spec::target::{self, ANY};
 use serde_yaml::{Mapping, Value};
 use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -67,15 +74,18 @@ const PRIVATE: [&str; 10] = [
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
+    /// `mode: rules`, also written `advanced` or `hybrid`.
     Hybrid,
+    /// Retired: loads, and migrates to rules.
     Brokered,
+    /// Retired: loads, and migrates to rules.
     Firewall,
 }
 
 impl Mode {
     pub fn parse(name: &str) -> Option<Self> {
         match name {
-            "hybrid" => Some(Mode::Hybrid),
+            n if spec::is_rules(n) => Some(Mode::Hybrid),
             "brokered" => Some(Mode::Brokered),
             "firewall" => Some(Mode::Firewall),
             _ => None,
@@ -84,7 +94,7 @@ impl Mode {
 
     pub fn name(self) -> &'static str {
         match self {
-            Mode::Hybrid => "hybrid",
+            Mode::Hybrid => "rules",
             Mode::Brokered => "brokered",
             Mode::Firewall => "firewall",
         }
@@ -165,6 +175,8 @@ pub enum Class {
 pub struct Issue {
     /// The rule (its index in the YAML list); `None` for the policy as a whole.
     pub rule: Option<usize>,
+    /// The call (its index among the calls) that the issue is about.
+    pub call: Option<usize>,
     pub text: String,
     pub warning: bool,
 }
@@ -189,6 +201,19 @@ pub struct Rule {
     pub inspect: bool,
     /// Not written: the kind a template chose while the lists are still empty.
     pub hint: Option<Hint>,
+    /// Written as one line, `allow: https://api.github.com`, whenever the rule can say it that way.
+    pub short: bool,
+    original: Mapping,
+}
+
+/// A fixed request that the sandbox may make with a credential it never sees: `call: POST https://api.example.org/v1/run`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Call {
+    pub method: String,
+    pub url: String,
+    /// The sandbox gets the address of the call as `CDSBX_NAME_URL`.
+    pub name: String,
+    pub bearer: String,
     original: Mapping,
 }
 
@@ -208,7 +233,7 @@ pub struct Policy {
     pub enforce: String,
     /// Hybrid DNS: empty, `off`, `policy` or `open`.
     pub dns: String,
-    /// Firewall DNS: `dns: true` opens the Windows resolver.
+    /// Firewall DNS: `dns: open` opens the Windows resolver.
     pub firewall_dns: bool,
     pub transparent: bool,
     /// Empty or `direct`, `system`, or `pac:https://…`.
@@ -217,6 +242,8 @@ pub struct Policy {
     pub enterprise_roots: bool,
     pub audit_log: bool,
     pub rules: Vec<Rule>,
+    /// Rules mode only: requests that the sandbox may make with a credential it never sees.
+    pub calls: Vec<Call>,
     pub tests: Vec<Probe>,
     /// Read-only: the names in `sets`, usable as `$name`.
     pub sets: Vec<(String, Option<SetKind>)>,
@@ -228,6 +255,18 @@ fn flag(value: Option<&Value>, path: &str) -> Result<bool, String> {
         None | Some(Value::Null) => Ok(false),
         Some(Value::Bool(on)) => Ok(*on),
         Some(_) => Err(format!("{path} must be true or false")),
+    }
+}
+
+/// The firewall's DNS: `open` opens the Windows resolver and `off` leaves it closed; `true` and `false` are the
+/// older spellings.
+fn firewall_dns(value: Option<&Value>, path: &str) -> Result<bool, String> {
+    match value {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => Ok(false),
+        Some(Value::Bool(true)) => Ok(true),
+        Some(Value::String(word)) if word == "open" => Ok(true),
+        Some(Value::String(word)) if word == "off" => Ok(false),
+        Some(_) => Err(format!("{path} must be off or open")),
     }
 }
 
@@ -265,7 +304,7 @@ fn few(items: &[String]) -> String {
 
 impl Rule {
     pub fn new(deny: bool, protocol: &str, hint: Hint) -> Self {
-        Rule { deny, protocol: protocol.into(), hint: Some(hint), ..Rule::default() }
+        Rule { deny, protocol: protocol.into(), hint: Some(hint), short: true, ..Rule::default() }
     }
 
     fn parse(value: &Value, at: &str) -> Result<Self, String> {
@@ -304,11 +343,13 @@ impl Rule {
             host: flag(map.get("host"), &path("host"))?,
             inspect: flag(map.get("inspect"), &path("inspect"))?,
             hint: None,
+            short: false,
             original: map.clone(),
         })
     }
 
-    fn to_value(&self) -> Value {
+    /// The rule in the long form, which says everything.
+    fn long(&self) -> Mapping {
         let mut map = self.original.clone();
         put(&mut map, "name", some_text(&self.name));
         put(&mut map, "action", Some(if self.deny { "deny" } else { "allow" }.into()));
@@ -331,7 +372,30 @@ impl Rule {
         put(&mut map, "host", self.host.then_some(Value::Bool(true)));
         put(&mut map, "peers", seq(&self.peers));
         put(&mut map, "inspect", self.inspect.then_some(Value::Bool(true)));
-        Value::Mapping(map)
+        map
+    }
+
+    /// The rule as written: one line when it was written that way and still can be, else the long form.
+    fn to_value(&self, mode: Mode) -> Value {
+        let long = self.long();
+        if self.short && mode == Mode::Hybrid {
+            if let Some(short) = target::shorten(&long) {
+                return Value::Mapping(short);
+            }
+        }
+        Value::Mapping(long)
+    }
+
+    /// The target line of the rule in YAML, e.g. `allow: https://api.github.com`, when it has one.
+    pub fn line(&self) -> Option<String> {
+        let short = target::shorten(&self.long())?;
+        let (key, value) = short.iter().find(|(k, _)| matches!(k.as_str(), Some("allow" | "deny")))?;
+        let one = |v: &Value| serde_yaml::to_string(v).map(|s| s.trim().to_owned()).unwrap_or_default();
+        let value = match value {
+            Value::Sequence(items) => format!("[{}]", items.iter().map(one).collect::<Vec<_>>().join(", ")),
+            other => one(other),
+        };
+        Some(format!("{}: {value}", key.as_str()?))
     }
 
     /// Keys kept as written, such as inspection's `inject` or `headers`.
@@ -408,12 +472,17 @@ impl Rule {
     /// One line in plain language, e.g. "Allow HTTPS to github.com via broker".
     pub fn summary(&self, mode: Mode) -> String {
         let kind = self.kind(mode);
-        let mut line = format!("{} {}", if self.deny { "Deny" } else { "Allow" }, self.protocol_label());
+        let what = match self.protocol_label().as_str() {
+            "any" => "all traffic".to_owned(),
+            label => label.to_owned(),
+        };
+        let mut line = format!("{} {what}", if self.deny { "Deny" } else { "Allow" });
         let to = match (kind, self.target()) {
             (Kind::Broker, Target::Host) => format!("the {} host", crate::platform::host()),
             (Kind::Broker, Target::Peers) if self.peers.len() == 1 => format!("sandbox {}", self.peers[0]),
             (Kind::Broker, Target::Peers) if !self.peers.is_empty() => format!("sandboxes {}", few(&self.peers)),
             (Kind::Broker, Target::Domains) if !self.domains.is_empty() => few(&self.domains),
+            (Kind::Native, _) if self.any_address() => "any address".into(),
             (Kind::Native, _) if !self.destinations.is_empty() => few(&self.destinations),
             _ => "…".into(),
         };
@@ -441,6 +510,11 @@ impl Rule {
     /// An allowed private network without `private: true`, which the backend rejects.
     pub fn needs_private(&self) -> bool {
         !self.deny && !self.private && self.destinations.iter().any(|d| class(d) == Some(Class::Private))
+    }
+
+    /// Whether the destinations are exactly what `any` stands for: every address.
+    pub fn any_address(&self) -> bool {
+        self.destinations.iter().map(String::as_str).eq(ANY)
     }
 
     fn plain_https(&self) -> bool {
@@ -601,7 +675,7 @@ impl Rule {
                     error(format!("{at}.ports cannot be used with icmp"));
                 }
                 if hybrid && self.destinations.is_empty() {
-                    error(format!("{at}: hybrid IP rules require explicit destinations"));
+                    error(format!("{at}: IP rules need destinations; list addresses or networks, or write `any`"));
                 }
                 let scope: Vec<Cidr> = self.destinations.iter().filter(literal).filter_map(|d| Cidr::parse(d).ok()).collect();
                 if !scope.is_empty() && scope.len() == self.destinations.len() {
@@ -648,14 +722,16 @@ impl Rule {
             error(format!("{at}.limits require a grant and positive limits"));
         }
         if !self.deny && self.kind(mode) == Kind::Native {
-            if let Some(d) = self.bypass() {
+            if self.any_address() && matches!(self.protocol.as_str(), "" | "any" | "tcp") && self.ports.is_empty() {
+                found.push((true, "Opens every address and port directly, with no name checks; reserved ranges stay blocked and deny rules still win".into()));
+            } else if let Some(d) = self.bypass() {
                 found.push((true, format!("Direct TCP to {d} skips the broker's name checks; prefer an HTTPS rule with domains")));
             }
             if hybrid && !expires.is_empty() {
                 found.push((true, format!("The sandbox stops at {expires}: native grants cannot expire while it runs")));
             }
         }
-        out.extend(found.into_iter().map(|(warning, text)| Issue { rule: Some(i), text, warning }));
+        out.extend(found.into_iter().map(|(warning, text)| Issue { rule: Some(i), call: None, text, warning }));
     }
 
     /// A broad public destination that this native grant opens on web ports.
@@ -676,6 +752,63 @@ fn covers(ports: &str, port: u32) -> bool {
     match ports.split_once('-') {
         Some((a, b)) => number(a).zip(number(b)).is_some_and(|(a, b)| (a..=b).contains(&port)),
         None => number(ports) == Some(port),
+    }
+}
+
+impl Call {
+    /// A call with a method already chosen, for a new card.
+    pub fn new() -> Self {
+        Call { method: "POST".into(), url: "https://".into(), ..Call::default() }
+    }
+
+    fn parse(rule: &Mapping, at: &str) -> Result<Self, String> {
+        let request = text(rule.get("call"), &format!("{at}.call"))?;
+        let request = request.trim();
+        let (method, url) = request.split_once(char::is_whitespace).map_or(("", request), |(m, u)| (m.trim(), u.trim()));
+        Ok(Call {
+            method: method.into(),
+            url: url.into(),
+            name: text(rule.get("as"), &format!("{at}.as"))?,
+            bearer: text(rule.get("bearer"), &format!("{at}.bearer"))?,
+            original: rule.clone(),
+        })
+    }
+
+    fn to_mapping(&self) -> Mapping {
+        let mut map = self.original.clone();
+        let method = self.method.trim().to_ascii_uppercase();
+        let request = if method.is_empty() { self.url.trim().to_owned() } else { format!("{method} {}", self.url.trim()) };
+        put(&mut map, "call", Some(request.into()));
+        put(&mut map, "as", some_text(&self.name));
+        put(&mut map, "bearer", some_text(&self.bearer));
+        map
+    }
+
+    /// What the engine says about the call, without the path.
+    fn problem(&self) -> Option<String> {
+        spec::call(&self.to_mapping(), "call").err().map(|d| match d.hint {
+            Some(hint) => format!("{} ({hint})", d.message),
+            None => d.message,
+        })
+    }
+
+    /// The address that the sandbox gets, e.g. `CDSBX_MODEL_URL`.
+    pub fn variable(&self) -> String {
+        format!("CDSBX_{}_URL", self.name.trim())
+    }
+
+    /// One line in plain language, e.g. "POST https://api.example.org/v1/run as CDSBX_MODEL_URL".
+    pub fn summary(&self) -> String {
+        let method = if self.method.trim().is_empty() { "…" } else { self.method.trim() };
+        let url = if self.url.trim().is_empty() { "…" } else { self.url.trim() };
+        let name = if self.name.trim().is_empty() { "…".to_owned() } else { self.variable() };
+        format!("The sandbox may {method} {url} through {name}")
+    }
+
+    /// The call as the one-line rule it is in YAML.
+    pub fn line(&self) -> String {
+        let request = format!("{} {}", self.method.trim().to_ascii_uppercase(), self.url.trim());
+        format!("call: {}", serde_yaml::to_string(&request).map(|s| s.trim().to_owned()).unwrap_or(request))
     }
 }
 
@@ -706,9 +839,40 @@ impl Policy {
         Policy { default: "deny".into(), ..Policy::default() }
     }
 
+    /// The retired `mode: services` as the calls that replace it; `None` when it says more than calls can.
+    pub fn from_services(map: &Mapping) -> Option<Self> {
+        if map.get("mode")?.as_str()? != "services" || map.keys().any(|k| !matches!(k.as_str(), Some("mode" | "services"))) {
+            return None;
+        }
+        let calls = map
+            .get("services")?
+            .as_sequence()?
+            .iter()
+            .map(|item| {
+                let item = item.as_mapping()?;
+                if item.keys().any(|k| !matches!(k.as_str(), Some("name" | "domain" | "path" | "method" | "bearer"))) {
+                    return None;
+                }
+                let text = |key: &str| item.get(key).and_then(Value::as_str).map(str::to_owned);
+                Some(Call {
+                    method: text("method")?,
+                    url: format!("https://{}{}", text("domain")?, text("path")?),
+                    name: text("name")?,
+                    bearer: text("bearer").unwrap_or_default(),
+                    original: Mapping::new(),
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Policy { default: "deny".into(), calls, ..Policy::default() })
+    }
+
     /// Reads a network mapping; fails when a modelled key has a shape the editor cannot keep.
+    /// Rules mode is read in its canonical form, so shorthand rules and scalars parse like their long forms.
     pub fn parse(mode: Mode, map: &Mapping) -> Result<(Self, Vec<String>), String> {
-        let mut p = Policy { default: text(map.get("default"), "network.default")?, raw: map.clone(), ..Policy::default() };
+        let (canonical, short, calls) =
+            if mode == Mode::Hybrid { Policy::canonical(map)? } else { (map.clone(), Vec::new(), Vec::new()) };
+        let map = &canonical;
+        let mut p = Policy { default: text(map.get("default"), "network.default")?, raw: map.clone(), calls, ..Policy::default() };
         let domains = if mode == Mode::Firewall { Vec::new() } else { list(map.get("domains"), "network.domains")? };
         match mode {
             Mode::Hybrid => {
@@ -736,7 +900,7 @@ impl Policy {
                     p.sets.push((name.as_str().unwrap_or("?").into(), kind));
                 }
             }
-            Mode::Firewall => p.firewall_dns = flag(map.get("dns"), "network.dns")?,
+            Mode::Firewall => p.firewall_dns = firewall_dns(map.get("dns"), "network.dns")?,
             Mode::Brokered => {}
         }
         p.rules = match map.get("rules") {
@@ -748,13 +912,48 @@ impl Policy {
                 .collect::<Result<_, _>>()?,
             Some(_) => return Err("network.rules must be a list".into()),
         };
+        for (rule, short) in p.rules.iter_mut().zip(short) {
+            rule.short = short;
+        }
         Ok((p, domains))
+    }
+
+    /// A rules-mode block in the form the engine reads, which of its rules were written as one line, and its calls.
+    fn canonical(map: &Mapping) -> Result<(Mapping, Vec<bool>, Vec<Call>), String> {
+        let mut plain = map.clone();
+        let (mut short, mut calls) = (Vec::new(), Vec::new());
+        if let Some(Value::Sequence(items)) = map.get("rules") {
+            let mut kept = Vec::new();
+            for (i, item) in items.iter().enumerate() {
+                match item.as_mapping() {
+                    Some(rule) if rule.contains_key("call") => calls.push(Call::parse(rule, &format!("network.rules[{i}]"))?),
+                    Some(rule) => {
+                        short.push(spec::rule_has_shorthand(rule));
+                        kept.push(item.clone());
+                    }
+                    None => kept.push(item.clone()),
+                }
+            }
+            plain.insert("rules".into(), Value::Sequence(kept));
+        }
+        let mut value = Value::Mapping(plain);
+        let report = spec::canonicalize(&mut value, "network");
+        // `default: allow` stays a mapping the form can show, with the same message as every other mistake.
+        if let Some(error) = report.items.iter().find(|d| d.severity == Severity::Error && d.code != "default-allow") {
+            return Err(error.text());
+        }
+        match value {
+            Value::Mapping(plain) => Ok((plain, short, calls)),
+            _ => Err("network must be a mapping".into()),
+        }
     }
 
     pub fn to_value(&self, mode: Mode, domains: &[String]) -> Value {
         let mut map = self.raw.clone();
         put(&mut map, "mode", Some(mode.name().into()));
-        put(&mut map, "default", some_text(&self.default));
+        // Rules mode denies what no rule allows, so a `default: deny` that nobody wrote is not written.
+        let implied = mode == Mode::Hybrid && self.default == "deny" && !self.raw.contains_key("default");
+        put(&mut map, "default", if implied { None } else { some_text(&self.default) });
         if mode != Mode::Firewall {
             put(&mut map, "domains", seq(domains));
         }
@@ -768,10 +967,13 @@ impl Policy {
                 put(&mut map, "enterpriseRoots", self.enterprise_roots.then_some(Value::Bool(true)));
                 put(&mut map, "auditLog", self.audit_log.then_some(Value::Bool(true)));
             }
-            Mode::Firewall => put(&mut map, "dns", self.firewall_dns.then_some(Value::Bool(true))),
+            Mode::Firewall => put(&mut map, "dns", self.firewall_dns.then(|| "open".into())),
             Mode::Brokered => {}
         }
-        let rules: Vec<Value> = self.rules.iter().map(Rule::to_value).collect();
+        let mut rules: Vec<Value> = self.rules.iter().map(|r| r.to_value(mode)).collect();
+        if mode == Mode::Hybrid {
+            rules.extend(self.calls.iter().map(|c| Value::Mapping(c.to_mapping())));
+        }
         put(&mut map, "rules", (!rules.is_empty()).then_some(Value::Sequence(rules)));
         if mode == Mode::Hybrid {
             let tests: Vec<Value> = self.tests.iter().filter_map(Probe::to_value).collect();
@@ -800,6 +1002,7 @@ impl Policy {
             && self.auth.is_empty()
             && !(self.firewall_dns || self.transparent || self.enterprise_roots || self.audit_log)
             && self.tests.is_empty()
+            && self.calls.is_empty()
             && extras(&self.raw, mode.managed()).is_empty()
     }
 
@@ -844,6 +1047,7 @@ impl Policy {
             && self.default == "allow"
             && matches!(self.enforce.as_str(), "" | "enforce")
             && self.tests.is_empty()
+            && self.calls.is_empty()
             && extras(&self.raw, mode.managed()).is_empty()
             && self.rules.iter().all(Rule::plain_deny)
             && self.rules.iter().flat_map(|r| &r.domains).all(|d| set_name(d).is_none())
@@ -877,12 +1081,12 @@ impl Policy {
     pub fn issues(&self, mode: Mode, domains: &[String]) -> Vec<Issue> {
         let hybrid = mode == Mode::Hybrid;
         let mut out = Vec::new();
-        let mut global = |text: String, warning: bool| out.push(Issue { rule: None, text, warning });
+        let mut global = |text: String, warning: bool| out.push(Issue { rule: None, call: None, text, warning });
         if !matches!(self.default.as_str(), "" | "deny" | "allow") {
             global("network.default must be allow or deny".into(), false);
         }
         if hybrid && self.default == "allow" {
-            global("hybrid requires default: deny; use explicit grants".into(), false);
+            global("network.default: rules mode denies what no rule allows; add an `allow: any` rule instead".into(), false);
         }
         if self.rules.len() > MAX_RULES {
             global(format!("network.rules has more than {MAX_RULES} rules"), false);
@@ -916,8 +1120,11 @@ impl Policy {
             } else if !matches!(self.auth.as_str(), "" | "negotiate" | "ntlm") {
                 global("proxy auth must be negotiate or ntlm".into(), false);
             }
-            if domains.is_empty() && self.rules.iter().all(|r| r.deny) {
-                global("hybrid needs at least one allow rule; use mode: none for no network".into(), false);
+            if domains.is_empty() && self.calls.is_empty() && self.rules.iter().all(|r| r.deny) {
+                global("rules mode needs at least one allow rule or call; use mode: none for no network".into(), false);
+            }
+            if !self.calls.is_empty() && (!self.rules.is_empty() || !domains.is_empty()) {
+                global("network.rules: calls cannot share a policy with allow or deny rules yet; keep the calls in their own sandbox".into(), false);
             }
             for (i, test) in self.tests.iter().enumerate() {
                 let request = test.request.trim();
@@ -947,6 +1154,11 @@ impl Policy {
         }
         for (i, rule) in self.rules.iter().enumerate() {
             rule.issues(i, mode, self, &mut out);
+        }
+        for (j, call) in self.calls.iter().enumerate() {
+            if let Some(text) = call.problem() {
+                out.push(Issue { rule: None, call: Some(j), text, warning: false });
+            }
         }
         out
     }
@@ -1187,6 +1399,7 @@ impl std::fmt::Display for Cidr {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Template {
     Https,
+    Any,
     Tcp,
     Udp,
     DenySubnet,
@@ -1198,7 +1411,16 @@ pub enum Template {
 impl Template {
     pub fn for_mode(mode: Mode) -> &'static [Template] {
         match mode {
-            Mode::Hybrid => &[Template::Https, Template::Tcp, Template::Udp, Template::DenySubnet, Template::Host, Template::Peer],
+            Mode::Hybrid => &[
+                Template::Https,
+                Template::Any,
+                Template::Tcp,
+                Template::Udp,
+                Template::DenyDomains,
+                Template::DenySubnet,
+                Template::Host,
+                Template::Peer,
+            ],
             Mode::Brokered => &[Template::Https, Template::DenyDomains],
             Mode::Firewall => &[Template::Tcp, Template::Udp, Template::DenySubnet],
         }
@@ -1208,6 +1430,7 @@ impl Template {
     pub fn label(self) -> (&'static str, &'static str, &'static str) {
         match self {
             Template::Https => ("Allow HTTPS domains", "globe", "DNS names that the broker checks"),
+            Template::Any => ("Allow any", "network", "Every address and port; reserved ranges stay blocked, private networks need a rule marked private, and deny rules still win"),
             Template::Tcp => ("Allow TCP to IP:port", "database", "A direct connection to addresses and ports"),
             Template::Udp => ("Allow UDP", "activity", "Direct UDP, e.g. NTP on port 123; DNS stays filtered"),
             Template::DenySubnet => ("Deny subnet", "x-circle", "Block addresses; denies win over grants"),
@@ -1221,6 +1444,7 @@ impl Template {
     pub fn rule(self) -> Rule {
         match self {
             Template::Https => Rule::new(false, "https", Hint::Broker),
+            Template::Any => Rule { destinations: ANY.map(String::from).to_vec(), ..Rule::new(false, "", Hint::Native) },
             Template::Tcp => Rule::new(false, "tcp", Hint::Native),
             Template::Udp => Rule::new(false, "udp", Hint::Native),
             Template::DenySubnet => Rule::new(true, "", Hint::Native),

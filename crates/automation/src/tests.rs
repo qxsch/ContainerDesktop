@@ -301,6 +301,159 @@ verification:
     }
 
     #[test]
+    fn desktop_folder_mounts_are_checked_reviewed_and_fixed_at_creation() -> Result<()> {
+        use cd_models::sandbox::FolderMount;
+        let tmp = tempfile::tempdir()?;
+        let runtime = tmp.path().join("runtime");
+        fs::create_dir(&runtime)?;
+        fs::write(runtime.join("runtime.json"), "{}")?;
+        let b = setup(tmp.path(), runtime)?;
+        let mut draft = Draft {
+            name: "mapped".into(),
+            profile: "dev".into(),
+            cpus: 2,
+            memory_mib: 1024,
+            disk_mib: 2048,
+            ..Draft::default()
+        };
+        for mode in ["read-only", "read-write"] {
+            save(
+                &b,
+                &Draft {
+                    name: mode.into(),
+                    options: Some(format!("runtime:\n  liveMounts: {mode}")),
+                    ..draft.clone()
+                },
+            )?;
+        }
+        let preview = |draft: &Draft| {
+            b.manage(Manage::Save {
+                draft: draft.clone(),
+                approval: None,
+            })
+        };
+        let input = tmp.path().join("input");
+        let output = tmp.path().join("output");
+        fs::create_dir(&input)?;
+        fs::create_dir(&output)?;
+        draft.mounts.push(FolderMount {
+            host: input.display().to_string(),
+            guest: "/workspace".into(),
+            writable: false,
+        });
+        assert!(preview(&draft)
+            .unwrap_err()
+            .to_string()
+            .contains("runtime.liveMounts"));
+        draft.profile = "read-only".into();
+        assert!(preview(&draft)?.text.contains("READ "));
+        draft.mounts.push(FolderMount {
+            host: output.display().to_string(),
+            guest: "/mnt/out".into(),
+            writable: true,
+        });
+        assert!(preview(&draft)
+            .unwrap_err()
+            .to_string()
+            .contains("read-write"));
+        draft.profile = "read-write".into();
+        let plan = preview(&draft)?;
+        assert!(plan.text.contains("WRITE ") && plan.text.contains("output -> /mnt/out"));
+        draft.mounts[1].guest = "/mnt/changed".into();
+        assert!(b
+            .manage(Manage::Save {
+                draft: draft.clone(),
+                approval: Some(plan.approval)
+            })
+            .is_err());
+        draft.mounts[1].host = input.display().to_string();
+        assert!(preview(&draft)
+            .unwrap_err()
+            .to_string()
+            .contains("overlapping writable"));
+        draft.mounts[1].host = "relative".into();
+        assert!(preview(&draft)
+            .unwrap_err()
+            .to_string()
+            .contains("absolute"));
+        draft.mounts[1].host = output.display().to_string();
+        save(&b, &draft)?;
+        draft.editing = true;
+        assert!(preview(&draft).is_err());
+        draft.mounts.clear();
+        draft.idle_pause = Some(Some(60));
+        draft.idle_stop = Some(60);
+        assert!(preview(&draft).is_err());
+        draft.idle_stop = Some(120);
+        save(&b, &draft)?;
+        let row = &b.inventory()?.sandboxes[0];
+        assert_eq!(row.idle_pause, Some(60));
+        assert_eq!(row.mounts.len(), 2);
+        assert!(row
+            .mounts
+            .iter()
+            .any(|m| m.writable && m.guest == "/mnt/changed"));
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_folder_mounts_stay_inside_the_folders_a_profile_allows() -> Result<()> {
+        use cd_models::sandbox::FolderMount;
+        let tmp = tempfile::tempdir()?;
+        let runtime = tmp.path().join("runtime");
+        fs::create_dir(&runtime)?;
+        fs::write(runtime.join("runtime.json"), "{}")?;
+        let b = setup(tmp.path(), runtime)?;
+        let (work, works) = (tmp.path().join("work"), tmp.path().join("works"));
+        let shop = work.join("shop");
+        for folder in [&shop, &works] {
+            fs::create_dir_all(folder)?;
+        }
+        let profile = Draft {
+            name: "scoped".into(),
+            profile: "dev".into(),
+            cpus: 2,
+            memory_mib: 1024,
+            disk_mib: 2048,
+            options: Some(format!(
+                "runtime:\n  liveMounts: read-write\n  liveMountPaths: ['{}']",
+                work.display()
+            )),
+            ..Draft::default()
+        };
+        save(&b, &profile)?;
+        let listed = b.inventory()?;
+        let scoped = listed.profiles.iter().find(|p| p.name == "scoped").unwrap();
+        assert_eq!(scoped.mount_paths, [work.display().to_string()]);
+        assert!(scoped.details.contains("Live folders limited to"));
+        let preview = |folder: &std::path::Path, writable: bool| {
+            b.manage(Manage::Save {
+                draft: Draft {
+                    name: "mapped".into(),
+                    profile: "scoped".into(),
+                    options: None,
+                    mounts: vec![FolderMount {
+                        host: folder.display().to_string(),
+                        guest: "/mnt/data".into(),
+                        writable,
+                    }],
+                    ..profile.clone()
+                },
+                approval: None,
+            })
+        };
+        for writable in [false, true] {
+            assert!(preview(&work, writable).is_ok() && preview(&shop, writable).is_ok());
+            let why = preview(&works, writable).unwrap_err().to_string();
+            assert!(
+                why.contains("runtime.liveMountPaths") && why.contains(&work.display().to_string()),
+                "{why}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn profile_crud_preserves_builtins_and_requires_matching_review() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         fs::write(tmp.path().join("runtime.json"), "{}")?;
@@ -441,6 +594,51 @@ verification:
             &std::env::current_exe()?,
         );
         assert!(export.unwrap_err().to_string().contains("Tools inside is turned off"));
+        Ok(())
+    }
+
+    #[test]
+    fn logs_are_read_per_sandbox_with_their_history_and_a_cursor() -> Result<()> {
+        use cd_models::sandbox::{LogCursor, Logs};
+        let tmp = tempfile::tempdir()?;
+        let b = setup(tmp.path(), tmp.path().into())?;
+        let host = b.host()?;
+        let config = host.profile("base")?;
+        host.create("audited", config)?;
+        let dir = b.sandbox_home.join("sessions").join("vm-audited");
+        let line = |time: u64, action: &str, host: &str| {
+            format!("{{\"time\":{time},\"action\":\"{action}\",\"protocol\":\"https\",\"host\":\"{host}\",\"port\":443}}\n")
+        };
+        fs::write(dir.join("network.log.1"), line(1, "allow", "old.example.org"))?;
+        fs::write(
+            dir.join("network.log"),
+            line(2, "would-deny", "new.example.org") + "not json\n",
+        )?;
+        fs::write(dir.join("openvmm.log"), "first\nsecond\nthird\n")?;
+        let ask = |names: &[&str], cursor| {
+            b.logs(Logs::Network {
+                sandboxes: names
+                    .iter()
+                    .map(|n| LogCursor {
+                        name: (*n).into(),
+                        cursor,
+                    })
+                    .collect(),
+            })
+        };
+        let all = ask(&["audited", "missing"], 0)?.network;
+        let hosts: Vec<_> = all[0].events.iter().map(|e| (e.action.as_str(), e.host.as_deref())).collect();
+        assert_eq!(
+            hosts,
+            [("allow", Some("old.example.org")), ("would-deny", Some("new.example.org"))]
+        );
+        assert_eq!(all[0].events[1].sandbox, "audited");
+        assert!(all[0].error.is_empty() && all[1].error.contains("cannot read sandbox"));
+        let more = ask(&["audited"], all[0].cursor)?.network;
+        assert!(more[0].events.is_empty() && more[0].cursor == all[0].cursor);
+        assert_eq!(host.machine_log("audited", 100)?, "first\nsecond\nthird\n");
+        assert_eq!(host.machine_log("audited", 12)?, "third\n");
+        assert!(b.logs(Logs::Verify { name: "audited".into() }).is_err());
         Ok(())
     }
 

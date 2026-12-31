@@ -112,6 +112,7 @@ fn app_tree() -> Vec<Node> {
         file("/app/package.json", "{\n  \"name\": \"shop-web\",\n  \"version\": \"2.4.1\",\n  \"scripts\": { \"start\": \"node server.js\" },\n  \"dependencies\": { \"express\": \"^5.1.0\" }\n}\n", 3, Some(FsChange::Added)),
         file("/app/server.js", "const express = require('express');\nconst app = express();\n\napp.get('/health', (_req, res) => res.json({ ok: true }));\napp.use(express.static('public'));\n\napp.listen(3000, () => console.log('listening on :3000'));\n", 3, Some(FsChange::Added)),
         file("/app/config/production.json", "{\n  \"apiUrl\": \"http://shop-api:8080\",\n  \"cache\": { \"host\": \"shop-redis\", \"port\": 6379 }\n}\n", 3, Some(FsChange::Added)),
+        file("/app/config/settings.yaml", "server:\n  port: 3000\n  workers: 2\ncache:\n  host: shop-redis\n  port: 6379\nfeatures:\n  - checkout\n  - search\n", 3, Some(FsChange::Added)),
         logo,
         busybox,
         sh,

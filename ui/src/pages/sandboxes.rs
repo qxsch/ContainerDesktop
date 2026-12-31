@@ -7,7 +7,8 @@ use crate::{
 use cd_models::{mcp::Admin, sandbox::*};
 use leptos::prelude::*;
 use std::time::Duration;
-use crate::recipe::Recipe;
+use crate::editor::{Schema, YamlEditor};
+use crate::recipe::{options::PROFILE_OPTIONS, Recipe};
 mod agents;
 mod guest_mcp;
 mod visual;
@@ -18,7 +19,7 @@ const PROFILE_TEMPLATE: &str = "runtime:
   command: [/bin/sh, -i]
   # Name the agent that command launches to use the profile for workflow ①:
   # agent: GitHub Copilot CLI
-  # Let agents use sandboxes with live host mounts (deny, read-only or read-write):
+  # Allow live host folders at creation and for agents (deny, read-only or read-write):
   # liveMounts: read-only
 # MCP servers inside the VM, offered to outside agents in workflow ③:
 # mcpServers:
@@ -109,23 +110,6 @@ fn live_level(level: LiveMounts) -> Option<&'static str> {
     }
 }
 
-/// Live host mounts from `Item.details` lines like `C:\src -> /workspace (writable)`.
-pub(crate) fn live_mounts(details: &str) -> Vec<(&str, &str, bool)> {
-    details
-        .lines()
-        .filter_map(|line| {
-            let (path, mode) = line.trim().strip_suffix(')')?.rsplit_once(" (")?;
-            let writable = match mode {
-                "writable" => true,
-                "read only" | "read-only" => false,
-                _ => return None,
-            };
-            let (host, guest) = path.rsplit_once(" -> ")?;
-            Some((host, guest, writable))
-        })
-        .collect()
-}
-
 #[derive(Clone, Copy)]
 struct Page {
     store: Store,
@@ -186,6 +170,8 @@ impl Page {
             memory_mib: row.memory_mib,
             disk_mib: row.disk_mib,
             workspace: row.workspace,
+            mounts: row.mounts,
+            idle_pause: Some(row.idle_pause),
             idle_stop: row.idle_stop,
             editing,
             options: profile.then(|| PROFILE_TEMPLATE.into()),
@@ -580,18 +566,14 @@ fn agent_access(p: Page, current: Memo<Option<Item>>, name: String) -> impl Into
 
 fn mount_warning(current: Memo<Option<Item>>) -> impl IntoView {
     move || {
-        let mounts = current.with(|vm| {
-            vm.as_ref()
-                .map(|v| live_mounts(&v.details).into_iter().map(|(h, g, w)| (h.to_owned(), g.to_owned(), w)).collect::<Vec<_>>())
-                .unwrap_or_default()
-        });
+        let mounts = current.with(|vm| vm.as_ref().map(|v| v.mounts.clone()).unwrap_or_default());
         (!mounts.is_empty()).then(|| view! {
             <div class="live-mounts" role="note">
                 <Icon name="alert" size=16/>
                 <div>
                     <strong>"Live host folders"</strong>
                     <span>"With this key the agent reaches these folders on this PC directly, not a copy."</span>
-                    <ul>{mounts.into_iter().map(|(host, guest, writable)| view! {
+                    <ul>{mounts.into_iter().map(|FolderMount { host, guest, writable }| view! {
                         <li>
                             <code class="selectable">{host}</code><span>{format!("→ {guest}")}</span>
                             <span class="badge" class:warn=writable>{if writable {"writable"} else {"read only"}}</span>
@@ -642,6 +624,7 @@ fn vm_info(r: Item, current: Memo<Option<Item>>, instance: bool, show_agent: boo
                         ("cpu","Virtual CPUs",r.cpus.to_string()),
                         ("memory","Memory",mib(r.memory_mib)),
                         ("disk","Private disk",mib(r.disk_mib)),
+                        ("clock","Idle pause",r.idle_pause.map(|n|format!("{n}s")).unwrap_or_else(||"Off".into())),
                         ("clock","Idle stop",r.idle_stop.map(|n|format!("{n}s")).unwrap_or_else(||"Off".into())),
                     ].into_iter().map(|(icon,label,value)|view!{
                         <dt><Icon name=icon size=16/>{label}</dt><dd>{value}</dd>
@@ -652,7 +635,7 @@ fn vm_info(r: Item, current: Memo<Option<Item>>, instance: bool, show_agent: boo
                 <section>
                     <h4>"Workspace"</h4>
                     <div class="vm-workspace"><Icon name="folder" size=17/>
-                        <div>{if r.workspace.is_empty() {view!{<span>"Private disk only"</span>}.into_any()} else {
+                        <div>{if r.workspace.is_empty() {view!{<span>{if r.mounts.is_empty() {"Private disk only"} else {"No Git copy"}}</span>}.into_any()} else {
                             view!{<span class="selectable">{r.workspace}</span><small>"Private copy · No live sync"</small>}.into_any()
                         }}</div>
                     </div>
@@ -738,7 +721,116 @@ fn recipe_check(check: RwSignal<Option<Check>>, pending: RwSignal<bool>) -> impl
     }
 }
 
-fn editor(p: Page, initial: Draft) -> impl IntoView {
+fn default_target(path: &str) -> String {
+    match path.trim_end_matches(['\\', '/']).rsplit(['\\', '/']).next() {
+        Some(name) if !name.is_empty() && !name.ends_with(':') => format!("/mnt/{name}"),
+        _ => String::new(),
+    }
+}
+
+/// Why a host folder cannot be mounted when the profile limits live folders (`runtime.liveMountPaths`); a folder still
+/// being typed is not judged.
+fn folder_problem(roots: &[String], host: &str) -> Option<String> {
+    let host = host.trim();
+    if host.is_empty() { None } else { cdsbx_spec::paths::problem(roots, host) }
+}
+
+fn folder_row(draft: RwSignal<Draft>, index: usize, allow_write: bool, roots: Memo<Vec<String>>) -> impl IntoView {
+    let store = expect_context::<Store>();
+    let row = move || draft.with(|d| d.mounts.get(index).cloned().unwrap_or_default());
+    let problem = move || roots.with(|r| draft.with(|d| d.mounts.get(index).and_then(|m| folder_problem(r, &m.host))));
+    let set_host = move |path: String| {
+        draft.update(|d| {
+            let m = &mut d.mounts[index];
+            if m.guest.is_empty() || m.guest == default_target(&m.host) {
+                m.guest = default_target(&path);
+            }
+            m.host = path;
+        });
+    };
+    let browse = move |_| {
+        let current = row().host;
+        let start = if current.trim().is_empty() { roots.with(|r| r.first().cloned()) } else { Some(current.trim().to_owned()) };
+        leptos::task::spawn_local(async move {
+            match api::pick_path(true, "Choose a host folder", start.as_deref(), &[]).await {
+                Ok(Some(path)) if draft.try_with_untracked(|d| d.mounts.get(index).is_some_and(|m| m.host == current)) == Some(true) => set_host(path),
+                Ok(_) => {}
+                Err(e) => store.toast(ToastKind::Bad, e),
+            }
+        });
+    };
+    view! {
+        <div class="vm-folder">
+            <div class="grant-folder">
+                <label><span class="field-label">"Host folder"</span>
+                    <input class="input" spellcheck="false" placeholder=crate::platform::example_folder()
+                        aria-invalid=move ||problem().is_some().to_string()
+                        prop:value=move ||row().host on:input=move |ev|set_host(event_target_value(&ev))/>
+                </label>
+                <button class="btn icon-only" title="Browse host folder" aria-label="Browse host folder" on:click=browse><Icon name="folder" size=16/></button>
+            </div>
+            <label class="field"><span class="field-label">"Sandbox path"</span>
+                <input class="input" spellcheck="false" placeholder="/mnt/project" prop:value=move ||row().guest
+                    on:input=move |ev|draft.update(|d|d.mounts[index].guest=event_target_value(&ev))/>
+            </label>
+            <label class="field"><span class="field-label">"Access"</span>
+                <select class="input" disabled=!allow_write prop:value=move ||if row().writable {"rw"} else {"ro"}
+                    on:change=move |ev|draft.update(|d|d.mounts[index].writable=allow_write && event_target_value(&ev)=="rw")>
+                    <option value="ro">"Read-only"</option>
+                    {allow_write.then(||view!{<option value="rw">"Read-write"</option>})}
+                </select>
+            </label>
+            <button class="btn ghost icon-only" title="Remove folder" aria-label="Remove folder"
+                on:click=move |_|draft.update(|d|{d.mounts.remove(index);})><Icon name="x" size=16/></button>
+            {move ||problem().map(|e|view!{<span class="chip-error" role="alert">{e}</span>})}
+        </div>
+    }
+}
+
+fn host_folders(draft: RwSignal<Draft>, level: RwSignal<LiveMounts>, roots: Memo<Vec<String>>, existing: Vec<FolderMount>) -> impl IntoView {
+    if draft.with_untracked(|d| d.editing) {
+        return (!existing.is_empty()).then(|| view! {
+            <div class="field span-2">
+                <span class="field-label">"Host folders (fixed at creation)"</span>
+                {existing.into_iter().map(|m|view!{<div class="field-hint selectable">{m.description()}</div>}).collect_view()}
+            </div>
+        }).into_any();
+    }
+    let count = Memo::new(move |_| draft.with(|d| d.mounts.len()));
+    view! {
+        <div class="field span-2">
+            <div class="field-label-row">
+                <span class="field-label">"Host folders"</span>
+                <button class="btn sm" disabled=move ||level.get()==LiveMounts::Deny
+                    on:click=move |_|draft.update(|d|d.mounts.push(FolderMount::default()))>
+                    <Icon name="plus" size=14/>"Add folder"
+                </button>
+            </div>
+            <p class="field-hint">{move ||match level.get() {
+                LiveMounts::Deny => "This profile blocks live folders. Set runtime.liveMounts to read-only or read-write in a custom profile.",
+                LiveMounts::ReadOnly => "Read-only live folders, including hidden and untracked files. Use /workspace or a path below /mnt.",
+                LiveMounts::ReadWrite => "Live folders include hidden and untracked files. Use /workspace or a path below /mnt.",
+            }}</p>
+            {move ||{
+                let folders = roots.get();
+                (!folders.is_empty() && level.get()!=LiveMounts::Deny).then(||view!{
+                    <p class="field-hint">"Folders must be inside: "<span class="selectable">{folders.join(", ")}</span></p>
+                })
+            }}
+            {move || {
+                let allow_write = level.get()==LiveMounts::ReadWrite;
+                (0..count.get()).map(|i|folder_row(draft, i, allow_write, roots)).collect_view()
+            }}
+            {move ||draft.with(|d|d.mounts.iter().any(|m|m.writable)).then(||view!{
+                <div class="live-mounts" role="note"><Icon name="alert" size=16/>
+                    "Read-write access lets the sandbox change or delete files on this computer immediately."
+                </div>
+            })}
+        </div>
+    }.into_any()
+}
+
+fn editor(p: Page, mut initial: Draft) -> impl IntoView {
     let profile = initial.options.is_some();
     let editing = initial.editing;
     let title = match (profile, editing) {
@@ -747,6 +839,7 @@ fn editor(p: Page, initial: Draft) -> impl IntoView {
         (false, true) => "Edit sandbox",
         (false, false) => "New sandbox",
     };
+    let existing = std::mem::take(&mut initial.mounts);
     let draft = RwSignal::new(initial);
     let review = RwSignal::new(None::<Review>);
     let error = RwSignal::new(String::new());
@@ -790,6 +883,21 @@ fn editor(p: Page, initial: Draft) -> impl IntoView {
         .inventory
         .with_untracked(|i| i.as_ref().map(|i| i.profiles.clone()).unwrap_or_default());
     let list = choices.clone();
+    let level = RwSignal::new(draft.with_untracked(|d| {
+        choices.iter().find(|r| r.name == d.profile).map(|r| r.live_mounts).unwrap_or_default()
+    }));
+    // The folders live mounts must be inside: the chosen profile's, which a profile being edited can only narrow.
+    let roots = Memo::new(move |_| {
+        draft.with(|d| {
+            p.inventory.with(|i| {
+                i.as_ref()
+                    .and_then(|i| i.profiles.iter().find(|r| r.name == d.profile))
+                    .map(|r| r.mount_paths.clone())
+                    .unwrap_or_default()
+            })
+        })
+    });
+    let outside = move || roots.with(|r| draft.with(|d| d.mounts.iter().any(|m| folder_problem(r, &m.host).is_some())));
     let reviewing = move || review.with(Option::is_some);
     let check = RwSignal::new(None::<Check>);
     let pending = RwSignal::new(false);
@@ -844,7 +952,18 @@ fn editor(p: Page, initial: Draft) -> impl IntoView {
                             <select class="input" disabled=editing&&!profile on:change=move |ev|{
                                 let name=event_target_value(&ev);
                                 if let Some(row)=choices.iter().find(|r|r.name==name) {
-                                    draft.update(|d|{d.profile=name;d.cpus=row.cpus;d.memory_mib=row.memory_mib;d.disk_mib=row.disk_mib;});
+                                    level.set(row.live_mounts);
+                                    draft.update(|d|{
+                                        d.profile=name;
+                                        d.cpus=row.cpus;
+                                        d.memory_mib=row.memory_mib;
+                                        d.disk_mib=row.disk_mib;
+                                        match row.live_mounts {
+                                            LiveMounts::Deny => d.mounts.clear(),
+                                            LiveMounts::ReadOnly => d.mounts.iter_mut().for_each(|m|m.writable=false),
+                                            LiveMounts::ReadWrite => {}
+                                        }
+                                    });
                                 }
                             }>
                                 {list.into_iter().filter(|r|!(editing&&profile&&r.name==draft.with_untracked(|d|d.name.clone()))).map(|r|{
@@ -861,7 +980,7 @@ fn editor(p: Page, initial: Draft) -> impl IntoView {
                             <input class="input" type="number" min="512" prop:value=move ||draft.with(|d|d.memory_mib.to_string())
                                 on:input=move |ev|draft.update(|d|d.memory_mib=event_target_value(&ev).parse().unwrap_or_default())/>
                         </label>
-                        <label class="field"><span class="field-label">"Private disk (MiB)"</span>
+                        <label class="field" class:span-2=!profile><span class="field-label">"Private disk (MiB)"</span>
                             <input class="input" type="number" min="512" disabled=editing&&!profile prop:value=move ||draft.with(|d|d.disk_mib.to_string())
                                 on:input=move |ev|draft.update(|d|d.disk_mib=event_target_value(&ev).parse().unwrap_or_default())/>
                         </label>
@@ -878,17 +997,26 @@ fn editor(p: Page, initial: Draft) -> impl IntoView {
                                             title="Edit the recipe as YAML" on:click=move |_|visual.set(false)><Icon name="code" size=14/>"YAML"</button>
                                     </div>
                                 </div>
-                                {move ||show_visual.get().then(||visual::visual(draft, visual, check))}
+                                {move ||show_visual.get().then(||visual::visual(draft, visual, check, roots))}
                                 <div class:hidden=move ||show_visual.get()>
-                                    <textarea class="input area" rows="14" spellcheck="false" aria-labelledby="profile-options"
-                                        prop:value=move ||draft.with(|d|d.options.clone().unwrap_or_default())
-                                        on:input=move |ev|draft.update(|d|d.options=Some(event_target_value(&ev)))/>
-                                    {move ||invalid.get().map(|e|view!{<div class="form-error">{e}</div>})}
+                                    <YamlEditor
+                                        value=move ||draft.with(|d|d.options.clone().unwrap_or_default())
+                                        on_change=move |text: String|draft.update(|d|d.options=Some(text))
+                                        schema={&PROFILE_OPTIONS as &'static dyn Schema}
+                                        labelled_by="profile-options"
+                                        rows=14/>
                                     <p class="field-hint">"Do not put secrets here. Saves a local recipe without overwriting external files or updating existing VMs."</p>
                                 </div>
                             </div>
                             {recipe_check(check, pending)}
                         }.into_any()} else {view! {
+                            <label class="field"><span class="field-label">"Pause after idle (seconds)"</span>
+                                <input class="input" type="number" min="1" placeholder="Off" prop:value=move ||draft.with(|d|d.idle_pause.flatten().map(|n|n.to_string()).unwrap_or_default())
+                                    on:input=move |ev|{
+                                        let value=event_target_value(&ev);
+                                        draft.update(|d|d.idle_pause=Some((!value.is_empty()).then(||value.parse().unwrap_or_default())));
+                                    }/>
+                            </label>
                             <label class="field"><span class="field-label">"Stop after idle (seconds)"</span>
                                 <input class="input" type="number" min="1" placeholder="Off" prop:value=move ||draft.with(|d|d.idle_stop.map(|n|n.to_string()).unwrap_or_default())
                                     on:input=move |ev|{
@@ -899,8 +1027,9 @@ fn editor(p: Page, initial: Draft) -> impl IntoView {
                             <label class="field span-2"><span class="field-label">"Git workspace (optional)"</span>
                                 <input class="input" disabled=editing placeholder=crate::platform::example_folder() prop:value=move ||draft.with(|d|d.workspace.clone())
                                     on:input=move |ev|draft.update(|d|d.workspace=event_target_value(&ev))/>
-                                <p class="field-hint">{if editing {"Edits preserve the disk, profile and workspace. Stop the sandbox before editing."} else {"Only tracked files are copied, including any tracked secrets. No live mount. Start the sandbox after creation."}}</p>
+                                <p class="field-hint">{if editing {"Edits preserve the disk, profile and workspace. Stop the sandbox before editing."} else {"Only tracked files are copied, including any tracked secrets. This copy is not synced. Start the sandbox after creation."}}</p>
                             </label>
+                            {host_folders(draft, level, roots, existing)}
                         }.into_any()}}
                     </fieldset>
                     {move || review.get().map(|r|view! {
@@ -913,7 +1042,7 @@ fn editor(p: Page, initial: Draft) -> impl IntoView {
                     <button class="btn" disabled=move ||p.busy.get() on:click=move |_| if reviewing(){review.set(None)}else{close()}>
                         {move ||if reviewing() {"Back"} else {"Cancel"}}
                     </button>
-                    <button class="btn primary" disabled=move ||p.busy.get() || draft.with(|d|d.name.is_empty()) on:click=save>
+                    <button class="btn primary" disabled=move ||p.busy.get() || draft.with(|d|d.name.is_empty()) || outside() on:click=save>
                         {move || if p.busy.get() {"Working…"} else if !reviewing() {"Review"} else if profile {"Build and save"} else if editing {"Save changes"} else {"Create sandbox"}}
                     </button>
                 </div>
@@ -1050,5 +1179,23 @@ pub fn Sandboxes(profiles: bool) -> impl IntoView {
         </div>
         {move ||p.editor.get().map(|d|editor(p,d))}
         {move ||p.detail.get().map(|r|details(p,r))}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::folder_problem;
+
+    #[test]
+    fn a_host_folder_must_be_inside_a_folder_the_profile_lists() {
+        let roots = [r"C:\work", r"D:\reference"].map(String::from);
+        for inside in [r"C:\work", r"C:\work\shop-web", r"c:\WORK\shop-web", r"D:\reference\docs", r"  C:\work\shop-web  ", ""] {
+            assert_eq!(folder_problem(&roots, inside), None, "{inside:?}");
+        }
+        for outside in [r"C:\works", r"C:\workstation", r"D:\other", r"C:\", "shop-web"] {
+            let why = folder_problem(&roots, outside).unwrap_or_default();
+            assert!(why.contains("runtime.liveMountPaths") && why.ends_with(r"C:\work, D:\reference"), "{outside}: {why:?}");
+        }
+        assert_eq!(folder_problem(&[], r"D:\other"), None, "a profile without folders allows every folder");
     }
 }

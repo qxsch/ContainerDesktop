@@ -1,18 +1,15 @@
 # cdsbx network audit and learning
 
-For a **named** sandbox, add `auditLog: true` to a [hybrid policy](cdsbx-firewall.md). For example, save this as `network.yaml`:
+For a **named** sandbox, add `auditLog: true` to a [rules-mode policy](cdsbx-firewall.md). For example, save this as `network.yaml`:
 
 ```yaml
 version: 1
 network:
-  mode: hybrid
-  default: deny
+  mode: rules
   auditLog: true
   rules:
     - name: downloads
-      action: allow
-      protocol: https
-      domains: [packages.example.org]
+      allow: https://packages.example.org
 ```
 
 Review `cdsbx network validate .\network.yaml`, then apply the reviewed policy to a stopped sandbox with `cdsbx network apply NAME .\network.yaml` and start it. **`auditLog` does not relax enforcement.** It defaults to `false`. An ephemeral `run` cannot enable it.
@@ -74,8 +71,8 @@ Startup verifies the existing journal before appending and refuses to extend a c
 
 ## Learn without applying grants
 
-`enforce: audit` is a separate, **permission-widening** hybrid setting. It permits otherwise unmatched public HTTPS/443 and HTTP/80 through the broker and logs `would-deny` observations. Use it only for a controlled learning run, then return to `enforce: enforce`. It does not require `auditLog: true`. Run `cdsbx network learn NAME` to print a YAML proposal or call `Host::network_learn(name)`.
+`enforce: audit` is a separate, **permission-widening** rules-mode setting. It permits otherwise unmatched public HTTPS/443 and HTTP/80 through the broker and logs `would-deny` observations. Use it only for a controlled learning run, then return to `enforce: enforce`. It does not require `auditLog: true`. Run `cdsbx network learn NAME` to print a YAML proposal or call `Host::network_learn(name)`.
 
-The proposal uses complete `would-deny` records still in `network.log.1` and `network.log`, potentially across runs. It is a default-deny `brokered` network object, **not** a replacement for an existing hybrid policy. HTTPS rules name an exact host and port; HTTP rules also require the exact method and path. Invalid records, wildcard paths, literal IPs, protected destinations and ordinary denials do not create grants. Empty input yields `mode: none`. More than 256 distinct rules causes an error rather than broader matching.
+The proposal uses complete `would-deny` records still in `network.log.1` and `network.log`, potentially across runs. It is a default-deny `brokered` network object, **not** a replacement for an existing rules-mode policy. HTTPS rules name an exact host and port; HTTP rules also require the exact method and path. Invalid records, wildcard paths, literal IPs, protected destinations and ordinary denials do not create grants. Empty input yields `mode: none`. More than 256 distinct rules causes an error rather than broader matching.
 
 The ordinary logs are not authenticated. A guest can deliberately generate observations; a suggested host can later resolve elsewhere. Review each rule and merge only necessary entries into the original policy, retaining existing denies, address restrictions, inspection and other controls. Learning never applies the proposal.

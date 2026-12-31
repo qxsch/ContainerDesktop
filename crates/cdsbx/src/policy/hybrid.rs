@@ -234,7 +234,7 @@ impl Hybrid {
     }
 
     pub(super) fn describe(&self, lines: &mut Vec<String>) {
-        lines.push(format!("Hybrid: default deny; DNS {:?}, transparent {}, upstream {}, enterprise roots {}, SIEM audit {}", self.dns, self.transparent, self.upstream, self.enterprise_roots, self.audit_log));
+        lines.push(format!("Rules: nothing else allowed; DNS {:?}, transparent {}, upstream {}, enterprise roots {}, SIEM audit {}", self.dns, self.transparent, self.upstream, self.enterprise_roots, self.audit_log));
         if self.broker.rules.iter().any(|r| r.inspection.is_some()) {
             lines.push("WARNING: inspected HTTPS terminates on this Windows host; the broker sees plaintext and the guest receives temporary public trust roots.".into());
         }

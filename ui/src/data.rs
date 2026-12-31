@@ -182,7 +182,7 @@ pub fn init(store: Store) {
         let supported = api::call::<_, bool>("sandbox_supported", &api::NoArgs {}).await.unwrap_or(false);
         store.sandbox_supported.set(supported);
         // The UI-only edition has no sandbox pages, even if the app last closed on one.
-        if !supported && matches!(store.page.get_untracked(), Page::Agents | Page::Sandboxes | Page::Profiles) {
+        if !supported && matches!(store.page.get_untracked(), Page::Agents | Page::Sandboxes | Page::Profiles | Page::SandboxLogs) {
             store.go(Page::Overview);
         }
     });

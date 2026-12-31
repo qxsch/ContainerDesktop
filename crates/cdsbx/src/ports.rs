@@ -59,9 +59,16 @@ impl fmt::Display for PublishedPort {
 }
 
 // BTreeMap's default deserializer silently replaces earlier credential choices.
+// YAML text gives the port as text, a parsed YAML value as a number; both mean the same port.
 pub(crate) fn auth_map<'de, D: serde::Deserializer<'de>>(
     input: D,
 ) -> Result<BTreeMap<u16, String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Port {
+        Number(u64),
+        Text(String),
+    }
     struct Aliases;
     impl<'de> serde::de::Visitor<'de> for Aliases {
         type Value = BTreeMap<u16, String>;
@@ -75,7 +82,11 @@ pub(crate) fn auth_map<'de, D: serde::Deserializer<'de>>(
             mut map: M,
         ) -> Result<Self::Value, M::Error> {
             let mut aliases = BTreeMap::new();
-            while let Some((host, alias)) = map.next_entry::<String, String>()? {
+            while let Some((host, alias)) = map.next_entry::<Port, String>()? {
+                let host = match host {
+                    Port::Number(n) => n.to_string(),
+                    Port::Text(text) => text,
+                };
                 let host = parse_port(&host).map_err(serde::de::Error::custom)?;
                 if aliases.insert(host, alias).is_some() {
                     return Err(serde::de::Error::custom("duplicate publish authentication"));

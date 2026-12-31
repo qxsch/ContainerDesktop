@@ -18,6 +18,7 @@ static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 mod windows;
 #[cfg(windows)]
 use windows::Terminal;
+mod check;
 
 #[derive(Parser)]
 #[command(
@@ -31,13 +32,31 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Check sandbox, profile and network YAML files without starting anything. Needs no runtime.
+    Validate(check::ValidateArgs),
+    /// Rewrite retired spellings to the current ones, keeping comments: `mode: hybrid|brokered|firewall`, `ro` and `rw`, `dns: true|false` and `lifecycle`.
+    Fmt(check::FmtArgs),
+    /// Print the JSON Schema of a file kind, for editors and agents.
+    Schema {
+        #[arg(value_enum, default_value = "sandbox")]
+        kind: check::SchemaKind,
+    },
+    /// Print a starter file that validates cleanly: `cdsbx init NAME --profile dev` for a sandbox, or
+    /// `cdsbx init profile|network NAME`.
+    Init(check::InitArgs),
     /// Build and manage local profiles. No agent is bundled.
     Profile {
         #[command(subcommand)]
         action: Profiles,
     },
-    /// Inspect a resolved project without running it.
-    Plan(ProjectFile),
+    /// Show the sandbox a file resolves to, each value marked as set here, inherited or default, without running it.
+    Plan {
+        #[command(flatten)]
+        project: ProjectFile,
+        /// Print the effective values, where each comes from, the full plan and its hash as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Start the approved project, creating its private disk on first use.
     Up(ProjectFile),
     /// Stop a project without deleting its private disk.
@@ -271,7 +290,7 @@ enum Images {
 
 #[derive(Subcommand)]
 enum Profiles {
-    /// Print an editable YAML recipe.
+    /// Print an editable YAML recipe with its common options as comments.
     Init {
         name: String,
         #[arg(long, default_value = "dev")]
@@ -434,22 +453,21 @@ struct Options {
     /// Authenticate a published port with a scoped Windows credential alias.
     #[arg(long, value_name = "HOST:ALIAS", requires = "publish")]
     publish_auth: Vec<String>,
-    /// Host directory, guest directory, and optional access, e.g. C:\src,/workspace,ro.
-    #[arg(long,value_name="HOST,GUEST[,ro|rw]",value_parser=parse_mount)]
+    /// Host directory, guest directory, and optional access, e.g. C:\src,/workspace,read-only.
+    #[arg(long,value_name="HOST,GUEST[,read-only|read-write]",value_parser=parse_mount)]
     mount: Vec<Mount>,
     /// Copy tracked Git files into private storage, or mount the selected directory live.
     #[arg(long)]
     workspace: Option<std::path::PathBuf>,
-    #[arg(long,requires="workspace",value_parser=["copy","clone","ro","rw"])]
+    #[arg(long,requires="workspace",value_parser=["copy","clone","read-only","read-write","ro","rw"])]
     mode: Option<String>,
 }
 fn parse_mount(s: &str) -> Result<Mount> {
-    let (s, writable) = if let Some(s) = s.strip_suffix(",rw") {
-        (s, true)
-    } else {
-        (s.strip_suffix(",ro").unwrap_or(s), false)
+    let (s, writable) = match s.rsplit_once(',') {
+        Some((rest, access)) if cdsbx::writable(access).is_some() => (rest, cdsbx::writable(access) == Some(true)),
+        _ => (s, false),
     };
-    let (host, guest) = s.rsplit_once(',').context("expected HOST,GUEST[,ro|rw]")?;
+    let (host, guest) = s.rsplit_once(',').context("expected HOST,GUEST[,read-only|read-write]")?;
     ensure!(
         !host.is_empty() && !guest.is_empty(),
         "both mount paths are required"
@@ -624,7 +642,7 @@ fn confirm(value: &impl serde::Serialize, approved: Option<&str>) -> Result<()> 
 fn profiles(host: &Host, action: Profiles) -> Result<()> {
     let (plan, approval, refresh) = match action {
         Profiles::Init { name, extends } => {
-            println!("{}", cdsbx::profile_example(&name, &extends)?);
+            print!("{}", cdsbx::profile_example(&name, &extends)?);
             return Ok(());
         }
         Profiles::Plan(args) => {
@@ -858,15 +876,45 @@ fn start_detached(host: &Host, name: &str, launch: Launch) -> Result<()> {
 
 pub fn run() -> Result<i32> {
     let args = Cli::parse();
+    // These read files and nothing else, so they work without a runtime and on any machine.
+    let command = match args.command {
+        Action::Validate(args) => return check::validate(args),
+        Action::Fmt(args) => return check::fmt(args),
+        Action::Schema { kind } => return check::schema(kind),
+        Action::Init(args) => return check::init(args),
+        other => other,
+    };
+    if let Action::Plan { project, .. } = &command {
+        if let Some(code) = check::refuse_invalid(&project.file)? {
+            return Ok(code);
+        }
+    }
     let host = Host::local()?;
     ctrlc::set_handler(|| INTERRUPTED.store(true, Ordering::Relaxed))?;
     let mut console = Console(None);
-    match args.command {
+    match command {
+        Action::Validate(_) | Action::Fmt(_) | Action::Schema { .. } | Action::Init(_) => {
+            unreachable!("handled above")
+        }
         Action::Profile { action } => profiles(&host, action)?,
-        Action::Plan(project) => {
-            let plan = host.plan(&project.file)?;
-            describe(&plan.config);
-            show_plan(&plan)?;
+        Action::Plan { project, json } => {
+            let explained = host.explain(&project.file)?;
+            let approved = host.approved(&explained.plan)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&explained.json(approved)?)?);
+            } else {
+                print!("{}", explained.yaml());
+                warn_runtime_risks(&explained.plan.config);
+                eprintln!("Plan SHA256: {}", plan_id(&explained.plan)?);
+                eprintln!(
+                    "{}",
+                    if approved {
+                        "Approved: `cdsbx up` starts it without asking."
+                    } else {
+                        "Not approved yet: `cdsbx up` shows this plan and asks, or pass --approve with the hash."
+                    }
+                );
+            }
         }
         Action::Up(project) => project_up(&host, project, false)?,
         Action::Rebuild { project, yes } => {

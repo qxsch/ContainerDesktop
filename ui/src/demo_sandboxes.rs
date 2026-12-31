@@ -12,14 +12,21 @@ struct Demo {
 
 thread_local! { static DATA:RefCell<Demo>=RefCell::new(sample()); }
 
+/// A sandbox of the demo, for the logs of the demo.
+pub(crate) fn sandbox(name: &str) -> Option<Item> {
+    DATA.with_borrow(|d| d.inventory.sandboxes.iter().find(|s| s.name == name).cloned())
+}
+
 fn sample() -> Demo {
     let profiles = [
         ("base", "base", 1, 512, 2048, "Offline"),
         ("dev", "dev", 2, 2048, 8192, "Offline"),
         ("docker", "docker", 4, 8192, 32768, "Offline"),
-        ("shop-ci", "docker", 4, 8192, 32768, "Hybrid"),
+        ("shop-ci", "docker", 4, 8192, 32768, "Rules"),
         ("docs-preview", "dev", 2, 2048, 8192, "Allowlist"),
         ("agent-dev", "dev", 2, 4096, 8192, "Allowlist"),
+        ("shop-learn", "docker", 4, 8192, 32768, "Rules"),
+        ("shared-dev", "dev", 2, 2048, 8192, "Offline"),
     ]
     .map(|(name, parent, cpus, memory_mib, disk_mib, network)| Item {
         name: name.into(),
@@ -31,15 +38,24 @@ fn sample() -> Demo {
         network: network.into(),
         details: match name {
             "shop-ci" => "Default deny · 4 rules\nregistry-1.docker.io, auth.docker.io\n10.20.0.15:5432 (private, direct)".into(),
+            "shop-learn" => "Default deny · unmatched public HTTP and HTTPS audited\nregistry-1.docker.io, auth.docker.io\nAudit log on".into(),
             "docs-preview" => "HTTPS only · example.org\nPublishes port 8080".into(),
             "agent-dev" => "HTTPS only · api.githubcopilot.com\nInstalled: GitHub Copilot CLI, Git, ripgrep".into(),
+            "shared-dev" => format!("No network adapter\nLive folders limited to {SHARED_DEV_FOLDER}"),
             _ => "No network adapter".into(),
         },
+        audit_traffic: name == "shop-learn",
+        audit_journal: name == "shop-learn",
         image:parent.into(),
         job_profile_id:(name!="docs-preview").then(||format!("demo-{name}")),
         command:if name=="agent-dev" {vec!["copilot".into(),"--allow-all-tools".into()]} else {vec![]},
         agent:(name=="agent-dev").then(||"GitHub Copilot CLI".into()),
-        live_mounts:if name=="agent-dev" {LiveMounts::ReadOnly} else {LiveMounts::Deny},
+        live_mounts:match name {
+            "agent-dev" => LiveMounts::ReadOnly,
+            "shared-dev" => LiveMounts::ReadWrite,
+            _ => LiveMounts::Deny,
+        },
+        mount_paths:if name=="shared-dev" {vec![SHARED_DEV_FOLDER.into()]} else {vec![]},
         mcp_servers:if name=="agent-dev" {vec!["repo".into()]} else {vec![]},
         ..Item::default()
     })
@@ -53,6 +69,8 @@ fn sample() -> Demo {
         ("db-migration", 2, "stopped", r"C:\src\ledger"),
         ("agent-workspace", 5, "running", r"C:\src\shop"),
         ("agent-review", 5, "running", ""),
+        ("shop-learn-1", 6, "running", r"C:\src\shop"),
+        ("shop-learn-2", 6, "stopped", ""),
     ]
     .map(|(name, index, state, workspace)| Item {
         name: name.into(),
@@ -60,12 +78,16 @@ fn sample() -> Demo {
         state: state.into(),
         workspace: workspace.into(),
         managed: name == "mcp-shop",
-        details: match name {
-            "agent-review" => format!("{}\n{}", profiles[index].details, r"C:\src\shop -> /workspace (read only)"),
-            "db-migration" => format!("{}\n{}", profiles[index].details, r"C:\data\ledger -> /data (writable)"),
-            _ => profiles[index].details.clone(),
+        mounts: match name {
+            "agent-review" => vec![FolderMount { host: r"C:\src\shop".into(), guest: "/workspace".into(), writable: false }],
+            "db-migration" => vec![FolderMount { host: r"C:\data\ledger".into(), guest: "/data".into(), writable: true }],
+            _ => Vec::new(),
         },
         ..profiles[index].clone()
+    })
+    .map(|mut vm| {
+        append_mounts(&mut vm.details, &vm.mounts);
+        vm
     })
     .to_vec();
     Demo {
@@ -77,6 +99,7 @@ fn sample() -> Demo {
             sandboxes,
         },
         options: BTreeMap::from([
+            ("shared-dev".into(), SHARED_DEV.into()),
             (
                 "shop-ci".into(),
                 SHOP_CI.into(),
@@ -89,48 +112,61 @@ fn sample() -> Demo {
                 "agent-dev".into(),
                 AGENT_DEV.into(),
             ),
+            (
+                "shop-learn".into(),
+                SHOP_LEARN.into(),
+            ),
         ]),
         mcp: BTreeMap::new(),
     }
 }
 
-/// A hybrid CI policy: broker grants for names, a direct grant for the staging database, and tests.
-const SHOP_CI: &str = "description: Shop CI with Docker Hub pulls and the staging database
+/// The one folder the demo's `shared-dev` profile lets sandboxes share live; the folder chooser of the demo picks inside it.
+pub(crate) const SHARED_DEV_FOLDER: &str = r"C:\work";
+
+/// Read-write live folders, limited to the folders a profile lists.
+pub(crate) const SHARED_DEV: &str = r"runtime:
+  liveMounts: read-write
+  liveMountPaths:
+    - C:\work";
+
+/// A rules network in the fluent form: one line per rule, with modifiers only where they are needed, and tests.
+pub(crate) const SHOP_CI: &str = "description: Shop CI with Docker Hub pulls and the staging database
 network:
-  mode: hybrid
-  default: deny
+  mode: rules
   dns: policy
   transparent: true
   enterpriseRoots: true
   rules:
     - name: docker-hub
-      action: allow
-      protocol: https
-      domains: [registry-1.docker.io, auth.docker.io, production.cloudflare.docker.com]
+      allow: [https://registry-1.docker.io, https://auth.docker.io, https://production.cloudflare.docker.com]
     - name: github-read
-      action: allow
-      protocol: https
-      domains: [github.com, codeload.github.com]
-      methods: [GET, HEAD]
+      allow: [https://github.com, https://codeload.github.com]
       inspect: true
+      methods: [GET, HEAD]
       limits:
         requestsPerMinute: 600
     - name: staging-db
-      action: allow
-      protocol: tcp
-      destinations: [10.20.0.15]
-      ports: [5432]
+      allow: tcp://10.20.0.15:5432
       private: true
     - name: no-office-lan
-      action: deny
-      destinations: [192.168.0.0/16]
+      deny: any://192.168.0.0/16
   tests:
     - request: https://registry-1.docker.io/v2/
       expect: allow
     - request: https://github.com/shop/app.git/git-receive-pack
       method: POST
       expect: deny";
-const AGENT_DEV: &str = "runtime:
+pub(crate) const SHOP_LEARN: &str = "description: Learn what the shop build needs; unmatched public HTTP and HTTPS is audited
+network:
+  mode: rules
+  enforce: audit
+  auditLog: true
+  dns: policy
+  rules:
+    - name: docker-hub
+      allow: [https://registry-1.docker.io, https://auth.docker.io]";
+pub(crate) const AGENT_DEV: &str = "runtime:
   command: [copilot, --allow-all-tools]
   agent: GitHub Copilot CLI
   liveMounts: read-only
@@ -141,13 +177,19 @@ mcpServers:
     args: [--stdio]
 requiredHttps: [api.githubcopilot.com]";
 
+fn append_mounts(details: &mut String, mounts: &[FolderMount]) {
+    for mount in mounts {
+        details.push('\n');
+        details.push_str(&mount.description());
+    }
+}
+
 fn workflows(vm: &Item, instance: bool) -> Workflows {
-    let mounts = if instance { crate::pages::sandboxes::live_mounts(&vm.details) } else { Vec::new() };
     Workflows::evaluate(Traits {
         agent: vm.agent.is_some(),
         command: !vm.command.is_empty(),
-        mounts: !mounts.is_empty(),
-        writable_mounts: mounts.iter().any(|(_, _, writable)| *writable),
+        mounts: !vm.mounts.is_empty(),
+        writable_mounts: vm.mounts.iter().any(|m| m.writable),
         live_mounts: vm.live_mounts,
         ports: vm.details.contains("Publishes port"),
         workspace: instance && !vm.workspace.is_empty(),
@@ -165,15 +207,20 @@ struct Effective {
     agent: Option<String>,
     command: Vec<String>,
     live_mounts: LiveMounts,
+    mount_paths: Vec<String>,
     jobs_off: bool,
     tools_off: bool,
     mcp_servers: Vec<String>,
     network: String,
+    audit_traffic: bool,
+    audit_journal: bool,
 }
 
 fn effective(options: &str, base: &Item) -> Result<Effective, String> {
     let recipe = Recipe::parse(options)?;
     recipe.check()?;
+    let own: Vec<String> = recipe.live_mount_paths.iter().map(|folder| folder.trim().to_owned()).filter(|folder| !folder.is_empty()).collect();
+    let mount_paths = cdsbx_spec::paths::narrowed(&base.mount_paths, &own)?;
     let command = if recipe.command.is_empty() { base.command.clone() } else { recipe.command.clone() };
     let agent = if recipe.interactive { Some(recipe.agent.trim().to_owned()) } else { base.agent.clone() };
     if agent.is_some() && command.is_empty() {
@@ -196,7 +243,7 @@ fn effective(options: &str, base: &Item) -> Result<Effective, String> {
         Net::Open => "Allow all".into(),
         Net::Advanced(mode) => mode.chars().take(1).flat_map(char::to_uppercase).chain(mode.chars().skip(1)).collect(),
         Net::Policy(mode) => match mode {
-            crate::recipe::policy::Mode::Hybrid => "Hybrid",
+            crate::recipe::policy::Mode::Hybrid => "Rules",
             crate::recipe::policy::Mode::Brokered => "Brokered",
             crate::recipe::policy::Mode::Firewall => "Firewall",
         }
@@ -204,7 +251,13 @@ fn effective(options: &str, base: &Item) -> Result<Effective, String> {
         Net::Inherit if !recipe.required_https.is_empty() => "Allowlist".into(),
         Net::Inherit => base.network.clone(),
     };
-    Ok(Effective { agent, command, live_mounts: recipe.live_mounts.unwrap_or(base.live_mounts), jobs_off, tools_off, mcp_servers, network })
+    // Only a rules network audits; a profile that keeps its parent's network keeps its auditing too.
+    let (audit_traffic, audit_journal) = match &recipe.network {
+        Net::Policy(crate::recipe::policy::Mode::Hybrid) if !recipe.lockdown => (recipe.policy.enforce == "audit", recipe.policy.audit_log),
+        Net::Inherit if recipe.required_https.is_empty() => (base.audit_traffic, base.audit_journal),
+        _ => (false, false),
+    };
+    Ok(Effective { agent, command, live_mounts: recipe.live_mounts.unwrap_or(base.live_mounts), mount_paths, jobs_off, tools_off, mcp_servers, network, audit_traffic, audit_journal })
 }
 
 fn check(draft: &Draft, base: Option<&Item>) -> Check {
@@ -502,7 +555,29 @@ pub fn handle(cmd: &str, args: Value) -> Result<String, String> {
                     return Err("Name already used or original missing".into());
                 }
                 let resolved = draft.options.as_deref().map(|options| effective(options, &base)).transpose()?;
+                let idle_pause = draft.idle_pause.unwrap_or_else(||old.and_then(|i|rows[i].idle_pause));
+                if !profile {
+                    draft.validate_instance(base.live_mounts, &base.mount_paths, idle_pause)?;
+                    for m in &draft.mounts {
+                        let bytes = m.host.as_bytes();
+                        if !m.host.starts_with('/') && !matches!(bytes, [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic()) {
+                            return Err("Enter an absolute host folder path".into());
+                        }
+                    }
+                }
+                let mounts = old.map(|i|rows[i].mounts.clone()).unwrap_or(draft.mounts);
                 if approval.is_none() {
+                    let mut details = base.details.clone();
+                    append_mounts(&mut details, &mounts);
+                    if let Some(own) = resolved.as_ref().map(|e| &e.mount_paths).filter(|folders| !folders.is_empty() && **folders != base.mount_paths) {
+                        details.push_str(&format!("\nLive host folders limited to {}", own.join(", ")));
+                    }
+                    if let Some(s) = idle_pause {
+                        details.push_str(&format!("\nPause after {s}s idle"));
+                    }
+                    if let Some(s) = draft.idle_stop {
+                        details.push_str(&format!("\nStop after {s}s idle"));
+                    }
                     return ok(Review {
                         approval: "demo".into(),
                         text: format!(
@@ -512,23 +587,31 @@ pub fn handle(cmd: &str, args: Value) -> Result<String, String> {
                             draft.cpus,
                             draft.memory_mib,
                             draft.disk_mib,
-                            base.details,
+                            details,
                             draft.options.unwrap_or_default()
                         ),
                         ..Review::default()
                     });
                 }
-                let Effective { agent, command, live_mounts, jobs_off, tools_off, mcp_servers, network } = resolved.unwrap_or(Effective {
+                let Effective { agent, command, live_mounts, mount_paths, jobs_off, tools_off, mcp_servers, network, audit_traffic, audit_journal } = resolved.unwrap_or(Effective {
                     agent: base.agent,
                     command: base.command,
                     live_mounts: base.live_mounts,
+                    mount_paths: base.mount_paths,
                     jobs_off: base.jobs_off,
                     tools_off: base.tools_off,
                     mcp_servers: base.mcp_servers,
                     network: base.network,
+                    audit_traffic: base.audit_traffic,
+                    audit_journal: base.audit_journal,
                 });
                 if let Some(body) = draft.options {
                     d.options.insert(draft.name.clone(), body);
+                }
+                let mut details = format!("{network} networking");
+                append_mounts(&mut details, &mounts);
+                if !mount_paths.is_empty() {
+                    details.push_str(&format!("\nLive folders limited to {}", mount_paths.join(", ")));
                 }
                 let item = Item {
                     job_profile_id:profile.then(||format!("demo-{}",draft.name)),
@@ -536,18 +619,23 @@ pub fn handle(cmd: &str, args: Value) -> Result<String, String> {
                     command,
                     agent,
                     live_mounts,
+                    mount_paths,
                     jobs_off,
                     tools_off,
                     mcp_servers,
+                    audit_traffic,
+                    audit_journal,
                     name: draft.name,
                     profile: draft.profile,
                     state: if profile { "custom" } else { "stopped" }.into(),
                     cpus: draft.cpus,
                     memory_mib: draft.memory_mib,
                     disk_mib: draft.disk_mib,
+                    idle_pause,
                     idle_stop: draft.idle_stop,
                     workspace: draft.workspace,
-                    details: format!("{network} networking"),
+                    mounts,
+                    details,
                     network,
                     managed: false,
                     ..Item::default()
@@ -607,8 +695,12 @@ mod tests {
         let dev = Item { name: "dev".into(), network: "Offline".into(), ..Item::default() };
         let agent = effective(AGENT_DEV, &dev).unwrap();
         assert_eq!(agent, Effective { network: "Allowlist".into(), ..Effective::from(agent_dev()) });
-        let hybrid = effective("network:\n  mode: hybrid\n  domains: [a.example.org]\n  rules: []", &dev).unwrap();
-        assert_eq!(hybrid.network, "Hybrid");
+        let hybrid = effective("network:\n  mode: rules\n  domains: [a.example.org]\n  rules: []", &dev).unwrap();
+        assert_eq!(hybrid.network, "Rules");
+        assert!(!hybrid.audit_traffic && !hybrid.audit_journal);
+        let learn = effective(SHOP_LEARN, &dev).unwrap();
+        assert!(learn.audit_traffic && learn.audit_journal);
+        assert!(!effective(SHOP_CI, &dev).unwrap().audit_traffic);
         let shop = check(&draft(SHOP_CI), Some(&dev));
         assert!(shop.error.is_empty(), "{}", shop.error);
         let recipe = Recipe::parse(SHOP_CI).unwrap();
@@ -627,8 +719,31 @@ mod tests {
 
     impl From<Item> for Effective {
         fn from(vm: Item) -> Self {
-            Effective { agent: vm.agent, command: vm.command, live_mounts: vm.live_mounts, jobs_off: vm.jobs_off, tools_off: vm.tools_off, mcp_servers: vm.mcp_servers, network: vm.network }
+            Effective { agent: vm.agent, command: vm.command, live_mounts: vm.live_mounts, mount_paths: vm.mount_paths, jobs_off: vm.jobs_off, tools_off: vm.tools_off, mcp_servers: vm.mcp_servers, network: vm.network, audit_traffic: vm.audit_traffic, audit_journal: vm.audit_journal }
         }
+    }
+
+    #[test]
+    fn a_profile_limits_the_live_folders_of_its_sandboxes_and_children_only_narrow_them() {
+        let dev = Item { name: "dev".into(), ..Item::default() };
+        let shared = Item { name: "shared-dev".into(), live_mounts: LiveMounts::ReadWrite, mount_paths: vec![SHARED_DEV_FOLDER.into()], ..Item::default() };
+        assert_eq!(effective(SHARED_DEV, &dev).unwrap().mount_paths, shared.mount_paths, "the options of the demo profile say what its data says");
+        assert_eq!(effective("runtime:\n  liveMounts: read-only", &shared).unwrap().mount_paths, shared.mount_paths, "inherited");
+        assert_eq!(effective("runtime:\n  liveMountPaths:\n    - C:\\work\\shop", &shared).unwrap().mount_paths, [r"C:\work\shop"]);
+        for (folder, error) in [(r"D:\other", "outside the folders the parent profile allows"), (r"C:\works", "outside the folders"), ("shop", "fully qualified")] {
+            let error_of = effective(&format!("runtime:\n  liveMountPaths: ['{folder}']"), &shared).unwrap_err();
+            assert!(error_of.contains(error), "{folder}: {error_of}");
+        }
+
+        let mount = |host: &str| Draft { mounts: vec![FolderMount { host: host.into(), guest: "/workspace".into(), writable: true }], ..Draft::default() };
+        for host in [r"C:\work", r"C:\work\shop-web", r"c:\WORK\shop-web"] {
+            assert_eq!(mount(host).validate_instance(LiveMounts::ReadWrite, &shared.mount_paths, None), Ok(()), "{host}");
+        }
+        for host in [r"C:\works", r"C:\workstation", r"D:\other"] {
+            let refused = mount(host).validate_instance(LiveMounts::ReadWrite, &shared.mount_paths, None).unwrap_err();
+            assert!(refused.starts_with(host) && refused.contains(r"(runtime.liveMountPaths): C:\work"), "{refused}");
+        }
+        assert_eq!(mount(r"D:\other").validate_instance(LiveMounts::ReadWrite, &[], None), Ok(()), "without folders every folder is fine");
     }
 
     #[test]
@@ -659,14 +774,15 @@ mod tests {
 
     #[test]
     fn sandboxes_need_the_profile_to_allow_their_live_mounts() {
-        let vm = |details: &str, live_mounts| Item { details: details.into(), live_mounts, ..agent_dev() };
-        let read_only = r"C:\src -> /workspace (read only)";
-        let writable = r"C:\src -> /workspace (writable)";
-        assert!(workflows(&vm(read_only, LiveMounts::ReadOnly), true).tools_inside.supported);
-        let reason = |details, level| workflows(&vm(details, level), true).agent_inside.reason;
-        assert_eq!(reason(writable, LiveMounts::ReadOnly), "Writable host mounts need runtime.liveMounts: read-write");
-        assert_eq!(reason(read_only, LiveMounts::Deny), "Live host mounts need runtime.liveMounts in the profile");
-        assert!(workflows(&vm(writable, LiveMounts::ReadWrite), true).agent_inside.supported);
+        let vm = |writable, live_mounts| Item {
+            mounts: vec![FolderMount { host: r"C:\src".into(), guest: "/workspace".into(), writable }],
+            live_mounts, ..agent_dev()
+        };
+        assert!(workflows(&vm(false, LiveMounts::ReadOnly), true).tools_inside.supported);
+        let reason = |writable, level| workflows(&vm(writable, level), true).agent_inside.reason;
+        assert_eq!(reason(true, LiveMounts::ReadOnly), "Writable host mounts need runtime.liveMounts: read-write");
+        assert_eq!(reason(false, LiveMounts::Deny), "Live host mounts need runtime.liveMounts in the profile");
+        assert!(workflows(&vm(true, LiveMounts::ReadWrite), true).agent_inside.supported);
     }
     #[test]
     fn guest_tools_are_on_until_the_user_opts_out() {

@@ -56,7 +56,7 @@ which all your containers run. A microVM is made for a single sandbox and usuall
 
 Everything for macOS lives in this directory. The repository's own sources are not modified:
 
-- [`scripts/build.sh`](scripts/build.sh) copies `crates/cdsbx`, `cdsbx-init` and `cdsbx-protocol` into
+- [`scripts/build.sh`](scripts/build.sh) copies `crates/cdsbx`, `cdsbx-init`, `cdsbx-protocol` and `cdsbx-spec` into
   `target/cdsbx-macos/src`, adds [`overlay/`](overlay) and applies [`patches/macos.patch`](patches/macos.patch) to
   that copy only.
 - The patch is kept small: it selects the macOS backend (`crate::host`) and replaces the Windows-only stubs.
@@ -71,8 +71,8 @@ Everything for macOS lives in this directory. The repository's own sources are n
 | NVX host API (`nvx::host`) | `crate::vz` with the same subset | [`overlay/crates/cdsbx/src/vz`](overlay/crates/cdsbx/src/vz) |
 | NVX guest link | vsock (link 1024, activation 1025, capture 1026, exit 1027) | [`overlay/.../platform/vz.rs`](overlay/crates/cdsbx-init/src/guest/platform/vz.rs) |
 | OpenVMM NIC with native firewall | TUN `eth0` in the guest; the VMM enforces policy (TCP via vsock 1030, UDP/DNS/ICMP via 1031) | [`vmm/network.swift`](vmm/network.swift), [`.../vz/net.rs`](overlay/crates/cdsbx-init/src/guest/platform/vz/net.rs) |
-| Host interface address check for hybrid brokers | `getifaddrs` | [`vz/interfaces.rs`](overlay/crates/cdsbx/src/vz/interfaces.rs) |
-| TCP owner table check for hybrid brokers | `proc_pidfdinfo` socket attribution of the VMM | [`vz/owner.rs`](overlay/crates/cdsbx/src/vz/owner.rs) |
+| Host interface address check for rules-mode brokers | `getifaddrs` | [`vz/interfaces.rs`](overlay/crates/cdsbx/src/vz/interfaces.rs) |
+| TCP owner table check for rules-mode brokers | `proc_pidfdinfo` socket attribution of the VMM | [`vz/owner.rs`](overlay/crates/cdsbx/src/vz/owner.rs) |
 | DPAPI | AES-256-GCM with a per-user `protect.key` (0600) in `~/Library/Application Support/cdsbx` | [`vz/secret.rs`](overlay/crates/cdsbx/src/vz/secret.rs) |
 | Credential Manager | Login Keychain generic passwords | [`vz/credential.rs`](overlay/crates/cdsbx/src/vz/credential.rs) |
 | WinHTTP proxies and PAC | The Mac's network settings and PAC through CFNetwork | [`policy/upstream/system_mac.rs`](overlay/crates/cdsbx/src/policy/upstream/system_mac.rs) |
@@ -149,7 +149,7 @@ stops the VM from starting rather than being ignored.
   other ports, but only where the rules allow it. A broker's port is always reachable.
 - No other destination in `0.0.0.0/8`, `127.0.0.0/8`, `224.0.0.0/3` or the guest's `/24` is reachable, whatever
   the rules say.
-- A hybrid broker refuses DNS answers that point at one of the Mac's own addresses, even under a private grant.
+- A rules-mode broker refuses DNS answers that point at one of the Mac's own addresses, even under a private grant.
 - Each sandbox may have up to 1024 TCP streams, 256 UDP sessions and 64 pings at a time. IPv4 fragments are dropped.
 - Only init may hold the packet channel or report the exit status: it connects from a reserved vsock port, which
   needs `CAP_NET_BIND_SERVICE`. This keeps unprivileged workloads out. A root workload (`user: root`, or the

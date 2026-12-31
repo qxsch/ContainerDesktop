@@ -133,7 +133,25 @@ mcpServers:
 
 The **Profiles** page shows ①②③ per profile and explains why a workflow is unavailable. The editor validates the recipe while you type.
 
-**Live host mounts and agents.** A sandbox created with `--mount` or a live workspace (`--mode ro|rw`) shares Windows folders with the guest. Any command the agent runs can read them and, if writable, change files that later run on Windows, such as Git hooks or build scripts. Agent access (① and ③) to such a sandbox is therefore denied unless its profile opts in with `runtime.liveMounts`: `deny` (default), `read-only` (every mount must be read-only) or `read-write`. The setting is copied into each sandbox when it is created, so recreate a sandbox after changing it. It is inherited by child profiles, cannot be set in a project file and cannot be combined with `lockdown`. Workspace copies are not live mounts and need no opt-in.
+**Live host mounts and agents.** A sandbox created with `--mount` or a live workspace (`--mode read-only|read-write`) shares Windows folders with the guest. Any command the agent runs can read them and, if writable, change files that later run on Windows, such as Git hooks or build scripts. Agent access (① and ③) to such a sandbox is therefore denied unless its profile opts in with `runtime.liveMounts`: `deny` (default), `read-only` (every mount must be read-only) or `read-write`. The setting is copied into each sandbox when it is created, so recreate a sandbox after changing it. It is inherited by child profiles, cannot be set in a project file and cannot be combined with `lockdown`. Workspace copies are not live mounts and need no opt-in.
+
+**Keep live folders in certain places.** `runtime.liveMountPaths` is an optional list of fully qualified folders. Without it a sandbox can share any folder. With it, every live host folder of the profile's sandboxes, read-only and read-write alike, must be one of the listed folders or inside one:
+
+```yaml
+version: 1
+kind: Profile
+name: work-folders
+extends: dev
+runtime:
+  liveMounts: read-write
+  liveMountPaths:
+    - C:\work
+    - D:\reference
+```
+
+With `C:\work` the folders `C:\work`, `C:\work\shop` and `C:\work\shop\web` are allowed, but `C:\works`, `C:\workstation` and `D:\work` are not: folders are compared name by name, not letter by letter, and Windows paths ignore case. The list covers `mounts`, a live workspace (`read-only` or `read-write`) and **Add folder** in the New sandbox dialog, which lists the allowed folders and opens its folder chooser in the first one. A copy or clone workspace is not a live mount and is not limited. The check runs when the sandbox is created, after links and junctions are resolved, so a link inside `C:\work` that leads elsewhere does not get out.
+
+Write each folder fully qualified: with a drive (`C:\work`, `C:/work`) or a leading `/` (`/Users/me/work`), without `..`, wildcards or network shares, and at most 32 of them. A Windows path never matches on macOS, and the other way around, so a profile shared between both can list one folder for each. In YAML write a Windows path plain or in single quotes; in double quotes every backslash has to be doubled. A profile that extends another can only narrow its parent's folders, and keeps them when it lists none. Like `runtime.liveMounts` the list is copied into each sandbox when it is created, so recreate a sandbox after changing it. The profile editor shows the list under **Agent & runtime** as **Only inside these folders**, with **Browse…** to pick a folder in the system folder chooser.
 
 **Guest MCP discovery.** With a ③ sandbox running, **Discover** reads (but does not execute) these definitions inside the guest, in this order of precedence:
 
@@ -150,7 +168,7 @@ The `mcp.d` files use the `.mcp.json` format: `{"mcpServers": {"name": {"command
 
 ## Restrict HTTPS to one operation instead of an entire domain
 
-Normal HTTPS tunnels are encrypted: allowing `github.com` allows more than its login path. For a client whose request URL you control, choose **services** instead. In this mode there is no general-purpose tunnel. The host constructs one HTTPS request to the configured destination, method and exact path. The guest cannot supply a different host, URL, query string or authorization header. This is not transparent to arbitrary vendor clients.
+Normal HTTPS tunnels are encrypted: allowing `github.com` allows more than its login path. For a client whose request URL you control, use a **call** rule instead. There is no general-purpose tunnel: the host constructs one HTTPS request to the configured destination, method and exact path. The guest cannot supply a different host, URL, query string or authorization header. This is not transparent to arbitrary vendor clients.
 
 ```yaml
 version: 1
@@ -158,16 +176,14 @@ kind: Profile
 name: model-client
 extends: dev
 network:
-  mode: services
-  services:
-    - name: MODEL
-      method: POST
-      domain: api.example.org
-      path: /v1/inference
+  mode: rules
+  rules:
+    - call: POST https://api.example.org/v1/inference
+      as: MODEL
       bearer: work
 ```
 
-Replace the example destination with your trusted API. `bearer` is an optional alias, **never a token**. Build the recipe and create a sandbox. Run `cdsbx network inspect NAME` to see the exact Windows Credential Manager target. For authenticated requests, create a Generic Credential for that target with a descriptive username and the scoped bearer token as the password. The target is bound to the alias, domain, method and path. Windows credentials remain external to cdsbx and are not deleted by `reset`.
+Replace the example destination with your trusted API. `as` names the variable the guest receives (`CDSBX_MODEL_URL`). `bearer` is an optional alias, **never a token**. A sandbox with calls cannot also have allow or deny rules yet, and the former `mode: services` spelling still loads with a warning. Build the recipe and create a sandbox. Run `cdsbx network inspect NAME` to see the exact Windows Credential Manager target. For authenticated requests, create a Generic Credential for that target with a descriptive username and the scoped bearer token as the password. The target is bound to the alias, domain, method and path. Windows credentials remain external to cdsbx and are not deleted by `reset`.
 
 Inside the guest, use `curl --noproxy '*' -d '{}' "$CDSBX_MODEL_URL"`. The URL is an ephemeral capability for this VM’s permitted operation. Do not print it, save it to a shared directory or forward it. The internal HTTP hop goes only to the host broker; the broker validates TLS upstream. It accepts `GET` or fixed-length `POST` (JSON, at most 4 MiB), forwards no guest headers, follows no redirects and returns the response body. Only grant access to services you trust not to reflect authentication information. Any code in this VM may exercise the granted operation and incur costs. Service access is not available to profile builds.
 
@@ -182,14 +198,14 @@ name: project-tools
 extends: docker
 requiredHttps: [github.com]
 network:
-  mode: hybrid
-  default: deny
+  mode: rules
   dns: policy
   transparent: true
   rules:
-    - {name: git, action: allow, protocol: https, domains: [github.com]}
-    - {name: db, action: allow, protocol: tcp, destinations: [10.20.40.15], ports: [5432], private: true}
-    - {action: deny, destinations: [192.168.0.0/16]}
+    - allow: https://github.com
+    - allow: tcp://10.20.40.15:5432
+      private: true
+    - deny: any://192.168.0.0/16
   tests:
     - {request: "https://github.com/", expect: allow}
     - {request: "tcp://10.20.40.15:5432", expect: allow}
@@ -198,7 +214,7 @@ network:
 
 Save as `project-tools.yaml`, review `cdsbx profile plan .\project-tools.yaml`, then run `cdsbx profile build .\project-tools.yaml` and `cdsbx create work --profile project-tools`. No agent is implied. To place an agent on this base, include all its runtime endpoints in the parent's ceiling first. Set package access separately under `build.network`. Builders cannot use runtime service credentials, inspected credential injection, host/peer access or named audit journals.
 
-The two allow rules above are **independent**. Putting `domains` and `destinations` in the same rule instead restricts where that name can resolve and grants no direct IP access. See the [hybrid guide](cdsbx-firewall.md#hybrid-mode) for DNS options, expiry, quotas, inspection and example policies.
+The two allow rules above are **independent**. Putting `domains` and `destinations` in the same rule instead restricts where that name can resolve and grants no direct IP access. See the [rules guide](cdsbx-firewall.md#rules-mode) for DNS options, expiry, quotas, inspection and example policies, and [YAML at a glance](cdsbx-yaml.md) for the shorthand. Check any file with `cdsbx validate`.
 
 ## How permissions and inheritance work
 
@@ -208,23 +224,28 @@ The two allow rules above are **independent**. Putting `domains` and `destinatio
 | `extends` | Use one installed parent. The resolved parent is captured at build time. A later parent update requires rebuilding the child to pick it up. |
 | `resources` | Override individual `cpus`, `memory`, `disk` values; omitted values are inherited. Sizes use `MiB` or `GiB`; bare integers are MiB. The host must be able to supply the requested resources. |
 | `build.packages`, `build.npm`, `build.commands` | Run in this order in the builder only. Packages and npm entries are strings. Each command is a list of arguments, e.g. `[['/bin/sh', '-ec', 'mkdir -p /opt/tools']]`. Use exact package versions where possible. |
-| `build.network`, `build.environment` | Builder-only grants and non-secret settings. The builder defaults to offline and never inherits runtime network permissions, workspaces, live mounts or login state. The profile editor's **Allow all** build network writes `{mode: firewall, default: allow, dns: true}`: any public address and protocol with unfiltered DNS while building. Private and reserved networks stay blocked. |
+| `build.network`, `build.environment` | Builder-only grants and non-secret settings. The builder defaults to offline and never inherits runtime network permissions, workspaces, live mounts or login state. In rules mode, `{mode: rules, dns: open, rules: [{allow: any}]}` allows public addresses with unfiltered DNS while building. Private and reserved networks stay blocked. |
 | `runtime.command` | Default argument list for `run` and `attach`. `start` boots a VM; `attach` starts the configured command, not a replay of a previous terminal. |
 | `runtime.agent` | Display name (up to 64 characters) of the agent that `runtime.command` launches. Marks the profile for ① Agent inside. Requires an effective `runtime.command`. Inherited by children. |
-| `runtime.liveMounts` | Profiles only. `deny` (default), `read-only` or `read-write`: whether agents (① and ③) may use sandboxes from this profile that have live host mounts. Rejected with `lockdown`. |
+| `runtime.liveMounts` | Profiles only. `deny` (default), `read-only` or `read-write`: which live folders the [New sandbox dialog](cdsbx.md#installed-with-the-windows-x64-full-edition) allows and whether agents (① and ③) may use sandboxes with those mounts. Rejected with `lockdown`. |
+| `runtime.liveMountPaths` | Profiles only. Optional list of fully qualified folders; every live host folder, read-only and read-write alike, must be one of them or inside one (`C:\work` allows `C:\work\shop`, not `C:\works`). Omit it to allow any folder. A child can only narrow its parent's folders. |
 | `runtime.disposableJobs`, `runtime.toolsInside` | Profiles only. `false` turns off ② Disposable jobs or ③ Tools inside; omitted values are inherited and a child can set `true` again. Jobs from a profile with ② off are refused, including previously granted ones. ③ is copied into each sandbox when it is created, so recreate a sandbox after changing it. With ③ off, `mcpServers` is rejected. |
 | `mcpServers` | Up to 16 stdio MCP servers by name (1–24 lowercase letters, digits or `-`), each with `command` and optional `args`, `env`, absolute `cwd` and `description`. Merged by name across parents. Not started during builds. |
 | `runtime.user`, `runtime.workdir` | Guest `user` or `root`, and an absolute Linux directory. Default directory `/workspace`. Docker access is effectively guest root. |
 | `environment` | Non-secret guest environment values, merged by key. Quote strings like `"1"`. Plans, records and inspection output are not secret stores. |
 | `requiredHttps` | Exact DNS names, not URLs, paths, wildcards or IP addresses. Requirements accumulate across parents. They declare mandatory HTTPS on port 443, not a guarantee that a service is online. |
-| `network` | Omit to inherit. An explicit policy replaces grants, subject to any hybrid ceiling and mandatory denies. For an implicit offline or simple allowlisted parent, newly required HTTPS names are included in the proposed allowlist before approval. |
+| `network` | Omit to inherit. An explicit policy replaces grants, subject to any rules-mode ceiling and mandatory denies. For an implicit offline or simple allowlisted parent, newly required HTTPS names are included in the proposed allowlist before approval. |
 | `lockdown` | Inherited hard restriction. An incompatible request fails instead of silently granting access. |
 
-**A hybrid parent is an upper bound, not a default to override.** Each layer ([organization](cdsbx-managed.md), profile, project, CLI) can narrow its grants but cannot remove inherited denies, disable required logging or switch to a different online mode. Explicitly narrowing hybrid to `none` prevents a later layer from reopening networking. This differs from a built-in base's initial offline default. `network apply` and temporary grants also respect the saved profile/project restrictions.
+**A rules-mode parent is an upper bound, not a default to override.** Each layer ([organization](cdsbx-managed.md), profile, project, CLI) can narrow its grants but cannot remove inherited denies, disable required logging or switch to a different online mode. Explicitly narrowing rules mode to `none` prevents a later layer from reopening networking. This differs from a built-in base's initial offline default. `network apply` and temporary grants also respect the saved profile/project restrictions.
 
 For example, a profile can require `login.example.org` and additionally permit `*.example.org`. To specify the network yourself, include all mandatory endpoints in the effective policy:
 
 ```yaml
+version: 1
+kind: Profile
+name: login-client
+extends: dev
 requiredHttps: [login.example.org]
 network:
   mode: allowlist
@@ -250,9 +271,7 @@ network:
   mode: none
 publish:
   - {host: 8080, guest: 3000, protocol: tcp}
-lifecycle:
-  idle: {after: 15m, action: pause}
-  stopAfter: 2h
+idle: {pause: 15m, stop: 2h}
 ```
 
 ```powershell
@@ -264,16 +283,22 @@ cdsbx export webapp --to .\review
 cdsbx down
 ```
 
+`plan` prints the sandbox the file resolves to, each value marked as set here, inherited from the profile or a default, and `up` asks you to approve exactly that plan. `idle` pauses the sandbox after 15 idle minutes and stops it after two idle hours; see [idle timers](cdsbx-yaml.md#idle-timers) for what counts as idle.
+
 `up` creates or restarts the named VM. `attach` runs its configured command. No web server is installed by this example; start your own service on guest port 3000 before browsing to `http://127.0.0.1:8080`. `down` stops the VM and releases memory without removing its private disk. `pause` keeps RAM and processes; `stop` does not keep processes.
 
 `copy` imports tracked working files once, excluding `.git` and untracked files. `clone` additionally includes the commit history reachable from `HEAD`; use a Git-capable parent and select the repository root. The guest can make private commits. `cdsbx bundle webapp --to .\changes.bundle` exports guest `HEAD` to a **new** file; review it before importing commits. `diff` and `export` operate on working files, not Git history. Never import untrusted Git objects into a privileged repository without review.
 
-`ro` and `rw` expose a **live** directory, including hidden and untracked files. `rw` changes Windows files immediately. Use separate mounts for additional directories, for example:
+`read-only` and `read-write` (formerly `ro` and `rw`, still read with a warning) expose a **live** directory, including hidden and untracked files. `read-write` changes Windows files immediately. Use separate mounts for additional directories. This example needs `docs` and `output` folders next to the file:
 
 ```yaml
+version: 1
+kind: Sandbox
+name: shared-folders
+profile: dev
 mounts:
-  - {source: 'C:\Shared\Docs', target: /mnt/docs, mode: ro}
-  - {source: 'C:\BuildOutput', target: /mnt/results, mode: rw}
+  - {source: ./docs, target: /mnt/docs, mode: read-only}
+  - {source: ./output, target: /mnt/results, mode: read-write}
 ```
 
 Treat a repository's YAML as untrusted. Check resolved host paths, the base image, build commands, credential references, agents, ports and network grants. Approval is tied to the resolved configuration and project file path, **not** the contents of files shared with the VM. A changed configuration requires another review. `up` refuses to silently replace a different configuration. Export any work, stop the old VM, then use `cdsbx rebuild --yes` only if its private disk can be discarded. Use `-f PATH` for a different project file.

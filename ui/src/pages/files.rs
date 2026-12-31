@@ -2,6 +2,7 @@
 
 use crate::api;
 use crate::components::*;
+use crate::editor::{Schema, YamlEditor, COMPOSE};
 use crate::fmt;
 use crate::store::*;
 use base64::Engine as _;
@@ -10,6 +11,19 @@ use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 
 const MAX_UPLOAD_BYTES: f64 = 96.0 * 1024.0 * 1024.0;
+/// YAML files are edited in the YAML editor up to this many bytes, which is as much as it keeps up with.
+const YAML_EDITOR_LIMIT: usize = 256 * 1024;
+
+fn is_yaml(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.ends_with(".yaml") || name.ends_with(".yml")
+}
+
+/// The names that Docker Compose looks for, and the variants next to them: `compose.yaml`, `docker-compose.prod.yml`.
+fn is_compose(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    is_yaml(&name) && (name.starts_with("compose.") || name.starts_with("docker-compose."))
+}
 
 fn parent_of(path: &str) -> String {
     let trimmed = path.trim_end_matches('/');
@@ -426,12 +440,31 @@ pub fn FileBrowser(
     let preview = move || {
         selected.get().map(|sel| {
             let name = base_name(&sel);
+            let (yaml, compose) = (is_yaml(&name), is_compose(&name));
             let sel_dl = sel.clone();
             let sel_copy = sel.clone();
             let body = move || match file.get() {
                 None => skeleton_rows(7).into_any(),
                 Some(Err(e)) => empty_state("alert", "Cannot open this file", e).into_any(),
                 Some(Ok(f)) => match f.content {
+                    FsContent::Text if editing.get() && yaml && draft.with_untracked(|d| d.len() <= YAML_EDITOR_LIMIT) => view! {
+                        <div class="fb-yaml" on:keydown=move |ev: web_sys::KeyboardEvent| {
+                            if (ev.ctrl_key() || ev.meta_key()) && ev.key().eq_ignore_ascii_case("s") {
+                                ev.prevent_default();
+                                save();
+                            }
+                        }>
+                            {if compose {
+                                view! {
+                                    <YamlEditor value=draft on_change=move |text: String| draft.set(text)
+                                        schema={&COMPOSE as &'static dyn Schema} label="File contents" rows=24/>
+                                }.into_any()
+                            } else {
+                                view! { <YamlEditor value=draft on_change=move |text: String| draft.set(text) label="File contents" rows=24/> }.into_any()
+                            }}
+                        </div>
+                    }
+                    .into_any(),
                     FsContent::Text if editing.get() => view! {
                         <textarea
                             class="fb-editor"

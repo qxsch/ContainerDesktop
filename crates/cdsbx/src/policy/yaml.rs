@@ -25,7 +25,7 @@ enum Mode {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Spec {
+pub(crate) struct Spec {
     mode: Mode,
     default: Option<Action>,
     domains: Option<Vec<String>>,
@@ -37,7 +37,7 @@ struct Spec {
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct HybridOptions {
+pub(crate) struct HybridOptions {
     dns: Option<HybridDns>,
     transparent: Option<bool>,
     enforce: Option<Enforcement>,
@@ -224,6 +224,11 @@ pub(super) fn parse(mut value: serde_yaml::Value) -> Result<Policy> {
         .is_some_and(|m| m.contains_key("presets"))
     {
         bail!("network.presets is not supported; list each required endpoint as a rule");
+    }
+    // Shorthand, scalar lists, `any`, `call` and the mode names become the one form that is parsed below.
+    let report = cdsbx_spec::network::canonicalize(&mut value, "network");
+    if let Some(error) = report.first_error() {
+        bail!("{}", error.text());
     }
     let mut options = HybridOptions::default();
     if value.get("mode").and_then(|v| v.as_str()) == Some("hybrid") {
@@ -453,7 +458,6 @@ tests:
     fn hybrid_rejects_unsafe_combinations_and_inspection_overlap() {
         for extra in [
             "default: allow",
-            "dns: true",
             "transparent: true\ndns: off",
             "quic: allow",
             "rules: [{action: deny, domains: [a.example], expires: 2030-01-01}]",
@@ -471,6 +475,11 @@ tests:
             );
         }
         assert!(yaml("mode: brokered\nrules: [{action: allow, protocol: udp, destinations: [10.20.40.20], ports: [123], private: true}]").is_err());
+        // `dns: true` and `false` are the older spellings of `open` and `off`.
+        for (old, new) in [("true", "open"), ("false", "off")] {
+            let text = |dns: &str| format!("mode: rules\ndomains: ['*.example.org']\ndns: {dns}");
+            assert_eq!(yaml(&text(old)).unwrap(), yaml(&text(new)).unwrap());
+        }
     }
 
     #[test]
@@ -677,5 +686,91 @@ rules:
             "mode: brokered\nrules: [{action: allow, protocol: tcp, domains: [a.org], except: [1.1.1.1]}]",
             "mode: firewall",
         );
+    }
+
+    #[test]
+    fn rules_mode_reads_like_the_long_form_and_hashes_the_same() -> Result<()> {
+        let short = yaml(
+            r#"
+mode: rules
+domains: api.example.org
+rules:
+  - allow: [https://git.example.org, https://*.example.net]
+  - allow: http://mirror.example.org
+    methods: get
+    paths: /alpine/*
+  - allow: tcp://93.184.216.12:22
+  - deny: tcp://93.184.216.10:443
+  - allow: tcp://host.cdsbx.internal:8080
+"#,
+        )?;
+        let long = yaml(
+            r#"
+mode: hybrid
+domains: [api.example.org]
+rules:
+  - {name: rule 0, action: allow, protocol: https, domains: [git.example.org, '*.example.net']}
+  - {name: rule 1, action: allow, protocol: http, domains: [mirror.example.org], methods: [get], paths: ['/alpine/*']}
+  - {name: rule 2, action: allow, protocol: tcp, destinations: [93.184.216.12], ports: [22]}
+  - {name: rule 3, action: deny, protocol: tcp, destinations: [93.184.216.10], ports: [443]}
+  - {name: rule 4, action: allow, protocol: tcp, host: true, ports: [8080]}
+"#,
+        )?;
+        assert_eq!(short, long);
+        assert_eq!(crate::plan_id(&short)?, crate::plan_id(&long)?);
+        assert!(matches!(short, Policy::Hybrid(_)));
+        for name in ["rules", "advanced", "hybrid"] {
+            assert!(matches!(
+                yaml(&format!("mode: {name}\ndomains: a.example.org"))?,
+                Policy::Hybrid(_)
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn any_still_stops_at_private_and_reserved_ranges() -> Result<()> {
+        let p = yaml("mode: rules\nrules:\n  - deny: tcp://93.184.216.10:25\n  - allow: any")?;
+        let native = p.native_rules()?.unwrap();
+        assert!(native.allow.iter().any(|a| a.contains("0.0.0.0/0")), "{native:?}");
+        for (request, expect) in [
+            ("tcp://93.184.216.34:443", Action::Allow),
+            ("tcp://93.184.216.10:25", Action::Deny),
+            ("tcp://10.1.2.3:443", Action::Deny),
+            ("tcp://169.254.169.254:80", Action::Deny),
+        ] {
+            assert_eq!(p.simulate(request, None, &[])?.action, expect, "{request}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rules_mode_mistakes_name_the_rule() {
+        refused("mode: rules\ndefault: allow\ndomains: [a.org]", "allow: any");
+        refused("mode: rules\nrules: [{allow: a.org}]", "network.rules[0].allow: expected a URL");
+        refused(
+            "mode: rules\nrules: [{allow: https://a.org}, {allow: tcp://b.org}, {deny: x}]",
+            "network.rules[2].deny",
+        );
+        refused("mode: rulez", "did you mean `rules`");
+    }
+
+    #[test]
+    fn calls_are_the_services_of_a_rules_policy() -> Result<()> {
+        let p = yaml(
+            "mode: rules\nrules:\n  - call: POST https://api.example.org/v1/run\n    as: MODEL\n    bearer: dev",
+        )?;
+        let Policy::Services(s) = &p else {
+            panic!("{p:?}")
+        };
+        assert_eq!(s.services[0].name, "MODEL");
+        assert_eq!(s.services[0].method, "POST");
+        assert_eq!(s.services[0].domain, "api.example.org");
+        assert_eq!(s.services[0].path, "/v1/run");
+        refused(
+            "mode: rules\ndomains: [a.org]\nrules: [{call: GET https://a.org/x, as: A}]",
+            "cannot share a policy",
+        );
+        Ok(())
     }
 }

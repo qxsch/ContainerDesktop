@@ -1,4 +1,5 @@
-//! The policy editor of hybrid, brokered and firewall networks: options, ordered rules and tests.
+//! The editor of rules networks (and the retired brokered and firewall ones): options, ordered rules, calls and tests.
+//! Every control writes the same YAML that the YAML editor shows, including the one-line `allow:` and `deny:` rules.
 use super::*;
 use crate::platform::{host, is_mac};
 use rp::{Kind, Target};
@@ -53,7 +54,7 @@ const NATIVE: [Choice<&str>; 4] = [
     ("icmp", "ICMP", "Ping and other ICMP"),
 ];
 
-/// What a hybrid rule connects to; picks the broker or the native firewall.
+/// What a rule connects to; picks the broker or the native firewall.
 #[derive(Clone, Copy, PartialEq)]
 enum To {
     Domains,
@@ -231,7 +232,7 @@ fn hybrid_options(cx: Ctx) -> impl IntoView {
                 else { "Adds the Windows enterprise and group policy root certificates to the guest" },
                 roots, |p, on| p.enterprise_roots = on)}
             {flag(ed, "file", "Audit log", "Chained journal of decisions",
-                "Records broker and firewall decisions for named sandboxes; does not relax enforcement",
+                "Records broker and firewall decisions for named sandboxes, readable under Sandboxes › Logs; does not relax enforcement",
                 audit_log, |p, on| p.audit_log = on)}
         </div>
     }
@@ -476,7 +477,22 @@ fn card(cx: Ctx, i: usize) -> impl IntoView {
                         <Icon name="trash" size=14/></button>
                 </div>
             </div>
-            <div class="vrule-sum">{move || rule.with(|r| r.summary(mode))}</div>
+            <div class="vrule-sum">
+                {move || view! {<Icon name=if deny.get() {"x-circle"} else {"check-circle"} size=13/>}}
+                <span>{move || rule.with(|r| r.summary(mode))}</span>
+            </div>
+            {move || cx.hybrid().then(|| rule.with(|r| {
+                let line = r.line()?;
+                Some(if r.short {
+                    view! {<code class="vrule-yaml" title="How this rule reads in YAML">{line}</code>}.into_any()
+                } else {
+                    view! {
+                        <button type="button" class="chip tone-slate suggest vrule-yaml" title="Write this rule as one line in YAML"
+                            on:click=move |_| ed.set(|r| if let Some(rule) = r.policy.rules.get_mut(i) { rule.short = true })>
+                            <Icon name="code" size=11/>{format!("Write as {line}")}</button>
+                    }.into_any()
+                })
+            })).flatten()}
             <div class="vline">
                 {cx.hybrid().then(|| view! {
                     <span class="vrule-to" title=move || if locked.get() {"Remove the entries to connect to something else"} else {""}>
@@ -545,6 +561,57 @@ fn card(cx: Ctx, i: usize) -> impl IntoView {
     }
 }
 
+/// A call: one fixed request that the sandbox may make with a credential that it never sees.
+fn call_card(cx: Ctx, j: usize) -> impl IntoView {
+    let ed = cx.ed;
+    let call = ed.memo(move |r| r.policy.calls.get(j).cloned().unwrap_or_default());
+    let mine = Memo::new(move |_| cx.issues.with(|all| all.iter().filter(|x| x.call == Some(j)).cloned().collect::<Vec<_>>()));
+    let write = move |put: fn(&mut rp::Call, String)| {
+        move |ev: leptos::ev::Event| {
+            let value = event_target_value(&ev);
+            ed.set(|r| {
+                if let Some(c) = r.policy.calls.get_mut(j) {
+                    put(c, value)
+                }
+            })
+        }
+    };
+    let method = move |m: &'static str| {
+        view! {<option value=m selected=move || call.with(|c| c.method.trim().eq_ignore_ascii_case(m))>{m}</option>}
+    };
+    view! {
+        <div class="vrule vcall" role="group" aria-label=format!("Call {}", j + 1) class:invalid=move || mine.with(|m| !m.is_empty())>
+            <div class="vrule-head">
+                <span class="vrule-num" title="A call allows one fixed HTTPS operation"><Icon name="plug" size=15/></span>
+                <span class="badge info" title="One fixed request; the broker adds the credential, so the sandbox never holds the secret">"Call"</span>
+                <select class="input vcall-method" aria-label="Method" on:change=write(|c, v| c.method = v)>
+                    {method("GET")}{method("POST")}
+                </select>
+                <input class="input mono" placeholder="https://api.example.org/v1/run" spellcheck="false" aria-label="Address"
+                    prop:value=move || call.with(|c| c.url.clone()) on:input=write(|c, v| c.url = v)/>
+                <div class="vrule-tools">
+                    <button type="button" class="btn ghost icon-only sm" title="Remove" aria-label="Remove call"
+                        on:click=move |_| ed.set(|r| if j < r.policy.calls.len() { r.policy.calls.remove(j); })>
+                        <Icon name="trash" size=14/></button>
+                </div>
+            </div>
+            <div class="vrule-sum">{move || call.with(|c| c.summary())}</div>
+            <code class="vrule-yaml" title="How this call reads in YAML">{move || call.with(|c| c.line())}</code>
+            <div class="vgrid">
+                <label class="field" title="The sandbox gets the address of this call as CDSBX_NAME_URL"><span class="field-label">"Name"</span>
+                    <input class="input mono" maxlength="48" placeholder="MODEL" spellcheck="false" prop:value=move || call.with(|c| c.name.clone())
+                        on:input=write(|c, v| c.name = v.to_ascii_uppercase())/>
+                </label>
+                <label class="field" title="The name of a stored bearer credential, which the broker adds to the request"><span class="field-label">"Credential"</span>
+                    <input class="input mono" placeholder="optional" spellcheck="false" prop:value=move || call.with(|c| c.bearer.clone())
+                        on:input=write(|c, v| c.bearer = v)/>
+                </label>
+            </div>
+            {move || mine.get().into_iter().map(|x| view! {<span class="chip-error" role="alert">{x.text}</span>}).collect_view()}
+        </div>
+    }
+}
+
 fn tests(cx: Ctx) -> impl IntoView {
     let ed = cx.ed;
     let count = ed.memo(|r| r.policy.tests.len());
@@ -571,7 +638,7 @@ fn tests(cx: Ctx) -> impl IntoView {
         <div class="field">
             <span class="field-label" title="Expected decisions, checked when the profile is validated">"Tests"</span>
             {move || (count.get() > 0).then(|| view! {
-                <div class="rows">
+                <div class="rows tests">
                     <div class="row-grid tests row-head"><span>"Request"</span><span>"Method"</span><span>"Expect"</span><span></span></div>
                     {(0..count.get()).map(row).collect_view()}
                 </div>
@@ -592,8 +659,11 @@ pub(super) fn editor(ed: Ed, mode: rp::Mode, error: Memo<String>, visual: RwSign
     });
     let cx = Ctx { ed, mode, issues, flagged, error, visual };
     let count = ed.memo(|r| r.policy.rules.len());
+    let calls = ed.memo(|r| r.policy.calls.len());
     let errors = Memo::new(move |_| {
-        issues.with(|all| all.iter().filter(|x| x.rule.is_none() && !x.warning).map(|x| x.text.clone()).collect::<Vec<_>>())
+        issues.with(|all| {
+            all.iter().filter(|x| x.rule.is_none() && x.call.is_none() && !x.warning).map(|x| x.text.clone()).collect::<Vec<_>>()
+        })
     });
     view! {
         <div class="vpolicy">
@@ -608,6 +678,9 @@ pub(super) fn editor(ed: Ed, mode: rp::Mode, error: Memo<String>, visual: RwSign
             {move || errors.get().into_iter().map(|e| view! {<span class="chip-error" role="alert">{e}</span>}).collect_view()}
             <div class="field">
                 <span class="field-label">"Rules"{move || (count.get() > 0).then(|| view! {<span class="count">{count.get()}</span>})}</span>
+                {cx.hybrid().then(|| view! {
+                    <p class="field-hint">"Everything that no rule allows is blocked, and a deny always wins."</p>
+                })}
                 <div class="vrules">{move || (0..count.get()).map(|i| card(cx, i)).collect_view()}</div>
                 <div class="vsect-actions vrule-add">
                     {rp::Template::for_mode(mode).iter().map(|&t| { let (label, icon, tip) = t.label(); view! {
@@ -616,6 +689,17 @@ pub(super) fn editor(ed: Ed, mode: rp::Mode, error: Memo<String>, visual: RwSign
                     }}).collect_view()}
                 </div>
             </div>
+            {cx.hybrid().then(|| view! {
+                <div class="field">
+                    <span class="field-label" title="A fixed request that the sandbox may make with a credential it never sees">
+                        "Calls"{move || (calls.get() > 0).then(|| view! {<span class="count">{calls.get()}</span>})}</span>
+                    <div class="vrules">{move || (0..calls.get()).map(|j| call_card(cx, j)).collect_view()}</div>
+                    <div class="vsect-actions vrule-add">
+                        <button type="button" class="btn ghost sm" title="Let the sandbox make one fixed request, such as POST https://api.example.org/v1/run, without holding the credential"
+                            on:click=move |_| ed.set(|r| r.policy.calls.push(rp::Call::new()))><Icon name="plug" size=14/>"Add call"</button>
+                    </div>
+                </div>
+            })}
             {cx.hybrid().then(|| tests(cx))}
         </div>
     }

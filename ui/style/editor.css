@@ -1,0 +1,167 @@
+/* ---------- YAML editor ---------- */
+/* A text area laid over a coloured copy of its text. Both use one font, size and line height, so every character sits exactly
+   where its colour is, and the numbers, the marks and the text scroll together in one container. Alerts speak the language of
+   `.vrule`: a tint (`--v`) for the level, a bordered tile for the number, a band across the line. */
+.ce { position: relative; display: grid; gap: 8px; min-width: 0; }
+.ce-frame {
+  position: relative; overflow: hidden; border: 1px solid var(--border-strong); border-radius: var(--radius-sm);
+  background: var(--code-bg); box-shadow: var(--ctl-inset); transition: border-color .15s, box-shadow .15s;
+}
+.ce-frame:hover { border-color: color-mix(in srgb, var(--border-strong) 55%, var(--text-3)); }
+.ce:focus-within .ce-frame { border-color: rgba(var(--accent-rgb), 0.7); box-shadow: var(--ctl-inset), var(--ctl-ring); }
+.ce-scroll {
+  height: calc(var(--ce-rows) * var(--ce-lh) + 2 * var(--ce-pad)); min-height: calc(4 * var(--ce-lh) + 2 * var(--ce-pad)); max-height: 85vh;
+  overflow: auto; overscroll-behavior: contain; overflow-anchor: none; resize: vertical;
+}
+.ce-inner { display: flex; width: max-content; min-width: 100%; min-height: 100%; }
+.ce-scroll::-webkit-scrollbar-corner { background: transparent; }
+.ce-scroll::-webkit-resizer {
+  background: linear-gradient(135deg, transparent 0 46%, var(--text-3) 46% 54%, transparent 54% 70%, var(--text-3) 70% 78%, transparent 78%);
+}
+
+/* What the three layers share: nothing may differ by a pixel. */
+.ce-gutter, .ce-pre, .ce-input, .ce-ruler {
+  font: 12.5px / var(--ce-lh) var(--mono); font-variant-ligatures: none; font-kerning: none; letter-spacing: 0; word-spacing: 0;
+  text-transform: none; tab-size: 2; -moz-tab-size: 2;
+}
+
+.ce-gutter {
+  position: sticky; left: 0; z-index: 2; flex: none; box-sizing: content-box; width: calc(var(--ce-digits, 2) * 1ch + 24px);
+  padding: var(--ce-pad) 0; background: var(--code-bg); border-right: 1px solid var(--border);
+  color: var(--text-3); text-align: right; font-variant-numeric: tabular-nums; user-select: none; cursor: default;
+}
+.ce-n { --v: 148, 163, 184; position: relative; z-index: 0; display: block; height: var(--ce-lh); padding-right: 12px; }
+.ce-n.cur { color: var(--text-2); }
+.ce-n.err { --v: 248, 113, 113; }
+.ce-n.warn { --v: 251, 191, 36; }
+.ce-n.info { --v: 96, 165, 250; }
+.ce-n.err, .ce-n.warn, .ce-n.info { cursor: help; color: color-mix(in srgb, rgb(var(--v)) 60%, var(--text)); font-weight: 600; }
+.ce-n.err::before, .ce-n.warn::before, .ce-n.info::before {
+  content: ""; position: absolute; z-index: -1; inset: 1px 6px; border-radius: 6px;
+  border: 1px solid rgba(var(--v), 0.28); background: rgba(var(--v), 0.12);
+}
+
+.ce-body { position: relative; flex: 1 0 auto; min-width: 0; }
+.ce-pre {
+  position: relative; z-index: 0; box-sizing: border-box; margin: 0; border: 0; border-radius: 0; background: none; overflow: visible;
+  padding: var(--ce-pad) calc(var(--ce-padx) + 4ch) var(--ce-pad) var(--ce-padx);
+  white-space: pre; color: var(--text); pointer-events: none; user-select: none;
+}
+.ce-l { --v: 148, 163, 184; position: relative; display: block; height: var(--ce-lh); }
+.ce-l::before {
+  content: ""; position: absolute; z-index: -1; top: 0; bottom: 0; left: calc(-1 * var(--ce-padx)); right: calc(-1 * (var(--ce-padx) + 4ch));
+  pointer-events: none;
+}
+.ce-l.cur::before { background: var(--hover); }
+.ce-l.err { --v: 248, 113, 113; }
+.ce-l.warn { --v: 251, 191, 36; }
+.ce-l.info { --v: 96, 165, 250; }
+.ce-l.err::before, .ce-l.warn::before, .ce-l.info::before {
+  background: linear-gradient(90deg, rgba(var(--v), 0.18), rgba(var(--v), 0.07) 45%, rgba(var(--v), 0.045));
+  box-shadow: inset 3px 0 0 rgba(var(--v), 0.9);
+}
+.ce-sq {
+  position: absolute; left: 0; bottom: 0; height: 4px; font-style: normal; pointer-events: none; background: rgb(var(--v));
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='6' height='4'%3E%3Cpath d='M0 3 Q1.5 .4 3 3 T6 3' fill='none' stroke='black' stroke-width='1.2'/%3E%3C/svg%3E") repeat-x left bottom;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='6' height='4'%3E%3Cpath d='M0 3 Q1.5 .4 3 3 T6 3' fill='none' stroke='black' stroke-width='1.2'/%3E%3C/svg%3E") repeat-x left bottom;
+}
+
+.ce-input {
+  position: absolute; inset: 0; z-index: 1; display: block; box-sizing: border-box; width: 100%; height: 100%; margin: 0;
+  padding: var(--ce-pad) var(--ce-padx); border: 0; border-radius: 0; outline: none; resize: none; overflow: hidden; background: transparent;
+  white-space: pre; color: transparent; -webkit-text-fill-color: transparent; caret-color: var(--text); user-select: text;
+}
+.ce-input::selection { background: rgba(var(--accent-rgb), 0.3); }
+/* The text is transparent so that the coloured copy shows through; a hint has to say so for itself. */
+.ce-input::placeholder { color: var(--text-3); -webkit-text-fill-color: var(--text-3); opacity: 0.75; }
+.ce.disabled .ce-frame { opacity: 0.6; }
+.ce.disabled .ce-frame:hover { border-color: var(--border-strong); }
+.ce-input:disabled { cursor: not-allowed; }
+.ce-ruler { position: absolute; left: 0; top: 0; visibility: hidden; pointer-events: none; white-space: pre; }
+
+/* The tokens that only the editor tells apart: what a rule does, where it goes, and the punctuation between. */
+.ce .y-com { font-style: normal; }
+.ce .y-pun { color: var(--text-3); }
+.ce .y-scheme { color: #a5b4fc; }
+.ce .y-allow { color: #6ee7b7; }
+.ce .y-deny { color: #fca5a5; }
+.ce .y-call { color: #67e8f9; }
+.ce .y-any { color: #fdba74; }
+:root[data-theme="light"] .ce .y-scheme { color: #4338ca; }
+:root[data-theme="light"] .ce .y-allow { color: #047857; }
+:root[data-theme="light"] .ce .y-deny { color: #b91c1c; }
+:root[data-theme="light"] .ce .y-call { color: #0e7490; }
+:root[data-theme="light"] .ce .y-any { color: #c2410c; }
+
+/* The suggestions. */
+.ce-pop {
+  position: absolute; z-index: 40; display: grid; width: max-content; min-width: 240px; max-width: min(460px, 100%); overflow: hidden;
+  border: 1px solid var(--border-strong); border-radius: var(--radius-sm); background: var(--panel-2); box-shadow: var(--shadow);
+  animation: ce-pop-in .12s var(--ease);
+}
+.ce-pop.above { transform: translateY(-100%); }
+@keyframes ce-pop-in { from { opacity: 0; } to { opacity: 1; } }
+.ce-pop-list { margin: 0; padding: 4px; list-style: none; overflow-y: auto; overscroll-behavior: contain; }
+.ce-opt {
+  box-sizing: border-box; display: grid; grid-template-columns: 18px auto minmax(0, 1fr); align-items: center; gap: 8px; height: 30px;
+  padding: 0 8px 0 6px; border-radius: 6px; cursor: pointer; font-size: 12.5px;
+}
+.ce-opt.on { background: rgba(var(--accent-rgb), 0.14); box-shadow: inset 2px 0 0 var(--accent); }
+.ce-opt-kind {
+  --v: 96, 165, 250; display: inline-grid; place-items: center; width: 18px; height: 18px; border-radius: 5px;
+  border: 1px solid rgba(var(--v), 0.28); background: rgba(var(--v), 0.12); color: color-mix(in srgb, rgb(var(--v)) 60%, var(--text));
+  font: 600 10.5px/1 var(--mono);
+}
+.ce-opt-kind::before { content: "k"; }
+.ce-opt-kind.value { --v: 52, 211, 153; }
+.ce-opt-kind.value::before { content: "v"; }
+.ce-opt-label { font: 12.5px/1 var(--mono); color: var(--text-2); white-space: nowrap; }
+.ce-opt-label b { font-weight: 650; color: var(--text); }
+.ce-opt.on .ce-opt-label { color: var(--text); }
+.ce-opt-detail { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--text-3); }
+.ce-pop-doc {
+  max-height: 96px; overflow: auto; padding: 8px 12px; border-top: 1px solid var(--border); background: var(--panel);
+  font-size: 12px; line-height: 1.5; color: var(--text-2);
+}
+.ce-pop-empty { padding: 9px 12px; font-size: 12.5px; color: var(--text-3); }
+
+/* Where the caret is, how the text is doing, and the two choices. */
+.ce-foot { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; min-height: 24px; font-size: 12px; color: var(--text-3); }
+.ce-pos { font-variant-numeric: tabular-nums; }
+.ce-sum {
+  --v: 148, 163, 184; display: inline-flex; align-items: center; gap: 6px; padding: 1px 9px; border-radius: 999px; font-weight: 600;
+  border: 1px solid rgba(var(--v), 0.28); background: rgba(var(--v), 0.1); color: color-mix(in srgb, rgb(var(--v)) 60%, var(--text));
+}
+.ce-sum::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: rgb(var(--v)); }
+.ce-sum.ok { --v: 52, 211, 153; }
+.ce-sum.warn { --v: 251, 191, 36; }
+.ce-sum.bad { --v: 248, 113, 113; }
+.ce-keys { margin-left: auto; }
+.ce-link {
+  padding: 2px 8px; border: 0; border-radius: 6px; background: none; font: inherit; color: var(--text-2); cursor: pointer;
+  transition: background-color .15s, color .15s;
+}
+.ce-link:hover { background: var(--hover); color: var(--text); }
+.ce-link:focus-visible { outline: none; box-shadow: var(--ctl-ring); }
+.ce-link[aria-pressed="true"] { color: var(--accent); }
+
+/* The problems, one card each, in the look of `.vfindings`; a click jumps to the line. */
+.ce-problems { display: grid; gap: 6px; max-height: 196px; margin: 0; padding: 0; overflow-y: auto; list-style: none; }
+.ce-problems:empty { display: none; }
+.ce-problems li { --v: 96, 165, 250; }
+.ce-problems li.err { --v: 248, 113, 113; }
+.ce-problems li.warn { --v: 251, 191, 36; }
+.ce-problem {
+  display: flex; align-items: flex-start; gap: 8px; width: 100%; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--panel); font: inherit; font-size: 12.5px; color: var(--text); text-align: left; cursor: pointer;
+  transition: border-color .15s, background-color .15s;
+}
+.ce-problems li.err .ce-problem { border-color: rgba(248, 113, 113, 0.5); }
+.ce-problems li.warn .ce-problem { border-color: rgba(251, 191, 36, 0.32); }
+.ce-problem:hover:not(:disabled) { border-color: rgba(var(--v), 0.7); background: linear-gradient(180deg, rgba(var(--v), 0.07), rgba(var(--v), 0.02)), var(--panel); }
+.ce-problem:focus-visible { outline: none; box-shadow: var(--ctl-ring); }
+.ce-problem:disabled { cursor: default; }
+.ce-problem > .icon { flex: none; margin-top: 2px; color: color-mix(in srgb, rgb(var(--v)) 80%, var(--text)); }
+.ce-problem > span { min-width: 0; overflow-wrap: anywhere; user-select: text; }
+.ce-problem code { margin-right: 8px; padding: 1px 6px; border-radius: 6px; background: var(--active); color: var(--text-3); font-size: 11.5px; }
+.ce-problem small { display: block; margin-top: 2px; font-size: 12px; color: var(--text-3); }

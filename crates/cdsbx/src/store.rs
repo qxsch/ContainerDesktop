@@ -308,6 +308,17 @@ pub(crate) fn local_dir(path: &Path) -> Result<PathBuf> {
     Ok(full)
 }
 
+/// The folders of `runtime.liveMountPaths` as the disk has them: a link or junction resolves to where it leads, as the
+/// folders that are shared do. A folder that cannot be resolved stays as written.
+fn resolved_roots(roots: &[String]) -> Vec<String> {
+    roots
+        .iter()
+        .map(|root| {
+            local_dir(Path::new(root)).map_or_else(|_| root.clone(), |dir| dir.display().to_string())
+        })
+        .collect()
+}
+
 pub(crate) fn sort_mounts(mounts: &mut [crate::Mount]) {
     mounts.sort_by(|left, right| {
         left.guest
@@ -495,12 +506,20 @@ impl Host {
         valid(name)?;
         Ok(self.root.join("sessions").join(format!("vm-{name}")))
     }
-    pub(crate) fn validate(&self, config: &mut Config) -> Result<()> {
+    /// The error for a missing runtime pack: where it was looked for and how to point elsewhere.
+    pub(crate) fn missing_pack(&self) -> String {
+        format!(
+            "runtime pack not found at {}; set CDSBX_RUNTIME to the folder that holds runtime.json",
+            self.pack.display()
+        )
+    }
+    /// Run creation checks and resolve local paths before presenting a configuration for approval.
+    pub fn validate(&self, config: &mut Config) -> Result<()> {
         config.check_grants()?;
         config.validate_command()?;
         config.network.validate()?;
         let root = local_dir(&self.root)?;
-        let pack = local_dir(&self.pack)?;
+        let pack = local_dir(&self.pack).with_context(|| self.missing_pack())?;
         if let Some(path) = &mut config.workspace {
             *path = local_dir(path)?;
             ensure!(
@@ -516,11 +535,17 @@ impl Host {
             );
         }
         sort_mounts(&mut config.mounts);
+        let roots = resolved_roots(&config.mount_paths);
         for m in &mut config.mounts {
             m.host = local_dir(&m.host).context("invalid mount source")?;
             ensure!(
                 m.host.is_dir() && m.host.parent().is_some(),
                 "share an existing subdirectory, not a drive"
+            );
+            ensure!(
+                cdsbx_spec::paths::allows(&roots, &m.host.to_string_lossy()),
+                "{}",
+                cdsbx_spec::paths::refusal(&config.mount_paths, &m.host.display().to_string())
             );
             ensure!(
                 !root.starts_with(&m.host) && !m.host.starts_with(&root),
@@ -571,6 +596,31 @@ impl Host {
     }
     pub fn inspect(&self, name: &str) -> Result<Info> {
         Ok(self.read(name)?.info)
+    }
+    /// The last `max` bytes of the VM log of sandbox `name`, starting at a line. Empty until the
+    /// sandbox has started once.
+    pub fn machine_log(&self, name: &str, max: u64) -> Result<String> {
+        use std::io::{Read, Seek, SeekFrom};
+        let dir = self.resolve(name)?;
+        ensure!(
+            dir.join("state.json").try_exists()?,
+            "cannot read sandbox {name}"
+        );
+        let mut file = match File::open(dir.join("openvmm.log")) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let start = file.metadata()?.len().saturating_sub(max);
+        file.seek(SeekFrom::Start(start))?;
+        let mut data = Vec::new();
+        file.take(max).read_to_end(&mut data)?;
+        let text = String::from_utf8_lossy(&data);
+        // A cut can fall inside a line.
+        Ok(match text.find('\n') {
+            Some(i) if start > 0 => text[i + 1..].to_owned(),
+            _ => text.into_owned(),
+        })
     }
     pub fn list(&self) -> Result<Vec<Info>> {
         let mut all = Vec::new();
@@ -926,6 +976,7 @@ impl Host {
         name: &str,
         cpus: u32,
         memory_mib: u64,
+        idle_pause: Option<u64>,
         idle_stop: Option<u64>,
         expected: &str,
     ) -> Result<()> {
@@ -940,13 +991,9 @@ impl Host {
             "sandbox changed; refresh and review again"
         );
         let config = &mut record.info.config;
-        ensure!(
-            idle_stop != Some(0)
-                && !matches!((config.idle_pause_secs, idle_stop), (Some(p), Some(s)) if p >= s),
-            "idle stop must follow idle pause"
-        );
         config.resources.cpus = Some(cpus);
         config.resources.memory_mib = Some(memory_mib);
+        config.idle_pause_secs = idle_pause;
         config.idle_stop_secs = idle_stop;
         config.check_grants()?;
         record.info.memory_mib = memory_mib;

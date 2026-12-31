@@ -2,17 +2,19 @@
 //! parsing keeps the whole mapping, and writing only replaces the keys this model manages.
 
 use cd_models::sandbox::{valid_server_name, LiveMounts, McpServerSpec};
+use cdsbx_spec::paths::{self, MAX_PATHS};
 use policy::{Hint, Policy, Rule};
 use serde_yaml::{Mapping, Value};
 use std::collections::BTreeMap;
 
+pub mod options;
 pub mod policy;
 
 /// Keys that the profile form sets; the backend rejects them in the options.
 pub const FORM_KEYS: [&str; 5] = ["version", "kind", "name", "extends", "resources"];
 const KEYS: [&str; 8] =
     ["description", "runtime", "network", "requiredHttps", "lockdown", "build", "environment", "mcpServers"];
-const RUNTIME_KEYS: [&str; 7] = ["command", "agent", "user", "workdir", "liveMounts", "disposableJobs", "toolsInside"];
+const RUNTIME_KEYS: [&str; 8] = ["command", "agent", "user", "workdir", "liveMounts", "liveMountPaths", "disposableJobs", "toolsInside"];
 const BUILD_KEYS: [&str; 4] = ["packages", "npm", "network", "environment"];
 const SERVER_KEYS: [&str; 5] = ["description", "command", "args", "env", "cwd"];
 pub const MAX_SERVERS: usize = 16;
@@ -74,6 +76,8 @@ pub struct Recipe {
     pub workdir: String,
     /// `None` keeps the parent's level.
     pub live_mounts: Option<LiveMounts>,
+    /// `runtime.liveMountPaths`: the folders that live mounts must be inside; empty allows any folder, or the parent's.
+    pub live_mount_paths: Vec<String>,
     /// `runtime.disposableJobs` for ② Disposable jobs; `None` keeps the parent's setting.
     pub disposable_jobs: Option<bool>,
     /// `runtime.toolsInside` for ③ Tools inside; `None` keeps the parent's setting.
@@ -149,6 +153,8 @@ fn net(value: Option<&Value>) -> (Net, Vec<String>) {
     }
     let domains = match map.get("domains") {
         None => Some(Vec::new()),
+        // A single name may be written without the list.
+        Some(Value::String(d)) => Some(vec![d.clone()]),
         Some(Value::Sequence(items)) => items.iter().map(|d| d.as_str().map(String::from)).collect(),
         Some(_) => None,
     };
@@ -163,12 +169,24 @@ fn net(value: Option<&Value>) -> (Net, Vec<String>) {
 /// The build network, which may also allow every public destination.
 fn build_net(value: Option<&Value>) -> (Net, Vec<String>) {
     match value.and_then(Value::as_mapping) {
-        Some(map) if *map == open_policy() => (Net::Open, Vec::new()),
+        Some(map) if *map == open_policy() || *map == retired_open_policy() => (Net::Open, Vec::new()),
         _ => net(value),
     }
 }
 
+/// Every address and protocol, with the gateway resolving names. Private and reserved networks stay blocked.
 fn open_policy() -> Mapping {
+    let mut rule = Mapping::new();
+    rule.insert("allow".into(), "any".into());
+    let mut map = Mapping::new();
+    map.insert("mode".into(), "rules".into());
+    map.insert("dns".into(), "open".into());
+    map.insert("rules".into(), Value::Sequence(vec![Value::Mapping(rule)]));
+    map
+}
+
+/// The same network as older profiles wrote it. It is read as open, and written the current way.
+fn retired_open_policy() -> Mapping {
     let mut map = Mapping::new();
     map.insert("mode".into(), "firewall".into());
     map.insert("default".into(), "allow".into());
@@ -179,6 +197,9 @@ fn open_policy() -> Mapping {
 /// The runtime network, which may also be a policy with rules.
 fn runtime_net(value: Option<&Value>) -> (Net, Vec<String>, Policy) {
     let rules = value.and_then(Value::as_mapping).and_then(|map| {
+        if let Some(calls) = Policy::from_services(map) {
+            return Some((Net::Policy(policy::Mode::Hybrid), Vec::new(), calls));
+        }
         let mode = policy::Mode::parse(map.get("mode")?.as_str()?)?;
         let (policy, domains) = Policy::parse(mode, map).ok()?;
         Some((Net::Policy(mode), domains, policy))
@@ -277,6 +298,7 @@ impl Recipe {
                     _ => return Err("runtime.liveMounts must be deny, read-only or read-write".into()),
                 }),
             };
+            r.live_mount_paths = list(runtime.get("liveMountPaths"), "runtime.liveMountPaths")?;
             r.disposable_jobs = flag(runtime.get("disposableJobs"), "runtime.disposableJobs")?;
             r.tools_inside = flag(runtime.get("toolsInside"), "runtime.toolsInside")?;
         }
@@ -318,6 +340,7 @@ impl Recipe {
         put(&mut runtime, "user", some_text(&self.user));
         put(&mut runtime, "workdir", some_text(&self.workdir));
         put(&mut runtime, "liveMounts", self.live_mounts.map(|level| live_name(level).into()));
+        put(&mut runtime, "liveMountPaths", seq(&self.live_mount_paths));
         put(&mut runtime, "disposableJobs", self.disposable_jobs.map(Value::Bool));
         put(&mut runtime, "toolsInside", self.tools_inside.map(Value::Bool));
         put(&mut out, "runtime", filled(runtime));
@@ -388,6 +411,19 @@ impl Recipe {
         found
     }
 
+    /// The first problem with `runtime.liveMountPaths`. Rows that are blank are left out, as writing drops them.
+    pub fn mount_paths_problem(&self) -> Option<String> {
+        let folders: Vec<&str> = self.live_mount_paths.iter().map(|f| f.trim()).filter(|f| !f.is_empty()).collect();
+        if folders.len() > MAX_PATHS {
+            return Some(format!("runtime.liveMountPaths: list at most {MAX_PATHS} folders"));
+        }
+        if let Some((folder, why)) = folders.iter().find_map(|f| paths::root_problem(f).map(|why| (f, why))) {
+            return Some(format!("runtime.liveMountPaths: `{folder}`: {why}"));
+        }
+        let written_empty = self.raw.get("runtime").and_then(|r| r.get("liveMountPaths")).and_then(Value::as_sequence).is_some_and(Vec::is_empty);
+        (written_empty && self.live_mount_paths.is_empty()).then(|| "runtime.liveMountPaths: list at least one folder".into())
+    }
+
     /// The first problem the backend would report, for the preview's live check.
     pub fn check(&self) -> Result<(), String> {
         for (key, _) in &self.raw {
@@ -417,6 +453,9 @@ impl Recipe {
         }
         if self.lockdown && matches!(self.live_mounts, Some(LiveMounts::ReadOnly | LiveMounts::ReadWrite)) {
             return Err("lockdown forbids live mounts; set runtime.liveMounts: deny".into());
+        }
+        if let Some(problem) = self.mount_paths_problem() {
+            return Err(problem);
         }
         for (net, domains) in [(&self.network, &self.domains), (&self.build_network, &self.build_domains)] {
             if matches!(net, Net::Allowlist | Net::Denylist) && domains.is_empty() {
@@ -594,6 +633,16 @@ pub fn has_comments(source: &str) -> bool {
     source.lines().any(|line| line.trim_start().starts_with('#') || line.contains(" #"))
 }
 
+/// What `cdsbx validate` says about the `network:` block of `source`, with the lines to look at.
+/// Nothing when the YAML does not parse, which the editor reports on its own.
+pub fn diagnose(source: &str) -> Vec<cdsbx_spec::Diagnostic> {
+    let Ok(Value::Mapping(doc)) = serde_yaml::from_str::<Value>(source) else { return Vec::new() };
+    let Some(network) = doc.get("network") else { return Vec::new() };
+    let mut report = cdsbx_spec::schema::network_report(network, "network");
+    report.locate(source);
+    report.items
+}
+
 /// A lowercase DNS name from what the user typed or pasted, e.g. a URL.
 pub fn domain(input: &str, wildcard: bool) -> Result<String, &'static str> {
     let text = input.trim();
@@ -692,21 +741,42 @@ fn flow_map(map: &Mapping) -> Option<String> {
     Some(format!("{{{}}}", parts.join(", ")))
 }
 
+/// A rule written on one line, `allow: https://api.github.com`, which reads best as a block.
+fn one_line_rule(map: &Mapping) -> bool {
+    ["allow", "deny", "call"].iter().any(|key| map.contains_key(*key))
+}
+
+/// The targets of a one-line rule: URLs are plain text, since a colon without a space after it is safe in a list.
+fn target_list(items: &[Value]) -> Option<String> {
+    let items = items
+        .iter()
+        .map(|item| match item {
+            Value::String(s) if scalar(item).is_some_and(|t| t == *s) && !s.contains([',', '[', ']', '{', '}', '#']) && !s.contains(": ") => {
+                Some(s.clone())
+            }
+            other => flow_item(other),
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(format!("[{}]", items.join(", ")))
+}
+
 /// One `- item` of a block list at `indent`; false when only the fallback can write it.
 fn write_item(out: &mut String, item: &Value, indent: usize) -> bool {
     let dash = format!("{}- ", " ".repeat(indent));
     let line = match item {
         Value::Sequence(inner) => flow_list(inner),
-        Value::Mapping(map) if !map.is_empty() => match flow_map(map).filter(|flow| dash.len() + flow.len() <= 96) {
-            Some(flow) => Some(flow),
-            None => {
-                let mut block = String::new();
-                write_map(&mut block, map, indent + 2);
-                out.push_str(&dash);
-                out.push_str(&block[indent + 2..]);
-                return true;
+        Value::Mapping(map) if !map.is_empty() => {
+            match flow_map(map).filter(|flow| dash.len() + flow.len() <= 96 && !one_line_rule(map)) {
+                Some(flow) => Some(flow),
+                None => {
+                    let mut block = String::new();
+                    write_map(&mut block, map, indent + 2);
+                    out.push_str(&dash);
+                    out.push_str(&block[indent + 2..]);
+                    return true;
+                }
             }
-        },
+        }
         other => scalar(other),
     };
     let Some(line) = line else { return false };
@@ -737,7 +807,13 @@ fn write_map(out: &mut String, map: &Mapping, indent: usize) {
                 write_map(out, inner, indent + 2);
             }
             Value::Sequence(items) if !items.is_empty() => {
-                match flow_list(items).filter(|flow| pad.len() + name.len() + flow.len() <= 88) {
+                let list = match name.as_str() {
+                    "allow" | "deny" => target_list(items),
+                    // Folders read best as plain text in a block, not as `"C:\\work"` in a flow list.
+                    "liveMountPaths" => None,
+                    _ => flow_list(items),
+                };
+                match list.filter(|flow| pad.len() + name.len() + flow.len() <= 88) {
                     Some(flow) => out.push_str(&format!("{pad}{name}: {flow}\n")),
                     None => {
                         let mut block = String::new();
@@ -784,6 +860,7 @@ custom: kept
             agent: "GitHub Copilot CLI".into(),
             user: "root".into(),
             live_mounts: Some(LiveMounts::ReadOnly),
+            live_mount_paths: vec![r"C:\work".into(), "/Users/me/work".into()],
             network: Net::Allowlist,
             domains: vec!["api.github.com".into(), "*.githubusercontent.com".into()],
             required_https: vec!["api.githubcopilot.com".into()],
@@ -804,6 +881,7 @@ custom: kept
         let yaml = recipe.to_yaml();
         assert!(yaml.starts_with("description: Agent box\nruntime:\n  command: [copilot, --allow-all-tools, two words]\n  agent: GitHub Copilot CLI\n"), "{yaml}");
         assert!(yaml.contains("    args: [--stdio, \"a,b\"]\n"), "{yaml}");
+        assert!(yaml.contains("  liveMounts: read-only\n  liveMountPaths:\n    - C:\\work\n    - /Users/me/work\n"), "{yaml}");
         assert!(yaml.contains("  PORT: '8080'"), "{yaml}");
         for key in FORM_KEYS {
             assert!(!yaml.contains(&format!("{key}:")), "{yaml}");
@@ -863,6 +941,10 @@ custom: kept
             ("runtime:\n  agent: ''", "runtime.agent"),
             ("runtime:\n  workdir: work", "absolute"),
             ("lockdown: true\nruntime:\n  liveMounts: read-write", "lockdown"),
+            ("runtime:\n  liveMountPaths: [work]", "runtime.liveMountPaths: `work`: use a fully qualified folder"),
+            ("runtime:\n  liveMountPaths: ['C:work']", "fully qualified"),
+            ("runtime:\n  liveMountPaths: ['\\\\server\\share']", "not a network share"),
+            ("runtime:\n  liveMountPaths: []", "at least one folder"),
             ("network:\n  mode: allowlist", "at least one domain"),
             ("requiredHttps: ['*.example.org']", "exact DNS"),
             ("build:\n  packages: [-x]", "package"),
@@ -909,6 +991,36 @@ custom: kept
     }
 
     #[test]
+    fn live_mount_folders_are_a_block_list_that_leaves_other_keys_alone() {
+        let text = "runtime:\n  liveMounts: read-write\n  liveMountPaths:\n    - C:\\work\n    - /Users/me/work\n  extra: 1";
+        let mut recipe = Recipe::parse(text).unwrap();
+        assert_eq!(recipe.live_mount_paths, [r"C:\work", "/Users/me/work"]);
+        assert_eq!(recipe.preserved(), ["runtime.extra"]);
+        assert_eq!(recipe.to_yaml(), text);
+        // A list written inline is read, and written as a block, which keeps Windows paths readable.
+        assert_eq!(Recipe::parse("runtime:\n  liveMountPaths: ['C:\\work', /srv]").unwrap().to_yaml(), "runtime:\n  liveMountPaths:\n    - C:\\work\n    - /srv");
+        // Rows are trimmed and blank rows dropped; the key stays where it was, and goes when no folder is left.
+        recipe.live_mount_paths = vec![r" D:\reference ".into(), "".into(), "  ".into()];
+        assert_eq!(recipe.to_yaml(), "runtime:\n  liveMounts: read-write\n  liveMountPaths:\n    - D:\\reference\n  extra: 1");
+        recipe.live_mount_paths = vec![String::new()];
+        assert_eq!(recipe.to_yaml(), "runtime:\n  liveMounts: read-write\n  extra: 1");
+        assert_eq!(Recipe::parse("runtime:\n  liveMountPaths: C:\\work").unwrap_err(), "runtime.liveMountPaths must be a list");
+    }
+
+    #[test]
+    fn live_mount_folders_are_checked_per_row_and_in_all() {
+        let mut recipe = Recipe::parse("runtime:\n  liveMountPaths:\n    - C:\\work\n    - ' '").unwrap();
+        // The row that is still being typed is not a problem; it is dropped when written.
+        assert_eq!(recipe.check(), Ok(()));
+        recipe.live_mount_paths.push(r"..\work".into());
+        assert_eq!(recipe.check().unwrap_err(), "runtime.liveMountPaths: `..\\work`: use a fully qualified folder, such as C:\\work or /Users/me/work");
+        recipe.live_mount_paths = (0..=MAX_PATHS).map(|i| format!(r"C:\work\{i}")).collect();
+        assert_eq!(recipe.check().unwrap_err(), "runtime.liveMountPaths: list at most 32 folders");
+        recipe.live_mount_paths.pop();
+        assert_eq!(recipe.check(), Ok(()));
+    }
+
+    #[test]
     fn workflow_opt_outs_round_trip_and_block_servers() {
         let mut recipe = Recipe::parse("runtime:\n  disposableJobs: false\n  toolsInside: false").unwrap();
         assert_eq!((recipe.disposable_jobs, recipe.tools_inside), (Some(false), Some(false)));
@@ -928,11 +1040,15 @@ custom: kept
         assert!(build_suggestions(&recipe).is_empty() && recipe.preserved().is_empty() && recipe.check().is_ok());
         recipe.preset(Preset::Copilot);
         assert_eq!(recipe.build_network, Net::Open);
+        // The retired spelling is read, and saved the current way.
         let yaml = recipe.to_yaml();
-        assert!(yaml.contains("  network:\n    mode: firewall\n    default: allow\n    dns: true"), "{yaml}");
+        assert!(yaml.contains("  network:\n    mode: rules\n    dns: open\n    rules:\n      - allow: any"), "{yaml}");
+        assert!(!yaml.contains("firewall"), "{yaml}");
         assert_eq!(Recipe::parse(&yaml).unwrap().build_network, Net::Open);
         let narrower = Recipe::parse("build:\n  network: {mode: firewall, default: allow}").unwrap();
         assert_eq!(narrower.build_network, Net::Advanced("firewall".into()));
+        let rules = Recipe::parse("build:\n  network: {mode: rules, rules: [{allow: https://example.org}]}").unwrap();
+        assert_eq!(rules.build_network, Net::Advanced("rules".into()));
     }
 
     #[test]
@@ -950,8 +1066,7 @@ custom: kept
 
     /// The enterprise example from docs/cdsbx-firewall.md, without the form's `version`.
     const ENTERPRISE: &str = r#"network:
-  mode: hybrid
-  default: deny
+  mode: rules
   enforce: enforce
   dns: policy
   transparent: true
@@ -1039,7 +1154,7 @@ custom: kept
         let db = hybrid_rule("{action: allow, protocol: tcp, destinations: [10.0.0.5], ports: [5432], private: true}");
         assert_eq!((db.kind(Mode::Hybrid), db.fixed(Mode::Hybrid)), (Kind::Native, true));
         let lan = hybrid_rule("{action: deny, destinations: [192.168.0.0/16]}");
-        assert_eq!(lan.summary(Mode::Hybrid), "Deny any to 192.168.0.0/16 natively");
+        assert_eq!(lan.summary(Mode::Hybrid), "Deny all traffic to 192.168.0.0/16 natively");
         let host = hybrid_rule("{action: allow, protocol: tcp, host: true, ports: [8080]}");
         assert_eq!((host.kind(Mode::Hybrid), host.target()), (Kind::Broker, Target::Host));
         let peer = hybrid_rule("{action: allow, protocol: tcp, peers: [webapp], ports: [80]}");
@@ -1068,7 +1183,7 @@ custom: kept
         recipe.switch_network(hybrid.clone());
         assert_eq!((recipe.domains.len(), recipe.policy.default.as_str()), (2, "deny"));
         assert_eq!(recipe.check(), Ok(()));
-        assert!(recipe.to_yaml().contains("  mode: hybrid\n  default: deny\n  domains: [github.com, api.github.com]"), "{}", recipe.to_yaml());
+        assert!(recipe.to_yaml().contains("  mode: rules\n  domains: [github.com, api.github.com]"), "{}", recipe.to_yaml());
 
         let mut objects = policy::Template::Https.rule();
         objects.domains.push("objects.example.org".into());
@@ -1103,6 +1218,19 @@ custom: kept
     }
 
     #[test]
+    fn the_retired_firewall_reads_both_spellings_of_dns_and_writes_the_current_one() {
+        for (text, open) in [("dns: open", true), ("dns: true", true), ("dns: off", false), ("dns: false", false), ("# no dns", false)] {
+            let recipe = Recipe::parse(&format!("network:\n  mode: firewall\n  {text}\n  rules:\n    - {{action: allow, protocol: udp, destinations: [10.0.0.9], ports: [123], private: true}}")).unwrap();
+            assert_eq!(recipe.policy.firewall_dns, open, "{text}");
+            let yaml = recipe.to_yaml();
+            assert_eq!(yaml.contains("dns: open"), open, "{yaml}");
+            assert!(!yaml.contains("dns: true"), "{yaml}");
+        }
+        let unreadable = Recipe::parse("network:\n  mode: firewall\n  dns: policy").unwrap();
+        assert_eq!(unreadable.network, Net::Advanced("firewall".into()));
+    }
+
+    #[test]
     fn backend_errors_point_at_rules_and_tests() {
         let recipe = Recipe::parse(ENTERPRISE).unwrap();
         let (p, mode) = (&recipe.policy, policy::Mode::Hybrid);
@@ -1132,5 +1260,180 @@ custom: kept
             Some(Class::Reserved),
             Some(Class::Mixed),
         ]);
+    }
+
+    /// The fluent forms of rules mode: one line per rule, `any`, and `deny` for every protocol.
+    const FLUENT: &str = "network:
+  mode: rules
+  rules:
+    - allow: https://api.github.com
+    - name: packages
+      allow: [https://registry.npmjs.org, https://pypi.org]
+      inspect: true
+      methods: [GET]
+    - allow: tcp://10.20.0.15:5432
+      private: true
+    - deny: any://*.tracker.example
+    - allow: any
+";
+
+    #[test]
+    fn one_line_rules_are_read_like_their_long_form_and_written_the_way_they_were_read() {
+        use policy::Mode;
+        let recipe = Recipe::parse(FLUENT).unwrap();
+        assert_eq!(recipe.network, Net::Policy(Mode::Hybrid));
+        assert_eq!(recipe.check(), Ok(()));
+        let rules = &recipe.policy.rules;
+        assert!(rules.len() == 5 && rules.iter().all(|r| r.short));
+        assert_eq!((rules[0].protocol.as_str(), rules[0].domains.as_slice()), ("https", ["api.github.com".to_owned()].as_slice()));
+        assert_eq!(rules[1].domains, ["registry.npmjs.org", "pypi.org"]);
+        assert_eq!((rules[2].destinations.as_slice(), rules[2].ports.as_slice(), rules[2].private), (["10.20.0.15".to_owned()].as_slice(), ["5432".to_owned()].as_slice(), true));
+        assert!(rules[3].deny && rules[3].protocol.is_empty() && rules[3].domains == ["*.tracker.example"]);
+        assert!(rules[4].any_address() && !rules[4].deny);
+        assert_eq!(rules[2].line().as_deref(), Some("allow: tcp://10.20.0.15:5432"));
+        assert_eq!(rules[4].summary(Mode::Hybrid), "Allow all traffic to any address natively");
+
+        let written = recipe.to_yaml();
+        assert_eq!(yaml(&written), yaml(FLUENT), "{written}");
+        for line in ["    - allow: https://api.github.com\n", "      allow: [https://registry.npmjs.org, https://pypi.org]\n", "    - allow: any"] {
+            assert!(written.contains(line), "{line}\n{written}");
+        }
+
+        // The long form says the same thing, and a rule that was written long stays long.
+        let mut long = Recipe::parse(FLUENT).unwrap();
+        long.policy.rules.iter_mut().for_each(|r| r.short = false);
+        let text = long.to_yaml();
+        assert!(text.contains("action: allow") && !text.contains("allow: https"), "{text}");
+        let summaries = |r: &Recipe| r.policy.rules.iter().map(|r| r.summary(Mode::Hybrid)).collect::<Vec<_>>();
+        assert_eq!(summaries(&Recipe::parse(&text).unwrap()), summaries(&recipe));
+        assert!(Recipe::parse(&text).unwrap().policy.rules.iter().all(|r| !r.short));
+    }
+
+    #[test]
+    fn an_edited_one_line_rule_stays_one_line_while_it_can() {
+        let mut recipe = Recipe::parse(FLUENT).unwrap();
+        recipe.policy.rules[0].ports.push("8443".into());
+        recipe.policy.rules[1].except.push("10.0.0.0/8".into());
+        recipe.policy.rules[1].domains.clear();
+        recipe.policy.rules[1].destinations.push("93.184.216.0/24".into());
+        recipe.policy.rules[1].protocol = "tcp".into();
+        let doc = yaml(&recipe.to_yaml());
+        let rules = &doc["network"]["rules"];
+        assert_eq!(rules[0]["allow"], Value::from("https://api.github.com:8443"));
+        assert_eq!(rules[1]["allow"], Value::from("tcp://93.184.216.0/24"));
+        assert_eq!(rules[1]["except"][0], Value::from("10.0.0.0/8"));
+        // Two kinds of target in one rule have no one-line form.
+        recipe.policy.rules[0].destinations.push("93.184.216.0/24".into());
+        let doc = yaml(&recipe.to_yaml());
+        assert_eq!(doc["network"]["rules"][0]["action"], Value::from("allow"));
+        assert!(doc["network"]["rules"][0].get("allow").is_none());
+    }
+
+    #[test]
+    fn targets_survive_being_written_and_read_again() {
+        for target in [
+            "https://*.example.org",
+            "tcp://[2001:db8::/32]:443",
+            "udp://162.159.200.1:123",
+            "tcp://host.cdsbx.internal:8080",
+            "tcp://web.peer.cdsbx.internal:80",
+            "tcp://any:443",
+            "any://ads.example.org",
+        ] {
+            let verb = if target.starts_with("any") { "deny" } else { "allow" };
+            let recipe = Recipe::parse(&format!("network:\n  mode: rules\n  rules:\n    - {verb}: '{target}'\n")).unwrap();
+            assert_eq!(recipe.network, Net::Policy(policy::Mode::Hybrid), "{target}");
+            let written = recipe.to_yaml();
+            assert_eq!(yaml(&written)["network"]["rules"][0][verb], Value::from(target), "{written}");
+            assert_eq!(Recipe::parse(&written).unwrap().to_yaml(), written);
+        }
+    }
+
+    #[test]
+    fn calls_are_cards_of_their_own_and_cannot_share_a_policy_with_rules() {
+        let calls = "network:
+  mode: rules
+  rules:
+    - call: POST https://api.example.org/v1/run
+      as: MODEL
+      bearer: dev
+";
+        let mut recipe = Recipe::parse(calls).unwrap();
+        assert_eq!(recipe.network, Net::Policy(policy::Mode::Hybrid));
+        assert_eq!((recipe.policy.rules.len(), recipe.policy.calls.len()), (0, 1));
+        assert_eq!(recipe.check(), Ok(()));
+        let call = &recipe.policy.calls[0];
+        assert_eq!((call.method.as_str(), call.url.as_str(), call.variable().as_str()), ("POST", "https://api.example.org/v1/run", "CDSBX_MODEL_URL"));
+        assert_eq!(call.line(), "call: POST https://api.example.org/v1/run");
+        assert_eq!(yaml(&recipe.to_yaml()), yaml(calls));
+
+        recipe.policy.calls[0].method = "DELETE".into();
+        assert!(recipe.check().unwrap_err().contains("GET or a POST"));
+        recipe.policy.calls[0].method = "GET".into();
+        recipe.policy.calls.push(policy::Call::new());
+        assert!(recipe.check().is_err(), "a new call has no address and no name yet");
+        recipe.policy.calls.pop();
+
+        recipe.policy.rules.push(policy::Template::Https.rule());
+        assert!(recipe.check().unwrap_err().contains("calls cannot share a policy"));
+        assert!(recipe.switch_loses(&Net::Offline));
+    }
+
+    #[test]
+    fn rules_has_two_older_spellings_and_takes_a_single_domain() {
+        for mode in ["rules", "advanced", "hybrid"] {
+            let recipe = Recipe::parse(&format!("network:\n  mode: {mode}\n  domains: a.example.org\n")).unwrap();
+            assert_eq!(recipe.network, Net::Policy(policy::Mode::Hybrid), "{mode}");
+            assert_eq!(recipe.domains, ["a.example.org"]);
+            assert!(recipe.to_yaml().contains("  mode: rules\n  domains: [a.example.org]"), "{}", recipe.to_yaml());
+        }
+        let list = Recipe::parse("network:\n  mode: allowlist\n  domains: a.example.org\n").unwrap();
+        assert_eq!((list.network, list.domains), (Net::Allowlist, vec!["a.example.org".to_owned()]));
+    }
+
+    #[test]
+    fn a_rule_that_cannot_be_read_stays_as_written_and_the_findings_say_where() {
+        let bad = "network:\n  mode: rules\n  rules:\n    - allow: api.github.com\n";
+        let recipe = Recipe::parse(bad).unwrap();
+        assert_eq!(recipe.network, Net::Advanced("rules".into()));
+        assert_eq!(recipe.to_yaml(), bad.trim_end());
+        let found = diagnose(bad);
+        let first = found.first().expect("a finding");
+        assert_eq!((first.path.as_str(), first.line), ("network.rules[0].allow", Some(4)));
+        assert!(first.message.contains("expected a URL"), "{}", first.message);
+        assert!(diagnose("network:\n  mode: rulez\n").iter().any(|d| d.hint.as_deref().is_some_and(|h| h.contains("rules"))));
+        assert!(diagnose(FLUENT).is_empty() && diagnose("description: x").is_empty() && diagnose("a: [").is_empty());
+    }
+
+    #[test]
+    fn the_retired_services_mode_reads_as_calls() {
+        let old = "network:\n  mode: services\n  services:\n    - {name: MODEL, domain: api.example.org, path: /v1/run, method: POST, bearer: dev}\n";
+        let recipe = Recipe::parse(old).unwrap();
+        assert_eq!(recipe.network, Net::Policy(policy::Mode::Hybrid));
+        assert_eq!(recipe.check(), Ok(()));
+        assert_eq!(recipe.policy.calls[0].line(), "call: POST https://api.example.org/v1/run");
+        let written = recipe.to_yaml();
+        assert_eq!(yaml(&written), yaml("network:\n  mode: rules\n  rules:\n    - {call: POST https://api.example.org/v1/run, as: MODEL, bearer: dev}"), "{written}");
+        // Anything services say that calls do not keeps the block as written.
+        let other = "network:\n  mode: services\n  services:\n    - {name: MODEL, domain: a.org, path: /x, method: GET, retries: 3}\n";
+        assert_eq!(Recipe::parse(other).unwrap().network, Net::Advanced("services".into()));
+    }
+
+    #[test]
+    fn new_rules_are_written_the_short_way_and_any_has_its_own_template() {
+        use policy::{Mode, Template};
+        let mut recipe = Recipe::parse("network:\n  mode: rules\n  domains: [github.com]\n").unwrap();
+        let mut ads = Template::DenyDomains.rule();
+        ads.domains.push("ads.example.org".into());
+        recipe.policy.rules.push(ads);
+        recipe.policy.rules.push(Template::Any.rule());
+        let written = recipe.to_yaml();
+        assert!(written.contains("    - deny: any://ads.example.org\n    - allow: any"), "{written}");
+        assert_eq!(recipe.check(), Ok(()));
+        let warnings: Vec<_> = recipe.policy.issues(Mode::Hybrid, &recipe.domains).into_iter().filter(|i| i.warning).collect();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].text.contains("every address"), "{}", warnings[0].text);
+        assert!(Recipe::parse(&written).unwrap().policy.rules.iter().all(|r| r.short));
+        assert!(Template::for_mode(Mode::Hybrid).contains(&Template::Any));
     }
 }

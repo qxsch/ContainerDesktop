@@ -4,6 +4,8 @@ mod guest;
 mod handover;
 #[cfg(feature = "sandbox")]
 mod inventory;
+#[cfg(feature = "sandbox")]
+mod logs;
 mod operations;
 #[cfg(feature = "sandbox")]
 mod terminal;
@@ -559,7 +561,7 @@ impl Broker {
                             #[cfg(feature = "sandbox")]
                             match recipe::names(&p.root) {
                                 Ok(names) => info["recipes"] = json!(names),
-                                Err(e) => info["recipeError"] = json!(e.to_string()),
+                                Err(e) => info["recipeError"] = json!(format!("{e:#}")),
                             }
                         }
                         info

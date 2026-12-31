@@ -761,6 +761,10 @@ fn pick_path(args: &Value) -> Result<String, String> {
         if crate::platform::is_mac() { "/Users/demo/Projects/shop/input".into() } else { r"C:\Users\demo\Projects\shop\input".into() }
     } else if folder && (title.contains("download base") || title.contains("save the export")) {
         if crate::platform::is_mac() { "/Users/demo/Downloads/shop".into() } else { r"C:\Users\demo\Downloads\shop".into() }
+    } else if folder && title.contains("must be inside") {
+        crate::demo_sandboxes::SHARED_DEV_FOLDER.into()
+    } else if folder && title.contains("host folder") {
+        format!(r"{}\shop-web", crate::demo_sandboxes::SHARED_DEV_FOLDER)
     } else if folder {
         format!(r"{SHOP}\web")
     } else if title.contains("volume archive") {

@@ -8,6 +8,7 @@ mod services;
 mod store;
 mod supervisor;
 mod transfer;
+pub mod validate;
 mod workspace;
 
 use anyhow::{ensure, Context, Result};
@@ -24,6 +25,11 @@ pub use policy::Policy;
 pub use ports::PublishedPort;
 pub use profiles::{
     parse_size, plan_id, profile_example, read_policy, seconds, BuildPlan, ProjectPlan, Resources,
+};
+pub use profiles::{
+    explain::{Explained, Origin, Setting},
+    schema::json_schema,
+    writable,
 };
 pub use services::{Service, Services};
 pub use store::{Guard, Info, State};
@@ -136,6 +142,10 @@ pub struct Config {
     /// Whether agents may use a sandbox from this profile that has live host mounts.
     #[serde(default, skip_serializing_if = "LiveMounts::is_deny")]
     pub live_mounts: LiveMounts,
+    /// The folders that live host mounts, read-only and read-write alike, must be or be inside
+    /// (`runtime.liveMountPaths`). Empty allows any folder.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mount_paths: Vec<String>,
     /// The profile turned off disposable jobs for agents (`runtime.disposableJobs: false`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub disposable_jobs_off: bool,

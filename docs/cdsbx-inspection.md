@@ -1,6 +1,6 @@
 # Opt-in HTTPS inspection in cdsbx
 
-Use this only for a development sandbox and endpoints you control. **Inspection ends the guest's TLS connection on the Windows host.** The broker sees the plaintext request and response. Without `inspect: true` an HTTPS rule remains an opaque, SNI-checked tunnel. For a single fixed API operation, consider [service grants](cdsbx-profiles.md#restrict-https-to-one-operation-instead-of-an-entire-domain) instead.
+Use this only for a development sandbox and endpoints you control. **Inspection ends the guest's TLS connection on the Windows host.** The broker sees the plaintext request and response. Without `inspect: true` an HTTPS rule remains an opaque, SNI-checked tunnel. For a single fixed API operation, consider [call rules](cdsbx-profiles.md#restrict-https-to-one-operation-instead-of-an-entire-domain) instead.
 
 ## Example
 
@@ -8,8 +8,7 @@ This `network:` block grants one API operation and read-only smart HTTP access t
 
 ```yaml
 network:
-  mode: hybrid
-  default: deny
+  mode: rules
   rules:
     - name: model
       action: allow
@@ -47,7 +46,7 @@ Offline tests check the route, including Git operation and repository. They do n
 
 ## Scope and trust
 
-- Only `mode: hybrid` HTTPS **allow** rules with exact lowercase DNS names can opt in. No wildcards, IP literals or implicit inspection. The broker still vets DNS and addresses and requires matching CONNECT, SNI and HTTP `Host`, including the port. HTTPS defaults to 443.
+- Only `mode: rules` HTTPS **allow** rules with exact lowercase DNS names can opt in. No wildcards, IP literals or implicit inspection. The broker still vets DNS and addresses and requires matching CONNECT, SNI and HTTP `Host`, including the port. HTTPS defaults to 443.
 - Each start creates fresh, 24-hour, name-constrained roots for at most 16 distinct inspected names. Each root signs one server certificate with one exact DNS name; the broker then discards the signing key. The host keeps only Windows user-scoped DPAPI ciphertext for the idle server key. There is no persistent key file. Only public certificate PEMs go into the guest's runtime trust bundle. Windows system trust is unchanged.
 - The broker opens a separate TLS session on the already connected socket. Windows validates the origin chain and DNS name. The guest's temporary roots are **not** trusted upstream. There is no second DNS lookup, reconnect or redirect following.
 - Restart to change inspection or renew expired trust. Certificate-pinned clients and clients with private trust stores may refuse the connection; do not disable verification. Other sandboxes do not share this trust.
