@@ -192,6 +192,9 @@ fn hybrid_options(cx: Ctx) -> impl IntoView {
                             <Icon name="alert" size=12/>"Widens access"</span>
                     })}
                 </div>
+                {move || (enforce.get() == "audit").then(|| view! {
+                    <p class="field-hint">"Unmatched requests are let through and recorded as Audited. Read them per profile and sandbox under Sandboxes › Logs."</p>
+                })}
             </div>
             <div class="field"><span class="field-label">"Guest DNS"</span>
                 <div class="vline">
@@ -232,7 +235,7 @@ fn hybrid_options(cx: Ctx) -> impl IntoView {
                 else { "Adds the Windows enterprise and group policy root certificates to the guest" },
                 roots, |p, on| p.enterprise_roots = on)}
             {flag(ed, "file", "Audit log", "Chained journal of decisions",
-                "Records broker and firewall decisions for named sandboxes; does not relax enforcement",
+                "Records broker and firewall decisions for named sandboxes, readable under Sandboxes › Logs; does not relax enforcement",
                 audit_log, |p, on| p.audit_log = on)}
         </div>
     }

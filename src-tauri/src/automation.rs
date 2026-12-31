@@ -1,7 +1,9 @@
 use cd_automation::Broker;
 use cd_engine::EngineManager;
 use cd_models::mcp::{Admin, Dashboard};
-use cd_models::sandbox::{AgentAction, Inventory, Manage, McpAction, McpInventory, Review};
+use cd_models::sandbox::{
+    AgentAction, Inventory, Logged, Logs, Manage, McpAction, McpInventory, Review,
+};
 use std::sync::Arc;
 use tauri::{AppHandle, Manager, State};
 
@@ -150,6 +152,23 @@ pub async fn sandbox_mcp(
     {
         let broker = state.0.clone()?;
         tauri::async_runtime::spawn_blocking(move || broker.guest_mcp(command).map_err(super::err))
+            .await
+            .map_err(super::err)?
+    }
+    #[cfg(not(feature = "sandbox"))]
+    {
+        let _ = (state, command);
+        Err("Sandboxes require the full edition".into())
+    }
+}
+
+/// Reads the network log, the VM log or the audit journal of a sandbox.
+#[tauri::command]
+pub async fn sandbox_logs(state: State<'_, Automation>, command: Logs) -> Result<Logged, String> {
+    #[cfg(feature = "sandbox")]
+    {
+        let broker = state.0.clone()?;
+        tauri::async_runtime::spawn_blocking(move || broker.logs(command).map_err(super::err))
             .await
             .map_err(super::err)?
     }

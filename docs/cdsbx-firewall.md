@@ -331,7 +331,7 @@ Deny rules never need `private: true`: private ranges are already denied unless 
 
 ## Logging
 
-A named sandbox's broker appends one JSON object per line to `network.log` in the sandbox directory. At 4 MiB the log rotates to `network.log.1`. An ephemeral `run` prints refusals to stderr as `cdsbx proxy: ...`.
+A named sandbox's broker appends one JSON object per line to `network.log` in the sandbox directory. At 4 MiB the log rotates to `network.log.1`. An ephemeral `run` prints refusals to stderr as `cdsbx proxy: ...`. The app reads both files (and the VM log, `openvmm.log`) on its Sandboxes › Logs page, where you can pick a profile or a sandbox, follow the log live, and show only the `would-deny` events of profiles that set `enforce: audit` as Audited.
 
 | Field | Meaning |
 |---|---|

@@ -13,6 +13,7 @@ mod demo_image_ops;
 mod demo_images;
 mod demo_logs;
 mod demo_mcp;
+mod demo_netlogs;
 mod demo_registry;
 mod demo_sandboxes;
 mod demo_ops;

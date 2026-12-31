@@ -4,6 +4,8 @@ mod guest;
 mod handover;
 #[cfg(feature = "sandbox")]
 mod inventory;
+#[cfg(feature = "sandbox")]
+mod logs;
 mod operations;
 #[cfg(feature = "sandbox")]
 mod terminal;

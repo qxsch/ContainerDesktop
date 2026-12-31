@@ -1606,6 +1606,17 @@ impl Host {
         log::read(&dir, cursor)
     }
 
+    /// Like [`Host::network_events`], but a cursor of 0 also returns the rotated log before the
+    /// current one, and a log that rotated since `cursor` loses no events.
+    pub fn network_history(&self, name: &str, cursor: u64) -> Result<(Vec<NetworkEvent>, u64)> {
+        let dir = self.resolve(name)?;
+        ensure!(
+            dir.join("state.json").try_exists()?,
+            "cannot read sandbox {name}"
+        );
+        log::history(&dir, cursor)
+    }
+
     pub fn network_learn(&self, name: &str) -> Result<serde_yaml::Value> {
         log::learn(&self.resolve(name)?)
     }

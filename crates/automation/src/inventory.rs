@@ -91,9 +91,15 @@ fn item(name: String, config: &Config) -> Item {
                 .join(", ")
         ));
     }
+    let (audit_traffic, audit_journal) = match &config.network {
+        Policy::Hybrid(h) => (h.enforce == cdsbx::policy::Enforcement::Audit, h.audit_log),
+        _ => (false, false),
+    };
     Item {
         name,
         profile: config.name().into(),
+        audit_traffic,
+        audit_journal,
         command: config.command.clone(),
         agent: config.agent.clone(),
         live_mounts: live_mounts(config),
