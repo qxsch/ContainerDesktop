@@ -133,7 +133,7 @@ mcpServers:
 
 The **Profiles** page shows ①②③ per profile and explains why a workflow is unavailable. The editor validates the recipe while you type.
 
-**Live host mounts and agents.** A sandbox created with `--mount` or a live workspace (`--mode ro|rw`) shares Windows folders with the guest. Any command the agent runs can read them and, if writable, change files that later run on Windows, such as Git hooks or build scripts. Agent access (① and ③) to such a sandbox is therefore denied unless its profile opts in with `runtime.liveMounts`: `deny` (default), `read-only` (every mount must be read-only) or `read-write`. The setting is copied into each sandbox when it is created, so recreate a sandbox after changing it. It is inherited by child profiles, cannot be set in a project file and cannot be combined with `lockdown`. Workspace copies are not live mounts and need no opt-in.
+**Live host mounts and agents.** A sandbox created with `--mount` or a live workspace (`--mode read-only|read-write`) shares Windows folders with the guest. Any command the agent runs can read them and, if writable, change files that later run on Windows, such as Git hooks or build scripts. Agent access (① and ③) to such a sandbox is therefore denied unless its profile opts in with `runtime.liveMounts`: `deny` (default), `read-only` (every mount must be read-only) or `read-write`. The setting is copied into each sandbox when it is created, so recreate a sandbox after changing it. It is inherited by child profiles, cannot be set in a project file and cannot be combined with `lockdown`. Workspace copies are not live mounts and need no opt-in.
 
 **Guest MCP discovery.** With a ③ sandbox running, **Discover** reads (but does not execute) these definitions inside the guest, in this order of precedence:
 
@@ -248,9 +248,7 @@ network:
   mode: none
 publish:
   - {host: 8080, guest: 3000, protocol: tcp}
-lifecycle:
-  idle: {after: 15m, action: pause}
-  stopAfter: 2h
+idle: {pause: 15m, stop: 2h}
 ```
 
 ```powershell
@@ -262,16 +260,18 @@ cdsbx export webapp --to .\review
 cdsbx down
 ```
 
+`plan` prints the sandbox the file resolves to, each value marked as set here, inherited from the profile or a default, and `up` asks you to approve exactly that plan. `idle` pauses the sandbox after 15 idle minutes and stops it after two idle hours; see [idle timers](cdsbx-yaml.md#idle-timers) for what counts as idle.
+
 `up` creates or restarts the named VM. `attach` runs its configured command. No web server is installed by this example; start your own service on guest port 3000 before browsing to `http://127.0.0.1:8080`. `down` stops the VM and releases memory without removing its private disk. `pause` keeps RAM and processes; `stop` does not keep processes.
 
 `copy` imports tracked working files once, excluding `.git` and untracked files. `clone` additionally includes the commit history reachable from `HEAD`; use a Git-capable parent and select the repository root. The guest can make private commits. `cdsbx bundle webapp --to .\changes.bundle` exports guest `HEAD` to a **new** file; review it before importing commits. `diff` and `export` operate on working files, not Git history. Never import untrusted Git objects into a privileged repository without review.
 
-`ro` and `rw` expose a **live** directory, including hidden and untracked files. `rw` changes Windows files immediately. Use separate mounts for additional directories, for example:
+`read-only` and `read-write` (formerly `ro` and `rw`, still read with a warning) expose a **live** directory, including hidden and untracked files. `read-write` changes Windows files immediately. Use separate mounts for additional directories, for example:
 
 ```yaml
 mounts:
-  - {source: 'C:\Shared\Docs', target: /mnt/docs, mode: ro}
-  - {source: 'C:\BuildOutput', target: /mnt/results, mode: rw}
+  - {source: 'C:\Shared\Docs', target: /mnt/docs, mode: read-only}
+  - {source: 'C:\BuildOutput', target: /mnt/results, mode: read-write}
 ```
 
 Treat a repository's YAML as untrusted. Check resolved host paths, the base image, build commands, credential references, agents, ports and network grants. Approval is tied to the resolved configuration and project file path, **not** the contents of files shared with the VM. A changed configuration requires another review. `up` refuses to silently replace a different configuration. Export any work, stop the old VM, then use `cdsbx rebuild --yes` only if its private disk can be discarded. Use `-f PATH` for a different project file.

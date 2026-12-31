@@ -333,4 +333,24 @@ mod tests {
         assert!(message.contains("lists no recipes"), "{message}");
         assert!(parse(text.replace("step:", "steps:").as_bytes()).is_ok());
     }
+
+    #[test]
+    fn documented_recipes_are_valid() {
+        let mut checked = 0;
+        for page in [include_str!("../../../docs/cdsbx-yaml.md"), include_str!("../../../docs/mcp.md")] {
+            let page = page.replace("\r\n", "\n");
+            for block in page.split("```yaml\n").skip(1) {
+                let yaml = block.split("```").next().unwrap();
+                if !yaml.starts_with("version: 1\nverification:") {
+                    continue;
+                }
+                let file = parse(yaml.as_bytes()).unwrap_or_else(|e| panic!("{yaml}\n{e}"));
+                for recipe in file.verification.values() {
+                    validate(recipe).unwrap_or_else(|e| panic!("{yaml}\n{e}"));
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, 2);
+    }
 }

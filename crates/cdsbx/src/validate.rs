@@ -537,6 +537,23 @@ mod tests {
     }
 
     #[test]
+    fn the_yaml_overview_examples_are_clean() {
+        let page = include_str!("../../../docs/cdsbx-yaml.md").replace("\r\n", "\n");
+        let mut kinds = vec![];
+        for block in page.split("```yaml\n").skip(1) {
+            let yaml = block.split("```").next().unwrap();
+            if yaml.contains("\nverification:") {
+                continue;
+            }
+            let checked = check(yaml);
+            let deprecated: Vec<_> = checked.report.items.iter().filter(|d| d.code.starts_with("deprecated")).collect();
+            assert!(!checked.report.has_errors() && deprecated.is_empty(), "{yaml}\n{:?}", checked.report);
+            kinds.push(checked.kind.map(FileKind::name));
+        }
+        assert_eq!(kinds, [Some("Sandbox"), Some("Profile"), Some("network"), Some("network"), Some("network")]);
+    }
+
+    #[test]
     fn a_sandbox_without_a_kind_is_told_to_add_one() {
         let text = "version: 1\nname: webapp\nprofile: dev\nnetwork:\n  mode: rules\n  rules:\n    - allow: https://a.org\n";
         let checked = check(text);

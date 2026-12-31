@@ -77,6 +77,8 @@ Rules mode requires at least one grant; everything no rule allows is blocked. Th
 | `policy` | Guest UDP/TCP resolver on `10.0.0.53`. Only names covered by broker grants can resolve. Real IPv4 answers alone do not open a native route. |
 | `open` | Unfiltered Windows-backed DNS on `10.0.0.1:53`. Queries can disclose data independently of connection rules. |
 
+`dns: true` and `dns: false` are older spellings of `open` and `off`. They still load, with a warning from `cdsbx validate`, and `cdsbx fmt --write` rewrites them.
+
 `transparent: true` requires `policy` and selects it when `dns` is omitted. Apps and Docker bridge containers can use ordinary DNS and TCP without proxy variables: the guest gets synthetic addresses in `198.18.0.0/15` and routes those streams through the broker. This does not intercept literal IPs, external resolvers, IPv6 or UDP. DNS eligibility uses representative requests, not arbitrary path generation; use explicit proxy requests for narrow HTTP policies. See [guest networking and trust](cdsbx-guest-network.md).
 
 Rules mode always blocks direct DNS on TCP/UDP 53 except the explicit `open` gateway, TCP/UDP 853, UDP 443 (`quic: block`), known resolver addresses and direct synthetic-subnet traffic. The broker blocks known resolver names, requires matching SNI for HTTPS and refuses encrypted ClientHello extensions, including GREASE. This can break clients that insist on ECH. It does not recognize arbitrary DNS-over-HTTPS services, tunnels on allowed ports or QUIC on every UDP port. Avoid granting general relays.
