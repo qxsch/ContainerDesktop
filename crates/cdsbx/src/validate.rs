@@ -1,7 +1,7 @@
 //! `cdsbx validate`, `fmt` and `init` as a library: everything that can be said about a sandbox YAML file without
 //! starting anything or needing a runtime pack. The command line prints the findings; the desktop app and agents read
 //! them as data.
-use crate::{profiles, Policy};
+use crate::{profiles, store, Policy};
 use cdsbx_spec::{
     closest,
     schema::{self, Kind},
@@ -117,6 +117,86 @@ fn split_path(message: &str, at: &str) -> (String, String) {
     (format!("{at}{tail}"), rest)
 }
 
+/// What a complaint of the offline checks is about, as a place in the file. Those checks say what is wrong rather than
+/// where, so the field is read from the words and from the document. A complaint that is not recognised is reported
+/// as it is, without a place.
+fn place_fault(kind: FileKind, doc: &Value, message: &str) -> Option<String> {
+    const FIELDS: &[(&str, &str)] = &[
+        ("expected version: 1", "version"),
+        ("a profile cannot extend itself", "extends"),
+        ("cpus must be", "resources.cpus"),
+        ("memory must be", "resources.memory"),
+        ("disk must be", "resources.disk"),
+        ("runtime.liveMounts", "runtime.liveMounts"),
+        ("runtime.user", "runtime.user"),
+        ("runtime.agent", "runtime.agent"),
+        ("use an absolute Linux workdir", "runtime.workdir"),
+        ("workspace target", "workspace.target"),
+        ("workspace mode", "workspace.mode"),
+        ("at most 32 published ports", "publish"),
+        ("cannot publish protected guest port", "publish"),
+        ("invalid publish credential alias", "publishAuth"),
+        ("duplicate publish authentication", "publishAuth"),
+        ("publish authentication requires a mapping", "publishAuth"),
+        ("write idle: {pause, stop} alone", "lifecycle"),
+        ("idle.pause", "idle.pause"),
+        ("idle.stop", "idle.stop"),
+    ];
+    if let Some((_, path)) = FIELDS.iter().find(|(words, _)| message.starts_with(words)) {
+        return Some((*path).to_owned());
+    }
+    let has = |path: &str| path.split('.').try_fold(doc, |v, key| v.get(key)).is_some();
+    let text = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).map(str::to_owned);
+    let number = |v: &Value, key: &str| v.get(key).and_then(Value::as_u64);
+    // The first entry of a list that `bad` objects to: `mounts[1].mode`.
+    let item = |list: &str, leaf: &str, bad: &dyn Fn(&Value) -> bool| {
+        let at = doc.get(list)?.as_sequence()?.iter().position(bad)?;
+        Some(format!("{list}[{at}]{leaf}"))
+    };
+    if message.starts_with("use a lowercase sandbox name") {
+        let invalid = |key: &str| text(doc, key).is_some_and(|v| store::valid(&v).is_err());
+        let other = if kind == FileKind::Sandbox { "profile" } else { "extends" };
+        return ["name", other].into_iter().find(|key| invalid(key)).map(str::to_owned);
+    }
+    if message.starts_with("runtime.disposableJobs and runtime.toolsInside") {
+        return ["runtime.disposableJobs", "runtime.toolsInside"].into_iter().find(|p| has(p)).map(str::to_owned);
+    }
+    if message.starts_with("mount mode must be") {
+        return item("mounts", ".mode", &|m| text(m, "mode").is_some_and(|mode| profiles::writable(&mode).is_none()));
+    }
+    if message.starts_with("only TCP can be published") {
+        return item("publish", ".protocol", &|p| text(p, "protocol").is_some_and(|p| p != "tcp"));
+    }
+    if message.starts_with("port zero is not allowed") {
+        return item("publish", "", &|p| number(p, "host") == Some(0) || number(p, "guest") == Some(0));
+    }
+    if let Some(port) = message.strip_prefix("duplicate host port ") {
+        let port: u64 = port.trim().parse().ok()?;
+        // Reported at the second mapping, the one that has to change.
+        let seen = std::cell::Cell::new(false);
+        return item("publish", ".host", &|p| {
+            let same = number(p, "host") == Some(port);
+            let late = same && seen.get();
+            seen.set(seen.get() || same);
+            late
+        });
+    }
+    if message.starts_with("idle pause must precede") || message.starts_with("idle timeouts must be positive") {
+        return Some(if has("idle") { "idle" } else { "lifecycle" }.to_owned());
+    }
+    if message.starts_with("expected a non-empty command argument list") {
+        return Some(if has("runtime.command") { "runtime.command" } else { "build.commands" }.to_owned());
+    }
+    if message.starts_with("invalid package name") {
+        let odd = |key: &str| {
+            let names = doc.get("build").and_then(|b| b.get(key)).and_then(Value::as_sequence);
+            names.is_some_and(|l| l.iter().filter_map(Value::as_str).any(|s| s.is_empty() || s.starts_with('-') || s.contains(char::is_whitespace)))
+        };
+        return ["packages", "npm"].into_iter().find(|key| odd(key)).map(|key| format!("build.{key}"));
+    }
+    None
+}
+
 fn parse(text: &str, report: &mut Report) -> Option<Value> {
     if text.len() > MAX_BYTES {
         report.error("too-large", "", "the file exceeds 1 MiB");
@@ -227,7 +307,9 @@ pub fn check(text: &str) -> Checked {
             }
             if !report.has_errors() {
                 if let Err(e) = profiles::check_offline(kind.name(), doc.clone()) {
-                    report.error("invalid", "", format!("{e:#}"));
+                    let message = format!("{e:#}");
+                    let path = place_fault(kind, &doc, &message).unwrap_or_default();
+                    report.error("invalid", &path, message);
                 }
             }
         }
@@ -625,6 +707,34 @@ mod tests {
         assert_eq!(d.code, "policy");
         assert!(d.message.contains("protocol: http"), "{d:?}");
         assert!(d.line.is_some());
+    }
+
+    /// Where the first error of a sandbox that starts with `head` and goes on with `body` is: its code, path and line.
+    fn fault(head: &str, body: &str) -> (&'static str, String, Option<usize>) {
+        let text = format!("version: 1\nkind: Sandbox\n{head}{body}");
+        let found = check(&text).report;
+        let d = found.first_error().unwrap_or_else(|| panic!("no error in\n{text}"));
+        (d.code, d.path.clone(), d.line)
+    }
+
+    #[test]
+    fn mistakes_the_offline_checks_find_are_placed_at_their_field() {
+        let ok = "name: demo\nprofile: dev\n";
+        assert_eq!(fault("name: Web App\nprofile: dev\n", ""), ("invalid", "name".to_owned(), Some(3)));
+        assert_eq!(fault("name: demo\nprofile: Dev Tools\n", ""), ("invalid", "profile".to_owned(), Some(4)));
+        assert_eq!(fault(ok, "resources: {cpus: 99}\n"), ("invalid", "resources.cpus".to_owned(), Some(5)));
+        assert_eq!(fault(ok, "resources:\n  memory: 100MiB\n"), ("invalid", "resources.memory".to_owned(), Some(6)));
+        assert_eq!(fault(ok, "idle: {pause: 2h, stop: 15m}\n"), ("invalid", "idle".to_owned(), Some(5)));
+        assert_eq!(fault(ok, "idle: {pause: 15m}\nlifecycle: {stopAfter: 2h}\n"), ("invalid", "lifecycle".to_owned(), Some(6)));
+        assert_eq!(
+            fault(ok, "publish:\n  - {host: 8080, guest: 3000}\n  - {host: 8080, guest: 3001}\n"),
+            ("invalid", "publish[1].host".to_owned(), Some(7))
+        );
+        assert_eq!(fault(ok, "publishAuth: {8080: web-key}\n"), ("invalid", "publishAuth".to_owned(), Some(5)));
+        assert_eq!(fault(ok, "runtime: {liveMounts: read-only}\n"), ("invalid", "runtime.liveMounts".to_owned(), Some(5)));
+        let profile = check("version: 1\nkind: Profile\nname: tools\nextends: Dev Tools\n");
+        let d = profile.report.first_error().expect("an error");
+        assert_eq!((d.path.as_str(), d.line), ("extends", Some(4)));
     }
 
     #[test]

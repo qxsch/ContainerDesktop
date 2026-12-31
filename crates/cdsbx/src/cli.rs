@@ -34,7 +34,7 @@ struct Cli {
 enum Action {
     /// Check sandbox, profile and network YAML files without starting anything. Needs no runtime.
     Validate(check::ValidateArgs),
-    /// Rewrite retired spellings (mode: hybrid, brokered, firewall) to the current ones, keeping comments.
+    /// Rewrite retired spellings to the current ones, keeping comments: `mode: hybrid|brokered|firewall`, `ro` and `rw`, `dns: true|false` and `lifecycle`.
     Fmt(check::FmtArgs),
     /// Print the JSON Schema of a file kind, for editors and agents.
     Schema {
