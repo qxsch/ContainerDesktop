@@ -25,6 +25,8 @@ name: Release macOS
 #                    need not exist; it only sets the version.
 #   repeat a build   with "attach" on: builds the tag of an existing release again and replaces its files.
 #
+# "Prepare release" (prepare-release.yml) starts it for a draft, before anyone sees the release.
+#
 # To continue a run in which some jobs failed, use "Re-run failed jobs" on it instead; finished jobs are kept.
 #
 # With the Apple secrets set, the apps, the tools the full edition bundles, cdsbx and the disk images are signed with a
@@ -71,8 +73,34 @@ env:
   REF: ${{ (github.event_name == 'release' || inputs.attach) && format('refs/tags/{0}', github.event.release.tag_name || inputs.tag) || github.sha }}
 
 jobs:
+  # A release that "Prepare release" built has its files already when it is published.
+  check:
+    name: Files to build
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.files.outputs.build }}
+    steps:
+      - id: files
+        env:
+          EVENT: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          WANTED: '(-macos-(x64|arm64)-(ui|full)\.dmg|^cdsbx-.*-macos-arm64\.tar\.gz)$'
+          COUNT: 5
+        run: |
+          set -euo pipefail
+          build=true
+          if [ "$EVENT" = release ]; then
+            found=$(gh release view "$TAG" --json assets --jq '.assets[] | select(.state == "uploaded") | .name' | grep -cE -e "$WANTED" || true)
+            echo "$found of $COUNT files are attached"
+            if [ "$found" = "$COUNT" ]; then build=false; fi
+          fi
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+
   ui:
     name: Shared UI
+    needs: check
+    if: ${{ needs.check.outputs.build == 'true' }}
     uses: ./.github/workflows/build-ui.yml
     with:
       tag: ${{ github.event.release.tag_name || inputs.tag }}
@@ -81,7 +109,8 @@ jobs:
   # The Linux side of cdsbx: GitHub's Macs cannot run the VM that would build it.
   linux:
     name: Linux parts of cdsbx
-    if: ${{ inputs.processor != 'x64' }}
+    needs: check
+    if: ${{ needs.check.outputs.build == 'true' && inputs.processor != 'x64' }}
     permissions:
       contents: read
       actions: read
@@ -93,7 +122,9 @@ jobs:
     name: macOS (${{ matrix.arch }})
     needs: [ui, linux]
     if: ${{ !cancelled() && needs.ui.result == 'success' }}
-    runs-on: ${{ matrix.arch == 'arm64' && 'macos-latest' || 'macos-15-intel' }}
+    # Apple silicon Macs are the scarce ones. When the first attempt got none, an Intel Mac builds for them: slower, but
+    # it is there within minutes.
+    runs-on: ${{ matrix.arch == 'arm64' && github.run_attempt == 1 && 'macos-latest' || 'macos-15-intel' }}
     strategy:
       fail-fast: false
       matrix:

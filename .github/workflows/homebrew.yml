@@ -2,9 +2,11 @@ name: homebrew
 
 # Updates the Homebrew tap to the Latest release, from the templates in macos/homebrew:
 #
-#   Casks/container-desktop.rb       brew install --cask qxsch/tap/container-desktop        (UI edition)
+#   Casks/container-desktop-ui.rb    brew install --cask qxsch/tap/container-desktop-ui     (UI edition)
 #   Casks/container-desktop-full.rb  brew install --cask qxsch/tap/container-desktop-full   (full edition)
 #   Formula/cdsbx.rb                 brew install qxsch/tap/cdsbx                           (Apple silicon)
+#
+# cask_renames.json moves copies installed under the UI edition's former name, container-desktop, to the new one.
 #
 # Run it after release-macos.yml has attached the macOS assets; a package whose assets are missing
 # is skipped. The tap is the repository variable HOMEBREW_TAP, by default qxsch/homebrew-tap (Homebrew finds
@@ -37,7 +39,8 @@ env:
 jobs:
   homebrew:
     name: Update the Homebrew tap
-    runs-on: macos-latest
+    # Homebrew checks packages for macOS on Linux too, where nobody waits for a runner.
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -80,6 +83,7 @@ jobs:
       - name: Check them with brew style and brew audit
         run: |
           set -euo pipefail
+          eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
           brew tap-new --no-git local/check > /dev/null
           check=$(brew --repository local/check)
           names=()
@@ -93,11 +97,13 @@ jobs:
           done
           brew trust local/check > /dev/null 2>&1 || true
           brew style "$check"
+          # Without a macOS version, brew on Linux asks for a package list that does not exist.
+          mac=(--os=tahoe --arch=arm)
           for name in ${names[@]+"${names[@]}"}; do
             if [ "${name%%:*}" = Casks ]; then
-              brew audit --strict --cask "local/check/${name#*:}"
+              brew audit --strict "${mac[@]}" --cask "local/check/${name#*:}"
             else
-              brew audit --strict --formula "local/check/${name#*:}"
+              brew audit --strict "${mac[@]}" --formula "local/check/${name#*:}"
             fi
           done
 
@@ -107,6 +113,7 @@ jobs:
           path: |
             tap/Casks
             tap/Formula
+            tap/cask_renames.json
           if-no-files-found: error
 
       - name: Push to the tap
@@ -116,7 +123,7 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
-          git add Casks Formula 2> /dev/null || git add -A
+          git add -A
           if git diff --cached --quiet; then
             echo "The tap is already at $VERSION"
             exit 0

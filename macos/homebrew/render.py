@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Writes the Homebrew tap's files for one release from the templates next to this script.
 
-    Casks/container-desktop.rb       the UI edition (ContainerDesktop-VERSION-macos-{arm64,x64}-ui.dmg)
+    Casks/container-desktop-ui.rb    the UI edition (ContainerDesktop-VERSION-macos-{arm64,x64}-ui.dmg)
     Casks/container-desktop-full.rb  the full edition (ContainerDesktop-VERSION-macos-{arm64,x64}-full.dmg)
     Formula/cdsbx.rb                 cdsbx for Apple silicon (cdsbx-VERSION-macos-arm64.tar.gz)
+    cask_renames.json                the UI edition's former name, so that installed copies move to the new one
 
 The checksums come from the release's NAME.sha256 assets ("<sha256>  NAME"), downloaded into CHECKSUMS. A package whose
 assets are missing is skipped with a message, so a release without cdsbx still updates the casks.
@@ -11,11 +12,13 @@ assets are missing is skipped with a message, so a release without cdsbx still u
 Usage: render.py --repo OWNER/REPO --tag TAG --version VERSION --checksums DIR --out TAP_DIR
 """
 import argparse
+import json
 import pathlib
 import re
 import sys
 
 HERE = pathlib.Path(__file__).resolve().parent
+CASK_RENAMES = {"container-desktop": "container-desktop-ui"}
 
 
 def checksums(folder):
@@ -44,7 +47,7 @@ def main():
     cask_tag = "v#{version}" if a.tag == f"v{a.version}" else a.tag
     v = a.version
     packages = [
-        ("container-desktop.rb", "Casks", cask_tag,
+        ("container-desktop-ui.rb", "Casks", cask_tag,
          {"ARM64": f"ContainerDesktop-{v}-macos-arm64-ui.dmg", "X64": f"ContainerDesktop-{v}-macos-x64-ui.dmg"}),
         ("container-desktop-full.rb", "Casks", cask_tag,
          {"ARM64": f"ContainerDesktop-{v}-macos-arm64-full.dmg", "X64": f"ContainerDesktop-{v}-macos-x64-full.dmg"}),
@@ -68,6 +71,11 @@ def main():
         target.write_text(text)
         print(f"wrote {folder}/{template} for {v}")
         written += 1
+    renames = {old: new for old, new in CASK_RENAMES.items() if (a.out / "Casks" / f"{new}.rb").exists()}
+    if renames:
+        for old in renames:
+            (a.out / "Casks" / f"{old}.rb").unlink(missing_ok=True)
+        (a.out / "cask_renames.json").write_text(json.dumps(renames, indent=2) + "\n")
     if written == 0:
         sys.exit("nothing to write: the release has none of the macOS assets")
 
