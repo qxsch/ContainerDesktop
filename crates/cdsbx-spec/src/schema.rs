@@ -14,7 +14,18 @@ pub enum Ty {
     /// A number of MiB, or text such as `512MiB` or `4GiB`.
     Size,
     Enum(&'static [&'static str]),
+    /// One of the words, or an older spelling of one as `(old, word)`. An old spelling still loads, with a
+    /// `deprecated-spelling` warning; `true` and `false` stand for the YAML booleans.
+    Words(&'static [&'static str], &'static [(&'static str, &'static str)]),
     Any,
+}
+
+/// Where the published JSON Schemas live, one per kind: `sandbox`, `profile` and `network`.
+pub const SCHEMA_URL: &str = "https://raw.githubusercontent.com/qxsch/ContainerDesktop/main/docs/schemas/";
+
+/// The address of a published schema, for `# yaml-language-server: $schema=...`.
+pub fn schema_url(kind: &str) -> String {
+    format!("{SCHEMA_URL}{kind}.schema.json")
 }
 
 #[derive(Clone, Copy)]
@@ -49,6 +60,12 @@ const FLAG: Node = Node::Scalar(Ty::Bool);
 const NUMBER: Node = Node::Scalar(Ty::Int);
 const ANY: Node = Node::Scalar(Ty::Any);
 const TEXTS: Node = Node::List(&TEXT);
+
+/// `dns:` in every mode that has it. The firewall mode took a boolean, which still loads.
+pub const DNS: Ty = Ty::Words(&["off", "policy", "open"], &[("false", "off"), ("true", "open")]);
+/// How a host folder is shared: `read-only` or `read-write`, formerly `ro` and `rw`.
+pub const ACCESS: [&str; 2] = ["read-only", "read-write"];
+const ACCESS_ALIASES: &[(&str, &str)] = &[("ro", "read-only"), ("rw", "read-write")];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -104,7 +121,7 @@ pub const NETWORK: &[Field] = &[
     field("domains", "For allowlist and denylist: the DNS names; `*.example.org` matches subdomains. With `rules`: names allowed over https.", Node::Many(&TEXT)),
     field("rules", "For `rules`: grants and denies, each an `allow:`, `deny:` or `call:`.", Node::List(&Node::Map(RULE))),
     field("default", "Retired: allowlist implies deny and denylist implies allow. In `rules`, use `allow: any`.", Node::Scalar(Ty::Enum(&["allow", "deny"]))),
-    field("dns", "For `rules`: off (default), policy (the broker answers from the rules) or open (the gateway resolves).", ANY),
+    field("dns", "For `rules`: off (default), policy (the broker answers from the rules) or open (Windows resolves, unfiltered). `false` and `true` are older spellings of off and open.", Node::Scalar(DNS)),
     field("transparent", "For `rules`: route all TCP through the broker without proxy settings; needs dns: policy.", FLAG),
     field("enforce", "For `rules`: `enforce` or `audit` (allow and log what would be denied).", Node::Scalar(Ty::Enum(&["enforce", "audit"]))),
     field("upstream", "For `rules`: how the host reaches the internet: direct or a named proxy.", TEXT),
@@ -136,15 +153,27 @@ const RUNTIME: &[Field] = &[
 ];
 
 const WORKSPACE: &[Field] = &[
-    required("source", "A folder on the host.", TEXT),
-    required("mode", "copy, clone, ro or rw.", Node::Scalar(Ty::Enum(&["copy", "clone", "ro", "rw"]))),
-    field("target", "Where it appears in the sandbox; defaults to /workspace.", TEXT),
+    required("source", "A folder on the host, relative to this file.", TEXT),
+    required("mode", "copy (tracked files, private), clone (copy plus Git history), read-only or read-write (the live folder).", Node::Scalar(Ty::Words(&["copy", "clone", "read-only", "read-write"], ACCESS_ALIASES))),
+    field("target", "Where it appears in the sandbox; always /workspace.", TEXT),
+];
+
+const MOUNT: &[Field] = &[
+    required("source", "A folder on the host, relative to this file.", TEXT),
+    required("target", "Where it appears in the sandbox: /workspace or a folder below /mnt.", TEXT),
+    required("mode", "read-only or read-write; the folder is shared live.", Node::Scalar(Ty::Words(&ACCESS, ACCESS_ALIASES))),
 ];
 
 const PUBLISH: &[Field] = &[
     required("host", "The port on the host.", NUMBER),
     required("guest", "The port in the sandbox.", NUMBER),
-    field("protocol", "tcp (default) or udp.", Node::Scalar(Ty::Enum(&["tcp", "udp"]))),
+    field("protocol", "tcp, the default and the only protocol that can be published.", Node::Scalar(Ty::Enum(&["tcp"]))),
+];
+
+/// `idle: {pause: 15m, stop: 2h}`.
+const IDLE_TIMERS: &[Field] = &[
+    field("pause", "Pause after this much idle time, such as 15m: the processes and memory stay, the CPUs stop.", TEXT),
+    field("stop", "Stop after this much idle time, such as 2h, counted from the last activity and including time paused. The private disk stays.", TEXT),
 ];
 
 const IDLE: &[Field] = &[
@@ -156,7 +185,7 @@ const IDLE: &[Field] = &[
 
 const LIFECYCLE: &[Field] = &[
     field("idle", "What to do when the sandbox is idle.", Node::Map(IDLE)),
-    field("stopAfter", "Stop after this much idle time (a duration such as 8h).", TEXT),
+    field("stopAfter", "Stop after this much idle time (a duration such as 8h); the same as `idle.stop`.", TEXT),
 ];
 
 const BUILD: &[Field] = &[
@@ -182,13 +211,14 @@ pub const SANDBOX: &[Field] = &[
     field("resources", "CPU, memory and disk.", Node::Map(RESOURCES)),
     field("runtime", "The command, user and working directory.", Node::Map(RUNTIME)),
     field("environment", "Environment variables.", Node::Dict(&TEXT)),
-    field("workspace", "The project folder.", Node::Map(WORKSPACE)),
-    field("mounts", "More folders.", Node::List(&Node::Map(WORKSPACE))),
+    field("workspace", "The project folder: a private copy or clone, or the live folder.", Node::Map(WORKSPACE)),
+    field("mounts", "More host folders, shared live.", Node::List(&Node::Map(MOUNT))),
     field("network", "What the sandbox can reach.", Node::Network),
     field("lockdown", "Refuse every grant: no network, mounts or published ports.", FLAG),
     field("publish", "Ports to publish on 127.0.0.1.", Node::List(&Node::Map(PUBLISH))),
     field("publishAuth", "Credential aliases for published ports, by host port.", Node::Dict(&TEXT)),
-    field("lifecycle", "When to pause or stop an idle sandbox.", Node::Map(LIFECYCLE)),
+    field("idle", "Pause or stop the sandbox when nothing has used it for a while: {pause: 15m, stop: 2h}.", Node::Map(IDLE_TIMERS)),
+    field("lifecycle", "Older spelling of `idle`; `cdsbx fmt --write` rewrites it.", Node::Map(LIFECYCLE)),
 ];
 
 pub const PROFILE: &[Field] = &[
@@ -317,8 +347,43 @@ fn check_scalar(ty: Ty, value: &Value, at: &str, report: &mut Report) {
             }
         }
         (Ty::Enum(allowed), _) => wrong(report, &format!("one of: {}", allowed.join(", "))),
+        (Ty::Words(words, _), Value::String(s)) if words.contains(&s.as_str()) => {}
+        (Ty::Words(words, aliases), Value::String(_) | Value::Bool(_)) => {
+            let (text, boolean) = match value {
+                Value::Bool(b) => (b.to_string(), true),
+                _ => (value.as_str().unwrap_or_default().to_owned(), false),
+            };
+            let alias = aliases
+                .iter()
+                .find(|(old, _)| *old == text && matches!(*old, "true" | "false") == boolean);
+            match alias {
+                Some((old, new)) => {
+                    report
+                        .warning("deprecated-spelling", at, format!("`{old}` is now written `{new}`"))
+                        .hint("`cdsbx fmt --write` rewrites the file");
+                }
+                None => {
+                    let d = report.error(
+                        "bad-value",
+                        at,
+                        format!("`{text}` is not valid here; use one of: {}", words.join(", ")),
+                    );
+                    if let Some(c) = closest(&text, words.iter().copied()) {
+                        d.hint(format!("did you mean `{c}`?"));
+                    }
+                }
+            }
+        }
+        (Ty::Words(words, _), _) => wrong(report, &format!("one of: {}", words.join(", "))),
     }
 }
+
+/// Keys that still load but have a newer spelling, per kind: `(key, what to write instead)`.
+const RENAMED: &[(Kind, &str, &str)] = &[(
+    Kind::Sandbox,
+    "lifecycle",
+    "`lifecycle` is now written `idle: {pause: 15m, stop: 2h}`",
+)];
 
 /// The keys and shapes of a `network:` block, before it is made canonical.
 pub fn check_network(value: &Value, at: &str, report: &mut Report) {
@@ -354,6 +419,11 @@ pub fn network_report(block: &Value, at: &str) -> Report {
 pub fn check(kind: Kind, doc: &Value) -> Report {
     let mut report = Report::default();
     check_map(fields(kind), doc, "", &mut report);
+    for (_, key, instead) in RENAMED.iter().filter(|(k, _, _)| *k == kind) {
+        if doc.get(key).is_some() {
+            report.warning("deprecated-key", key, *instead).hint("`cdsbx fmt --write` rewrites the file");
+        }
+    }
     report
 }
 
@@ -365,6 +435,15 @@ fn json_node(node: &Node) -> Json {
         Node::Scalar(Ty::Size) => json!({"type": ["integer", "string"]}),
         Node::Scalar(Ty::Any) => json!({}),
         Node::Scalar(Ty::Enum(values)) => json!({"enum": values}),
+        Node::Scalar(Ty::Words(words, aliases)) => {
+            let mut values: Vec<Json> = words.iter().map(|w| Json::from(*w)).collect();
+            values.extend(aliases.iter().map(|(old, _)| match *old {
+                "true" => Json::Bool(true),
+                "false" => Json::Bool(false),
+                other => Json::from(other),
+            }));
+            json!({"enum": values})
+        }
         Node::Map(fields) => json_object(fields),
         Node::List(item) => json!({"type": "array", "items": json_node(item)}),
         Node::Many(item) => {
@@ -398,8 +477,12 @@ pub fn json_schema(kind: Kind) -> Json {
     let mut schema = json_object(fields(kind));
     let object = schema.as_object_mut().expect("object");
     object.insert("$schema".into(), "https://json-schema.org/draft/2020-12/schema".into());
+    object.insert("$id".into(), schema_url(&kind.name().to_ascii_lowercase()).into());
     object.insert("title".into(), format!("cdsbx {}", kind.name()).into());
     object.insert("$defs".into(), json!({"network": json_object(NETWORK)}));
+    for (_, key, _) in RENAMED.iter().filter(|(k, _, _)| *k == kind) {
+        schema["properties"][*key]["deprecated"] = true.into();
+    }
     schema
 }
 
@@ -408,6 +491,7 @@ pub fn json_network_schema() -> Json {
     let mut schema = json_object(NETWORK);
     let object = schema.as_object_mut().expect("object");
     object.insert("$schema".into(), "https://json-schema.org/draft/2020-12/schema".into());
+    object.insert("$id".into(), schema_url("network").into());
     object.insert("title".into(), "cdsbx network".into());
     schema
 }
@@ -424,9 +508,45 @@ mod tests {
     fn a_good_sandbox_has_no_findings() {
         let report = check_text(
             Kind::Sandbox,
-            "version: 1\nkind: Sandbox\nname: demo\nprofile: dev\nresources: {cpus: 2, memory: 4GiB}\nnetwork:\n  mode: rules\n  rules:\n    - allow: https://api.github.com\nlifecycle:\n  idle: {pause: 30m}\n",
+            "version: 1\nkind: Sandbox\nname: demo\nprofile: dev\nresources: {cpus: 2, memory: 4GiB}\nnetwork:\n  mode: rules\n  rules:\n    - allow: https://api.github.com\nidle: {pause: 30m}\n",
         );
         assert!(report.items.is_empty(), "{report:?}");
+    }
+
+    #[test]
+    fn older_spellings_load_with_a_warning_and_typos_do_not() {
+        let report = check_text(
+            Kind::Sandbox,
+            "version: 1\nkind: Sandbox\nname: x\nprofile: dev\nworkspace: {source: ., mode: rw}\nmounts: [{source: d, target: /mnt/d, mode: ro}]\nnetwork: {mode: rules, dns: true}\nlifecycle: {stopAfter: 2h}\n",
+        );
+        let found: Vec<_> = report.items.iter().map(|d| (d.severity, d.code, d.path.as_str())).collect();
+        use crate::diag::Severity::Warning;
+        assert_eq!(
+            found,
+            [
+                (Warning, "deprecated-spelling", "workspace.mode"),
+                (Warning, "deprecated-spelling", "mounts[0].mode"),
+                (Warning, "deprecated-spelling", "network.dns"),
+                (Warning, "deprecated-key", "lifecycle"),
+            ]
+        );
+        assert!(report.items[2].message.contains("`true` is now written `open`"), "{report:?}");
+        let typo = check_text(Kind::Sandbox, "version: 1\nkind: Sandbox\nname: x\nprofile: dev\nworkspace: {source: ., mode: read-onyl}\nnetwork: {mode: rules, dns: 'true'}\n");
+        let found: Vec<_> = typo.items.iter().map(|d| (d.code, d.path.as_str(), d.hint.as_deref())).collect();
+        assert_eq!(
+            found,
+            [
+                ("bad-value", "workspace.mode", Some("did you mean `read-only`?")),
+                ("bad-value", "network.dns", None),
+            ]
+        );
+    }
+
+    #[test]
+    fn mounts_need_a_target() {
+        let report = check_text(Kind::Sandbox, "version: 1\nkind: Sandbox\nname: x\nprofile: dev\nmounts: [{source: d, mode: read-only}]\n");
+        assert_eq!(report.items[0].code, "missing-key");
+        assert_eq!(report.items[0].path, "mounts[0]");
     }
 
     #[test]
@@ -469,5 +589,22 @@ mod tests {
             .as_str()
             .is_some_and(|d| d.contains("https://")));
         assert_eq!(schema["required"], json!(["version", "kind", "name", "profile"]));
+        assert_eq!(schema["$id"], schema_url("sandbox"));
+        assert_eq!(schema["properties"]["lifecycle"]["deprecated"], true);
+        assert_eq!(schema["$defs"]["network"]["properties"]["dns"]["enum"], json!(["off", "policy", "open", false, true]));
+    }
+
+    /// The schemas that editors download are the ones `cdsbx schema` prints. To refresh them after changing a table:
+    /// `cdsbx schema sandbox > docs/schemas/sandbox.schema.json`, and the same for `profile` and `network`.
+    #[test]
+    fn the_published_schemas_are_current() {
+        for (file, published, current) in [
+            ("sandbox", include_str!("../../../docs/schemas/sandbox.schema.json"), json_schema(Kind::Sandbox)),
+            ("profile", include_str!("../../../docs/schemas/profile.schema.json"), json_schema(Kind::Profile)),
+            ("network", include_str!("../../../docs/schemas/network.schema.json"), json_network_schema()),
+        ] {
+            let published: Json = serde_json::from_str(published).unwrap();
+            assert!(published == current, "docs/schemas/{file}.schema.json is stale; regenerate it with `cdsbx schema {file}`");
+        }
     }
 }

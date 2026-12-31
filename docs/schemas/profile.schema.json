@@ -1,0 +1,515 @@
+{
+  "$defs": {
+    "network": {
+      "additionalProperties": false,
+      "properties": {
+        "auditLog": {
+          "description": "For `rules`: write the SIEM audit log.",
+          "type": "boolean"
+        },
+        "auth": {
+          "description": "For `rules`: how the broker signs in to an authenticating upstream proxy as the signed-in user: negotiate (Kerberos, preferred) or ntlm (Windows over IPsec only). No secret is stored.",
+          "enum": [
+            "negotiate",
+            "ntlm"
+          ]
+        },
+        "default": {
+          "description": "Retired: allowlist implies deny and denylist implies allow. In `rules`, use `allow: any`.",
+          "enum": [
+            "allow",
+            "deny"
+          ]
+        },
+        "dns": {
+          "description": "For `rules`: off (default), policy (the broker answers from the rules) or open (Windows resolves, unfiltered). `false` and `true` are older spellings of off and open.",
+          "enum": [
+            "off",
+            "policy",
+            "open",
+            false,
+            true
+          ]
+        },
+        "domains": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          ],
+          "description": "For allowlist and denylist: the DNS names; `*.example.org` matches subdomains. With `rules`: names allowed over https."
+        },
+        "enforce": {
+          "description": "For `rules`: `enforce` or `audit` (allow and log what would be denied).",
+          "enum": [
+            "enforce",
+            "audit"
+          ]
+        },
+        "enterpriseRoots": {
+          "description": "For `rules`: trust the Windows enterprise roots when inspecting.",
+          "type": "boolean"
+        },
+        "logging": {
+          "description": "Retired: per-connection logging for brokered."
+        },
+        "mode": {
+          "description": "none (no network), allowlist, denylist, or rules (everything else).",
+          "enum": [
+            "none",
+            "allowlist",
+            "denylist",
+            "rules",
+            "advanced",
+            "hybrid",
+            "brokered",
+            "firewall",
+            "services"
+          ]
+        },
+        "presets": {
+          "description": "Not supported; list each required endpoint."
+        },
+        "quic": {
+          "description": "For `rules`: must be `block`.",
+          "type": "string"
+        },
+        "rules": {
+          "description": "For `rules`: grants and denies, each an `allow:`, `deny:` or `call:`.",
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "description": "Long form of `allow`/`deny`: allow or deny.",
+                "enum": [
+                  "allow",
+                  "deny"
+                ]
+              },
+              "allow": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                ],
+                "description": "Let the sandbox reach this. A URL such as https://api.example.org or tcp://10.0.0.5:5432, a list of them, or `any` for every address."
+              },
+              "as": {
+                "description": "With `call`: the name of the call; the sandbox gets CDSBX_NAME_URL.",
+                "type": "string"
+              },
+              "bearer": {
+                "description": "With `call`: the credential alias whose token the host sends.",
+                "type": "string"
+              },
+              "call": {
+                "description": "A fixed request the host performs for the sandbox: `POST https://api.example.org/v1/run`. The sandbox never sees the credential.",
+                "type": "string"
+              },
+              "content": {
+                "description": "Content rules for inspected https."
+              },
+              "deny": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                ],
+                "description": "Block this, even if another rule allows it. Same forms as `allow`."
+              },
+              "destinations": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                ],
+                "description": "Long form: IP addresses or CIDR networks, or `any` for every address."
+              },
+              "domains": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                ],
+                "description": "Long form: DNS names, `*.example.org` or `$set` references."
+              },
+              "except": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                ],
+                "description": "Networks carved out of `destinations`."
+              },
+              "expires": {
+                "description": "A date (UTC) or RFC 3339 time after which the grant stops applying.",
+                "type": "string"
+              },
+              "git": {
+                "description": "Git operation rules for inspected https."
+              },
+              "headers": {
+                "description": "Header rules for inspected https."
+              },
+              "host": {
+                "description": "Long form of `tcp://host.cdsbx.internal:PORT`.",
+                "type": "boolean"
+              },
+              "inject": {
+                "description": "Credentials the host adds to inspected requests."
+              },
+              "inspect": {
+                "description": "Terminate TLS on the host to apply `headers`, `git`, `inject` and `content`.",
+                "type": "boolean"
+              },
+              "limits": {
+                "description": "requestsPerMinute, bytesPerSecond, uploadBytes for this grant."
+              },
+              "methods": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                ],
+                "description": "HTTP methods, for http rules and inspected https."
+              },
+              "name": {
+                "description": "A label for logs and `cdsbx network explain`.",
+                "type": "string"
+              },
+              "paths": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                ],
+                "description": "URL path patterns, for http rules and inspected https."
+              },
+              "peers": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                ],
+                "description": "Long form of `tcp://NAME.peer.cdsbx.internal:PORT`."
+              },
+              "ports": {
+                "anyOf": [
+                  {},
+                  {
+                    "items": {},
+                    "type": "array"
+                  }
+                ],
+                "description": "Ports or ranges: 443, \"8000-8100\"."
+              },
+              "private": {
+                "description": "Allow private networks listed in `destinations`.",
+                "type": "boolean"
+              },
+              "protocol": {
+                "description": "Long form: https, http, tcp, udp, icmp or any.",
+                "enum": [
+                  "https",
+                  "http",
+                  "tcp",
+                  "udp",
+                  "icmp",
+                  "any"
+                ]
+              }
+            },
+            "required": [],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "services": {
+          "description": "Retired: write `call:` rules.",
+          "items": {},
+          "type": "array"
+        },
+        "sets": {
+          "additionalProperties": {},
+          "description": "Named lists of domains or networks to reference as `$name`.",
+          "type": "object"
+        },
+        "tests": {
+          "description": "Assertions that `validate` runs: {request: 'https://a.org/', expect: allow}.",
+          "items": {},
+          "type": "array"
+        },
+        "transparent": {
+          "description": "For `rules`: route all TCP through the broker without proxy settings; needs dns: policy.",
+          "type": "boolean"
+        },
+        "upstream": {
+          "description": "For `rules`: how the host reaches the internet: direct or a named proxy.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "mode"
+      ],
+      "type": "object"
+    }
+  },
+  "$id": "https://raw.githubusercontent.com/qxsch/ContainerDesktop/main/docs/schemas/profile.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "build": {
+      "additionalProperties": false,
+      "description": "How the image is built.",
+      "properties": {
+        "commands": {
+          "description": "Commands to run, each a list.",
+          "items": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "environment": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Variables for the build.",
+          "type": "object"
+        },
+        "network": {
+          "$ref": "#/$defs/network",
+          "description": "The network while the profile is built."
+        },
+        "npm": {
+          "description": "npm packages to install globally.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "packages": {
+          "description": "Alpine packages to install.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
+    "description": {
+      "description": "What the profile is for.",
+      "type": "string"
+    },
+    "environment": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "description": "Environment variables.",
+      "type": "object"
+    },
+    "extends": {
+      "description": "The profile to build on: base, dev, docker or one you built.",
+      "type": "string"
+    },
+    "kind": {
+      "description": "Profile.",
+      "enum": [
+        "Profile"
+      ]
+    },
+    "lockdown": {
+      "description": "Refuse every grant.",
+      "type": "boolean"
+    },
+    "mcpServers": {
+      "additionalProperties": {
+        "additionalProperties": false,
+        "properties": {
+          "args": {
+            "description": "Its arguments.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "command": {
+            "description": "The program to start.",
+            "type": "string"
+          },
+          "description": {
+            "description": "What the server offers.",
+            "type": "string"
+          },
+          "env": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Its environment.",
+            "type": "object"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "description": "MCP servers inside the sandbox.",
+      "type": "object"
+    },
+    "name": {
+      "description": "The profile name.",
+      "type": "string"
+    },
+    "network": {
+      "$ref": "#/$defs/network",
+      "description": "The network sandboxes of this profile are limited to."
+    },
+    "requiredHttps": {
+      "description": "Domains the profile needs over https.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "resources": {
+      "additionalProperties": false,
+      "description": "CPU, memory and disk.",
+      "properties": {
+        "cpus": {
+          "description": "Virtual CPUs, 1 to 64.",
+          "type": "integer"
+        },
+        "disk": {
+          "description": "Disk: 20480 (MiB) or 20GiB.",
+          "type": [
+            "integer",
+            "string"
+          ]
+        },
+        "memory": {
+          "description": "Memory: 4096 (MiB) or 4GiB.",
+          "type": [
+            "integer",
+            "string"
+          ]
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
+    "runtime": {
+      "additionalProperties": false,
+      "description": "The command, user and working directory.",
+      "properties": {
+        "agent": {
+          "description": "Display name of the agent the command launches.",
+          "type": "string"
+        },
+        "command": {
+          "description": "The command that starts the sandbox, as a list.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "disposableJobs": {
+          "description": "Profiles: may a paired agent start disposable jobs.",
+          "type": "boolean"
+        },
+        "liveMounts": {
+          "description": "Profiles: may agents use live host mounts: deny, read-only, read-write.",
+          "enum": [
+            "deny",
+            "read-only",
+            "read-write"
+          ]
+        },
+        "toolsInside": {
+          "description": "Profiles: may an outside agent take over this sandbox.",
+          "type": "boolean"
+        },
+        "user": {
+          "description": "user or root.",
+          "enum": [
+            "user",
+            "root"
+          ]
+        },
+        "workdir": {
+          "description": "An absolute Linux directory.",
+          "type": "string"
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
+    "version": {
+      "description": "Always 1.",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "version",
+    "kind",
+    "name"
+  ],
+  "title": "cdsbx Profile",
+  "type": "object"
+}

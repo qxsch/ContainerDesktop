@@ -273,6 +273,26 @@ pub fn canonicalize(value: &mut Value, at: &str) -> Report {
     if let Some(domains) = map.get_mut("domains") {
         listed(domains);
     }
+    // `dns` is off, policy or open everywhere. Rules mode reads those words; the firewall mode reads a boolean.
+    let firewall = matches!(&mode, Some(Value::String(m)) if m == "firewall");
+    let dns = match map.get("dns") {
+        Some(Value::Bool(on)) if rules_mode => Some(Value::from(if *on { "open" } else { "off" })),
+        Some(Value::String(word)) if firewall => match word.as_str() {
+            "open" => Some(Value::Bool(true)),
+            "off" => Some(Value::Bool(false)),
+            "policy" => {
+                report
+                    .error("dns-policy", &format!("{at}.dns"), "`dns: policy` needs `mode: rules`: only the broker can answer from the rules")
+                    .hint("`cdsbx fmt --write` rewrites a firewall policy to `mode: rules`");
+                None
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some(dns) = dns {
+        map.insert("dns".into(), dns);
+    }
     if rules_mode && map.get("default").and_then(Value::as_str) == Some("allow") {
         report
             .error("default-allow", &format!("{at}.default"), "rules mode denies everything that no rule allows; `default: allow` does not exist here")
@@ -422,6 +442,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(value, expected);
+    }
+
+    #[test]
+    fn dns_is_off_policy_or_open_in_every_mode() {
+        same("mode: rules\ndns: true", "mode: hybrid\ndns: open");
+        same("mode: rules\ndns: false", "mode: hybrid\ndns: off");
+        let (value, _) = canonical("mode: firewall\ndns: open");
+        assert_eq!(value["dns"], Value::Bool(true));
+        let (value, _) = canonical("mode: firewall\ndns: off");
+        assert_eq!(value["dns"], Value::Bool(false));
+        let (_, report) = canonical("mode: firewall\ndns: policy");
+        assert_eq!(report.first_error().map(|d| d.code), Some("dns-policy"));
     }
 
     #[test]
