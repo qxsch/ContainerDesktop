@@ -9,6 +9,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub mod explain;
+pub mod schema;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Resources {
@@ -159,14 +162,23 @@ impl Config {
                 self.workspace = Some(path);
                 self.git_clone = mode == "clone";
             }
-            "ro" | "rw" => self.mounts.push(Mount {
+            _ => self.mounts.push(Mount {
                 host: path,
                 guest: "/workspace".into(),
-                writable: mode == "rw",
+                writable: writable(mode)
+                    .context("workspace mode must be copy, clone, read-only or read-write")?,
             }),
-            _ => bail!("workspace mode must be copy, clone, ro or rw"),
         }
         Ok(())
+    }
+}
+
+/// Whether a live folder is shared `read-write`, from `read-only` or `read-write` (formerly `ro` and `rw`).
+pub fn writable(access: &str) -> Option<bool> {
+    match access {
+        "read-only" | "ro" => Some(false),
+        "read-write" | "rw" => Some(true),
+        _ => None,
     }
 }
 
@@ -377,6 +389,18 @@ impl Lifecycle {
     }
 }
 
+/// Format the same timers that planning would apply, including legacy `after` and `stopAfter`.
+pub(crate) fn legacy_idle(value: &serde_yaml::Value) -> Result<serde_yaml::Value> {
+    let (pause, stop) = serde_yaml::from_value::<Lifecycle>(value.clone())?.timers()?;
+    let mut idle = serde_yaml::Mapping::new();
+    for (key, seconds) in [("pause", pause), ("stop", stop)] {
+        if let Some(n) = seconds {
+            idle.insert(key.into(), explain::duration(n).into());
+        }
+    }
+    Ok(serde_yaml::Value::Mapping(idle))
+}
+
 pub fn seconds(text: &str) -> Result<u64> {
     let scale = match text.as_bytes().last() {
         Some(b's') => 1,
@@ -390,6 +414,20 @@ pub fn seconds(text: &str) -> Result<u64> {
         .checked_mul(scale)
         .filter(|n| *n > 0)
         .context("invalid duration")
+}
+
+/// `idle: {pause: 15m, stop: 2h}`: how long the sandbox may go unused before it is paused or stopped.
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct IdleTimers {
+    pause: Option<String>,
+    stop: Option<String>,
+}
+
+fn duration(text: &Option<String>, at: &str) -> Result<Option<u64>> {
+    text.as_deref()
+        .map(|t| seconds(t).with_context(|| format!("{at}: {t:?}")))
+        .transpose()
 }
 
 #[derive(Deserialize)]
@@ -420,8 +458,46 @@ struct Project {
         deserialize_with = "crate::ports::auth_map"
     )]
     publish_auth: BTreeMap<u16, String>,
-    #[serde(default)]
-    lifecycle: Lifecycle,
+    idle: Option<IdleTimers>,
+    /// The older spelling of `idle`.
+    lifecycle: Option<Lifecycle>,
+}
+
+impl Project {
+    /// The pause and stop timers in seconds, from `idle:` or the older `lifecycle:`.
+    fn timers(&self) -> Result<(Option<u64>, Option<u64>)> {
+        match (&self.idle, &self.lifecycle) {
+            (Some(_), Some(_)) => {
+                bail!("write idle: {{pause, stop}} alone; lifecycle: is its older spelling")
+            }
+            (Some(idle), None) => Ok((
+                duration(&idle.pause, "idle.pause")?,
+                duration(&idle.stop, "idle.stop")?,
+            )),
+            (None, Some(lifecycle)) => lifecycle.timers(),
+            (None, None) => Ok((None, None)),
+        }
+    }
+    fn workspace(&self) -> Result<()> {
+        if let Some(workspace) = &self.workspace {
+            ensure!(
+                workspace.target.as_deref().is_none_or(|t| t == "/workspace"),
+                "workspace target must be /workspace"
+            );
+            ensure!(
+                matches!(workspace.mode.as_str(), "copy" | "clone")
+                    || writable(&workspace.mode).is_some(),
+                "workspace mode must be copy, clone, read-only or read-write"
+            );
+        }
+        for mount in &self.mounts {
+            ensure!(
+                writable(&mount.mode).is_some(),
+                "mount mode must be read-only or read-write"
+            );
+        }
+        Ok(())
+    }
 }
 
 fn network<'de, D: serde::Deserializer<'de>>(
@@ -462,6 +538,7 @@ fn builtin(name: &str) -> Option<Profile> {
         .find(|p| p.name() == name)
 }
 
+/// A profile to edit: the usual options are there as comments, and the file validates with or without them.
 pub fn profile_example(name: &str, parent: &str) -> Result<String> {
     store::valid(name)?;
     store::valid(parent)?;
@@ -469,7 +546,40 @@ pub fn profile_example(name: &str, parent: &str) -> Result<String> {
         builtin(name).is_none() && name != parent,
         "choose a new profile name"
     );
-    Ok(format!("version: 1\nkind: Profile\nname: '{name}'\nextends: '{parent}'\nruntime:\n  command: [/bin/sh, -i]\n# requiredHttps: [api.example.org]"))
+    let schema = cdsbx_spec::schema::schema_url("profile");
+    Ok(format!(
+        "# yaml-language-server: $schema={schema}\n\
+# A cdsbx profile: an image to build once and start sandboxes from. Remove the `# ` before an option to use it.\n\
+# Check it with `cdsbx validate FILE`, review it with `cdsbx profile plan FILE`, build it with `cdsbx profile build FILE`.\n\
+version: 1\n\
+kind: Profile\n\
+name: {name}\n\
+extends: {parent}\n\
+# description: What this profile is for\n\
+# resources: {{cpus: 2, memory: 4GiB, disk: 16GiB}}\n\
+# build:\n\
+#   packages: [git, curl]\n\
+#   npm: ['@scope/tool']\n\
+#   commands: [[/bin/sh, -ec, 'echo built > /etc/motd']]\n\
+#   network:\n\
+#     mode: allowlist\n\
+#     domains: [dl-cdn.alpinelinux.org, registry.npmjs.org]\n\
+runtime:\n\
+\x20 command: [/bin/sh, -i]\n\
+\x20 # agent: My agent\n\
+\x20 # user: user\n\
+\x20 # workdir: /workspace\n\
+\x20 # liveMounts: read-only\n\
+# environment: {{EXAMPLE: value}}\n\
+# requiredHttps: [api.example.org]\n\
+# network:\n\
+#   mode: rules\n\
+#   rules:\n\
+#     - allow: https://api.example.org\n\
+# mcpServers:\n\
+#   files: {{command: mcp-server-filesystem, args: [/workspace]}}\n\
+# lockdown: true\n"
+    ))
 }
 
 fn read_yaml<T: DeserializeOwned>(path: &Path) -> Result<T> {
@@ -513,23 +623,11 @@ pub(crate) fn check_offline(kind: &str, value: serde_yaml::Value) -> Result<()> 
                 project.runtime.disposable_jobs.is_none() && project.runtime.tools_inside.is_none(),
                 "runtime.disposableJobs and runtime.toolsInside can only be set in a profile"
             );
+            (config.idle_pause_secs, config.idle_stop_secs) = project.timers()?;
+            project.workspace()?;
             config.resources.overlay(project.resources);
             project.runtime.apply(&mut config)?;
-            if let Some(workspace) = &project.workspace {
-                ensure!(
-                    workspace.target.as_deref().is_none_or(|t| t == "/workspace"),
-                    "workspace target must be /workspace"
-                );
-                ensure!(
-                    matches!(workspace.mode.as_str(), "copy" | "clone" | "ro" | "rw"),
-                    "workspace mode must be copy, clone, ro or rw"
-                );
-            }
             for mount in &project.mounts {
-                ensure!(
-                    matches!(mount.mode.as_str(), "ro" | "rw"),
-                    "mount mode must be ro or rw"
-                );
                 ensure!(mount.target.is_some(), "missing mount target");
             }
             for port in &project.publish {
@@ -545,7 +643,6 @@ pub(crate) fn check_offline(kind: &str, value: serde_yaml::Value) -> Result<()> 
             for (host, alias) in project.publish_auth {
                 config.add_publish_auth(host, alias)?;
             }
-            project.lifecycle.timers()?;
             config.check_grants()
         }
         "Profile" => {
@@ -706,6 +803,14 @@ impl Host {
                 ..Config::default()
             });
         }
+        if !self.profile_file(name)?.try_exists()? {
+            let names = self.profile_names()?;
+            let mut message = format!("profile `{name}` is not installed; available: {}", names.join(", "));
+            if let Some(near) = cdsbx_spec::closest(name, names.iter().map(String::as_str)) {
+                message.push_str(&format!(". Did you mean `{near}`?"));
+            }
+            bail!("{message}. Build a profile with `cdsbx profile build FILE`");
+        }
         let record = self.registered(name)?;
         let mut config = record.plan.config;
         config.image = record.image;
@@ -813,7 +918,7 @@ impl Host {
         self.validate(&mut builder)?;
         let runtime_sha256 = format!(
             "{:x}",
-            Sha256::digest(fs::read(self.pack.join("runtime.json"))?)
+            Sha256::digest(fs::read(self.pack.join("runtime.json")).with_context(|| self.missing_pack())?)
         );
         Ok(BuildPlan {
             source,
@@ -886,6 +991,8 @@ impl Host {
             project.runtime.disposable_jobs.is_none() && project.runtime.tools_inside.is_none(),
             "runtime.disposableJobs and runtime.toolsInside can only be set in a profile"
         );
+        let (pause, stop) = project.timers()?;
+        project.workspace()?;
         let mut config = self.profile(&project.profile)?;
         config.project = Some(path);
         config.resources.overlay(project.resources);
@@ -896,24 +1003,13 @@ impl Host {
             config.restrict_network(Policy::from_yaml(network)?)?;
         }
         if let Some(workspace) = project.workspace {
-            ensure!(
-                workspace
-                    .target
-                    .as_deref()
-                    .is_none_or(|t| t == "/workspace"),
-                "workspace target must be /workspace"
-            );
             config.workspace_mode(base.join(workspace.source), &workspace.mode)?;
         }
         for mount in project.mounts {
-            ensure!(
-                matches!(mount.mode.as_str(), "ro" | "rw"),
-                "mount mode must be ro or rw"
-            );
             config.mounts.push(Mount {
                 host: base.join(mount.source),
                 guest: mount.target.context("missing mount target")?,
-                writable: mount.mode == "rw",
+                writable: writable(&mount.mode) == Some(true),
             });
         }
         for port in project.publish {
@@ -929,7 +1025,6 @@ impl Host {
         for (host, alias) in project.publish_auth {
             config.add_publish_auth(host, alias)?;
         }
-        let (pause, stop) = project.lifecycle.timers()?;
         config.idle_pause_secs = pause.or(config.idle_pause_secs);
         config.idle_stop_secs = stop.or(config.idle_stop_secs);
         self.validate(&mut config)?;

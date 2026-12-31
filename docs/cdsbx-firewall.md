@@ -11,7 +11,7 @@ The built-in profiles start offline. Use [rules mode](#rules-mode) to combine na
 | `denylist` | Windows broker | HTTPS 443 to public DNS names except listed ones | Yes | Yes |
 | `rules` | OpenVMM **and** a per-VM Windows broker | Independent IP and name rules, policy DNS, optional transparent TCP and scoped HTTPS inspection, and `call` rules for single HTTPS operations | Restart required | Broker only |
 
-`rules` replaces the former `hybrid`, `brokered`, `firewall` and `services` modes. Files that use them still load, with a warning from `cdsbx validate`, and `cdsbx fmt --write` rewrites the mode. See [migrating](cdsbx-yaml.md#migrating-from-the-retired-modes). The sections below describe how the two enforcement paths of rules mode behave, which also explains the retired modes.
+`rules` replaces the former `hybrid`, `brokered`, `firewall` and `services` modes. Files that use them still load. `cdsbx fmt --write` can rename the first three; convert `services` to `call:` rules by hand. See [migrating](cdsbx-yaml.md#migrating-from-the-retired-modes). The sections below describe how the two enforcement paths of rules mode behave, which also explains the retired modes.
 
 NVX cannot combine its proxy-only adapter with native egress rules. Rules mode instead uses a default-deny native adapter and opens **one** gateway TCP port for that VM's broker. The broker checks the Windows TCP connection owner against the launched OpenVMM worker. Guest DNS and routing helpers improve compatibility; they do not authorize egress.
 
@@ -76,6 +76,8 @@ Rules mode requires at least one grant; everything no rule allows is blocked. Th
 | `off` (default) | No gateway resolver. Use the proxy for names and literals for direct rules. |
 | `policy` | Guest UDP/TCP resolver on `10.0.0.53`. Only names covered by broker grants can resolve. Real IPv4 answers alone do not open a native route. |
 | `open` | Unfiltered Windows-backed DNS on `10.0.0.1:53`. Queries can disclose data independently of connection rules. |
+
+`dns: true` and `dns: false` are older spellings of `open` and `off`. They still load, with a warning from `cdsbx validate`, and `cdsbx fmt --write` rewrites them.
 
 `transparent: true` requires `policy` and selects it when `dns` is omitted. Apps and Docker bridge containers can use ordinary DNS and TCP without proxy variables: the guest gets synthetic addresses in `198.18.0.0/15` and routes those streams through the broker. This does not intercept literal IPs, external resolvers, IPv6 or UDP. DNS eligibility uses representative requests, not arbitrary path generation; use explicit proxy requests for narrow HTTP policies. See [guest networking and trust](cdsbx-guest-network.md).
 

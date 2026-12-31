@@ -141,6 +141,29 @@ fn parse(text: &str, report: &mut Report) -> Option<Value> {
     }
 }
 
+/// Keys that only a sandbox or a profile has: a file with one of them and no `kind` forgot its `kind`.
+fn looks_like_a_sandbox(doc: &Value) -> bool {
+    schema::SANDBOX
+        .iter()
+        .chain(schema::PROFILE)
+        .filter(|f| !matches!(f.name, "version" | "kind" | "network"))
+        .any(|f| doc.get(f.name).is_some())
+}
+
+/// The kind that a file without `kind` was meant to be, when only one of them has its keys.
+fn guess_kind(doc: &Value) -> Option<Kind> {
+    let has = |fields: &[schema::Field]| fields.iter().any(|f| doc.get(f.name).is_some() && !shared(f.name));
+    match (has(schema::SANDBOX), has(schema::PROFILE)) {
+        (true, false) => Some(Kind::Sandbox),
+        (false, true) => Some(Kind::Profile),
+        _ => None,
+    }
+}
+
+fn shared(key: &str) -> bool {
+    schema::SANDBOX.iter().any(|f| f.name == key) && schema::PROFILE.iter().any(|f| f.name == key)
+}
+
 /// Check the text of a sandbox, a profile or a network policy.
 pub fn check(text: &str) -> Checked {
     let mut report = Report::default();
@@ -163,7 +186,19 @@ pub fn check(text: &str) -> Checked {
             report.error("unknown-kind", "kind", "kind is Sandbox or Profile");
             None
         }
-        None if doc.get("mode").is_some() || doc.get("network").is_some() => Some(FileKind::Network),
+        None if doc.get("mode").is_some() || (doc.get("network").is_some() && !looks_like_a_sandbox(&doc)) => {
+            Some(FileKind::Network)
+        }
+        None if looks_like_a_sandbox(&doc) => {
+            let guess = guess_kind(&doc);
+            report
+                .error("missing-kind", "", "this file has no `kind`")
+                .hint(match guess {
+                    Some(kind) => format!("add `kind: {}` after `version: 1`", kind.name()),
+                    None => "add `kind: Sandbox` for a sandbox or `kind: Profile` for a profile, after `version: 1`".to_owned(),
+                });
+            None
+        }
         None => {
             report
                 .error("unknown-file", "", "this is neither a sandbox, a profile nor a network policy")
@@ -236,18 +271,19 @@ pub struct Upgraded {
     pub blocked: Option<Report>,
 }
 
-const RETIRED: [&str; 4] = ["hybrid", "advanced", "brokered", "firewall"];
-
 fn is_boundary_before(line: &str, at: usize) -> bool {
     at == 0 || line[..at].ends_with(|c: char| c.is_whitespace() || c == '{' || c == ',')
 }
 
 /// Replace `key: old` by `key: new` wherever it stands as a YAML key in a block or flow line.
-fn replace_value(line: &str, key: &str, olds: &[&str], new: &str) -> Option<String> {
+fn replace_value(line: &str, key: &str, old: &str, new: &str) -> Option<String> {
     let needle = format!("{key}:");
     let mut from = 0;
     while let Some(found) = line[from..].find(&needle) {
         let start = from + found;
+        if line[..start].contains('#') {
+            return None;
+        }
         from = start + needle.len();
         if !is_boundary_before(line, start) {
             continue;
@@ -256,9 +292,12 @@ fn replace_value(line: &str, key: &str, olds: &[&str], new: &str) -> Option<Stri
         let value = rest.trim_start();
         let value_start = from + (rest.len() - value.len());
         let word_end = value
-            .find(|c: char| c.is_whitespace() || matches!(c, ',' | '}' | '#'))
+            .find(|c: char| c.is_whitespace() || matches!(c, ',' | '}' | ']' | '#'))
             .unwrap_or(value.len());
-        if olds.contains(&&value[..word_end]) {
+        let word = &value[..word_end];
+        if word == old || (key == "mode" && (word == format!("'{old}'") || word == format!("\"{old}\"")))
+            || (key == "dns" && word.eq_ignore_ascii_case(old))
+        {
             return Some(format!(
                 "{}{new}{}",
                 &line[..value_start],
@@ -269,74 +308,179 @@ fn replace_value(line: &str, key: &str, olds: &[&str], new: &str) -> Option<Stri
     None
 }
 
-/// Rewrite retired spellings in place, keeping comments and layout: `mode: hybrid|advanced|brokered|firewall` becomes
-/// `mode: rules`, and a firewall's `dns: true|false` becomes `dns: open|off`. When the rewritten file would not
-/// validate, nothing is changed and the reason is returned.
-pub fn upgrade(text: &str) -> Upgraded {
-    let mut changes = Vec::new();
-    let mut lines: Vec<String> = text.split('\n').map(str::to_owned).collect();
-    let mut firewall = false;
-    for (i, line) in lines.iter_mut().enumerate() {
-        if let Some(new) = replace_value(line, "mode", &RETIRED, "rules") {
-            firewall |= line.contains("firewall");
-            changes.push(Change { line: i + 1, from: line.trim().to_owned(), to: new.trim().to_owned() });
-            *line = new;
+/// Replace a top-level `lifecycle:` block by `idle:`, keeping its comments above the new line.
+fn upgrade_lifecycle(idle: &Value, lines: &mut Vec<String>, changes: &mut Vec<Change>) {
+    let timers: Vec<_> = ["pause", "stop"].into_iter().filter_map(|key| {
+        idle.get(key)?.as_str().map(|v| format!("{key}: {v}"))
+    }).collect();
+    let new = format!("idle: {{{}}}", timers.join(", "));
+    let Some(start) = lines.iter().position(|l| l.starts_with("lifecycle:")) else { return };
+    let indented = |l: &str| l.starts_with([' ', '\t']);
+    let mut end = start + 1;
+    while end < lines.len() {
+        if indented(&lines[end]) {
+            end += 1;
+        } else if lines[end].trim().is_empty()
+            && lines[end..].iter().find(|l| !l.trim().is_empty()).is_some_and(|l| indented(l))
+        {
+            end += 1;
+        } else {
+            break;
         }
     }
-    if firewall {
-        for (i, line) in lines.iter_mut().enumerate() {
-            for (old, new) in [("true", "open"), ("false", "off")] {
-                if let Some(next) = replace_value(line, "dns", &[old], new) {
-                    changes.push(Change { line: i + 1, from: line.trim().to_owned(), to: next.trim().to_owned() });
-                    *line = next;
-                }
+    let block: Vec<String> = lines[start..end].to_vec();
+    let eol = if block[0].ends_with('\r') { "\r" } else { "" };
+    let head = block[0].trim_end();
+    let rest = &head["lifecycle:".len()..];
+    let trailing = rest
+        .char_indices()
+        .find(|(at, c)| *c == '#' && (*at == 0 || rest[..*at].ends_with([' ', '\t'])))
+        .map(|(at, _)| rest[rest[..at].trim_end().len()..].to_owned())
+        .unwrap_or_default();
+    let mut replacement: Vec<String> = block[1..]
+        .iter()
+        .filter_map(|l| l.find('#').map(|at| l[at..].trim_end().to_owned() + eol))
+        .collect();
+    replacement.push(format!("{new}{trailing}{eol}"));
+    let from = match block.iter().filter(|l| !l.trim().is_empty()).count() {
+        1 => head.to_owned(),
+        n => format!("lifecycle: ({n} lines)"),
+    };
+    changes.push(Change { line: start + 1, from, to: new });
+    lines.splice(start..end, replacement);
+}
+
+/// Rewrite older spellings in place, keeping comments and layout: `mode: hybrid|advanced|brokered|firewall` becomes
+/// `mode: rules`, `dns: true|false` becomes `dns: open|off`, a folder's `mode: ro|rw` becomes `read-only|read-write`
+/// and a sandbox's `lifecycle:` becomes `idle: {pause, stop}`. When the rewritten file would not validate, nothing is
+/// changed and the reason is returned.
+pub fn upgrade(text: &str) -> Upgraded {
+    let unchanged = |blocked| Upgraded { text: text.to_owned(), changes: Vec::new(), blocked };
+    let before = check(text);
+    if before.report.has_errors() {
+        return unchanged(Some(before.report));
+    }
+    let mut report = Report::default();
+    let Some(mut expected) = parse(text, &mut report) else { return unchanged(Some(report)) };
+    let mut changes = Vec::new();
+    let mut lines: Vec<String> = text.split('\n').map(str::to_owned).collect();
+    // Target real fields, never lookalikes in commands, comments, or environment variables.
+    let mut rewrite = |block: &mut Value, at: &str, key: &str| {
+        let Some(value) = block.get_mut(key) else { return };
+        let (old, new) = match (key, &*value) {
+            ("dns", Value::Bool(true)) => ("true", "open"),
+            ("dns", Value::Bool(false)) => ("false", "off"),
+            ("mode", Value::String(s)) => match s.as_str() {
+                "hybrid" | "advanced" | "brokered" | "firewall" => (s.as_str(), "rules"),
+                "ro" => ("ro", "read-only"),
+                "rw" => ("rw", "read-write"),
+                _ => return,
+            },
+            _ => return,
+        };
+        let path = if at.is_empty() { key.to_owned() } else { format!("{at}.{key}") };
+        if let Some((n, _)) = cdsbx_spec::locate::locate(text, &path) {
+            let line = &mut lines[n - 1];
+            if let Some(next) = replace_value(line, key, old, new) {
+                changes.push(Change { line: n, from: line.trim().to_owned(), to: next.trim().to_owned() });
+                *line = next;
+            }
+        }
+        *value = new.into();
+    };
+    if let Some(workspace) = expected.get_mut("workspace") {
+        rewrite(workspace, "workspace", "mode");
+    }
+    if let Some(mounts) = expected.get_mut("mounts").and_then(Value::as_sequence_mut) {
+        for (i, mount) in mounts.iter_mut().enumerate() {
+            rewrite(mount, &format!("mounts[{i}]"), "mode");
+        }
+    }
+    for key in ["mode", "dns"] {
+        rewrite(&mut expected, "", key);
+        if let Some(block) = expected.get_mut("network") {
+            rewrite(block, "network", key);
+        }
+        if let Some(block) = expected.get_mut("build").and_then(|b| b.get_mut("network")) {
+            rewrite(block, "build.network", key);
+        }
+    }
+    if let Some(lifecycle) = expected.get("lifecycle") {
+        match profiles::legacy_idle(lifecycle) {
+            Ok(idle) => {
+                upgrade_lifecycle(&idle, &mut lines, &mut changes);
+                expected.as_mapping_mut().unwrap().remove("lifecycle");
+                expected["idle"] = idle;
+            }
+            Err(e) => {
+                report.error("invalid", "lifecycle", e.to_string());
+                return unchanged(Some(report));
             }
         }
     }
-    if changes.is_empty() {
-        return Upgraded { text: text.to_owned(), changes, blocked: None };
+    // One line can carry several rewrites, such as `{mode: firewall, dns: true}`: report it once.
+    changes.sort_by_key(|c| c.line);
+    let mut merged: Vec<Change> = Vec::new();
+    for change in changes {
+        match merged.last_mut() {
+            Some(last) if last.line == change.line && last.to == change.from => last.to = change.to,
+            _ => merged.push(change),
+        }
     }
     let upgraded = lines.join("\n");
-    let before = check(text);
-    let after = check(&upgraded);
-    if after.report.has_errors() && !before.report.has_errors() {
-        return Upgraded { text: text.to_owned(), changes: Vec::new(), blocked: Some(after.report) };
+    // A flow mapping may share a line with unrelated values. Refuse any unintended edit.
+    if parse(&upgraded, &mut report).as_ref() != Some(&expected) {
+        report.error("manual-format", "", "cannot safely rewrite this layout; put each older setting on its own line");
+        return unchanged(Some(report));
     }
-    Upgraded { text: upgraded, changes, blocked: None }
+    if merged.is_empty() {
+        return unchanged(None);
+    }
+    let after = check(&upgraded);
+    if after.report.has_errors() {
+        return unchanged(Some(after.report));
+    }
+    Upgraded { text: upgraded, changes: merged, blocked: None }
 }
 
-/// A starting point to edit; every template validates cleanly.
-pub fn template(what: &str, name: &str) -> Option<String> {
-    Some(match what {
-        "sandbox" => format!(
-            "# A cdsbx sandbox. Check it with `cdsbx validate cdsbx.yaml`, preview it with `cdsbx plan`, start it with `cdsbx up`.\n\
+/// A starting point to edit; every template validates cleanly, with or without its commented options. `profile` is the
+/// profile a sandbox starts from, or the one a profile extends.
+pub fn template(what: &str, name: &str, profile: &str) -> anyhow::Result<String> {
+    let header = |kind: &str| format!("# yaml-language-server: $schema={}\n", schema::schema_url(kind));
+    Ok(match what {
+        "sandbox" => {
+            crate::store::valid(name)?;
+            crate::store::valid(profile)?;
+            format!(
+                "{}# A cdsbx sandbox. Remove the `# ` before an option to use it.\n\
+# Check it with `cdsbx validate cdsbx.yaml`, preview it with `cdsbx plan`, start it with `cdsbx up`.\n\
 version: 1\n\
 kind: Sandbox\n\
 name: {name}\n\
-profile: dev\n\
-resources:\n  cpus: 2\n  memory: 4GiB\n\
-workspace:\n  source: .\n  mode: copy\n\
+profile: {profile}\n\
+resources:\n  cpus: 2\n  memory: 4GiB\n  # disk: 16GiB\n\
+workspace:\n  source: .\n  mode: copy          # clone adds the Git history; read-only and read-write share the live folder\n\
+# runtime:\n#   command: [/bin/sh, -i]\n#   workdir: /workspace\n\
+# environment: {{EXAMPLE: value}}\n\
+# mounts:\n#   - {{source: ./docs, target: /mnt/docs, mode: read-only}}\n\
 network:\n  mode: rules\n  rules:\n    - allow: https://api.github.com\n    - allow: [https://github.com, https://*.githubusercontent.com]\n\
-lifecycle:\n  idle: {{pause: 30m, stop: 8h}}\n"
-        ),
-        "profile" => format!(
-            "# A cdsbx profile: an image to build once and start sandboxes from.\n\
-version: 1\n\
-kind: Profile\n\
-name: {name}\n\
-extends: dev\n\
-build:\n  packages: [ripgrep]\n  network:\n    mode: allowlist\n    domains: [dl-cdn.alpinelinux.org]\n\
-runtime:\n  command: [/bin/sh, -i]\n"
-        ),
-        "network" => "# A network policy. Try it: cdsbx network test https://api.github.com/ -f policy.yaml\n\
+# publish:\n#   - {{host: 8080, guest: 3000}}\n\
+idle:\n  pause: 30m\n  stop: 8h\n",
+                header("sandbox")
+            )
+        }
+        "profile" => profiles::profile_example(name, profile)?,
+        "network" => format!(
+            "{}# A network policy. Try it: cdsbx network test https://api.github.com/ -f policy.yaml\n\
 mode: rules\n\
-rules:\n  - allow: https://api.github.com\n  - allow: tcp://github.com:22\n\
-tests:\n  - {request: 'https://api.github.com/', expect: allow}\n  - {request: 'https://example.org/', expect: deny}\n"
-            .to_owned(),
-        _ => return None,
+# dns: policy        # off, policy (answers only the names the rules allow) or open\n\
+rules:\n  - allow: https://api.github.com\n  - allow: tcp://github.com:22\n  # - allow: [https://github.com, https://*.githubusercontent.com]\n\
+tests:\n  - {{request: 'https://api.github.com/', expect: allow}}\n  - {{request: 'https://example.org/', expect: deny}}\n",
+            header("network")
+        ),
+        other => anyhow::bail!("unknown template {other:?}; use sandbox, profile or network"),
     })
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -345,14 +489,122 @@ mod tests {
         check(text).report.items.into_iter().map(|d| (d.code, d.path)).collect()
     }
 
+    /// Every option a template shows as a comment works when it is uncommented.
+    fn uncommented(text: &str) -> String {
+        let mut body = 0;
+        for line in text.split_inclusive('\n') {
+            if !line.starts_with('#') {
+                break;
+            }
+            body += line.len();
+        }
+        let mut out = text[..body].to_owned();
+        for line in text[body..].lines() {
+            let indent = line.len() - line.trim_start().len();
+            let rest = &line[indent..];
+            match rest.strip_prefix("# ") {
+                Some(option) if !option.starts_with("lockdown") => {
+                    out.push_str(&line[..indent]);
+                    out.push_str(option);
+                }
+                _ => out.push_str(line),
+            }
+            out.push('\n');
+        }
+        out
+    }
+
     #[test]
-    fn the_templates_are_clean() {
+    fn the_templates_are_clean_with_and_without_their_options() {
         for what in ["sandbox", "profile", "network"] {
-            let text = template(what, "demo").unwrap();
+            let text = template(what, "demo", "dev").unwrap();
+            assert!(text.starts_with(&format!("# yaml-language-server: $schema={}", schema::schema_url(what))), "{text}");
             let checked = check(&text);
             assert!(checked.report.items.is_empty(), "{what}: {:?}", checked.report);
+            let all = uncommented(&text);
+            assert_ne!(all, text, "{what} shows no options");
+            let checked = check(&all);
+            assert!(checked.report.items.is_empty(), "{what}:\n{all}\n{:?}", checked.report);
         }
-        assert!(template("other", "x").is_none());
+        assert!(template("sandbox", "demo", "docker").unwrap().contains("\nprofile: docker\n"));
+        assert!(template("profile", "demo", "docker").unwrap().contains("\nextends: docker\n"));
+        assert!(template("sandbox", "Demo", "dev").is_err());
+        assert!(template("other", "x", "dev").is_err());
+    }
+
+    #[test]
+    fn a_published_port_can_require_a_credential() {
+        let text = "version: 1\nkind: Sandbox\nname: a\nprofile: dev\npublish: [{host: 8080, guest: 3000}]\npublishAuth: {8080: web-key}\n";
+        for spelling in [text.to_owned(), text.replace("{8080:", "{'8080':")] {
+            assert!(check(&spelling).report.items.is_empty(), "{spelling}\n{:?}", check(&spelling).report);
+        }
+        assert!(check(&text.replace("{8080:", "{0:")).report.has_errors());
+    }
+
+    #[test]
+    fn the_yaml_overview_examples_are_clean() {
+        let page = include_str!("../../../docs/cdsbx-yaml.md").replace("\r\n", "\n");
+        let mut kinds = vec![];
+        for block in page.split("```yaml\n").skip(1) {
+            let yaml = block.split("```").next().unwrap();
+            if yaml.contains("\nverification:") {
+                continue;
+            }
+            let checked = check(yaml);
+            let deprecated: Vec<_> = checked.report.items.iter().filter(|d| d.code.starts_with("deprecated")).collect();
+            assert!(!checked.report.has_errors() && deprecated.is_empty(), "{yaml}\n{:?}", checked.report);
+            kinds.push(checked.kind.map(FileKind::name));
+        }
+        assert_eq!(kinds, [Some("Sandbox"), Some("Profile"), Some("network"), Some("network"), Some("network")]);
+    }
+
+    #[test]
+    fn a_sandbox_without_a_kind_is_told_to_add_one() {
+        let text = "version: 1\nname: webapp\nprofile: dev\nnetwork:\n  mode: rules\n  rules:\n    - allow: https://a.org\n";
+        let checked = check(text);
+        assert_eq!(checked.kind, None);
+        let d = &checked.report.items[0];
+        assert_eq!((d.code, d.line), ("missing-kind", Some(1)));
+        assert_eq!(d.hint.as_deref(), Some("add `kind: Sandbox` after `version: 1`"));
+        let profile = check("version: 1\nname: tools\nextends: dev\n");
+        assert!(profile.report.items[0].hint.as_deref().unwrap().contains("kind: Profile"));
+        let either = check("version: 1\nname: tools\n");
+        assert!(either.report.items[0].hint.as_deref().unwrap().contains("or `kind: Profile`"));
+        assert_eq!(check("version: 1\nnetwork: {mode: none}\n").kind, Some(FileKind::Network));
+    }
+
+    #[test]
+    fn older_spellings_upgrade_to_the_current_ones() {
+        let text = "version: 1\nkind: Sandbox\nname: a\nprofile: dev\nworkspace: {source: ., mode: rw}\nmounts:\n  - {source: d, target: /mnt/d, mode: ro}\nnetwork: {mode: firewall, dns: false, rules: [{action: allow, protocol: tcp, destinations: [93.184.216.12], ports: [22]}]}\n# timers\nlifecycle:   # when idle\n  # pause first\n  idle: {after: 15m, action: pause}\n\n  stopAfter: 2h\npublish: [{host: 8080, guest: 3000}]\n";
+        let warnings: Vec<_> = check(text).report.items.iter().map(|d| d.code).collect();
+        assert_eq!(warnings, ["deprecated-spelling", "deprecated-spelling", "deprecated-spelling", "deprecated-mode", "deprecated-key"]);
+        let up = upgrade(text);
+        assert!(up.blocked.is_none(), "{:?}", up.blocked);
+        assert_eq!(
+            up.text,
+            "version: 1\nkind: Sandbox\nname: a\nprofile: dev\nworkspace: {source: ., mode: read-write}\nmounts:\n  - {source: d, target: /mnt/d, mode: read-only}\nnetwork: {mode: rules, dns: off, rules: [{action: allow, protocol: tcp, destinations: [93.184.216.12], ports: [22]}]}\n# timers\n# pause first\nidle: {pause: 15m, stop: 2h}   # when idle\npublish: [{host: 8080, guest: 3000}]\n"
+        );
+        let lines: Vec<_> = up.changes.iter().map(|c| c.line).collect();
+        assert_eq!(lines, [5, 7, 8, 10]);
+        assert_eq!(up.changes[2].to, "network: {mode: rules, dns: off, rules: [{action: allow, protocol: tcp, destinations: [93.184.216.12], ports: [22]}]}");
+        assert_eq!(up.changes[3].from, "lifecycle: (4 lines)");
+        assert!(check(&up.text).report.items.is_empty(), "{:?}", check(&up.text).report);
+        let crlf = upgrade(&text.replace('\n', "\r\n"));
+        assert_eq!(crlf.text, up.text.replace('\n', "\r\n"));
+        // Two stop timers are a mistake to fix by hand, not to guess.
+        let both = "version: 1\nkind: Sandbox\nname: a\nprofile: dev\nlifecycle: {idle: {stop: 1h}, stopAfter: 2h}\n";
+        assert!(upgrade(both).changes.is_empty());
+    }
+
+    #[test]
+    fn formatting_only_changes_deprecated_fields() {
+        let text = "version: 1\nkind: Sandbox\nname: a\nprofile: dev\n# use mode: ro for backups\nruntime: {command: [echo, 'say mode: ro please']}\nenvironment: {mode: rw}\nmounts: [{source: a, target: /mnt/a, mode: ro}, {source: b, target: /mnt/b, mode: 'ro'}]\nlifecycle:\n  stopAfter: 2h # keep the disk\n";
+        let up = upgrade(text);
+        assert!(up.blocked.is_none(), "{:?}", up.blocked);
+        assert!(up.text.starts_with(text.split("mounts:").next().unwrap()));
+        assert_eq!(up.text.matches("mode: read-only").count(), 2);
+        assert!(up.text.ends_with("# keep the disk\nidle: {stop: 2h}\n"));
+        assert!(upgrade(&up.text).changes.is_empty());
     }
 
     #[test]

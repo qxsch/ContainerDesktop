@@ -30,6 +30,7 @@ pub use inspect::Inspection;
 pub use log::{EventAction, NetworkEvent};
 pub use sets::refresh as refresh_feeds;
 pub use simulate::Decision;
+pub(crate) use yaml::{HybridOptions, Spec};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

@@ -52,9 +52,29 @@ pub struct Plan {
     pub report: Value,
 }
 
-fn reason(e: &serde_yaml::Error) -> String {
-    let text = e.to_string();
-    text.split(" at line ").next().unwrap_or(&text).to_string()
+fn parse(data: &[u8]) -> Result<File> {
+    let file: File = serde_yaml::from_slice(data).map_err(|e| {
+        let Some(location) = e.location() else {
+            return anyhow::anyhow!("Invalid containerdesktop.yaml: {e}");
+        };
+        let (line, column) = (location.line(), location.column());
+        let message = e.to_string();
+        let reason = message.strip_suffix(&format!(" at line {line} column {column}")).unwrap_or(&message);
+        anyhow::anyhow!("Invalid containerdesktop.yaml at line {line}, column {column}: {reason}")
+    })?;
+    ensure!(
+        file.version == 1,
+        "Invalid containerdesktop.yaml: version is {}; write version: 1",
+        file.version
+    );
+    ensure!(
+        !file.verification.is_empty(),
+        "Invalid containerdesktop.yaml: verification lists no recipes; add one, such as test:"
+    );
+    if let Some(name) = file.verification.keys().find(|n| !valid_name(n)) {
+        anyhow::bail!("Invalid containerdesktop.yaml: recipe name {name:?} must be 1-100 printable characters");
+    }
+    Ok(file)
 }
 
 fn read(root: &str) -> Result<File> {
@@ -70,17 +90,7 @@ fn read(root: &str) -> Result<File> {
     let mut data = vec![];
     fs::File::open(path)?.take(65537).read_to_end(&mut data)?;
     ensure!(data.len() <= 65536, "Recipe file exceeds 64 KiB");
-    let file: File = serde_yaml::from_slice(&data).map_err(|e| {
-        let line = e.location().map(|l| l.line()).unwrap_or_default();
-        anyhow::anyhow!("Invalid containerdesktop.yaml at line {line}: {}", reason(&e))
-    })?;
-    ensure!(
-        file.version == 1
-            && !file.verification.is_empty()
-            && file.verification.keys().all(|n| valid_name(n)),
-        "Expected version 1 and named verification recipes"
-    );
-    Ok(file)
+    parse(&data)
 }
 
 pub fn names(root: &str) -> Result<Vec<String>> {
@@ -160,10 +170,13 @@ impl Plan {
         );
         let (r, name, source) = match call {
             Call::VerifyRun { recipe, source, .. } => {
-                let r = read(&share.root)?
+                let mut file = read(&share.root)?;
+                let names: Vec<&str> = file.verification.keys().map(String::as_str).collect();
+                let known = names.join(", ");
+                let r = file
                     .verification
                     .remove(recipe)
-                    .context("Unknown verification recipe")?;
+                    .with_context(|| format!("Unknown verification recipe {recipe:?}; containerdesktop.yaml has: {known}"))?;
                 (r, recipe.as_str(), source.unwrap_or_default())
             }
             Call::SandboxCreate { profile, .. } => {
@@ -303,5 +316,39 @@ mod tests {
         assert!(validate(&r).is_ok());
         r.network = Some(serde_yaml::from_str("mode: rules\ndefault: allow").unwrap());
         assert!(validate(&r).is_err());
+    }
+
+    #[test]
+    fn a_broken_recipe_file_says_what_the_parser_found_and_where() {
+        let text = "version: 1\nverification:\n  test:\n    profile: dev\n    workspace: copy\n    timeout: 5m\n    step: [{name: Test, run: [make]}]\n";
+        let message = parse(text.as_bytes()).err().unwrap().to_string();
+        assert!(message.starts_with("Invalid containerdesktop.yaml at line 7, column 5: verification.test: unknown field `step`, expected one of"), "{message}");
+        let message = parse(text.replace("step:", "step at line 3:").as_bytes()).err().unwrap().to_string();
+        assert!(message.contains("unknown field `step at line 3`, expected one of"), "{message}");
+        let message = parse(b"version: 2\nverification: {}\n").err().unwrap().to_string();
+        assert!(message.contains("version is 2"), "{message}");
+        let message = parse(b"version: 1\nverification: {}\n").err().unwrap().to_string();
+        assert!(message.contains("lists no recipes"), "{message}");
+        assert!(parse(text.replace("step:", "steps:").as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn documented_recipes_are_valid() {
+        let mut checked = 0;
+        for page in [include_str!("../../../docs/cdsbx-yaml.md"), include_str!("../../../docs/mcp.md")] {
+            let page = page.replace("\r\n", "\n");
+            for block in page.split("```yaml\n").skip(1) {
+                let yaml = block.split("```").next().unwrap();
+                if !yaml.starts_with("version: 1\nverification:") {
+                    continue;
+                }
+                let file = parse(yaml.as_bytes()).unwrap_or_else(|e| panic!("{yaml}\n{e}"));
+                for recipe in file.verification.values() {
+                    validate(recipe).unwrap_or_else(|e| panic!("{yaml}\n{e}"));
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, 2);
     }
 }

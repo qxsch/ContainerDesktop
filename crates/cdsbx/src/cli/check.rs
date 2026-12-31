@@ -2,7 +2,7 @@
 //! runtime and work on a machine that cannot run sandboxes, such as a CI runner.
 use anyhow::{ensure, Context, Result};
 use cdsbx::validate::{self, Checked, FileKind};
-use cdsbx_spec::{schema, Report, Severity};
+use cdsbx_spec::{Report, Severity};
 use clap::{Args, ValueEnum};
 use serde_json::json;
 use std::{fs, path::PathBuf};
@@ -49,17 +49,26 @@ pub struct FmtArgs {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
-pub enum Template {
+pub enum SchemaKind {
     Sandbox,
     Profile,
     Network,
 }
 
-#[derive(Clone, Copy, ValueEnum)]
-pub enum SchemaKind {
-    Sandbox,
-    Profile,
-    Network,
+#[derive(Args)]
+pub struct InitArgs {
+    /// The sandbox name; or `sandbox`, `profile` or `network` and then the name.
+    #[arg(value_name = "NAME", num_args = 0..=2)]
+    words: Vec<String>,
+    /// The name, instead of a positional NAME.
+    #[arg(long)]
+    name: Option<String>,
+    /// The profile a sandbox starts from, or the one a profile extends.
+    #[arg(long, alias = "extends", default_value = "dev")]
+    profile: String,
+    /// Write the file instead of printing it; an existing file is never replaced.
+    #[arg(short, long)]
+    out: Option<PathBuf>,
 }
 
 fn files(given: Vec<PathBuf>) -> Vec<PathBuf> {
@@ -158,9 +167,26 @@ fn json_report(out: &[Outcome]) -> serde_json::Value {
             "file": o.file,
             "kind": o.checked.kind.map(FileKind::name),
             "ok": !o.checked.report.has_errors(),
-            "diagnostics": o.checked.report,
+            "diagnostics": o.checked.report.items.iter().map(diagnostic).collect::<Vec<_>>(),
         }))
         .collect::<Vec<_>>())
+}
+
+/// `{path, line, col, code, message, hint, severity}`: a finding as scripts and agents read it.
+pub fn diagnostic(d: &cdsbx_spec::Diagnostic) -> serde_json::Value {
+    let mut value = json!({
+        "path": d.path,
+        "line": d.line,
+        "col": d.column,
+        "code": d.code,
+        "message": d.message,
+        "hint": d.hint,
+        "severity": d.severity,
+    });
+    if let Some(object) = value.as_object_mut() {
+        object.retain(|_, v| !v.is_null());
+    }
+    value
 }
 
 fn sarif(out: &[Outcome]) -> serde_json::Value {
@@ -225,6 +251,22 @@ pub fn validate(args: ValidateArgs) -> Result<i32> {
     Ok(if unreadable { 3 } else { i32::from(failed) })
 }
 
+/// Before a command resolves a file: its errors as `validate` prints them, and exit code 1. `None` when the file
+/// has no errors (warnings are printed and do not stop it) or cannot be read, which the command itself reports.
+pub fn refuse_invalid(path: &PathBuf) -> Result<Option<i32>> {
+    let Ok(source) = fs::read_to_string(path) else {
+        return Ok(None);
+    };
+    let checked = validate::check(&source);
+    if checked.report.items.is_empty() {
+        return Ok(None);
+    }
+    let failed = checked.report.has_errors();
+    let out = [Outcome { file: path.display().to_string(), checked }];
+    eprint!("{}", text(&out));
+    Ok(failed.then_some(1))
+}
+
 pub fn fmt(args: FmtArgs) -> Result<i32> {
     let mut code = 0;
     for path in files(args.files) {
@@ -256,30 +298,50 @@ pub fn fmt(args: FmtArgs) -> Result<i32> {
 }
 
 pub fn schema(kind: SchemaKind) -> Result<i32> {
-    let value = match kind {
-        SchemaKind::Sandbox => schema::json_schema(schema::Kind::Sandbox),
-        SchemaKind::Profile => schema::json_schema(schema::Kind::Profile),
-        SchemaKind::Network => schema::json_network_schema(),
-    };
+    let value = cdsbx::json_schema(match kind {
+        SchemaKind::Sandbox => FileKind::Sandbox,
+        SchemaKind::Profile => FileKind::Profile,
+        SchemaKind::Network => FileKind::Network,
+    })?;
     println!("{}", serde_json::to_string_pretty(&value)?);
     Ok(0)
 }
 
-pub fn init(kind: Template, name: Option<String>, out: Option<PathBuf>) -> Result<i32> {
-    let what = match kind {
-        Template::Sandbox => "sandbox",
-        Template::Profile => "profile",
-        Template::Network => "network",
+/// The name of the current folder as a sandbox name: lowercase letters, digits and `-`.
+fn folder_name() -> String {
+    let folder = std::env::current_dir()
+        .ok()
+        .and_then(|d| d.file_name().map(|n| n.to_string_lossy().to_lowercase()))
+        .unwrap_or_default();
+    let mut name: String = folder
+        .chars()
+        .map(|c| if c.is_ascii_lowercase() || c.is_ascii_digit() { c } else { '-' })
+        .collect();
+    name = name.trim_matches('-').chars().take(48).collect::<String>().trim_end_matches('-').to_owned();
+    if name.is_empty() || matches!(name.as_str(), "base" | "dev" | "docker") {
+        "my-project".into()
+    } else {
+        name
+    }
+}
+
+pub fn init(args: InitArgs) -> Result<i32> {
+    let mut words = args.words.into_iter();
+    let (what, name) = match words.next() {
+        Some(kind) if matches!(kind.as_str(), "sandbox" | "profile" | "network") => (kind, words.next()),
+        Some(name) => {
+            ensure!(words.next().is_none(), "use `cdsbx init NAME` or `cdsbx init sandbox|profile|network NAME`");
+            ("sandbox".to_owned(), Some(name))
+        }
+        None => ("sandbox".to_owned(), None),
     };
-    let name = name.unwrap_or_else(|| {
-        std::env::current_dir()
-            .ok()
-            .and_then(|d| d.file_name().map(|n| n.to_string_lossy().to_lowercase()))
-            .filter(|n| n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
-            .unwrap_or_else(|| "my-project".into())
-    });
-    let text = validate::template(what, &name).context("unknown template")?;
-    match out {
+    ensure!(
+        name.is_none() || args.name.is_none(),
+        "give the name once, as NAME or --name"
+    );
+    let name = name.or(args.name).unwrap_or_else(folder_name);
+    let text = validate::template(&what, &name, &args.profile)?;
+    match args.out {
         Some(path) => {
             ensure!(!path.exists(), "{} exists; choose another file", path.display());
             fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;

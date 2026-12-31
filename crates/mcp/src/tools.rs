@@ -13,34 +13,66 @@ pub const PAGES: &[&str] = &[
     "mcp",
 ];
 
-const GUIDES: &[(&str, &str)] = &[
+/// `(topic, document, heading)`: a topic is a whole guide, or the section of it under `heading`.
+const GUIDES: &[(&str, &str, Option<&str>)] = &[
     (
         "vpn-gateway",
         include_str!("../../../docs/azure-vpn-gateway.md"),
+        None,
     ),
     (
         "wireguard-gateway",
         include_str!("../../../docs/azure-wireguard-relay.md"),
+        None,
     ),
     (
         "wireguard-spoke",
         include_str!("../../../docs/wireguard-spoke-guide.md"),
+        None,
     ),
     (
         "cdsbx-yaml",
-        include_str!("../../../docs/cdsbx-profiles.md"),
+        include_str!("../../../docs/cdsbx-yaml.md"),
+        None,
     ),
     (
-        "cdsbx-yaml-quickstart",
-        include_str!("../../../docs/cdsbx-yaml.md"),
+        "cdsbx-profiles",
+        include_str!("../../../docs/cdsbx-profiles.md"),
+        None,
+    ),
+    (
+        "cdsbx-network",
+        include_str!("../../../docs/cdsbx-firewall.md"),
+        None,
+    ),
+    (
+        "cdsbx-sets",
+        include_str!("../../../docs/cdsbx-sets.md"),
+        None,
+    ),
+    (
+        "verification-recipes",
+        include_str!("../../../docs/mcp.md"),
+        Some("## Verification recipes"),
     ),
 ];
 
+/// The text from `heading` to the next heading of the same level.
+fn section<'a>(doc: &'a str, heading: &str) -> Option<&'a str> {
+    let start = doc.find(&format!("\n{heading}"))? + 1;
+    let rest = &doc[start..];
+    let end = rest[heading.len()..]
+        .find("\n## ")
+        .map_or(rest.len(), |i| i + heading.len() + 1);
+    Some(&rest[..end])
+}
+
 pub fn documentation(topic: &str) -> Option<&'static str> {
-    GUIDES
-        .iter()
-        .find(|(key, _)| *key == topic)
-        .map(|(_, body)| *body)
+    let (_, doc, heading) = GUIDES.iter().find(|(key, _, _)| *key == topic)?;
+    match heading {
+        Some(heading) => section(doc, heading),
+        None => Some(doc),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -120,9 +152,9 @@ pub fn agent_tools(grant: &Value) -> Result<Vec<Tool>> {
 }
 
 pub fn catalog(full: bool) -> Vec<Tool> {
-    let topics: Vec<_> = GUIDES.iter().map(|(key, _)| key).collect();
+    let topics: Vec<_> = GUIDES.iter().map(|(key, _, _)| key).collect();
     let mut tools = vec![tool("get_documentation",
-        "Return the bundled Markdown guide for Azure VPN Gateway setup, WireGuard gateway/relay setup, a spoke VNet or cdsbx.yaml sandbox and profile examples.",
+        "Return a bundled Markdown guide: Azure VPN Gateway, WireGuard gateway/relay or spoke VNet setup; cdsbx-yaml, the one-page index of the sandbox YAML files; cdsbx-profiles, cdsbx-network and cdsbx-sets for profiles and sandboxes, network policies and IP sets in depth; or verification-recipes for containerdesktop.yaml.",
         json!({"topic":{"type":"string","enum":topics}}), &["topic"], Read)];
     let text = json!({"type":"string","minLength":1});
     tools.extend([
@@ -215,9 +247,17 @@ mod tests {
         assert!(documentation("cdsbx-yaml")
             .unwrap()
             .contains("kind: Sandbox"));
-        assert!(documentation("cdsbx-yaml-quickstart")
+        assert!(documentation("cdsbx-profiles")
+            .unwrap()
+            .contains("kind: Profile"));
+        assert!(documentation("cdsbx-network")
             .unwrap()
             .contains("mode: rules"));
+        assert!(documentation("cdsbx-sets").unwrap().contains("sets"));
+        let recipes = documentation("verification-recipes").unwrap();
+        assert!(recipes.starts_with("## Verification recipes"), "{recipes}");
+        assert!(recipes.contains("verification:") && !recipes.contains("\n## "));
+        assert!(documentation("cdsbx-yaml-quickstart").is_none());
         assert!(documentation("../Cargo.toml").is_none());
         assert!(!catalog(false)
             .iter()

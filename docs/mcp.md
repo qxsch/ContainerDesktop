@@ -59,8 +59,11 @@ Merge into `%USERPROFILE%\.claude.json` (`~/.claude.json` on macOS) at user scop
 | `vpn-gateway` | [Azure VPN Gateway setup](azure-vpn-gateway.md) |
 | `wireguard-gateway` | [WireGuard gateway (Azure relay) setup](azure-wireguard-relay.md) |
 | `wireguard-spoke` | [WireGuard spoke VNet setup](wireguard-spoke-guide.md) |
-| `cdsbx-yaml` | [Profile and project YAML, including cdsbx.yaml](cdsbx-profiles.md) |
-| `cdsbx-yaml-quickstart` | [YAML at a glance: the four network modes, one-line rules and `cdsbx validate`](cdsbx-yaml.md) |
+| `cdsbx-yaml` | [cdsbx YAML at a glance: the four kinds of file, their fields, idle timers and `cdsbx validate`](cdsbx-yaml.md) |
+| `cdsbx-profiles` | [Profiles and sandboxes, including cdsbx.yaml](cdsbx-profiles.md) |
+| `cdsbx-network` | [Network policies, rules mode and the firewall](cdsbx-firewall.md) |
+| `cdsbx-sets` | [Sets and pinned feeds](cdsbx-sets.md) |
+| `verification-recipes` | [Verification recipes in containerdesktop.yaml](#verification-recipes-full-edition) |
 
 | Paired tools | Scope |
 | --- | --- |

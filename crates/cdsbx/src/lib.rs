@@ -26,6 +26,11 @@ pub use ports::PublishedPort;
 pub use profiles::{
     parse_size, plan_id, profile_example, read_policy, seconds, BuildPlan, ProjectPlan, Resources,
 };
+pub use profiles::{
+    explain::{Explained, Origin, Setting},
+    schema::json_schema,
+    writable,
+};
 pub use services::{Service, Services};
 pub use store::{Guard, Info, State};
 

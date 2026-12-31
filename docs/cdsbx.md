@@ -116,11 +116,11 @@ For the lowest first-command latency, run `& $sbx pool serve` in a separate term
 `--workspace PATH` defaults to `copy`: import existing Git-tracked regular files from the selected directory, not `.git`, untracked files or the user's home. Tracked secrets are still included. The baseline is captured at `create`; changes persist privately across restarts. `diff` reports added, modified and deleted paths by content, not Git patches. `export` writes the complete workspace to a **new** directory. File transfer is limited to 1 GiB and 50,000 entries; links, devices, ambiguous Windows names and collisions are refused. It is not a metadata-preserving backup.
 
 ```powershell
-& $sbx run --workspace C:\src\app --mode ro -- /bin/ls -la
-& $sbx run --mount 'C:\src\app,/mnt/input,ro' --mount 'C:\build-output,/mnt/output,rw' -- /bin/sh -ec 'cp /mnt/input/README.md /mnt/output/'
+& $sbx run --workspace C:\src\app --mode read-only -- /bin/ls -la
+& $sbx run --mount 'C:\src\app,/mnt/input,read-only' --mount 'C:\build-output,/mnt/output,read-write' -- /bin/sh -ec 'cp /mnt/input/README.md /mnt/output/'
 ```
 
-`ro` and `rw` mount existing local directories live using virtio-fs, including untracked and hidden files. `--mount` defaults to read-only and accepts `/workspace` or a path below `/mnt`. Writable grants take effect immediately with the worker's Windows permissions. Do not share a drive, the runtime, sandbox state, credentials or overlapping writable paths. Keep source directories and their parents stable during setup; do not allow another process to swap links or directories during import or launch.
+`read-only` and `read-write` (formerly `ro` and `rw`, still accepted) mount existing local directories live using virtio-fs, including untracked and hidden files. `--mount` defaults to read-only and accepts `/workspace` or a path below `/mnt`. Writable grants take effect immediately with the worker's Windows permissions. Do not share a drive, the runtime, sandbox state, credentials or overlapping writable paths. Keep source directories and their parents stable during setup; do not allow another process to swap links or directories during import or launch.
 
 ## Network boundary
 
@@ -150,7 +150,7 @@ Registries may redirect to additional domains. Approve only the endpoints you ne
 
 ## Embedding and validation
 
-Depend on `crates/cdsbx` with `default-features = false` to omit the CLI, console and signal handler. Open `cdsbx::Host` with an explicit state root and runtime directory. Use `plan_profile` and `plan` to show resolved grants before `build_profile` or `create`. Pass `Config` and a `Streams` implementation to `run` or `exec`, and keep the `Guard` returned by `start_supervised` or networked `start` alive until the VM exits. These APIs block; run them off the UI thread. The embedding application need not launch `cdsbx.exe`. `cdsbx-protocol` owns bounded frames; `cdsbx-spec` owns the YAML shorthand, schema and findings (`cdsbx::validate::check(text)` checks a file without a runtime); `cdsbx-init` is the static Linux PID 1, not a Windows command.
+Depend on `crates/cdsbx` with `default-features = false` to omit the CLI, console and signal handler. Open `cdsbx::Host` with an explicit state root and runtime directory. Use `plan_profile` and `plan` to show resolved grants before `build_profile` or `create`; `explain` returns the same plan with where each value comes from, as `cdsbx plan` prints it. Pass `Config` and a `Streams` implementation to `run` or `exec`, and keep the `Guard` returned by `start_supervised` or networked `start` alive until the VM exits. These APIs block; run them off the UI thread. The embedding application need not launch `cdsbx.exe`. `cdsbx-protocol` owns bounded frames; `cdsbx-spec` owns the YAML shorthand, schema and findings (`cdsbx::validate::check(text)` checks a file without a runtime); `cdsbx-init` is the static Linux PID 1, not a Windows command.
 
 ```powershell
 cargo test --locked -p cdsbx -p cdsbx-protocol -p cdsbx-spec

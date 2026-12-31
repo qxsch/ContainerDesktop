@@ -495,12 +495,19 @@ impl Host {
         valid(name)?;
         Ok(self.root.join("sessions").join(format!("vm-{name}")))
     }
+    /// The error for a missing runtime pack: where it was looked for and how to point elsewhere.
+    pub(crate) fn missing_pack(&self) -> String {
+        format!(
+            "runtime pack not found at {}; set CDSBX_RUNTIME to the folder that holds runtime.json",
+            self.pack.display()
+        )
+    }
     pub(crate) fn validate(&self, config: &mut Config) -> Result<()> {
         config.check_grants()?;
         config.validate_command()?;
         config.network.validate()?;
         let root = local_dir(&self.root)?;
-        let pack = local_dir(&self.pack)?;
+        let pack = local_dir(&self.pack).with_context(|| self.missing_pack())?;
         if let Some(path) = &mut config.workspace {
             *path = local_dir(path)?;
             ensure!(

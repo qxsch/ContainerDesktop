@@ -559,7 +559,7 @@ impl Broker {
                             #[cfg(feature = "sandbox")]
                             match recipe::names(&p.root) {
                                 Ok(names) => info["recipes"] = json!(names),
-                                Err(e) => info["recipeError"] = json!(e.to_string()),
+                                Err(e) => info["recipeError"] = json!(format!("{e:#}")),
                             }
                         }
                         info

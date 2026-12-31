@@ -233,6 +233,8 @@ fn documented_profiles_and_project_are_valid() -> Result<()> {
     let host = host(&dir)?;
     let file = dir.path().join("cdsbx.yaml");
     let guide = include_str!("../../../docs/cdsbx-profiles.md");
+    fs::create_dir(dir.path().join("docs"))?;
+    fs::create_dir(dir.path().join("output"))?;
     let mut checked = vec![];
     for example in guide.split("```yaml").skip(1) {
         let yaml = example.split("```").next().unwrap().trim();
@@ -248,7 +250,12 @@ fn documented_profiles_and_project_are_valid() -> Result<()> {
         } else {
             let plan = host.plan(&file)?;
             assert!(matches!(plan.config.network, Policy::None));
-            assert_eq!(plan.config.publish[0].host, 8080);
+            if plan.name == "shared-folders" {
+                let mounts: Vec<_> = plan.config.mounts.iter().map(|m| (m.guest.as_str(), m.writable)).collect();
+                assert_eq!(mounts, [("/mnt/docs", false), ("/mnt/results", true)]);
+            } else {
+                assert_eq!(plan.config.publish[0].host, 8080);
+            }
             checked.push(plan.name);
         }
     }
@@ -261,7 +268,9 @@ fn documented_profiles_and_project_are_valid() -> Result<()> {
             "repo-agent",
             "model-client",
             "project-tools",
-            "webapp"
+            "login-client",
+            "webapp",
+            "shared-folders"
         ]
     );
     Ok(())
@@ -406,6 +415,8 @@ fn idle_timers_read_both_spellings_and_a_bare_network_wrapper_needs_no_version()
     let path = dir.path().join("cdsbx.yaml");
     let header = "version: 1\nkind: Sandbox\nname: idle\nprofile: dev\n";
     for (lifecycle, pause, stop) in [
+        ("idle: {pause: 15m, stop: 2h}", Some(900), Some(7200)),
+        ("idle: {stop: 8h}", None, Some(28800)),
         ("lifecycle: {idle: {pause: 30m, stop: 2h}}", Some(1800), Some(7200)),
         ("lifecycle: {idle: {after: 30m, action: pause}}", Some(1800), None),
         ("lifecycle: {idle: {after: 2h, action: stop}}", None, Some(7200)),
@@ -421,6 +432,9 @@ fn idle_timers_read_both_spellings_and_a_bare_network_wrapper_needs_no_version()
         );
     }
     for bad in [
+        "idle: {pause: 2h, stop: 15m}",
+        "idle: {after: 15m, action: pause}",
+        "idle: {pause: 15m}\nlifecycle: {stopAfter: 2h}",
         "lifecycle: {idle: {stop: 2h}, stopAfter: 1h}",
         "lifecycle: {idle: {after: 30m}}",
         "lifecycle: {idle: {pause: 30m, after: 1h, action: pause}}",
@@ -431,5 +445,127 @@ fn idle_timers_read_both_spellings_and_a_bare_network_wrapper_needs_no_version()
     }
     fs::write(&path, "network:\n  mode: rules\n  rules:\n    - allow: https://api.example.org\n")?;
     assert!(matches!(cdsbx::read_policy(&path)?, Policy::Hybrid(_)));
+    Ok(())
+}
+
+#[test]
+fn plan_says_where_each_value_comes_from_without_changing_the_plan() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let host = host(&dir)?;
+    let recipe = dir.path().join("tools.yaml");
+    fs::write(
+        &recipe,
+        "version: 1\nkind: Profile\nname: tools\nextends: dev\nresources: {cpus: 3}\nenvironment: {FROM_PROFILE: one}\nruntime: {command: [/bin/sh, -i]}\n",
+    )?;
+    host.build_profile(host.plan_profile(&recipe, None, None)?, false)?;
+    fs::create_dir(dir.path().join("data"))?;
+    let path = dir.path().join("cdsbx.yaml");
+    let sandbox = "version: 1\nkind: Sandbox\nname: demo\nprofile: tools\nresources: {memory: 3GiB}\nenvironment: {HERE: two}\nworkspace: {source: data, mode: read-only}\nidle: {pause: 15m, stop: 2h}\n";
+    fs::write(&path, sandbox)?;
+    let explained = host.explain(&path)?;
+    assert_eq!(plan_id(&explained.plan)?, plan_id(&host.plan(&path)?)?);
+    let from = |path: &str| {
+        let s = explained.settings.iter().find(|s| s.path == path).unwrap_or_else(|| panic!("{path}"));
+        (s.value.clone(), s.from)
+    };
+    use cdsbx::Origin::{Default, Here, Profile as Inherited};
+    use serde_json::json;
+    assert_eq!(from("resources.cpus"), (json!(3), Inherited));
+    assert_eq!(from("resources.memory"), (json!("3GiB"), Here));
+    assert_eq!(from("resources.disk"), (json!("8GiB"), Default));
+    assert_eq!(from("runtime.command"), (json!(["/bin/sh", "-i"]), Inherited));
+    assert_eq!(from("environment.FROM_PROFILE"), (json!("one"), Inherited));
+    assert_eq!(from("environment.HERE"), (json!("two"), Here));
+    assert_eq!(from("workspace.mode"), (json!("read-only"), Here));
+    assert_eq!(from("network.mode"), (json!("none"), Default));
+    assert_eq!(from("idle.pause"), (json!("15m"), Here));
+    assert_eq!(from("idle.stop"), (json!("2h"), Here));
+    let yaml = explained.yaml();
+    for line in ["  cpus: 3", "  memory: 3GiB", "  disk: 8GiB", "  command: [/bin/sh, -i]", "  mode: read-only", "  pause: 15m"] {
+        assert!(yaml.lines().any(|l| l.starts_with(line)), "{line}\n{yaml}");
+    }
+    assert!(yaml.contains("# from tools\n") && yaml.contains("# set here\n") && yaml.contains("# default\n"), "{yaml}");
+    let parsed: serde_yaml::Value = serde_yaml::from_str(&yaml)?;
+    assert_eq!(parsed["resources"]["memory"].as_str(), Some("3GiB"));
+    assert_eq!(parsed["idle"]["stop"].as_str(), Some("2h"));
+    let report = explained.json(false)?;
+    assert_eq!(report["sources"]["resources.cpus"], "profile");
+    assert_eq!(report["effective"]["workspace"]["mode"], "read-only");
+    assert_eq!(report["planSha256"], plan_id(&explained.plan)?);
+    // The older spellings resolve to the same plan, so an approval carries over.
+    fs::write(&path, sandbox.replace("mode: read-only", "mode: ro").replace("idle: {pause: 15m, stop: 2h}", "lifecycle: {idle: {after: 15m, action: pause}, stopAfter: 2h}"))?;
+    assert_eq!(plan_id(&host.plan(&path)?)?, plan_id(&explained.plan)?);
+    Ok(())
+}
+
+#[test]
+fn effective_rules_include_resolved_grants_inherited_denies_and_dns() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let host = host(&dir)?;
+    let recipe = dir.path().join("tools.yaml");
+    fs::write(&recipe, "version: 1\nkind: Profile\nname: tools\nextends: dev\nnetwork:
+  mode: rules
+  dns: policy
+  rules:
+    - allow: https://api.example.org
+    - deny: any://blocked.example.org
+    - allow: tcp://10.20.40.15:5432
+      private: true
+    - deny: any://192.168.0.0/16\n")?;
+    host.build_profile(host.plan_profile(&recipe, None, None)?, false)?;
+    let path = dir.path().join("cdsbx.yaml");
+    let header = "version: 1\nkind: Sandbox\nname: demo\nprofile: tools\n";
+    for (block, dns, from) in [
+        ("", "policy", "profile"),
+        ("network: {mode: rules, dns: false, rules: [{allow: https://api.example.org}]}", "off", "here"),
+    ] {
+        fs::write(&path, format!("{header}{block}"))?;
+        let explained = host.explain(&path)?;
+        let output = explained.json(false)?;
+        let network = &output["effective"]["network"];
+        assert_eq!(network["dns"], dns);
+        assert_eq!(output["sources"]["network.dns"], from);
+        let rules = network["rules"].as_array().unwrap();
+        assert_eq!(rules.len(), if block.is_empty() { 4 } else { 3 });
+        for (i, rule) in rules.iter().enumerate() {
+            let expected = if rule["action"] == "deny" { "profile" } else { from };
+            assert_eq!(output["sources"][format!("network.rules[{i}]")], expected);
+        }
+        let yaml: serde_yaml::Value = serde_yaml::from_str(&explained.yaml())?;
+        assert_eq!(serde_json::to_value(&yaml["network"])?, *network);
+        assert_eq!(Policy::from_yaml(yaml["network"].clone())?, explained.plan.config.network);
+        assert_eq!(output["planSha256"], plan_id(&host.plan(&path)?)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn effective_calls_and_inspection_are_yaml_not_storage_records() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let host = host(&dir)?;
+    let path = dir.path().join("cdsbx.yaml");
+    for block in [
+        "rules: [{call: POST https://api.example.org/run, as: MODEL, bearer: work}]",
+        "transparent: true\n  sets: {api: {domains: [api.example.org]}}\n  rules:
+    - {action: allow, protocol: https, domains: $api, inspect: true, methods: [POST], paths: [/run], inject: {bearer: work}, limits: {requestsPerMinute: 3}}
+    - {allow: tcp://host.cdsbx.internal:8080}",
+    ] {
+        fs::write(&path, format!("version: 1\nkind: Sandbox\nname: demo\nprofile: dev\nnetwork:\n  mode: rules\n  {block}\n"))?;
+        let explained = host.explain(&path)?;
+        let output = explained.json(false)?;
+        let network = &output["effective"]["network"];
+        assert_eq!(network["mode"], "rules");
+        if block.contains("call:") {
+            assert!(network.get("dns").is_none());
+            assert_eq!(network["rules"][0]["as"], "MODEL");
+        } else {
+            assert_eq!(network["dns"], "policy");
+            assert_eq!(output["sources"]["network.dns"], "default");
+            assert_eq!(network["rules"][0]["domains"][0], "api.example.org");
+            assert_eq!(network["rules"][0]["inspect"], true);
+        }
+        let yaml: serde_yaml::Value = serde_yaml::from_str(&explained.yaml())?;
+        assert_eq!(Policy::from_yaml(yaml["network"].clone())?, explained.plan.config.network);
+    }
     Ok(())
 }
