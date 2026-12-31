@@ -502,7 +502,8 @@ impl Host {
             self.pack.display()
         )
     }
-    pub(crate) fn validate(&self, config: &mut Config) -> Result<()> {
+    /// Run creation checks and resolve local paths before presenting a configuration for approval.
+    pub fn validate(&self, config: &mut Config) -> Result<()> {
         config.check_grants()?;
         config.validate_command()?;
         config.network.validate()?;
@@ -958,6 +959,7 @@ impl Host {
         name: &str,
         cpus: u32,
         memory_mib: u64,
+        idle_pause: Option<u64>,
         idle_stop: Option<u64>,
         expected: &str,
     ) -> Result<()> {
@@ -972,13 +974,9 @@ impl Host {
             "sandbox changed; refresh and review again"
         );
         let config = &mut record.info.config;
-        ensure!(
-            idle_stop != Some(0)
-                && !matches!((config.idle_pause_secs, idle_stop), (Some(p), Some(s)) if p >= s),
-            "idle stop must follow idle pause"
-        );
         config.resources.cpus = Some(cpus);
         config.resources.memory_mib = Some(memory_mib);
+        config.idle_pause_secs = idle_pause;
         config.idle_stop_secs = idle_stop;
         config.check_grants()?;
         record.info.memory_mib = memory_mib;

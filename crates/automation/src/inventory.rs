@@ -1,6 +1,6 @@
 use super::*;
 use cd_models::sandbox::{
-    Check, Draft, Inventory, Item, LiveMounts, Manage, Review, Traits, Workflows,
+    Check, Draft, FolderMount, Inventory, Item, LiveMounts, Manage, Review, Traits, Workflows,
 };
 use cdsbx::{plan_id, Config, Host, Launch, Policy, State as VmState};
 use std::io::{Read, Write};
@@ -48,18 +48,16 @@ fn item(name: String, config: &Config) -> Item {
     if config.lockdown {
         lines.push("Lockdown enabled".into());
     }
-    for mount in &config.mounts {
-        lines.push(format!(
-            "{} -> {} ({})",
-            mount.host.display(),
-            mount.guest,
-            if mount.writable {
-                "writable"
-            } else {
-                "read only"
-            }
-        ));
-    }
+    let mounts: Vec<_> = config
+        .mounts
+        .iter()
+        .map(|m| FolderMount {
+            host: m.host.display().to_string(),
+            guest: m.guest.clone(),
+            writable: m.writable,
+        })
+        .collect();
+    lines.extend(mounts.iter().map(FolderMount::description));
     for port in &config.publish {
         lines.push(format!("127.0.0.1:{} -> guest {}", port.host, port.guest));
     }
@@ -114,7 +112,9 @@ fn item(name: String, config: &Config) -> Item {
         cpus: config.cpus(),
         memory_mib: config.memory_mib(),
         disk_mib: config.disk_bytes() >> 20,
+        idle_pause: config.idle_pause_secs,
         idle_stop: config.idle_stop_secs,
+        mounts,
         network: network.into(),
         workspace: config
             .workspace
@@ -281,6 +281,10 @@ impl Broker {
                     "Use 1–48 lowercase letters, digits or hyphens"
                 );
                 if draft.options.is_some() {
+                    ensure!(
+                        draft.mounts.is_empty(),
+                        "Map host folders on a new sandbox, not a profile"
+                    );
                     return self.save_profile(&host, draft, approval);
                 }
                 let editing = draft.editing && approval.is_some();
@@ -523,17 +527,28 @@ fn save_instance(host: &Host, draft: Draft, approval: Option<String>) -> Result<
     };
     cfg.resources.cpus = Some(draft.cpus);
     cfg.resources.memory_mib = Some(draft.memory_mib);
+    cfg.idle_pause_secs = draft.idle_pause.unwrap_or(cfg.idle_pause_secs);
     cfg.idle_stop_secs = draft.idle_stop;
-    ensure!(
-        draft.idle_stop.is_none_or(|s| s > 0
-            && s <= 86400 * 365
-            && s > cfg.idle_pause_secs.unwrap_or_default()),
-        "Choose a positive idle timeout after any pause and within one year"
-    );
-    cfg.check_grants()?;
+    draft
+        .validate_instance(live_mounts(&cfg), cfg.idle_pause_secs)
+        .map_err(anyhow::Error::msg)?;
+    if draft.mounts.is_empty() {
+        cfg.check_grants()?;
+    } else {
+        for mount in draft.mounts {
+            let source = Path::new(&mount.host);
+            ensure!(source.is_absolute(), "Enter an absolute host folder path");
+            cfg.mounts.push(cdsbx::Mount {
+                host: source.to_owned(),
+                guest: mount.guest,
+                writable: mount.writable,
+            });
+        }
+        host.validate(&mut cfg)?;
+    }
     let row = item(draft.name.clone(), &cfg);
     let text = format!(
-        "{} · {} · {} CPUs · {} MiB RAM · {} MiB disk\n{}\n{}\n{}",
+        "{} · {} · {} CPUs · {} MiB RAM · {} MiB disk\n{}\n{}\n{}\n{}",
         row.name,
         row.profile,
         row.cpus,
@@ -550,6 +565,9 @@ fn save_instance(host: &Host, draft: Draft, approval: Option<String>) -> Result<
                 row.workspace
             )
         },
+        row.idle_pause
+            .map(|s| format!("Pause after {s}s idle"))
+            .unwrap_or_else(|| "No idle pause".into()),
         row.idle_stop
             .map(|s| format!("Stop after {s}s idle"))
             .unwrap_or_else(|| "No idle stop".into())
@@ -562,6 +580,7 @@ fn save_instance(host: &Host, draft: Draft, approval: Option<String>) -> Result<
             &draft.name,
             draft.cpus,
             draft.memory_mib,
+            cfg.idle_pause_secs,
             draft.idle_stop,
             &old,
         )?;
