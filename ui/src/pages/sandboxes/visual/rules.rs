@@ -638,7 +638,7 @@ fn tests(cx: Ctx) -> impl IntoView {
         <div class="field">
             <span class="field-label" title="Expected decisions, checked when the profile is validated">"Tests"</span>
             {move || (count.get() > 0).then(|| view! {
-                <div class="rows">
+                <div class="rows tests">
                     <div class="row-grid tests row-head"><span>"Request"</span><span>"Method"</span><span>"Expect"</span><span></span></div>
                     {(0..count.get()).map(row).collect_view()}
                 </div>

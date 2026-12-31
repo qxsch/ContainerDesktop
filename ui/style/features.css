@@ -307,13 +307,20 @@ button.vrule-yaml { font-family: inherit; }
 .vexpires .input[aria-invalid="true"] { border-color: rgba(248, 113, 113, 0.6); }
 .vgrid.vlimits { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .vrule-add { flex-wrap: wrap; margin-top: 8px; }
-.row-grid.tests { grid-template-columns: minmax(0, 1fr) 84px auto 28px; }
+.row-grid.tests { grid-template-columns: minmax(0, 1fr) 84px minmax(120px, auto) 28px; }
 .row-grid.tests.invalid .input { border-color: rgba(248, 113, 113, 0.6); }
+/* Every row takes its columns from the list, so a caption sits exactly above its control. */
+@supports (grid-template-columns: subgrid) {
+  .rows.tests { grid-template-columns: minmax(0, 1fr) 84px max-content 28px; column-gap: 8px; }
+  .rows.tests > .row-grid.tests { grid-column: 1 / -1; grid-template-columns: subgrid; }
+}
 @media (max-width: 560px) {
   .grant-grid.three, .vgrid.vlimits { grid-template-columns: 1fr; }
   .vrule-tools { margin-left: 0; }
   .row-grid.tests { grid-template-columns: minmax(0, 1fr) 64px 28px; }
+  .rows.tests { grid-template-columns: minmax(0, 1fr) 64px 28px; }
   .row-grid.tests .seg { grid-column: 1 / -1; grid-row: 2; justify-self: start; }
+  .row-grid.tests.row-head > :nth-child(n+3) { display: none; }
 }
 @media (max-width: 560px) {
   .recipe-fit, .vgrid { grid-template-columns: 1fr; }
