@@ -12,6 +12,11 @@ struct Demo {
 
 thread_local! { static DATA:RefCell<Demo>=RefCell::new(sample()); }
 
+/// A sandbox of the demo, for the logs of the demo.
+pub(crate) fn sandbox(name: &str) -> Option<Item> {
+    DATA.with_borrow(|d| d.inventory.sandboxes.iter().find(|s| s.name == name).cloned())
+}
+
 fn sample() -> Demo {
     let profiles = [
         ("base", "base", 1, 512, 2048, "Offline"),
@@ -20,6 +25,7 @@ fn sample() -> Demo {
         ("shop-ci", "docker", 4, 8192, 32768, "Rules"),
         ("docs-preview", "dev", 2, 2048, 8192, "Allowlist"),
         ("agent-dev", "dev", 2, 4096, 8192, "Allowlist"),
+        ("shop-learn", "docker", 4, 8192, 32768, "Rules"),
     ]
     .map(|(name, parent, cpus, memory_mib, disk_mib, network)| Item {
         name: name.into(),
@@ -31,10 +37,13 @@ fn sample() -> Demo {
         network: network.into(),
         details: match name {
             "shop-ci" => "Default deny · 4 rules\nregistry-1.docker.io, auth.docker.io\n10.20.0.15:5432 (private, direct)".into(),
+            "shop-learn" => "Default deny · unmatched public HTTP and HTTPS audited\nregistry-1.docker.io, auth.docker.io\nAudit log on".into(),
             "docs-preview" => "HTTPS only · example.org\nPublishes port 8080".into(),
             "agent-dev" => "HTTPS only · api.githubcopilot.com\nInstalled: GitHub Copilot CLI, Git, ripgrep".into(),
             _ => "No network adapter".into(),
         },
+        audit_traffic: name == "shop-learn",
+        audit_journal: name == "shop-learn",
         image:parent.into(),
         job_profile_id:(name!="docs-preview").then(||format!("demo-{name}")),
         command:if name=="agent-dev" {vec!["copilot".into(),"--allow-all-tools".into()]} else {vec![]},
@@ -53,6 +62,8 @@ fn sample() -> Demo {
         ("db-migration", 2, "stopped", r"C:\src\ledger"),
         ("agent-workspace", 5, "running", r"C:\src\shop"),
         ("agent-review", 5, "running", ""),
+        ("shop-learn-1", 6, "running", r"C:\src\shop"),
+        ("shop-learn-2", 6, "stopped", ""),
     ]
     .map(|(name, index, state, workspace)| Item {
         name: name.into(),
@@ -89,6 +100,10 @@ fn sample() -> Demo {
                 "agent-dev".into(),
                 AGENT_DEV.into(),
             ),
+            (
+                "shop-learn".into(),
+                SHOP_LEARN.into(),
+            ),
         ]),
         mcp: BTreeMap::new(),
     }
@@ -121,6 +136,15 @@ network:
     - request: https://github.com/shop/app.git/git-receive-pack
       method: POST
       expect: deny";
+pub(crate) const SHOP_LEARN: &str = "description: Learn what the shop build needs; unmatched public HTTP and HTTPS is audited
+network:
+  mode: rules
+  enforce: audit
+  auditLog: true
+  dns: policy
+  rules:
+    - name: docker-hub
+      allow: [https://registry-1.docker.io, https://auth.docker.io]";
 pub(crate) const AGENT_DEV: &str = "runtime:
   command: [copilot, --allow-all-tools]
   agent: GitHub Copilot CLI
@@ -160,6 +184,8 @@ struct Effective {
     tools_off: bool,
     mcp_servers: Vec<String>,
     network: String,
+    audit_traffic: bool,
+    audit_journal: bool,
 }
 
 fn effective(options: &str, base: &Item) -> Result<Effective, String> {
@@ -195,7 +221,13 @@ fn effective(options: &str, base: &Item) -> Result<Effective, String> {
         Net::Inherit if !recipe.required_https.is_empty() => "Allowlist".into(),
         Net::Inherit => base.network.clone(),
     };
-    Ok(Effective { agent, command, live_mounts: recipe.live_mounts.unwrap_or(base.live_mounts), jobs_off, tools_off, mcp_servers, network })
+    // Only a rules network audits; a profile that keeps its parent's network keeps its auditing too.
+    let (audit_traffic, audit_journal) = match &recipe.network {
+        Net::Policy(crate::recipe::policy::Mode::Hybrid) if !recipe.lockdown => (recipe.policy.enforce == "audit", recipe.policy.audit_log),
+        Net::Inherit if recipe.required_https.is_empty() => (base.audit_traffic, base.audit_journal),
+        _ => (false, false),
+    };
+    Ok(Effective { agent, command, live_mounts: recipe.live_mounts.unwrap_or(base.live_mounts), jobs_off, tools_off, mcp_servers, network, audit_traffic, audit_journal })
 }
 
 fn check(draft: &Draft, base: Option<&Item>) -> Check {
@@ -509,7 +541,7 @@ pub fn handle(cmd: &str, args: Value) -> Result<String, String> {
                         ..Review::default()
                     });
                 }
-                let Effective { agent, command, live_mounts, jobs_off, tools_off, mcp_servers, network } = resolved.unwrap_or(Effective {
+                let Effective { agent, command, live_mounts, jobs_off, tools_off, mcp_servers, network, audit_traffic, audit_journal } = resolved.unwrap_or(Effective {
                     agent: base.agent,
                     command: base.command,
                     live_mounts: base.live_mounts,
@@ -517,6 +549,8 @@ pub fn handle(cmd: &str, args: Value) -> Result<String, String> {
                     tools_off: base.tools_off,
                     mcp_servers: base.mcp_servers,
                     network: base.network,
+                    audit_traffic: base.audit_traffic,
+                    audit_journal: base.audit_journal,
                 });
                 if let Some(body) = draft.options {
                     d.options.insert(draft.name.clone(), body);
@@ -530,6 +564,8 @@ pub fn handle(cmd: &str, args: Value) -> Result<String, String> {
                     jobs_off,
                     tools_off,
                     mcp_servers,
+                    audit_traffic,
+                    audit_journal,
                     name: draft.name,
                     profile: draft.profile,
                     state: if profile { "custom" } else { "stopped" }.into(),
@@ -600,6 +636,10 @@ mod tests {
         assert_eq!(agent, Effective { network: "Allowlist".into(), ..Effective::from(agent_dev()) });
         let hybrid = effective("network:\n  mode: rules\n  domains: [a.example.org]\n  rules: []", &dev).unwrap();
         assert_eq!(hybrid.network, "Rules");
+        assert!(!hybrid.audit_traffic && !hybrid.audit_journal);
+        let learn = effective(SHOP_LEARN, &dev).unwrap();
+        assert!(learn.audit_traffic && learn.audit_journal);
+        assert!(!effective(SHOP_CI, &dev).unwrap().audit_traffic);
         let shop = check(&draft(SHOP_CI), Some(&dev));
         assert!(shop.error.is_empty(), "{}", shop.error);
         let recipe = Recipe::parse(SHOP_CI).unwrap();
@@ -618,7 +658,7 @@ mod tests {
 
     impl From<Item> for Effective {
         fn from(vm: Item) -> Self {
-            Effective { agent: vm.agent, command: vm.command, live_mounts: vm.live_mounts, jobs_off: vm.jobs_off, tools_off: vm.tools_off, mcp_servers: vm.mcp_servers, network: vm.network }
+            Effective { agent: vm.agent, command: vm.command, live_mounts: vm.live_mounts, jobs_off: vm.jobs_off, tools_off: vm.tools_off, mcp_servers: vm.mcp_servers, network: vm.network, audit_traffic: vm.audit_traffic, audit_journal: vm.audit_journal }
         }
     }
 

@@ -296,6 +296,24 @@ pub(crate) fn read(dir: &Path, cursor: u64) -> Result<(Vec<NetworkEvent>, u64)> 
     read_file(&dir.join(LOG), cursor)
 }
 
+/// Like [`read`], but a cursor of 0 starts with the rotated log, and a cursor beyond the end of the
+/// current log, which means it rotated since, first reads the rest of the rotated one.
+pub(crate) fn history(dir: &Path, cursor: u64) -> Result<(Vec<NetworkEvent>, u64)> {
+    let len = match fs::metadata(dir.join(LOG)) {
+        Ok(meta) => meta.len(),
+        Err(e) if e.kind() == ErrorKind::NotFound => 0,
+        Err(e) => return Err(e.into()),
+    };
+    let mut events = if cursor == 0 || cursor > len {
+        read_file(&dir.join(ROTATED), cursor)?.0
+    } else {
+        Vec::new()
+    };
+    let (current, next) = read_file(&dir.join(LOG), cursor)?;
+    events.extend(current);
+    Ok((events, next))
+}
+
 fn read_file(path: &Path, cursor: u64) -> Result<(Vec<NetworkEvent>, u64)> {
     let mut file = match File::open(path) {
         Ok(file) => file,
@@ -352,5 +370,40 @@ mod tests {
         assert!(dir.path().join(ROTATED).exists());
         let (events, _) = read(dir.path(), cursor + 100).unwrap();
         assert_eq!(events, [event]);
+    }
+
+    #[test]
+    fn history_starts_with_the_rotated_log_and_follows_a_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink = Sink::file(dir.path()).unwrap();
+        let record = |host: &str, padding: usize| {
+            let mut event = NetworkEvent::new(EventAction::WouldDeny).reason("x".repeat(padding));
+            event.host = Some(host.into());
+            sink.record(&event);
+        };
+        let hosts = |events: Vec<NetworkEvent>| {
+            events
+                .into_iter()
+                .filter_map(|e| e.host)
+                .collect::<Vec<_>>()
+        };
+        record("a1.example.org", 200);
+        let (events, cursor) = history(dir.path(), 0).unwrap();
+        assert_eq!(hosts(events), ["a1.example.org"]);
+        record("a2.example.org", 0);
+        if let Sink::File(writer) = &sink {
+            writer.lock().unwrap().size = ROTATE_AT;
+        }
+        record("b.example.org", 0);
+        // The log rotated after the cursor: the rest of the rotated log, then the new one.
+        let (events, next) = history(dir.path(), cursor).unwrap();
+        assert_eq!(hosts(events), ["a2.example.org", "b.example.org"]);
+        // Without a cursor, everything retained comes in order.
+        let (events, _) = history(dir.path(), 0).unwrap();
+        assert_eq!(
+            hosts(events),
+            ["a1.example.org", "a2.example.org", "b.example.org"]
+        );
+        assert_eq!(history(dir.path(), next).unwrap(), (Vec::new(), next));
     }
 }

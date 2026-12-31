@@ -54,6 +54,12 @@ pub struct Item {
     pub mcp_servers: Vec<String>,
     #[serde(default)]
     pub workflows: Workflows,
+    /// `network.enforce: audit`: unmatched public HTTP and HTTPS passes the broker and is recorded as `would-deny`.
+    #[serde(default)]
+    pub audit_traffic: bool,
+    /// `network.auditLog`: a named sandbox also keeps a hash-chained audit journal of its network events.
+    #[serde(default)]
+    pub audit_journal: bool,
 }
 
 /// Whether agents may use a sandbox that has live host mounts.
@@ -438,6 +444,89 @@ pub enum AgentAction {
     Revoke {
         name: String,
     },
+}
+
+/// Where a log read continues in one sandbox. A cursor of 0 starts with the oldest retained event.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LogCursor {
+    pub name: String,
+    #[serde(default)]
+    pub cursor: u64,
+}
+
+/// Desktop-only reads of sandbox logs. Like the other management commands, these are not MCP tools.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Logs {
+    /// Broker events of each sandbox after its cursor.
+    Network { sandboxes: Vec<LogCursor> },
+    /// The tail of the VM log of a sandbox.
+    Machine { name: String },
+    /// Check the hash chain of the audit journal of a sandbox.
+    Verify { name: String },
+}
+
+/// One broker decision from a sandbox's `network.log`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct NetEvent {
+    pub sandbox: String,
+    /// Milliseconds since the Unix epoch.
+    pub time: u64,
+    /// `allow`, `deny`, `would-deny`, `dns`, `apply`, `revoke`, `error` or `close`.
+    pub action: String,
+    #[serde(default)]
+    pub protocol: Option<String>,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub address: Option<String>,
+    #[serde(default)]
+    pub sni: Option<String>,
+    #[serde(default)]
+    pub resolved: Vec<String>,
+    #[serde(default)]
+    pub bytes_in: u64,
+    #[serde(default)]
+    pub bytes_out: u64,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub method: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    /// The deciding rule: `rules[N]`, `default`, `allowlist` or `denylist`.
+    #[serde(default)]
+    pub rule: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// The events of one sandbox since its cursor.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct NetLog {
+    pub name: String,
+    /// Where to continue.
+    pub cursor: u64,
+    pub events: Vec<NetEvent>,
+    /// Older events were left out to keep the answer small.
+    #[serde(default)]
+    pub truncated: bool,
+    /// Why the log cannot be read, if it cannot.
+    #[serde(default)]
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Logged {
+    /// One entry per requested sandbox, in the order asked.
+    #[serde(default)]
+    pub network: Vec<NetLog>,
+    /// The VM log tail, or the result of a verification.
+    #[serde(default)]
+    pub text: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

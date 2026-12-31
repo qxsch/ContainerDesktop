@@ -375,6 +375,7 @@ pub fn run() {
             automation::sandbox_manage,
             automation::sandbox_agent,
             automation::sandbox_mcp,
+            automation::sandbox_logs,
             engine_status,
             list_contexts,
             selected_context,

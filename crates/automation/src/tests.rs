@@ -444,6 +444,51 @@ verification:
         Ok(())
     }
 
+    #[test]
+    fn logs_are_read_per_sandbox_with_their_history_and_a_cursor() -> Result<()> {
+        use cd_models::sandbox::{LogCursor, Logs};
+        let tmp = tempfile::tempdir()?;
+        let b = setup(tmp.path(), tmp.path().into())?;
+        let host = b.host()?;
+        let config = host.profile("base")?;
+        host.create("audited", config)?;
+        let dir = b.sandbox_home.join("sessions").join("vm-audited");
+        let line = |time: u64, action: &str, host: &str| {
+            format!("{{\"time\":{time},\"action\":\"{action}\",\"protocol\":\"https\",\"host\":\"{host}\",\"port\":443}}\n")
+        };
+        fs::write(dir.join("network.log.1"), line(1, "allow", "old.example.org"))?;
+        fs::write(
+            dir.join("network.log"),
+            line(2, "would-deny", "new.example.org") + "not json\n",
+        )?;
+        fs::write(dir.join("openvmm.log"), "first\nsecond\nthird\n")?;
+        let ask = |names: &[&str], cursor| {
+            b.logs(Logs::Network {
+                sandboxes: names
+                    .iter()
+                    .map(|n| LogCursor {
+                        name: (*n).into(),
+                        cursor,
+                    })
+                    .collect(),
+            })
+        };
+        let all = ask(&["audited", "missing"], 0)?.network;
+        let hosts: Vec<_> = all[0].events.iter().map(|e| (e.action.as_str(), e.host.as_deref())).collect();
+        assert_eq!(
+            hosts,
+            [("allow", Some("old.example.org")), ("would-deny", Some("new.example.org"))]
+        );
+        assert_eq!(all[0].events[1].sandbox, "audited");
+        assert!(all[0].error.is_empty() && all[1].error.contains("cannot read sandbox"));
+        let more = ask(&["audited"], all[0].cursor)?.network;
+        assert!(more[0].events.is_empty() && more[0].cursor == all[0].cursor);
+        assert_eq!(host.machine_log("audited", 100)?, "first\nsecond\nthird\n");
+        assert_eq!(host.machine_log("audited", 12)?, "third\n");
+        assert!(b.logs(Logs::Verify { name: "audited".into() }).is_err());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn handover_survives_restart_but_not_rotation_revocation_or_disable() -> Result<()> {
         use cd_models::sandbox::{AgentGrant, Capability::*};

@@ -579,6 +579,31 @@ impl Host {
     pub fn inspect(&self, name: &str) -> Result<Info> {
         Ok(self.read(name)?.info)
     }
+    /// The last `max` bytes of the VM log of sandbox `name`, starting at a line. Empty until the
+    /// sandbox has started once.
+    pub fn machine_log(&self, name: &str, max: u64) -> Result<String> {
+        use std::io::{Read, Seek, SeekFrom};
+        let dir = self.resolve(name)?;
+        ensure!(
+            dir.join("state.json").try_exists()?,
+            "cannot read sandbox {name}"
+        );
+        let mut file = match File::open(dir.join("openvmm.log")) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let start = file.metadata()?.len().saturating_sub(max);
+        file.seek(SeekFrom::Start(start))?;
+        let mut data = Vec::new();
+        file.take(max).read_to_end(&mut data)?;
+        let text = String::from_utf8_lossy(&data);
+        // A cut can fall inside a line.
+        Ok(match text.find('\n') {
+            Some(i) if start > 0 => text[i + 1..].to_owned(),
+            _ => text.into_owned(),
+        })
+    }
     pub fn list(&self) -> Result<Vec<Info>> {
         let mut all = Vec::new();
         for path in fs::read_dir(self.root.join("sessions"))? {
