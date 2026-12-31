@@ -28,6 +28,7 @@ pub use profiles::{
 };
 pub use profiles::{
     explain::{Explained, Origin, Setting},
+    schema::json_schema,
     writable,
 };
 pub use services::{Service, Services};

@@ -25,7 +25,7 @@ enum Mode {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Spec {
+pub(crate) struct Spec {
     mode: Mode,
     default: Option<Action>,
     domains: Option<Vec<String>>,
@@ -37,7 +37,7 @@ struct Spec {
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct HybridOptions {
+pub(crate) struct HybridOptions {
     dns: Option<HybridDns>,
     transparent: Option<bool>,
     enforce: Option<Enforcement>,

@@ -261,7 +261,7 @@ It needs no runtime and tells the kinds apart by `kind:`. A file without `kind` 
 
 Add `tests:` to a file and `cdsbx validate` runs them too, so a policy that stops allowing what it promised never ships. The visual editor shows the same findings under the form and under the YAML editor.
 
-For completion and inline errors in an editor, start the file with a `# yaml-language-server: $schema=` line, as every `cdsbx init` and `cdsbx profile init` starter does. The schemas are published as [sandbox](schemas/sandbox.schema.json), [profile](schemas/profile.schema.json) and [network](schemas/network.schema.json) and printed by `cdsbx schema sandbox` (or `profile`, `network`); a test keeps the two equal.
+For completion and inline errors in an editor, start the file with a `# yaml-language-server: $schema=` line, as every `cdsbx init` and `cdsbx profile init` starter does. `cdsbx schema sandbox` (or `profile`, `network`) generates JSON Schema from the Rust input types, including the YAML shorthand. A test keeps the published [sandbox](schemas/sandbox.schema.json), [profile](schemas/profile.schema.json) and [network](schemas/network.schema.json) schemas in sync. The network schema accepts a bare policy or a `network:` wrapper with an optional `version: 1`. Use `cdsbx validate` as well for checks such as comparing idle durations and evaluating policy tests.
 
 ### Previewing a sandbox
 

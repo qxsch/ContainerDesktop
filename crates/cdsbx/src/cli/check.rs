@@ -2,7 +2,7 @@
 //! runtime and work on a machine that cannot run sandboxes, such as a CI runner.
 use anyhow::{ensure, Context, Result};
 use cdsbx::validate::{self, Checked, FileKind};
-use cdsbx_spec::{schema, Report, Severity};
+use cdsbx_spec::{Report, Severity};
 use clap::{Args, ValueEnum};
 use serde_json::json;
 use std::{fs, path::PathBuf};
@@ -298,11 +298,11 @@ pub fn fmt(args: FmtArgs) -> Result<i32> {
 }
 
 pub fn schema(kind: SchemaKind) -> Result<i32> {
-    let value = match kind {
-        SchemaKind::Sandbox => schema::json_schema(schema::Kind::Sandbox),
-        SchemaKind::Profile => schema::json_schema(schema::Kind::Profile),
-        SchemaKind::Network => schema::json_network_schema(),
-    };
+    let value = cdsbx::json_schema(match kind {
+        SchemaKind::Sandbox => FileKind::Sandbox,
+        SchemaKind::Profile => FileKind::Profile,
+        SchemaKind::Network => FileKind::Network,
+    })?;
     println!("{}", serde_json::to_string_pretty(&value)?);
     Ok(0)
 }

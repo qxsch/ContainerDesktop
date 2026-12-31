@@ -2,6 +2,219 @@
   "$defs": {
     "network": {
       "additionalProperties": false,
+      "if": {
+        "properties": {
+          "transparent": {
+            "const": true
+          }
+        },
+        "required": [
+          "transparent"
+        ]
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "default": {
+              "const": "deny"
+            },
+            "mode": {
+              "const": "none"
+            }
+          },
+          "propertyNames": {
+            "enum": [
+              "mode",
+              "default"
+            ]
+          }
+        },
+        {
+          "else": {
+            "properties": {
+              "default": {
+                "const": "allow"
+              }
+            }
+          },
+          "if": {
+            "properties": {
+              "mode": {
+                "const": "allowlist"
+              }
+            }
+          },
+          "properties": {
+            "mode": {
+              "enum": [
+                "allowlist",
+                "denylist"
+              ]
+            }
+          },
+          "propertyNames": {
+            "enum": [
+              "mode",
+              "default",
+              "domains"
+            ]
+          },
+          "required": [
+            "domains"
+          ],
+          "then": {
+            "properties": {
+              "default": {
+                "const": "deny"
+              }
+            }
+          }
+        },
+        {
+          "anyOf": [
+            {
+              "required": [
+                "domains"
+              ]
+            },
+            {
+              "properties": {
+                "rules": {
+                  "contains": {
+                    "anyOf": [
+                      {
+                        "required": [
+                          "allow"
+                        ]
+                      },
+                      {
+                        "required": [
+                          "call"
+                        ]
+                      },
+                      {
+                        "properties": {
+                          "action": {
+                            "const": "allow"
+                          }
+                        },
+                        "required": [
+                          "action"
+                        ]
+                      }
+                    ]
+                  }
+                }
+              },
+              "required": [
+                "rules"
+              ]
+            }
+          ],
+          "if": {
+            "properties": {
+              "rules": {
+                "contains": {
+                  "required": [
+                    "call"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "rules"
+            ]
+          },
+          "not": {
+            "required": [
+              "services"
+            ]
+          },
+          "properties": {
+            "default": {
+              "const": "deny"
+            },
+            "mode": {
+              "enum": [
+                "rules",
+                "hybrid",
+                "advanced"
+              ]
+            }
+          },
+          "then": {
+            "properties": {
+              "rules": {
+                "items": {
+                  "required": [
+                    "call"
+                  ]
+                },
+                "maxItems": 32
+              }
+            },
+            "propertyNames": {
+              "enum": [
+                "mode",
+                "rules",
+                "default"
+              ]
+            }
+          }
+        },
+        {
+          "properties": {
+            "dns": {
+              "not": {
+                "const": "policy"
+              }
+            },
+            "mode": {
+              "const": "firewall"
+            }
+          },
+          "propertyNames": {
+            "enum": [
+              "mode",
+              "rules",
+              "dns",
+              "default"
+            ]
+          }
+        },
+        {
+          "properties": {
+            "mode": {
+              "const": "brokered"
+            }
+          },
+          "propertyNames": {
+            "enum": [
+              "mode",
+              "rules",
+              "domains",
+              "logging",
+              "default"
+            ]
+          }
+        },
+        {
+          "properties": {
+            "mode": {
+              "const": "services"
+            }
+          },
+          "propertyNames": {
+            "enum": [
+              "mode",
+              "services"
+            ]
+          },
+          "required": [
+            "services"
+          ]
+        }
+      ],
       "properties": {
         "auditLog": {
           "description": "For `rules`: write the SIEM audit log.",
@@ -12,13 +225,14 @@
           "enum": [
             "negotiate",
             "ntlm"
-          ]
+          ],
+          "type": "string"
         },
         "default": {
           "description": "Retired: allowlist implies deny and denylist implies allow. In `rules`, use `allow: any`.",
           "enum": [
-            "allow",
-            "deny"
+            "deny",
+            "allow"
           ]
         },
         "dns": {
@@ -40,6 +254,8 @@
               "items": {
                 "type": "string"
               },
+              "maxItems": 256,
+              "minItems": 1,
               "type": "array"
             }
           ],
@@ -57,7 +273,18 @@
           "type": "boolean"
         },
         "logging": {
-          "description": "Retired: per-connection logging for brokered."
+          "additionalProperties": false,
+          "description": "Log allowed and denied broker connections.",
+          "properties": {
+            "allowed": {
+              "type": "boolean"
+            },
+            "denied": {
+              "type": "boolean"
+            }
+          },
+          "required": [],
+          "type": "object"
         },
         "mode": {
           "description": "none (no network), allowlist, denylist, or rules (everything else).",
@@ -65,18 +292,16 @@
             "none",
             "allowlist",
             "denylist",
-            "rules",
-            "advanced",
-            "hybrid",
             "brokered",
+            "hybrid",
             "firewall",
-            "services"
+            "services",
+            "rules",
+            "advanced"
           ]
         },
-        "presets": {
-          "description": "Not supported; list each required endpoint."
-        },
         "quic": {
+          "const": "block",
           "description": "For `rules`: must be `block`.",
           "type": "string"
         },
@@ -84,23 +309,82 @@
           "description": "For `rules`: grants and denies, each an `allow:`, `deny:` or `call:`.",
           "items": {
             "additionalProperties": false,
+            "dependentRequired": {
+              "as": [
+                "call"
+              ],
+              "bearer": [
+                "call"
+              ],
+              "call": [
+                "as"
+              ]
+            },
+            "if": {
+              "anyOf": [
+                {
+                  "required": [
+                    "allow"
+                  ]
+                },
+                {
+                  "required": [
+                    "deny"
+                  ]
+                }
+              ]
+            },
+            "oneOf": [
+              {
+                "required": [
+                  "allow"
+                ]
+              },
+              {
+                "required": [
+                  "deny"
+                ]
+              },
+              {
+                "required": [
+                  "action"
+                ]
+              },
+              {
+                "propertyNames": {
+                  "enum": [
+                    "call",
+                    "as",
+                    "bearer"
+                  ]
+                },
+                "required": [
+                  "call",
+                  "as"
+                ]
+              }
+            ],
             "properties": {
               "action": {
                 "description": "Long form of `allow`/`deny`: allow or deny.",
                 "enum": [
-                  "allow",
-                  "deny"
+                  "deny",
+                  "allow"
                 ]
               },
               "allow": {
                 "anyOf": [
                   {
+                    "pattern": "^\\s*(?:[aA][nN][yY]|(?:[hH][tT][tT][pP][sS]?|[tT][cC][pP]|[uU][dD][pP]|[iI][cC][mM][pP]|[aA][nN][yY])://\\S.*)\\s*$",
                     "type": "string"
                   },
                   {
                     "items": {
+                      "pattern": "^\\s*(?:[aA][nN][yY]|(?:[hH][tT][tT][pP][sS]?|[tT][cC][pP]|[uU][dD][pP]|[iI][cC][mM][pP]|[aA][nN][yY])://\\S.*)\\s*$",
                       "type": "string"
                     },
+                    "maxItems": 256,
+                    "minItems": 1,
                     "type": "array"
                   }
                 ],
@@ -108,28 +392,86 @@
               },
               "as": {
                 "description": "With `call`: the name of the call; the sandbox gets CDSBX_NAME_URL.",
+                "pattern": "^[A-Z0-9_]{1,48}$",
                 "type": "string"
               },
               "bearer": {
                 "description": "With `call`: the credential alias whose token the host sends.",
+                "pattern": "^[a-z0-9-]{1,48}$",
                 "type": "string"
               },
               "call": {
                 "description": "A fixed request the host performs for the sandbox: `POST https://api.example.org/v1/run`. The sandbox never sees the credential.",
+                "pattern": "^(?:[gG][eE][tT]|[pP][oO][sS][tT])\\s+https://[a-z0-9.-]+(?:/[a-zA-Z0-9/_.-]*)?\\s*$",
                 "type": "string"
               },
               "content": {
-                "description": "Content rules for inspected https."
+                "additionalProperties": false,
+                "description": "Content rules for inspected https.",
+                "properties": {
+                  "blockExecutables": {
+                    "type": "boolean"
+                  },
+                  "block_executables": {
+                    "type": "boolean"
+                  },
+                  "downloadTypes": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "download_types": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "maxDownloadBytes": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "maxUploadBytes": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "max_download_bytes": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "max_upload_bytes": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "uploadTypes": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "upload_types": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [],
+                "type": "object"
               },
               "deny": {
                 "anyOf": [
                   {
+                    "pattern": "^\\s*(?:[aA][nN][yY]|(?:[hH][tT][tT][pP][sS]?|[tT][cC][pP]|[uU][dD][pP]|[iI][cC][mM][pP]|[aA][nN][yY])://\\S.*)\\s*$",
                     "type": "string"
                   },
                   {
                     "items": {
+                      "pattern": "^\\s*(?:[aA][nN][yY]|(?:[hH][tT][tT][pP][sS]?|[tT][cC][pP]|[uU][dD][pP]|[iI][cC][mM][pP]|[aA][nN][yY])://\\S.*)\\s*$",
                       "type": "string"
                     },
+                    "maxItems": 256,
+                    "minItems": 1,
                     "type": "array"
                   }
                 ],
@@ -144,6 +486,7 @@
                     "items": {
                       "type": "string"
                     },
+                    "maxItems": 256,
                     "type": "array"
                   }
                 ],
@@ -158,6 +501,7 @@
                     "items": {
                       "type": "string"
                     },
+                    "maxItems": 256,
                     "type": "array"
                   }
                 ],
@@ -172,6 +516,7 @@
                     "items": {
                       "type": "string"
                     },
+                    "maxItems": 256,
                     "type": "array"
                   }
                 ],
@@ -182,24 +527,114 @@
                 "type": "string"
               },
               "git": {
-                "description": "Git operation rules for inspected https."
+                "additionalProperties": false,
+                "description": "Git operation rules for inspected https.",
+                "properties": {
+                  "operations": {
+                    "items": {
+                      "enum": [
+                        "fetch",
+                        "push"
+                      ]
+                    },
+                    "type": "array"
+                  },
+                  "repositories": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "repositories",
+                  "operations"
+                ],
+                "type": "object"
               },
               "headers": {
-                "description": "Header rules for inspected https."
+                "additionalProperties": false,
+                "description": "Header rules for inspected https.",
+                "properties": {
+                  "deny": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "require": {
+                    "additionalProperties": {
+                      "type": "string"
+                    },
+                    "type": "object"
+                  }
+                },
+                "required": [],
+                "type": "object"
               },
               "host": {
                 "description": "Long form of `tcp://host.cdsbx.internal:PORT`.",
                 "type": "boolean"
               },
               "inject": {
-                "description": "Credentials the host adds to inspected requests."
+                "description": "Credentials the host adds to inspected requests.",
+                "oneOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "bearer": {
+                        "pattern": "^[a-z0-9-]{1,48}$",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "bearer"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "credential": {
+                        "pattern": "^cdsbx:[a-z0-9-]{1,48}$",
+                        "type": "string"
+                      },
+                      "header": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "header",
+                      "credential"
+                    ],
+                    "type": "object"
+                  }
+                ]
               },
               "inspect": {
                 "description": "Terminate TLS on the host to apply `headers`, `git`, `inject` and `content`.",
                 "type": "boolean"
               },
               "limits": {
-                "description": "requestsPerMinute, bytesPerSecond, uploadBytes for this grant."
+                "additionalProperties": false,
+                "description": "requestsPerMinute, bytesPerSecond, uploadBytes for this grant.",
+                "minProperties": 1,
+                "properties": {
+                  "bytesPerSecond": {
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "requestsPerMinute": {
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "uploadBytes": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "required": [],
+                "type": "object"
               },
               "methods": {
                 "anyOf": [
@@ -210,6 +645,7 @@
                     "items": {
                       "type": "string"
                     },
+                    "maxItems": 256,
                     "type": "array"
                   }
                 ],
@@ -217,6 +653,7 @@
               },
               "name": {
                 "description": "A label for logs and `cdsbx network explain`.",
+                "pattern": "^[a-zA-Z0-9._ -]{1,64}$",
                 "type": "string"
               },
               "paths": {
@@ -228,6 +665,7 @@
                     "items": {
                       "type": "string"
                     },
+                    "maxItems": 256,
                     "type": "array"
                   }
                 ],
@@ -242,6 +680,7 @@
                     "items": {
                       "type": "string"
                     },
+                    "maxItems": 256,
                     "type": "array"
                   }
                 ],
@@ -249,9 +688,34 @@
               },
               "ports": {
                 "anyOf": [
-                  {},
                   {
-                    "items": {},
+                    "anyOf": [
+                      {
+                        "maximum": 65535,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      {
+                        "pattern": "^(?:\\$[a-zA-Z0-9._-]+|[0-9]{1,5}(?:-[0-9]{1,5})?(?:\\s*,\\s*[0-9]{1,5}(?:-[0-9]{1,5})?)*)$",
+                        "type": "string"
+                      }
+                    ]
+                  },
+                  {
+                    "items": {
+                      "anyOf": [
+                        {
+                          "maximum": 65535,
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        {
+                          "pattern": "^(?:\\$[a-zA-Z0-9._-]+|[0-9]{1,5}(?:-[0-9]{1,5})?(?:\\s*,\\s*[0-9]{1,5}(?:-[0-9]{1,5})?)*)$",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "maxItems": 256,
                     "type": "array"
                   }
                 ],
@@ -270,27 +734,207 @@
                   "udp",
                   "icmp",
                   "any"
-                ]
+                ],
+                "type": "string"
               }
             },
             "required": [],
+            "then": {
+              "propertyNames": {
+                "not": {
+                  "enum": [
+                    "protocol",
+                    "domains",
+                    "destinations",
+                    "host",
+                    "peers",
+                    "ports"
+                  ]
+                }
+              }
+            },
             "type": "object"
           },
+          "maxItems": 256,
           "type": "array"
         },
         "services": {
           "description": "Retired: write `call:` rules.",
-          "items": {},
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "bearer": {
+                "type": "string"
+              },
+              "domain": {
+                "type": "string"
+              },
+              "method": {
+                "enum": [
+                  "GET",
+                  "POST"
+                ],
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "domain",
+              "path",
+              "method"
+            ],
+            "type": "object"
+          },
+          "maxItems": 32,
+          "minItems": 1,
           "type": "array"
         },
         "sets": {
-          "additionalProperties": {},
+          "additionalProperties": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "maxProperties": 1,
+                "minProperties": 1,
+                "properties": {
+                  "destinations": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "maxItems": 256,
+                    "minItems": 1,
+                    "type": "array"
+                  },
+                  "domains": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "maxItems": 256,
+                    "minItems": 1,
+                    "type": "array"
+                  },
+                  "ports": {
+                    "items": {
+                      "anyOf": [
+                        {
+                          "maximum": 65535,
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        {
+                          "pattern": "^(?:\\$[a-zA-Z0-9._-]+|[0-9]{1,5}(?:-[0-9]{1,5})?(?:\\s*,\\s*[0-9]{1,5}(?:-[0-9]{1,5})?)*)$",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "maxItems": 256,
+                    "minItems": 1,
+                    "type": "array"
+                  }
+                },
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "oneOf": [
+                  {
+                    "required": [
+                      "domains"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "destinations"
+                    ]
+                  }
+                ],
+                "properties": {
+                  "destinations": {
+                    "const": true
+                  },
+                  "domains": {
+                    "const": true
+                  },
+                  "feed": {
+                    "enum": [
+                      "github-meta",
+                      "azure-service-tags",
+                      "microsoft-365",
+                      "threat-intel"
+                    ]
+                  },
+                  "group": {
+                    "type": "string"
+                  },
+                  "service": {
+                    "type": "string"
+                  },
+                  "sha256": {
+                    "pattern": "^[a-fA-F0-9]{64}$",
+                    "type": "string"
+                  },
+                  "snapshot": {
+                    "type": "string"
+                  },
+                  "tag": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "feed"
+                ],
+                "type": "object"
+              }
+            ]
+          },
           "description": "Named lists of domains or networks to reference as `$name`.",
+          "maxProperties": 64,
+          "minProperties": 1,
+          "propertyNames": {
+            "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$"
+          },
           "type": "object"
         },
         "tests": {
           "description": "Assertions that `validate` runs: {request: 'https://a.org/', expect: allow}.",
-          "items": {},
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "expect": {
+                "enum": [
+                  "deny",
+                  "allow"
+                ]
+              },
+              "method": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "request": {
+                "type": "string"
+              },
+              "resolved": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "request",
+              "expect"
+            ],
+            "type": "object"
+          },
+          "maxItems": 256,
           "type": "array"
         },
         "transparent": {
@@ -305,6 +949,13 @@
       "required": [
         "mode"
       ],
+      "then": {
+        "properties": {
+          "dns": {
+            "const": "policy"
+          }
+        }
+      },
       "type": "object"
     }
   },
@@ -322,6 +973,7 @@
             "items": {
               "type": "string"
             },
+            "minItems": 1,
             "type": "array"
           },
           "type": "array"
@@ -368,13 +1020,15 @@
     },
     "extends": {
       "description": "The profile to build on: base, dev, docker or one you built.",
+      "pattern": "^[a-z0-9-]{1,48}$",
       "type": "string"
     },
     "kind": {
       "description": "Profile.",
       "enum": [
         "Profile"
-      ]
+      ],
+      "type": "string"
     },
     "lockdown": {
       "description": "Refuse every grant.",
@@ -389,14 +1043,17 @@
             "items": {
               "type": "string"
             },
+            "maxItems": 64,
             "type": "array"
           },
           "command": {
             "description": "The program to start.",
+            "pattern": "\\S",
             "type": "string"
           },
           "cwd": {
             "description": "The working directory of the server: an absolute guest path.",
+            "pattern": "^/",
             "type": "string"
           },
           "description": {
@@ -411,14 +1068,21 @@
             "type": "object"
           }
         },
-        "required": [],
+        "required": [
+          "command"
+        ],
         "type": "object"
       },
       "description": "MCP servers inside the sandbox.",
+      "maxProperties": 16,
+      "propertyNames": {
+        "pattern": "^[a-z0-9-]{1,24}$"
+      },
       "type": "object"
     },
     "name": {
       "description": "The profile name.",
+      "pattern": "^[a-z0-9-]{1,48}$",
       "type": "string"
     },
     "network": {
@@ -438,21 +1102,37 @@
       "properties": {
         "cpus": {
           "description": "Virtual CPUs, 1 to 64.",
+          "maximum": 64,
+          "minimum": 1,
           "type": "integer"
         },
         "disk": {
-          "description": "Disk: 20480 (MiB) or 20GiB.",
-          "type": [
-            "integer",
-            "string"
-          ]
+          "anyOf": [
+            {
+              "maximum": 1048576,
+              "minimum": 512,
+              "type": "integer"
+            },
+            {
+              "pattern": "^[+]?0*[1-9][0-9]*(?:MiB|GiB)$",
+              "type": "string"
+            }
+          ],
+          "description": "Disk: 20480 (MiB) or 20GiB."
         },
         "memory": {
-          "description": "Memory: 4096 (MiB) or 4GiB.",
-          "type": [
-            "integer",
-            "string"
-          ]
+          "anyOf": [
+            {
+              "maximum": 262144,
+              "minimum": 512,
+              "type": "integer"
+            },
+            {
+              "pattern": "^[+]?0*[1-9][0-9]*(?:MiB|GiB)$",
+              "type": "string"
+            }
+          ],
+          "description": "Memory: 4096 (MiB) or 4GiB."
         }
       },
       "required": [],
@@ -464,6 +1144,8 @@
       "properties": {
         "agent": {
           "description": "Display name of the agent the command launches.",
+          "maxLength": 64,
+          "minLength": 1,
           "type": "string"
         },
         "command": {
@@ -471,6 +1153,7 @@
           "items": {
             "type": "string"
           },
+          "minItems": 1,
           "type": "array"
         },
         "disposableJobs": {
@@ -494,10 +1177,12 @@
           "enum": [
             "user",
             "root"
-          ]
+          ],
+          "type": "string"
         },
         "workdir": {
           "description": "An absolute Linux directory.",
+          "pattern": "^/",
           "type": "string"
         }
       },
@@ -505,7 +1190,10 @@
       "type": "object"
     },
     "version": {
+      "const": 1,
       "description": "Always 1.",
+      "maximum": 4294967295,
+      "minimum": 0,
       "type": "integer"
     }
   },
