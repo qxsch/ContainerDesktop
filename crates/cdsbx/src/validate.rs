@@ -528,6 +528,15 @@ mod tests {
     }
 
     #[test]
+    fn a_published_port_can_require_a_credential() {
+        let text = "version: 1\nkind: Sandbox\nname: a\nprofile: dev\npublish: [{host: 8080, guest: 3000}]\npublishAuth: {8080: web-key}\n";
+        for spelling in [text.to_owned(), text.replace("{8080:", "{'8080':")] {
+            assert!(check(&spelling).report.items.is_empty(), "{spelling}\n{:?}", check(&spelling).report);
+        }
+        assert!(check(&text.replace("{8080:", "{0:")).report.has_errors());
+    }
+
+    #[test]
     fn a_sandbox_without_a_kind_is_told_to_add_one() {
         let text = "version: 1\nname: webapp\nprofile: dev\nnetwork:\n  mode: rules\n  rules:\n    - allow: https://a.org\n";
         let checked = check(text);
