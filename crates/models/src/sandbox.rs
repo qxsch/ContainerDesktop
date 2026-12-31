@@ -18,8 +18,11 @@ pub struct Item {
     pub cpus: u32,
     pub memory_mib: u64,
     pub disk_mib: u64,
+    pub idle_pause: Option<u64>,
     pub idle_stop: Option<u64>,
     pub workspace: String,
+    #[serde(default)]
+    pub mounts: Vec<FolderMount>,
     pub network: String,
     pub details: String,
     pub managed: bool,
@@ -56,7 +59,7 @@ pub struct Item {
     pub workflows: Workflows,
 }
 
-/// Whether agents may use a sandbox that has live host mounts.
+/// Live folders allowed at desktop creation and for agent access.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum LiveMounts {
@@ -118,13 +121,12 @@ pub struct Traits {
     pub instance: bool,
 }
 
-impl Traits {
-    /// Live host mounts the profile has not opted in to, for agent workflows ① and ③.
-    fn mount_problem(&self) -> Option<&'static str> {
-        match self.live_mounts {
-            _ if !self.mounts => None,
+impl LiveMounts {
+    fn problem(self, mounts: bool, writable: bool) -> Option<&'static str> {
+        match self {
+            _ if !mounts => None,
             LiveMounts::Deny => Some("Live host mounts need runtime.liveMounts in the profile"),
-            LiveMounts::ReadOnly if self.writable_mounts => {
+            LiveMounts::ReadOnly if writable => {
                 Some("Writable host mounts need runtime.liveMounts: read-write")
             }
             _ => None,
@@ -134,7 +136,7 @@ impl Traits {
 
 impl Workflows {
     pub fn evaluate(t: Traits) -> Self {
-        let mounts = t.mount_problem();
+        let mounts = t.live_mounts.problem(t.mounts, t.writable_mounts);
         Self {
             agent_inside: Fit::check(&[
                 (
@@ -440,6 +442,22 @@ pub enum AgentAction {
     },
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FolderMount {
+    pub host: String,
+    pub guest: String,
+    #[serde(default)]
+    pub writable: bool,
+}
+
+impl FolderMount {
+    pub fn description(&self) -> String {
+        let mode = if self.writable { "WRITE" } else { "READ" };
+        format!("{mode} {} -> {}", self.host, self.guest)
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Draft {
@@ -448,11 +466,80 @@ pub struct Draft {
     pub cpus: u32,
     pub memory_mib: u64,
     pub disk_mib: u64,
+    /// Missing in older clients (keep the current pause); explicit null turns it off.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "pause_change"
+    )]
+    pub idle_pause: Option<Option<u64>>,
     pub idle_stop: Option<u64>,
     pub workspace: String,
+    #[serde(default)]
+    pub mounts: Vec<FolderMount>,
     /// Profile YAML options, or None for an instance.
     pub options: Option<String>,
     pub editing: bool,
+}
+
+fn pause_change<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Option<u64>>, D::Error> {
+    Option::<u64>::deserialize(de).map(Some)
+}
+
+impl Draft {
+    pub fn validate_instance(
+        &self,
+        level: LiveMounts,
+        pause: Option<u64>,
+    ) -> Result<(), &'static str> {
+        if [pause, self.idle_stop]
+            .into_iter()
+            .flatten()
+            .any(|n| !(1..=86400 * 365).contains(&n))
+        {
+            return Err("Choose positive idle timeouts within one year");
+        }
+        if matches!((pause, self.idle_stop), (Some(p), Some(s)) if p >= s) {
+            return Err("Idle pause must precede idle stop");
+        }
+        if self.editing && !self.mounts.is_empty() {
+            return Err("Host folders can only be mapped when creating a sandbox");
+        }
+        if let Some(problem) = level.problem(
+            !self.mounts.is_empty(),
+            self.mounts.iter().any(|m| m.writable),
+        ) {
+            return Err(problem);
+        }
+        for (i, mount) in self.mounts.iter().enumerate() {
+            let guest = mount.guest.as_str();
+            if mount.host.trim().is_empty() || mount.host.contains(char::is_control) {
+                return Err("Enter a host folder");
+            }
+            if guest != "/workspace"
+                && !guest.strip_prefix("/mnt/").is_some_and(|path| {
+                    path.split('/').all(|part| !matches!(part, "" | "." | ".."))
+                        && !path.contains('\\')
+                        && !path.contains(char::is_control)
+                })
+            {
+                return Err("Use /workspace or a path below /mnt without . or .. components");
+            }
+            if !self.workspace.trim().is_empty()
+                && matches!(guest, "/workspace" | "/mnt/cdsbx-input")
+            {
+                return Err("Host folder conflicts with the Git workspace");
+            }
+            if self.mounts[..i].iter().any(|other| {
+                let path = std::path::Path::new(guest);
+                path.starts_with(&other.guest)
+                    || std::path::Path::new(&other.guest).starts_with(path)
+            }) {
+                return Err("Overlapping mount targets");
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -514,6 +601,49 @@ pub struct Check {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folder_targets_are_distinct_and_cannot_shadow_the_workspace() {
+        let mut draft = Draft {
+            mounts: vec![FolderMount {
+                host: "input".into(),
+                guest: "/mnt/data".into(),
+                writable: false,
+            }],
+            workspace: "repo".into(),
+            ..Draft::default()
+        };
+        let check = |draft: &Draft| draft.validate_instance(LiveMounts::ReadOnly, None);
+        assert!(check(&draft).is_ok());
+        draft.mounts.push(draft.mounts[0].clone());
+        for target in [
+            "/etc",
+            "/mnt/",
+            "/mnt/../etc",
+            "/workspace",
+            "/mnt/cdsbx-input",
+            "/mnt/data",
+            "/mnt/data/logs",
+        ] {
+            draft.mounts[1].guest = target.into();
+            assert!(check(&draft).is_err(), "{target}");
+        }
+        draft.mounts[1].guest = "/mnt/data2".into();
+        assert!(check(&draft).is_ok());
+    }
+
+    #[test]
+    fn older_drafts_keep_idle_pause_and_explicit_null_clears_it() {
+        let mut data = serde_json::to_value(Draft::default()).unwrap();
+        data.as_object_mut().unwrap().remove("mounts");
+        let old: Draft = serde_json::from_value(data.clone()).unwrap();
+        assert!(old.mounts.is_empty() && old.idle_pause.is_none());
+        data["idle_pause"] = serde_json::Value::Null;
+        assert_eq!(
+            serde_json::from_value::<Draft>(data).unwrap().idle_pause,
+            Some(None)
+        );
+    }
 
     #[test]
     fn profiles_default_to_jobs_and_tools_and_live_mounts_need_an_opt_in() {
