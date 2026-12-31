@@ -233,6 +233,8 @@ fn documented_profiles_and_project_are_valid() -> Result<()> {
     let host = host(&dir)?;
     let file = dir.path().join("cdsbx.yaml");
     let guide = include_str!("../../../docs/cdsbx-profiles.md");
+    fs::create_dir(dir.path().join("docs"))?;
+    fs::create_dir(dir.path().join("output"))?;
     let mut checked = vec![];
     for example in guide.split("```yaml").skip(1) {
         let yaml = example.split("```").next().unwrap().trim();
@@ -248,7 +250,12 @@ fn documented_profiles_and_project_are_valid() -> Result<()> {
         } else {
             let plan = host.plan(&file)?;
             assert!(matches!(plan.config.network, Policy::None));
-            assert_eq!(plan.config.publish[0].host, 8080);
+            if plan.name == "shared-folders" {
+                let mounts: Vec<_> = plan.config.mounts.iter().map(|m| (m.guest.as_str(), m.writable)).collect();
+                assert_eq!(mounts, [("/mnt/docs", false), ("/mnt/results", true)]);
+            } else {
+                assert_eq!(plan.config.publish[0].host, 8080);
+            }
             checked.push(plan.name);
         }
     }
@@ -261,7 +268,9 @@ fn documented_profiles_and_project_are_valid() -> Result<()> {
             "repo-agent",
             "model-client",
             "project-tools",
-            "webapp"
+            "login-client",
+            "webapp",
+            "shared-folders"
         ]
     );
     Ok(())
