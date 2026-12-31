@@ -108,7 +108,7 @@ pub const NETWORK: &[Field] = &[
     field("transparent", "For `rules`: route all TCP through the broker without proxy settings; needs dns: policy.", FLAG),
     field("enforce", "For `rules`: `enforce` or `audit` (allow and log what would be denied).", Node::Scalar(Ty::Enum(&["enforce", "audit"]))),
     field("upstream", "For `rules`: how the host reaches the internet: direct or a named proxy.", TEXT),
-    field("auth", "For `rules`: the credential alias for an authenticating upstream proxy.", TEXT),
+    field("auth", "For `rules`: how the broker signs in to an authenticating upstream proxy as the signed-in user: negotiate (Kerberos, preferred) or ntlm (Windows over IPsec only). No secret is stored.", Node::Scalar(Ty::Enum(&["negotiate", "ntlm"]))),
     field("enterpriseRoots", "For `rules`: trust the Windows enterprise roots when inspecting.", FLAG),
     field("auditLog", "For `rules`: write the SIEM audit log.", FLAG),
     field("quic", "For `rules`: must be `block`.", TEXT),
