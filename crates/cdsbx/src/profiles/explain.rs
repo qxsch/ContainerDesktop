@@ -1,5 +1,6 @@
 //! `cdsbx plan`: the sandbox that a file resolves to, value by value, and where each value comes from.
 use super::{plan_id, read_yaml, Project, ProjectPlan};
+use crate::policy::{Action, BrokerRule, Brokered, Firewall};
 use crate::{Host, LiveMounts, Policy, Profile};
 use anyhow::Result;
 use serde::Serialize;
@@ -16,6 +17,8 @@ pub enum Origin {
     Profile,
     /// Neither says it: the default of the base image (`base`, `dev` or `docker`).
     Default,
+    /// A mandatory deny supplied by the host's managed policy.
+    Organization,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -67,12 +70,115 @@ fn origin(here: bool, inherited: bool) -> Origin {
     }
 }
 
-/// The mode as a file says it today: every engine form of rules mode, and the retired modes that load as it, is `rules`.
-fn mode(policy: &Policy) -> &'static str {
-    match policy {
-        Policy::Hybrid(_) | Policy::Services(_) | Policy::Brokered(_) | Policy::Firewall(_) => "rules",
-        other => other.mode(),
+// Stored rules nest inspection options and contain generated local DNS aliases. Neither
+// belongs in YAML: inspection options are siblings of `inspect`, and host/peers supply the aliases.
+fn broker_rule(rule: &BrokerRule) -> Result<Value> {
+    let mut value = serde_json::to_value(rule)?;
+    let fields = value.as_object_mut().expect("broker rule");
+    if let Some(Value::Object(options)) = fields.remove("inspection") {
+        fields.insert("inspect".into(), true.into());
+        fields.extend(options);
     }
+    if rule.host || !rule.peers.is_empty() {
+        fields.remove("domains");
+    }
+    if let Some(Value::Object(limits)) = fields.get_mut("limits") {
+        limits.retain(|_, v| !v.is_null());
+    }
+    Ok(value)
+}
+
+fn network_settings(
+    policy: &Policy,
+    parent: &Policy,
+    declared: Option<&serde_yaml::Value>,
+    mut set: impl FnMut(&str, Value, Origin),
+) -> Result<()> {
+    let source = origin(declared.is_some(), parent.online());
+    let option = |key: &str| match declared {
+        Some(v) if v.get(key).is_none() => Origin::Default,
+        _ => source,
+    };
+    let mode = match policy {
+        Policy::Hybrid(_) | Policy::Services(_) => "rules",
+        // A retired backend may have default: allow, which rules mode cannot represent.
+        other => other.mode(),
+    };
+    set("network.mode", mode.into(), source);
+    let (broker, firewall): (Option<&Brokered>, Option<&Firewall>) = match policy {
+        Policy::None => return Ok(()),
+        Policy::Allowlist(domains) | Policy::Denylist(domains) => {
+            set("network.domains", json!(domains), source);
+            return Ok(());
+        }
+        Policy::Services(calls) => {
+            for (i, service) in calls.services.iter().enumerate() {
+                let mut rule = json!({
+                    "call": format!("{} https://{}{}", service.method, service.domain, service.path),
+                    "as": service.name,
+                });
+                if let Some(alias) = &service.bearer {
+                    rule["bearer"] = alias.clone().into();
+                }
+                set(&format!("network.rules[{i}]"), rule, source);
+            }
+            return Ok(());
+        }
+        Policy::Hybrid(h) => {
+            set("network.dns", json!(h.dns), option("dns"));
+            set("network.transparent", h.transparent.into(), option("transparent"));
+            set("network.enforce", json!(h.enforce), option("enforce"));
+            set("network.upstream", json!(h.upstream), option("upstream"));
+            if let Some(auth) = &h.auth {
+                set("network.auth", json!(auth), source);
+            }
+            set("network.enterpriseRoots", h.enterprise_roots.into(), option("enterpriseRoots"));
+            set("network.auditLog", h.audit_log.into(), option("auditLog"));
+            if !h.tests.is_empty() {
+                set("network.tests", json!(h.tests), source);
+            }
+            (Some(&h.broker), Some(&h.firewall))
+        }
+        Policy::Brokered(b) => {
+            set("network.default", json!(b.default), option("default"));
+            (Some(b), None)
+        }
+        Policy::Firewall(f) => {
+            set("network.default", json!(f.default), option("default"));
+            set("network.dns", json!(if f.dns { "open" } else { "off" }), option("dns"));
+            (None, Some(f))
+        }
+    };
+    // Restriction prepends parent denies to each enforcement path, but replaces grants.
+    // Preserve the resolved order on each path, including denies not in the project file.
+    let mut index = 0;
+    let mut add = |set: &mut dyn FnMut(&str, Value, Origin), rule: Value, inherited: bool| {
+        let from = if matches!(policy, Policy::Hybrid(_))
+            && rule["name"].as_str().is_some_and(|n| n.starts_with("org."))
+        {
+            Origin::Organization
+        } else if inherited {
+            Origin::Profile
+        } else {
+            source
+        };
+        set(&format!("network.rules[{index}]"), rule, from);
+        index += 1;
+    };
+    if let Some(b) = broker {
+        set("network.logging", json!(b.logging), option("logging"));
+        for r in &b.rules {
+            let inherited = r.action == Action::Deny && matches!(parent, Policy::Hybrid(h) if h.broker.rules.contains(r));
+            add(&mut set, broker_rule(r)?, inherited);
+        }
+    }
+    if let Some(f) = firewall {
+        for r in &f.rules {
+            let inherited = r.action == Action::Deny && matches!(parent, Policy::Hybrid(h) if h.firewall.rules.contains(r));
+            add(&mut set, serde_json::to_value(r)?, inherited);
+        }
+    }
+    Ok(())
 }
 
 impl Host {
@@ -133,11 +239,7 @@ impl Host {
             let value = json!({"source": mount.host, "target": mount.guest, "mode": access(mount.writable)});
             set(&format!("mounts[{i}]"), value, Origin::Here);
         }
-        let network = origin(project.network.is_some(), !matches!(parent.network, Policy::None));
-        set("network.mode", json!(mode(&c.network)), network);
-        if let Policy::Allowlist(domains) | Policy::Denylist(domains) = &c.network {
-            set("network.domains", json!(domains), network);
-        }
+        network_settings(&c.network, &parent.network, project.network.as_ref(), &mut set)?;
         set("lockdown", json!(c.lockdown), origin(project.lockdown, parent.lockdown));
         for (i, port) in c.publish.iter().enumerate() {
             set(&format!("publish[{i}]"), json!({"host": port.host, "guest": port.guest, "protocol": "tcp"}), Origin::Here);
@@ -172,6 +274,9 @@ impl Host {
 
 /// A YAML scalar that reads back as the same string.
 fn scalar(text: &str) -> String {
+    if text.contains(char::is_control) {
+        return json!(text).to_string();
+    }
     let plain = !text.is_empty()
         && text.trim() == text
         && (text.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '/' || c == '.')
@@ -221,11 +326,12 @@ impl Explained {
             Origin::Here => "set here".into(),
             Origin::Profile => format!("from {}", self.profile),
             Origin::Default => "default".into(),
+            Origin::Organization => "organization policy".into(),
         }
     }
 
     /// The effective sandbox as YAML, each value followed by `# set here`, `# from PROFILE` or `# default`.
-    /// Values only a profile can set are shown as comments, and the network as its mode and a summary.
+    /// Values only a profile can set are shown as comments.
     pub fn yaml(&self) -> String {
         const PROFILE_ONLY: [&str; 2] = ["requiredHttps", "runtime.liveMounts"];
         let line = |text: String, comment: &str| format!("{text:<40} # {comment}\n");
@@ -254,6 +360,12 @@ impl Explained {
             for s in &group {
                 let hide = if PROFILE_ONLY.contains(&s.path.as_str()) { "# " } else { "" };
                 let text = match split(&s.path) {
+                    ("network", Some(key)) if key.starts_with("rules[") => {
+                        if key == "rules[0]" {
+                            out.push_str("  rules:\n");
+                        }
+                        format!("    - {}", flow(&s.value))
+                    }
                     (_, Some(key)) => format!("  {hide}{}: {}", scalar(key), flow(&s.value)),
                     (_, None) => format!("  - {}", flow(&s.value)),
                 };
@@ -280,7 +392,12 @@ impl Explained {
                 (top, Some(key)) => {
                     let section = effective.entry(top).or_insert_with(|| Value::Object(Map::new()));
                     if let Value::Object(section) = section {
-                        section.insert(key.into(), s.value.clone());
+                        if top == "network" && key.starts_with("rules[") {
+                            section.entry("rules").or_insert_with(|| json!([]))
+                                .as_array_mut().expect("network rules").push(s.value.clone());
+                        } else {
+                            section.insert(key.into(), s.value.clone());
+                        }
                     }
                 }
                 (top, None) if s.path != top => {

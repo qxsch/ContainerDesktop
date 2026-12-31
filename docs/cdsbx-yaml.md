@@ -283,13 +283,16 @@ workspace:
   mode: copy                             # set here
 network:
   mode: rules                            # set here
+  dns: 'off'                             # default
+  rules:
+    - {action: allow, domains: [registry.npmjs.org], name: rule 0, protocol: https} # set here
   # Broker: allow https registry.npmjs.org port 443 [rule 0]
 idle:
   pause: 15m                             # set here
   stop: 2h                               # set here
 ```
 
-`cdsbx plan --json` prints `{file, name, profile, base, effective, sources, network, approved, planSha256, config}`: the same values as one document, where each comes from by path (`here`, `profile` or `default`), the network in words and the full plan.
+`cdsbx plan --json` prints `{file, name, profile, base, effective, sources, network, approved, planSha256, config}`. `effective.network` contains the resolved policy, including DNS and the expanded rules in enforcement order (broker, then native). `sources` records each path, including `network.dns` and `network.rules[0]`, as `here`, `profile`, `default` or `organization`. Inherited denies stay visible when the project narrows a grant. Call-only policies list the calls instead and have no DNS option. `network` is the summary in words; `config` is the full internal configuration used for approval.
 
 ## Migrating from the retired modes
 

@@ -488,3 +488,75 @@ fn plan_says_where_each_value_comes_from_without_changing_the_plan() -> Result<(
     assert_eq!(plan_id(&host.plan(&path)?)?, plan_id(&explained.plan)?);
     Ok(())
 }
+
+#[test]
+fn effective_rules_include_resolved_grants_inherited_denies_and_dns() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let host = host(&dir)?;
+    let recipe = dir.path().join("tools.yaml");
+    fs::write(&recipe, "version: 1\nkind: Profile\nname: tools\nextends: dev\nnetwork:
+  mode: rules
+  dns: policy
+  rules:
+    - allow: https://api.example.org
+    - deny: any://blocked.example.org
+    - allow: tcp://10.20.40.15:5432
+      private: true
+    - deny: any://192.168.0.0/16\n")?;
+    host.build_profile(host.plan_profile(&recipe, None, None)?, false)?;
+    let path = dir.path().join("cdsbx.yaml");
+    let header = "version: 1\nkind: Sandbox\nname: demo\nprofile: tools\n";
+    for (block, dns, from) in [
+        ("", "policy", "profile"),
+        ("network: {mode: rules, dns: false, rules: [{allow: https://api.example.org}]}", "off", "here"),
+    ] {
+        fs::write(&path, format!("{header}{block}"))?;
+        let explained = host.explain(&path)?;
+        let output = explained.json(false)?;
+        let network = &output["effective"]["network"];
+        assert_eq!(network["dns"], dns);
+        assert_eq!(output["sources"]["network.dns"], from);
+        let rules = network["rules"].as_array().unwrap();
+        assert_eq!(rules.len(), if block.is_empty() { 4 } else { 3 });
+        for (i, rule) in rules.iter().enumerate() {
+            let expected = if rule["action"] == "deny" { "profile" } else { from };
+            assert_eq!(output["sources"][format!("network.rules[{i}]")], expected);
+        }
+        let yaml: serde_yaml::Value = serde_yaml::from_str(&explained.yaml())?;
+        assert_eq!(serde_json::to_value(&yaml["network"])?, *network);
+        assert_eq!(Policy::from_yaml(yaml["network"].clone())?, explained.plan.config.network);
+        assert_eq!(output["planSha256"], plan_id(&host.plan(&path)?)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn effective_calls_and_inspection_are_yaml_not_storage_records() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let host = host(&dir)?;
+    let path = dir.path().join("cdsbx.yaml");
+    for block in [
+        "rules: [{call: POST https://api.example.org/run, as: MODEL, bearer: work}]",
+        "transparent: true\n  sets: {api: {domains: [api.example.org]}}\n  rules:
+    - {action: allow, protocol: https, domains: $api, inspect: true, methods: [POST], paths: [/run], inject: {bearer: work}, limits: {requestsPerMinute: 3}}
+    - {allow: tcp://host.cdsbx.internal:8080}",
+    ] {
+        fs::write(&path, format!("version: 1\nkind: Sandbox\nname: demo\nprofile: dev\nnetwork:\n  mode: rules\n  {block}\n"))?;
+        let explained = host.explain(&path)?;
+        let output = explained.json(false)?;
+        let network = &output["effective"]["network"];
+        assert_eq!(network["mode"], "rules");
+        if block.contains("call:") {
+            assert!(network.get("dns").is_none());
+            assert_eq!(network["rules"][0]["as"], "MODEL");
+        } else {
+            assert_eq!(network["dns"], "policy");
+            assert_eq!(output["sources"]["network.dns"], "default");
+            assert_eq!(network["rules"][0]["domains"][0], "api.example.org");
+            assert_eq!(network["rules"][0]["inspect"], true);
+        }
+        let yaml: serde_yaml::Value = serde_yaml::from_str(&explained.yaml())?;
+        assert_eq!(Policy::from_yaml(yaml["network"].clone())?, explained.plan.config.network);
+    }
+    Ok(())
+}
