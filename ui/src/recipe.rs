@@ -6,6 +6,7 @@ use policy::{Hint, Policy, Rule};
 use serde_yaml::{Mapping, Value};
 use std::collections::BTreeMap;
 
+pub mod options;
 pub mod policy;
 
 /// Keys that the profile form sets; the backend rejects them in the options.

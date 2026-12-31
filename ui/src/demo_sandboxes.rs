@@ -95,7 +95,7 @@ fn sample() -> Demo {
 }
 
 /// A rules network in the fluent form: one line per rule, with modifiers only where they are needed, and tests.
-const SHOP_CI: &str = "description: Shop CI with Docker Hub pulls and the staging database
+pub(crate) const SHOP_CI: &str = "description: Shop CI with Docker Hub pulls and the staging database
 network:
   mode: rules
   dns: policy
@@ -121,7 +121,7 @@ network:
     - request: https://github.com/shop/app.git/git-receive-pack
       method: POST
       expect: deny";
-const AGENT_DEV: &str = "runtime:
+pub(crate) const AGENT_DEV: &str = "runtime:
   command: [copilot, --allow-all-tools]
   agent: GitHub Copilot CLI
   liveMounts: read-only

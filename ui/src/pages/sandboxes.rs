@@ -7,7 +7,8 @@ use crate::{
 use cd_models::{mcp::Admin, sandbox::*};
 use leptos::prelude::*;
 use std::time::Duration;
-use crate::recipe::Recipe;
+use crate::editor::{Schema, YamlEditor};
+use crate::recipe::{options::PROFILE_OPTIONS, Recipe};
 mod agents;
 mod guest_mcp;
 mod visual;
@@ -880,11 +881,12 @@ fn editor(p: Page, initial: Draft) -> impl IntoView {
                                 </div>
                                 {move ||show_visual.get().then(||visual::visual(draft, visual, check))}
                                 <div class:hidden=move ||show_visual.get()>
-                                    <textarea class="input area" rows="14" spellcheck="false" aria-labelledby="profile-options"
-                                        prop:value=move ||draft.with(|d|d.options.clone().unwrap_or_default())
-                                        on:input=move |ev|draft.update(|d|d.options=Some(event_target_value(&ev)))/>
-                                    {move ||invalid.get().map(|e|view!{<div class="form-error">{e}</div>})}
-                                    {visual::findings(draft)}
+                                    <YamlEditor
+                                        value=move ||draft.with(|d|d.options.clone().unwrap_or_default())
+                                        on_change=move |text: String|draft.update(|d|d.options=Some(text))
+                                        schema={&PROFILE_OPTIONS as &'static dyn Schema}
+                                        labelled_by="profile-options"
+                                        rows=14/>
                                     <p class="field-hint">"Do not put secrets here. Saves a local recipe without overwriting external files or updating existing VMs."</p>
                                 </div>
                             </div>
