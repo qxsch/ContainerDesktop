@@ -192,6 +192,8 @@ struct Runtime {
     agent: Option<String>,
     /// Profiles only: whether agents may use sandboxes with live host mounts.
     live_mounts: Option<crate::LiveMounts>,
+    /// Profiles only: the folders that live host mounts must be or be inside.
+    live_mount_paths: Option<Vec<String>>,
     /// Profiles only: whether a paired agent may start disposable jobs from this profile.
     disposable_jobs: Option<bool>,
     /// Profiles only: whether this profile's sandboxes may be handed to an outside agent.
@@ -199,6 +201,23 @@ struct Runtime {
 }
 
 impl Runtime {
+    /// A sandbox file cannot set what only a profile decides.
+    fn refuse_profile_keys(&self) -> Result<()> {
+        ensure!(
+            self.live_mounts.is_none(),
+            "runtime.liveMounts can only be set in a profile"
+        );
+        ensure!(
+            self.live_mount_paths.is_none(),
+            "runtime.liveMountPaths can only be set in a profile"
+        );
+        ensure!(
+            self.disposable_jobs.is_none() && self.tools_inside.is_none(),
+            "runtime.disposableJobs and runtime.toolsInside can only be set in a profile"
+        );
+        Ok(())
+    }
+
     fn apply(self, config: &mut Config) -> Result<()> {
         if let Some(command) = self.command {
             validate_command(&command)?;
@@ -231,6 +250,9 @@ impl Runtime {
         if let Some(level) = self.live_mounts {
             config.live_mounts = level;
         }
+        if let Some(folders) = self.live_mount_paths {
+            config.mount_paths = live_mount_paths(&config.mount_paths, &folders)?;
+        }
         if let Some(on) = self.disposable_jobs {
             config.disposable_jobs_off = !on;
         }
@@ -243,6 +265,18 @@ impl Runtime {
         );
         Ok(())
     }
+}
+
+/// The `runtime.liveMountPaths` of a profile on top of the folders it inherits: each has to be fully qualified, and
+/// none may reach outside the folders of the parent.
+fn live_mount_paths(inherited: &[String], folders: &[String]) -> Result<Vec<String>> {
+    let list = serde_yaml::Value::Sequence(folders.iter().map(|f| f.as_str().into()).collect());
+    let mut report = cdsbx_spec::Report::default();
+    cdsbx_spec::paths::check(&list, "runtime.liveMountPaths", &mut report);
+    if let Some(found) = report.first_error() {
+        bail!("{}", found.text());
+    }
+    cdsbx_spec::paths::narrowed(inherited, folders).map_err(anyhow::Error::msg)
 }
 
 fn validate_command(command: &[String]) -> Result<()> {
@@ -570,6 +604,7 @@ runtime:\n\
 \x20 # user: user\n\
 \x20 # workdir: /workspace\n\
 \x20 # liveMounts: read-only\n\
+\x20 # liveMountPaths: ['C:\\work']\n\
 # environment: {{EXAMPLE: value}}\n\
 # requiredHttps: [api.example.org]\n\
 # network:\n\
@@ -615,14 +650,7 @@ pub(crate) fn check_offline(kind: &str, value: serde_yaml::Value) -> Result<()> 
             ensure!(project.version == 1, "expected version: 1");
             store::valid(&project.name)?;
             store::valid(&project.profile)?;
-            ensure!(
-                project.runtime.live_mounts.is_none(),
-                "runtime.liveMounts can only be set in a profile"
-            );
-            ensure!(
-                project.runtime.disposable_jobs.is_none() && project.runtime.tools_inside.is_none(),
-                "runtime.disposableJobs and runtime.toolsInside can only be set in a profile"
-            );
+            project.runtime.refuse_profile_keys()?;
             (config.idle_pause_secs, config.idle_stop_secs) = project.timers()?;
             project.workspace()?;
             config.resources.overlay(project.resources);
@@ -983,14 +1011,7 @@ impl Host {
             "expected version: 1 and kind: Sandbox"
         );
         store::valid(&project.name)?;
-        ensure!(
-            project.runtime.live_mounts.is_none(),
-            "runtime.liveMounts can only be set in a profile"
-        );
-        ensure!(
-            project.runtime.disposable_jobs.is_none() && project.runtime.tools_inside.is_none(),
-            "runtime.disposableJobs and runtime.toolsInside can only be set in a profile"
-        );
+        project.runtime.refuse_profile_keys()?;
         let (pause, stop) = project.timers()?;
         project.workspace()?;
         let mut config = self.profile(&project.profile)?;

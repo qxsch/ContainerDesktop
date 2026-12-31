@@ -397,6 +397,63 @@ verification:
     }
 
     #[test]
+    fn desktop_folder_mounts_stay_inside_the_folders_a_profile_allows() -> Result<()> {
+        use cd_models::sandbox::FolderMount;
+        let tmp = tempfile::tempdir()?;
+        let runtime = tmp.path().join("runtime");
+        fs::create_dir(&runtime)?;
+        fs::write(runtime.join("runtime.json"), "{}")?;
+        let b = setup(tmp.path(), runtime)?;
+        let (work, works) = (tmp.path().join("work"), tmp.path().join("works"));
+        let shop = work.join("shop");
+        for folder in [&shop, &works] {
+            fs::create_dir_all(folder)?;
+        }
+        let profile = Draft {
+            name: "scoped".into(),
+            profile: "dev".into(),
+            cpus: 2,
+            memory_mib: 1024,
+            disk_mib: 2048,
+            options: Some(format!(
+                "runtime:\n  liveMounts: read-write\n  liveMountPaths: ['{}']",
+                work.display()
+            )),
+            ..Draft::default()
+        };
+        save(&b, &profile)?;
+        let listed = b.inventory()?;
+        let scoped = listed.profiles.iter().find(|p| p.name == "scoped").unwrap();
+        assert_eq!(scoped.mount_paths, [work.display().to_string()]);
+        assert!(scoped.details.contains("Live folders limited to"));
+        let preview = |folder: &std::path::Path, writable: bool| {
+            b.manage(Manage::Save {
+                draft: Draft {
+                    name: "mapped".into(),
+                    profile: "scoped".into(),
+                    options: None,
+                    mounts: vec![FolderMount {
+                        host: folder.display().to_string(),
+                        guest: "/mnt/data".into(),
+                        writable,
+                    }],
+                    ..profile.clone()
+                },
+                approval: None,
+            })
+        };
+        for writable in [false, true] {
+            assert!(preview(&work, writable).is_ok() && preview(&shop, writable).is_ok());
+            let why = preview(&works, writable).unwrap_err().to_string();
+            assert!(
+                why.contains("runtime.liveMountPaths") && why.contains(&work.display().to_string()),
+                "{why}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn profile_crud_preserves_builtins_and_requires_matching_review() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         fs::write(tmp.path().join("runtime.json"), "{}")?;

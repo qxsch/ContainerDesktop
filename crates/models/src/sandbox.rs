@@ -46,6 +46,9 @@ pub struct Item {
     /// The profile's `runtime.liveMounts` opt-in for agent access.
     #[serde(default)]
     pub live_mounts: LiveMounts,
+    /// The profile's `runtime.liveMountPaths`: live folders have to be one of these or inside one. Empty allows any.
+    #[serde(default)]
+    pub mount_paths: Vec<String>,
     /// The profile turned off ② with `runtime.disposableJobs: false`.
     #[serde(default)]
     pub jobs_off: bool,
@@ -576,34 +579,40 @@ fn pause_change<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Option
 }
 
 impl Draft {
+    /// What is wrong with a new sandbox's settings: `level` and `folders` are the profile's `runtime.liveMounts` and
+    /// `runtime.liveMountPaths`.
     pub fn validate_instance(
         &self,
         level: LiveMounts,
+        folders: &[String],
         pause: Option<u64>,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), String> {
         if [pause, self.idle_stop]
             .into_iter()
             .flatten()
             .any(|n| !(1..=86400 * 365).contains(&n))
         {
-            return Err("Choose positive idle timeouts within one year");
+            return Err("Choose positive idle timeouts within one year".into());
         }
         if matches!((pause, self.idle_stop), (Some(p), Some(s)) if p >= s) {
-            return Err("Idle pause must precede idle stop");
+            return Err("Idle pause must precede idle stop".into());
         }
         if self.editing && !self.mounts.is_empty() {
-            return Err("Host folders can only be mapped when creating a sandbox");
+            return Err("Host folders can only be mapped when creating a sandbox".into());
         }
         if let Some(problem) = level.problem(
             !self.mounts.is_empty(),
             self.mounts.iter().any(|m| m.writable),
         ) {
-            return Err(problem);
+            return Err(problem.into());
         }
         for (i, mount) in self.mounts.iter().enumerate() {
             let guest = mount.guest.as_str();
             if mount.host.trim().is_empty() || mount.host.contains(char::is_control) {
-                return Err("Enter a host folder");
+                return Err("Enter a host folder".into());
+            }
+            if let Some(problem) = cdsbx_spec::paths::problem(folders, mount.host.trim()) {
+                return Err(problem);
             }
             if guest != "/workspace"
                 && !guest.strip_prefix("/mnt/").is_some_and(|path| {
@@ -612,19 +621,19 @@ impl Draft {
                         && !path.contains(char::is_control)
                 })
             {
-                return Err("Use /workspace or a path below /mnt without . or .. components");
+                return Err("Use /workspace or a path below /mnt without . or .. components".into());
             }
             if !self.workspace.trim().is_empty()
                 && matches!(guest, "/workspace" | "/mnt/cdsbx-input")
             {
-                return Err("Host folder conflicts with the Git workspace");
+                return Err("Host folder conflicts with the Git workspace".into());
             }
             if self.mounts[..i].iter().any(|other| {
                 let path = std::path::Path::new(guest);
                 path.starts_with(&other.guest)
                     || std::path::Path::new(&other.guest).starts_with(path)
             }) {
-                return Err("Overlapping mount targets");
+                return Err("Overlapping mount targets".into());
             }
         }
         Ok(())
@@ -702,7 +711,7 @@ mod tests {
             workspace: "repo".into(),
             ..Draft::default()
         };
-        let check = |draft: &Draft| draft.validate_instance(LiveMounts::ReadOnly, None);
+        let check = |draft: &Draft| draft.validate_instance(LiveMounts::ReadOnly, &[], None);
         assert!(check(&draft).is_ok());
         draft.mounts.push(draft.mounts[0].clone());
         for target in [
@@ -719,6 +728,36 @@ mod tests {
         }
         draft.mounts[1].guest = "/mnt/data2".into();
         assert!(check(&draft).is_ok());
+    }
+
+    #[test]
+    fn host_folders_must_be_inside_the_folders_a_profile_allows() {
+        let mut draft = Draft {
+            mounts: vec![FolderMount {
+                host: "C:\\work\\shop".into(),
+                guest: "/mnt/shop".into(),
+                writable: true,
+            }],
+            ..Draft::default()
+        };
+        let roots = ["C:\\work".to_owned(), "D:\\reference".to_owned()];
+        let check = |draft: &Draft, roots: &[String]| {
+            draft.validate_instance(LiveMounts::ReadWrite, roots, None)
+        };
+        assert!(check(&draft, &roots).is_ok());
+        for inside in ["c:/WORK/shop/", "D:\\reference", "C:\\work\\a\\b"] {
+            draft.mounts[0].host = inside.into();
+            assert!(check(&draft, &roots).is_ok(), "{inside}");
+        }
+        for outside in ["C:\\workshop", "C:\\works", "c:\\workstation\\a", "E:\\work", "C:\\work\\..\\data", "shop"] {
+            draft.mounts[0].host = outside.into();
+            let why = check(&draft, &roots).unwrap_err();
+            assert!(
+                why.starts_with(outside) && why.ends_with("C:\\work, D:\\reference"),
+                "{why}"
+            );
+            assert!(check(&draft, &[]).is_ok(), "{outside}: no folders listed");
+        }
     }
 
     #[test]

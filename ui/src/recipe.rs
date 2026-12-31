@@ -2,6 +2,7 @@
 //! parsing keeps the whole mapping, and writing only replaces the keys this model manages.
 
 use cd_models::sandbox::{valid_server_name, LiveMounts, McpServerSpec};
+use cdsbx_spec::paths::{self, MAX_PATHS};
 use policy::{Hint, Policy, Rule};
 use serde_yaml::{Mapping, Value};
 use std::collections::BTreeMap;
@@ -13,7 +14,7 @@ pub mod policy;
 pub const FORM_KEYS: [&str; 5] = ["version", "kind", "name", "extends", "resources"];
 const KEYS: [&str; 8] =
     ["description", "runtime", "network", "requiredHttps", "lockdown", "build", "environment", "mcpServers"];
-const RUNTIME_KEYS: [&str; 7] = ["command", "agent", "user", "workdir", "liveMounts", "disposableJobs", "toolsInside"];
+const RUNTIME_KEYS: [&str; 8] = ["command", "agent", "user", "workdir", "liveMounts", "liveMountPaths", "disposableJobs", "toolsInside"];
 const BUILD_KEYS: [&str; 4] = ["packages", "npm", "network", "environment"];
 const SERVER_KEYS: [&str; 5] = ["description", "command", "args", "env", "cwd"];
 pub const MAX_SERVERS: usize = 16;
@@ -75,6 +76,8 @@ pub struct Recipe {
     pub workdir: String,
     /// `None` keeps the parent's level.
     pub live_mounts: Option<LiveMounts>,
+    /// `runtime.liveMountPaths`: the folders that live mounts must be inside; empty allows any folder, or the parent's.
+    pub live_mount_paths: Vec<String>,
     /// `runtime.disposableJobs` for ② Disposable jobs; `None` keeps the parent's setting.
     pub disposable_jobs: Option<bool>,
     /// `runtime.toolsInside` for ③ Tools inside; `None` keeps the parent's setting.
@@ -295,6 +298,7 @@ impl Recipe {
                     _ => return Err("runtime.liveMounts must be deny, read-only or read-write".into()),
                 }),
             };
+            r.live_mount_paths = list(runtime.get("liveMountPaths"), "runtime.liveMountPaths")?;
             r.disposable_jobs = flag(runtime.get("disposableJobs"), "runtime.disposableJobs")?;
             r.tools_inside = flag(runtime.get("toolsInside"), "runtime.toolsInside")?;
         }
@@ -336,6 +340,7 @@ impl Recipe {
         put(&mut runtime, "user", some_text(&self.user));
         put(&mut runtime, "workdir", some_text(&self.workdir));
         put(&mut runtime, "liveMounts", self.live_mounts.map(|level| live_name(level).into()));
+        put(&mut runtime, "liveMountPaths", seq(&self.live_mount_paths));
         put(&mut runtime, "disposableJobs", self.disposable_jobs.map(Value::Bool));
         put(&mut runtime, "toolsInside", self.tools_inside.map(Value::Bool));
         put(&mut out, "runtime", filled(runtime));
@@ -406,6 +411,19 @@ impl Recipe {
         found
     }
 
+    /// The first problem with `runtime.liveMountPaths`. Rows that are blank are left out, as writing drops them.
+    pub fn mount_paths_problem(&self) -> Option<String> {
+        let folders: Vec<&str> = self.live_mount_paths.iter().map(|f| f.trim()).filter(|f| !f.is_empty()).collect();
+        if folders.len() > MAX_PATHS {
+            return Some(format!("runtime.liveMountPaths: list at most {MAX_PATHS} folders"));
+        }
+        if let Some((folder, why)) = folders.iter().find_map(|f| paths::root_problem(f).map(|why| (f, why))) {
+            return Some(format!("runtime.liveMountPaths: `{folder}`: {why}"));
+        }
+        let written_empty = self.raw.get("runtime").and_then(|r| r.get("liveMountPaths")).and_then(Value::as_sequence).is_some_and(Vec::is_empty);
+        (written_empty && self.live_mount_paths.is_empty()).then(|| "runtime.liveMountPaths: list at least one folder".into())
+    }
+
     /// The first problem the backend would report, for the preview's live check.
     pub fn check(&self) -> Result<(), String> {
         for (key, _) in &self.raw {
@@ -435,6 +453,9 @@ impl Recipe {
         }
         if self.lockdown && matches!(self.live_mounts, Some(LiveMounts::ReadOnly | LiveMounts::ReadWrite)) {
             return Err("lockdown forbids live mounts; set runtime.liveMounts: deny".into());
+        }
+        if let Some(problem) = self.mount_paths_problem() {
+            return Err(problem);
         }
         for (net, domains) in [(&self.network, &self.domains), (&self.build_network, &self.build_domains)] {
             if matches!(net, Net::Allowlist | Net::Denylist) && domains.is_empty() {
@@ -786,7 +807,12 @@ fn write_map(out: &mut String, map: &Mapping, indent: usize) {
                 write_map(out, inner, indent + 2);
             }
             Value::Sequence(items) if !items.is_empty() => {
-                let list = if matches!(name.as_str(), "allow" | "deny") { target_list(items) } else { flow_list(items) };
+                let list = match name.as_str() {
+                    "allow" | "deny" => target_list(items),
+                    // Folders read best as plain text in a block, not as `"C:\\work"` in a flow list.
+                    "liveMountPaths" => None,
+                    _ => flow_list(items),
+                };
                 match list.filter(|flow| pad.len() + name.len() + flow.len() <= 88) {
                     Some(flow) => out.push_str(&format!("{pad}{name}: {flow}\n")),
                     None => {
@@ -834,6 +860,7 @@ custom: kept
             agent: "GitHub Copilot CLI".into(),
             user: "root".into(),
             live_mounts: Some(LiveMounts::ReadOnly),
+            live_mount_paths: vec![r"C:\work".into(), "/Users/me/work".into()],
             network: Net::Allowlist,
             domains: vec!["api.github.com".into(), "*.githubusercontent.com".into()],
             required_https: vec!["api.githubcopilot.com".into()],
@@ -854,6 +881,7 @@ custom: kept
         let yaml = recipe.to_yaml();
         assert!(yaml.starts_with("description: Agent box\nruntime:\n  command: [copilot, --allow-all-tools, two words]\n  agent: GitHub Copilot CLI\n"), "{yaml}");
         assert!(yaml.contains("    args: [--stdio, \"a,b\"]\n"), "{yaml}");
+        assert!(yaml.contains("  liveMounts: read-only\n  liveMountPaths:\n    - C:\\work\n    - /Users/me/work\n"), "{yaml}");
         assert!(yaml.contains("  PORT: '8080'"), "{yaml}");
         for key in FORM_KEYS {
             assert!(!yaml.contains(&format!("{key}:")), "{yaml}");
@@ -913,6 +941,10 @@ custom: kept
             ("runtime:\n  agent: ''", "runtime.agent"),
             ("runtime:\n  workdir: work", "absolute"),
             ("lockdown: true\nruntime:\n  liveMounts: read-write", "lockdown"),
+            ("runtime:\n  liveMountPaths: [work]", "runtime.liveMountPaths: `work`: use a fully qualified folder"),
+            ("runtime:\n  liveMountPaths: ['C:work']", "fully qualified"),
+            ("runtime:\n  liveMountPaths: ['\\\\server\\share']", "not a network share"),
+            ("runtime:\n  liveMountPaths: []", "at least one folder"),
             ("network:\n  mode: allowlist", "at least one domain"),
             ("requiredHttps: ['*.example.org']", "exact DNS"),
             ("build:\n  packages: [-x]", "package"),
@@ -956,6 +988,36 @@ custom: kept
         assert_eq!(hybrid.domains, COPILOT_HOSTS);
         let locked = copilot("lockdown: true");
         assert!(locked.required_https.is_empty() && locked.network == Net::Inherit);
+    }
+
+    #[test]
+    fn live_mount_folders_are_a_block_list_that_leaves_other_keys_alone() {
+        let text = "runtime:\n  liveMounts: read-write\n  liveMountPaths:\n    - C:\\work\n    - /Users/me/work\n  extra: 1";
+        let mut recipe = Recipe::parse(text).unwrap();
+        assert_eq!(recipe.live_mount_paths, [r"C:\work", "/Users/me/work"]);
+        assert_eq!(recipe.preserved(), ["runtime.extra"]);
+        assert_eq!(recipe.to_yaml(), text);
+        // A list written inline is read, and written as a block, which keeps Windows paths readable.
+        assert_eq!(Recipe::parse("runtime:\n  liveMountPaths: ['C:\\work', /srv]").unwrap().to_yaml(), "runtime:\n  liveMountPaths:\n    - C:\\work\n    - /srv");
+        // Rows are trimmed and blank rows dropped; the key stays where it was, and goes when no folder is left.
+        recipe.live_mount_paths = vec![r" D:\reference ".into(), "".into(), "  ".into()];
+        assert_eq!(recipe.to_yaml(), "runtime:\n  liveMounts: read-write\n  liveMountPaths:\n    - D:\\reference\n  extra: 1");
+        recipe.live_mount_paths = vec![String::new()];
+        assert_eq!(recipe.to_yaml(), "runtime:\n  liveMounts: read-write\n  extra: 1");
+        assert_eq!(Recipe::parse("runtime:\n  liveMountPaths: C:\\work").unwrap_err(), "runtime.liveMountPaths must be a list");
+    }
+
+    #[test]
+    fn live_mount_folders_are_checked_per_row_and_in_all() {
+        let mut recipe = Recipe::parse("runtime:\n  liveMountPaths:\n    - C:\\work\n    - ' '").unwrap();
+        // The row that is still being typed is not a problem; it is dropped when written.
+        assert_eq!(recipe.check(), Ok(()));
+        recipe.live_mount_paths.push(r"..\work".into());
+        assert_eq!(recipe.check().unwrap_err(), "runtime.liveMountPaths: `..\\work`: use a fully qualified folder, such as C:\\work or /Users/me/work");
+        recipe.live_mount_paths = (0..=MAX_PATHS).map(|i| format!(r"C:\work\{i}")).collect();
+        assert_eq!(recipe.check().unwrap_err(), "runtime.liveMountPaths: list at most 32 folders");
+        recipe.live_mount_paths.pop();
+        assert_eq!(recipe.check(), Ok(()));
     }
 
     #[test]

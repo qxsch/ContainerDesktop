@@ -1160,6 +1160,16 @@
           "description": "Profiles: may a paired agent start disposable jobs.",
           "type": "boolean"
         },
+        "liveMountPaths": {
+          "description": "Profiles: live host folders, read-only and read-write alike, must be one of these folders or inside one. Write them fully qualified, such as C:\\work. Leave the line out to allow any folder. A profile built on another can only narrow them.",
+          "items": {
+            "pattern": "^(?:[A-Za-z]:[\\\\/]|\\\\\\\\\\?\\\\[A-Za-z]:[\\\\/]|/)",
+            "type": "string"
+          },
+          "maxItems": 32,
+          "minItems": 1,
+          "type": "array"
+        },
         "liveMounts": {
           "description": "Profiles: may agents use live host mounts: deny, read-only, read-write.",
           "enum": [

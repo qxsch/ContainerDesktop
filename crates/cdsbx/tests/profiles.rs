@@ -190,6 +190,85 @@ mcpServers:
     let dev = serde_json::to_string(&host.profile("dev")?)?;
     assert!(!dev.contains("mcp_servers") && !dev.contains("live_mounts") && !dev.contains("agent"));
     assert!(!dev.contains("disposable_jobs_off") && !dev.contains("tools_inside_off"));
+    assert!(!dev.contains("mount_paths"));
+    Ok(())
+}
+
+#[test]
+fn live_mount_folders_limit_every_live_mount_and_children_only_narrow() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let host = host(&dir)?;
+    let (work, works, other) = (dir.path().join("work"), dir.path().join("works"), dir.path().join("other"));
+    let shop = work.join("shop");
+    for folder in [&shop, &works, &other] {
+        fs::create_dir_all(folder)?;
+    }
+    // Single quotes keep the backslashes of a Windows path.
+    let quoted = |folder: &std::path::Path| format!("'{}'", folder.display());
+    let header = |name: &str, parent: &str| format!("version: 1\nkind: Profile\nname: {name}\nextends: {parent}\n");
+    let path = dir.path().join("scoped.yaml");
+    fs::write(
+        &path,
+        format!(
+            "{}runtime:\n  liveMounts: read-write\n  liveMountPaths: [{}]\n",
+            header("scoped", "dev"),
+            quoted(&work)
+        ),
+    )?;
+    let scoped = host.build_profile(host.plan_profile(&path, None, None)?, false)?;
+    assert_eq!(scoped.mount_paths, [work.display().to_string()]);
+
+    let project = dir.path().join("cdsbx.yaml");
+    let sandbox = |body: &str| format!("version: 1\nkind: Sandbox\nname: work\nprofile: scoped\n{body}");
+    let mount = |folder: &std::path::Path, mode: &str| {
+        sandbox(&format!("mounts: [{{source: {}, target: /mnt/data, mode: {mode}}}]\n", quoted(folder)))
+    };
+    for mode in ["read-only", "read-write"] {
+        for inside in [&work, &shop] {
+            fs::write(&project, mount(inside, mode))?;
+            assert_eq!(host.plan(&project)?.config.mounts.len(), 1, "{mode} {}", inside.display());
+        }
+        // `works` starts with the same letters as `work` and is still another folder.
+        for outside in [&works, &other, &dir.path().to_path_buf()] {
+            fs::write(&project, mount(outside, mode))?;
+            let error = host.plan(&project).unwrap_err().to_string();
+            assert!(
+                error.contains("runtime.liveMountPaths") && error.contains(&work.display().to_string()),
+                "{mode} {}: {error}",
+                outside.display()
+            );
+        }
+    }
+    fs::write(&project, sandbox(&format!("workspace: {{source: {}, mode: read-only}}\n", quoted(&works))))?;
+    assert!(host.plan(&project).is_err(), "a live workspace is a live mount");
+    fs::write(&project, sandbox(&format!("workspace: {{source: {}, mode: copy}}\n", quoted(&works))))?;
+    assert!(host.plan(&project)?.config.mounts.is_empty(), "a copy is not a mount");
+    fs::write(&project, mount(&shop, "read-only"))?;
+    assert!(host.explain(&project)?.yaml().contains("# liveMountPaths: ["));
+
+    let child = |body: &str| -> Result<Config> {
+        fs::write(&path, format!("{}{body}", header("child", "scoped")))?;
+        Ok(host.plan_profile(&path, None, None)?.config)
+    };
+    assert_eq!(child("")?.mount_paths, scoped.mount_paths, "inherited");
+    let narrower = child(&format!("runtime: {{liveMountPaths: [{}]}}\n", quoted(&shop)))?;
+    assert_eq!(narrower.mount_paths, [shop.display().to_string()]);
+    let wider = child(&format!("runtime: {{liveMountPaths: [{}]}}\n", quoted(&works))).unwrap_err();
+    assert!(wider.to_string().contains("outside the folders the parent profile allows"), "{wider}");
+
+    for (body, why) in [
+        ("liveMountPaths: [projects]", "fully qualified"),
+        ("liveMountPaths: []", "at least one folder"),
+        ("liveMountPaths: ['/a/../b']", ".."),
+        ("liveMountPaths: ['//server/share']", "network"),
+    ] {
+        fs::write(&path, format!("{}runtime: {{{body}}}\n", header("bad", "dev")))?;
+        let error = host.plan_profile(&path, None, None).unwrap_err().to_string();
+        assert!(error.contains(why), "{body}: {error}");
+    }
+    fs::write(&project, sandbox("runtime: {liveMountPaths: ['/work']}\n"))?;
+    let error = host.plan(&project).unwrap_err().to_string();
+    assert!(error.contains("liveMountPaths can only be set in a profile"), "{error}");
     Ok(())
 }
 
@@ -266,6 +345,7 @@ fn documented_profiles_and_project_are_valid() -> Result<()> {
             "ghcp",
             "claude",
             "repo-agent",
+            "work-folders",
             "model-client",
             "project-tools",
             "login-client",

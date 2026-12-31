@@ -148,6 +148,7 @@ const RUNTIME: &[Field] = &[
     field("workdir", "An absolute Linux directory.", TEXT),
     field("agent", "Display name of the agent the command launches.", TEXT),
     field("liveMounts", "Profiles: may agents use live host mounts: deny, read-only, read-write.", Node::Scalar(Ty::Enum(&["deny", "read-only", "read-write"]))),
+    field("liveMountPaths", "Profiles: live host folders, read-only and read-write alike, must be one of these folders or inside one. Write them fully qualified, such as C:\\work. Leave the line out to allow any folder. A profile built on another can only narrow them.", TEXTS),
     field("disposableJobs", "Profiles: may a paired agent start disposable jobs.", FLAG),
     field("toolsInside", "Profiles: may an outside agent take over this sandbox.", FLAG),
 ];
@@ -420,6 +421,9 @@ pub fn network_report(block: &Value, at: &str) -> Report {
 pub fn check(kind: Kind, doc: &Value) -> Report {
     let mut report = Report::default();
     check_map(fields(kind), doc, "", &mut report);
+    if let Some(folders) = doc.get("runtime").and_then(|r| r.get("liveMountPaths")) {
+        crate::paths::check(folders, "runtime.liveMountPaths", &mut report);
+    }
     for (_, key, instead) in RENAMED.iter().filter(|(k, _, _)| *k == kind) {
         if doc.get(key).is_some() {
             report.warning("deprecated-key", key, *instead).hint("`cdsbx fmt --write` rewrites the file");
@@ -501,6 +505,20 @@ mod tests {
     fn an_mcp_server_can_set_its_working_directory() {
         let report = check_text(Kind::Profile, "version: 1\nkind: Profile\nname: x\nextends: dev\nmcpServers: {repo: {command: x, cwd: /work}}\n");
         assert!(report.items.is_empty(), "{report:?}");
+    }
+
+    #[test]
+    fn live_mount_folders_are_checked_where_they_are_written() {
+        let head = "version: 1\nkind: Profile\nname: x\nextends: dev\nruntime:\n  liveMounts: read-write\n  liveMountPaths: ";
+        let report = check_text(Kind::Profile, &format!("{head}['C:\\work', /Users/me/work]\n"));
+        assert!(report.items.is_empty(), "{report:?}");
+        let report = check_text(Kind::Profile, &format!("{head}['C:\\work', projects]\n"));
+        let found: Vec<_> = report.items.iter().map(|d| (d.code, d.path.as_str())).collect();
+        assert_eq!(found, [("bad-path", "runtime.liveMountPaths[1]")]);
+        let report = check_text(Kind::Profile, &format!("{head}C:\\work\n"));
+        assert_eq!(report.items[0].code, "wrong-type");
+        let report = check_text(Kind::Profile, &format!("{head}[]\n"));
+        assert_eq!(report.items[0].code, "empty-list");
     }
 
     #[test]

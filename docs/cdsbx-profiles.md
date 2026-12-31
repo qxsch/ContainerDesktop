@@ -135,6 +135,24 @@ The **Profiles** page shows ①②③ per profile and explains why a workflow is
 
 **Live host mounts and agents.** A sandbox created with `--mount` or a live workspace (`--mode read-only|read-write`) shares Windows folders with the guest. Any command the agent runs can read them and, if writable, change files that later run on Windows, such as Git hooks or build scripts. Agent access (① and ③) to such a sandbox is therefore denied unless its profile opts in with `runtime.liveMounts`: `deny` (default), `read-only` (every mount must be read-only) or `read-write`. The setting is copied into each sandbox when it is created, so recreate a sandbox after changing it. It is inherited by child profiles, cannot be set in a project file and cannot be combined with `lockdown`. Workspace copies are not live mounts and need no opt-in.
 
+**Keep live folders in certain places.** `runtime.liveMountPaths` is an optional list of fully qualified folders. Without it a sandbox can share any folder. With it, every live host folder of the profile's sandboxes, read-only and read-write alike, must be one of the listed folders or inside one:
+
+```yaml
+version: 1
+kind: Profile
+name: work-folders
+extends: dev
+runtime:
+  liveMounts: read-write
+  liveMountPaths:
+    - C:\work
+    - D:\reference
+```
+
+With `C:\work` the folders `C:\work`, `C:\work\shop` and `C:\work\shop\web` are allowed, but `C:\works`, `C:\workstation` and `D:\work` are not: folders are compared name by name, not letter by letter, and Windows paths ignore case. The list covers `mounts`, a live workspace (`read-only` or `read-write`) and **Add folder** in the New sandbox dialog, which lists the allowed folders and opens its folder chooser in the first one. A copy or clone workspace is not a live mount and is not limited. The check runs when the sandbox is created, after links and junctions are resolved, so a link inside `C:\work` that leads elsewhere does not get out.
+
+Write each folder fully qualified: with a drive (`C:\work`, `C:/work`) or a leading `/` (`/Users/me/work`), without `..`, wildcards or network shares, and at most 32 of them. A Windows path never matches on macOS, and the other way around, so a profile shared between both can list one folder for each. In YAML write a Windows path plain or in single quotes; in double quotes every backslash has to be doubled. A profile that extends another can only narrow its parent's folders, and keeps them when it lists none. Like `runtime.liveMounts` the list is copied into each sandbox when it is created, so recreate a sandbox after changing it. The profile editor shows the list under **Agent & runtime** as **Only inside these folders**, with **Browse…** to pick a folder in the system folder chooser.
+
 **Guest MCP discovery.** With a ③ sandbox running, **Discover** reads (but does not execute) these definitions inside the guest, in this order of precedence:
 
 1. Servers added manually in the desktop.
@@ -210,6 +228,7 @@ The two allow rules above are **independent**. Putting `domains` and `destinatio
 | `runtime.command` | Default argument list for `run` and `attach`. `start` boots a VM; `attach` starts the configured command, not a replay of a previous terminal. |
 | `runtime.agent` | Display name (up to 64 characters) of the agent that `runtime.command` launches. Marks the profile for ① Agent inside. Requires an effective `runtime.command`. Inherited by children. |
 | `runtime.liveMounts` | Profiles only. `deny` (default), `read-only` or `read-write`: which live folders the [New sandbox dialog](cdsbx.md#installed-with-the-windows-x64-full-edition) allows and whether agents (① and ③) may use sandboxes with those mounts. Rejected with `lockdown`. |
+| `runtime.liveMountPaths` | Profiles only. Optional list of fully qualified folders; every live host folder, read-only and read-write alike, must be one of them or inside one (`C:\work` allows `C:\work\shop`, not `C:\works`). Omit it to allow any folder. A child can only narrow its parent's folders. |
 | `runtime.disposableJobs`, `runtime.toolsInside` | Profiles only. `false` turns off ② Disposable jobs or ③ Tools inside; omitted values are inherited and a child can set `true` again. Jobs from a profile with ② off are refused, including previously granted ones. ③ is copied into each sandbox when it is created, so recreate a sandbox after changing it. With ③ off, `mcpServers` is rejected. |
 | `mcpServers` | Up to 16 stdio MCP servers by name (1–24 lowercase letters, digits or `-`), each with `command` and optional `args`, `env`, absolute `cwd` and `description`. Merged by name across parents. Not started during builds. |
 | `runtime.user`, `runtime.workdir` | Guest `user` or `root`, and an absolute Linux directory. Default directory `/workspace`. Docker access is effectively guest root. |

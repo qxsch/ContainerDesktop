@@ -127,6 +127,7 @@ fn place_fault(kind: FileKind, doc: &Value, message: &str) -> Option<String> {
         ("cpus must be", "resources.cpus"),
         ("memory must be", "resources.memory"),
         ("disk must be", "resources.disk"),
+        ("runtime.liveMountPaths", "runtime.liveMountPaths"),
         ("runtime.liveMounts", "runtime.liveMounts"),
         ("runtime.user", "runtime.user"),
         ("runtime.agent", "runtime.agent"),
@@ -732,6 +733,7 @@ mod tests {
         );
         assert_eq!(fault(ok, "publishAuth: {8080: web-key}\n"), ("invalid", "publishAuth".to_owned(), Some(5)));
         assert_eq!(fault(ok, "runtime: {liveMounts: read-only}\n"), ("invalid", "runtime.liveMounts".to_owned(), Some(5)));
+        assert_eq!(fault(ok, "runtime: {liveMountPaths: ['C:\\work']}\n"), ("invalid", "runtime.liveMountPaths".to_owned(), Some(5)));
         let profile = check("version: 1\nkind: Profile\nname: tools\nextends: Dev Tools\n");
         let d = profile.report.first_error().expect("an error");
         assert_eq!((d.path.as_str(), d.line), ("extends", Some(4)));

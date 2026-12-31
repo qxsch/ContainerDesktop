@@ -14,6 +14,8 @@ use derive::schema_for;
 use serde_json::{json, Value};
 
 const NAME: &str = "^[a-z0-9-]{1,48}$";
+/// A fully qualified folder: a drive such as `C:\` or `\\?\C:\`, or a leading `/`.
+const FOLDER: &str = r"^(?:[A-Za-z]:[\\/]|\\\\\?\\[A-Za-z]:[\\/]|/)";
 const DURATION: &str = "^[+]?0*[1-9][0-9]*[smhd]$";
 const PORT: &str =
     "^(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])$";
@@ -217,6 +219,9 @@ fn document(kind: schema::Kind) -> Result<Value> {
     runtime["workdir"]["pattern"] = "^/".into();
     runtime["agent"]["minLength"] = 1.into();
     runtime["agent"]["maxLength"] = 64.into();
+    runtime["liveMountPaths"]["minItems"] = 1.into();
+    runtime["liveMountPaths"]["maxItems"] = cdsbx_spec::paths::MAX_PATHS.into();
+    runtime["liveMountPaths"]["items"]["pattern"] = FOLDER.into();
     match kind {
         schema::Kind::Profile => {
             p["extends"]["pattern"] = NAME.into();
@@ -232,7 +237,7 @@ fn document(kind: schema::Kind) -> Result<Value> {
         schema::Kind::Sandbox => {
             // A plan explicitly shows absent commands and disabled timers as null.
             runtime["command"]["type"] = json!(["array", "null"]);
-            for key in ["liveMounts", "toolsInside", "disposableJobs"] {
+            for key in ["liveMounts", "liveMountPaths", "toolsInside", "disposableJobs"] {
                 runtime.remove(key);
             }
             p["profile"]["pattern"] = NAME.into();
@@ -354,6 +359,7 @@ mod tests {
             65535
         );
         assert!(p["runtime"]["properties"].get("liveMounts").is_none());
+        assert!(p["runtime"]["properties"].get("liveMountPaths").is_none());
         let p = &profile["properties"];
         assert_eq!(
             p["mcpServers"]["additionalProperties"]["required"],
@@ -370,6 +376,11 @@ mod tests {
         assert_eq!(
             p["runtime"]["properties"]["liveMounts"]["enum"],
             json!(["deny", "read-only", "read-write"])
+        );
+        let folders = &p["runtime"]["properties"]["liveMountPaths"];
+        assert_eq!(
+            (folders["minItems"].as_u64(), folders["maxItems"].as_u64()),
+            (Some(1), Some(32))
         );
         let rule = &block["properties"]["rules"]["items"]["properties"];
         assert_eq!(rule["allow"]["anyOf"][0]["type"], "string");

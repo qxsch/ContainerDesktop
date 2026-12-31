@@ -72,6 +72,12 @@ fn item(name: String, config: &Config) -> Item {
         cdsbx::LiveMounts::ReadOnly => lines.push("Agents may use read-only live mounts".into()),
         cdsbx::LiveMounts::ReadWrite => lines.push("Agents may use writable live mounts".into()),
     }
+    if !config.mount_paths.is_empty() {
+        lines.push(format!(
+            "Live folders limited to {}",
+            config.mount_paths.join(", ")
+        ));
+    }
     if config.disposable_jobs_off {
         lines.push("Disposable jobs turned off".into());
     }
@@ -101,6 +107,7 @@ fn item(name: String, config: &Config) -> Item {
         command: config.command.clone(),
         agent: config.agent.clone(),
         live_mounts: live_mounts(config),
+        mount_paths: config.mount_paths.clone(),
         jobs_off: config.disposable_jobs_off,
         tools_off: config.tools_inside_off,
         mcp_servers: config.mcp_servers.keys().cloned().collect(),
@@ -453,6 +460,12 @@ impl Broker {
                 }
             }
         }
+        if !plan.config.mount_paths.is_empty() {
+            extra += &format!(
+                "\nLive host folders limited to {}",
+                plan.config.mount_paths.join(", ")
+            );
+        }
         if plan.config.disposable_jobs_off {
             extra += "\nDisposable jobs turned off";
         }
@@ -530,7 +543,7 @@ fn save_instance(host: &Host, draft: Draft, approval: Option<String>) -> Result<
     cfg.idle_pause_secs = draft.idle_pause.unwrap_or(cfg.idle_pause_secs);
     cfg.idle_stop_secs = draft.idle_stop;
     draft
-        .validate_instance(live_mounts(&cfg), cfg.idle_pause_secs)
+        .validate_instance(live_mounts(&cfg), &cfg.mount_paths, cfg.idle_pause_secs)
         .map_err(anyhow::Error::msg)?;
     if draft.mounts.is_empty() {
         cfg.check_grants()?;

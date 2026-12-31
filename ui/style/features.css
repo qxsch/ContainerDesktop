@@ -8,6 +8,8 @@
   display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr) 124px auto;
   align-items: end; gap: 8px; margin-top: 12px;
 }
+.vm-folder > .chip-error { grid-column: 1 / -1; margin: 0; }
+.vm-folder .input[aria-invalid="true"] { border-color: rgba(248, 113, 113, 0.6); }
 @media (max-width: 650px) {
   .vm-folder { grid-template-columns: minmax(0, 1fr) 124px auto; }
   .vm-folder .grant-folder { grid-column: 1 / -1; }
@@ -542,6 +544,8 @@ button.vrule-yaml { font-family: inherit; }
 .row-grid.ports { grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.8fr) 14px minmax(0, 0.8fr) 82px 28px; }
 .row-grid.env { grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.3fr) 28px; }
 .row-grid.mounts { grid-template-columns: 96px minmax(0, 1fr) minmax(0, 1fr) 64px 28px; }
+.row-grid.folders { grid-template-columns: minmax(0, 1fr) auto 28px; }
+.row-grid.folders.invalid .input { border-color: rgba(248, 113, 113, 0.6); }
 .row-grid .input { width: 100%; height: 32px; padding-left: 10px; }
 .row-head { margin-bottom: 6px; font-size: 11px; font-weight: 600; color: var(--text-3); }
 .row-head > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

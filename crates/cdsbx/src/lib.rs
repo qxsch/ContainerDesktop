@@ -142,6 +142,10 @@ pub struct Config {
     /// Whether agents may use a sandbox from this profile that has live host mounts.
     #[serde(default, skip_serializing_if = "LiveMounts::is_deny")]
     pub live_mounts: LiveMounts,
+    /// The folders that live host mounts, read-only and read-write alike, must be or be inside
+    /// (`runtime.liveMountPaths`). Empty allows any folder.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mount_paths: Vec<String>,
     /// The profile turned off disposable jobs for agents (`runtime.disposableJobs: false`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub disposable_jobs_off: bool,

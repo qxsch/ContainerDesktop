@@ -1,6 +1,7 @@
 //! The visual profile editor: guided forms over the recipe YAML, which stays the source of truth.
 use super::guest_mcp::{parse_env, split_args};
 use super::*;
+use cdsbx_spec::paths::{self, MAX_PATHS};
 use crate::recipe::policy as rp;
 use crate::recipe::{self, Net, Preset, Recipe, Server, MAX_SERVERS};
 
@@ -425,7 +426,90 @@ fn general(ed: Ed) -> impl IntoView {
     )
 }
 
-fn runtime(ed: Ed, line: RwSignal<String>) -> impl IntoView {
+/// What is wrong with one folder of `runtime.liveMountPaths`. A blank row is still being filled in, and writing drops it.
+fn path_problem(folder: &str) -> Option<&'static str> {
+    let folder = folder.trim();
+    if folder.is_empty() { None } else { paths::root_problem(folder) }
+}
+
+/// `runtime.liveMountPaths`: the folders that live host mounts must be inside, typed or chosen with the system dialog.
+fn live_paths(ed: Ed, live: Memo<Option<LiveMounts>>, inherited: Memo<Vec<String>>) -> impl IntoView {
+    let store = expect_context::<Store>();
+    let count = ed.memo(|r| r.live_mount_paths.len());
+    let full = ed.memo(|r| r.live_mount_paths.len() >= MAX_PATHS);
+    let unset = ed.memo(|r| r.live_mount_paths.iter().all(|f| f.trim().is_empty()));
+    let lockdown = ed.memo(|r| r.lockdown);
+    let parent = Memo::new(move |_| ed.draft.with(|d| d.profile.clone()));
+    let row = move |i: usize| ed.recipe.with(|r| r.live_mount_paths.get(i).cloned().unwrap_or_default());
+    let choose = move |i: usize| {
+        let before = row(i);
+        leptos::task::spawn_local(async move {
+            let start = before.trim();
+            let start = (!start.is_empty() && path_problem(start).is_none()).then_some(start);
+            match api::pick_path(true, "Choose a folder that live mounts must be inside", start, &[]).await {
+                Ok(Some(path)) if ed.recipe.try_with_untracked(|r| r.live_mount_paths.get(i) == Some(&before)) == Some(true) => {
+                    ed.set(|r| if let Some(folder) = r.live_mount_paths.get_mut(i) { *folder = path })
+                }
+                Ok(_) => {}
+                Err(e) => store.toast(ToastKind::Bad, e),
+            }
+        });
+    };
+    let add = move |_| {
+        let at = ed.recipe.with_untracked(|r| r.live_mount_paths.len());
+        ed.set(|r| r.live_mount_paths.push(String::new()));
+        choose(at);
+    };
+    view! {
+        <div class="field">
+            <span class="field-label">"Only inside these folders"</span>
+            {move || (count.get() > 0).then(|| view! {
+                <div class="rows">
+                    {(0..count.get()).map(|i| {
+                        let problem = move || path_problem(&row(i));
+                        view! {
+                            <div>
+                                <div class="row-grid folders" class:invalid=move || problem().is_some()>
+                                    <input class="input mono" spellcheck="false" placeholder=crate::platform::example_folder()
+                                        aria-label=format!("Folder {}", i + 1) aria-invalid=move || problem().is_some().to_string()
+                                        prop:value=move || row(i)
+                                        on:input=move |ev| { let v = event_target_value(&ev); ed.set(|r| if let Some(folder) = r.live_mount_paths.get_mut(i) { *folder = v }) }/>
+                                    <button type="button" class="btn sm" title="Choose a folder" aria-label=format!("Browse for folder {}", i + 1)
+                                        on:click=move |_| choose(i)><Icon name="folder" size=14/>"Browse…"</button>
+                                    <button type="button" class="btn ghost icon-only sm" title="Remove" aria-label=format!("Remove folder {}", i + 1)
+                                        on:click=move |_| ed.set(|r| if i < r.live_mount_paths.len() { r.live_mount_paths.remove(i); })><Icon name="x" size=14/></button>
+                                </div>
+                                {move || problem().map(|e| view! {<span class="chip-error" role="alert">{e}</span>})}
+                            </div>
+                        }
+                    }).collect_view()}
+                </div>
+            })}
+            {move || unset.get().then(|| {
+                let folders = inherited.get();
+                if folders.is_empty() {
+                    view! {<div class="muted">"Any folder is allowed."</div>}.into_any()
+                } else {
+                    view! {
+                        <div class="recipe-note" role="note"><Icon name="info" size=14/>
+                            <span>"Inherited from "<strong>{parent.get()}</strong>": "<code class="selectable">{folders.join(", ")}</code></span></div>
+                    }.into_any()
+                }
+            })}
+            <div class="vsect-actions vrule-add">
+                <button type="button" class="btn ghost sm" disabled=move || full.get()
+                    title=move || full.get().then(|| format!("At most {MAX_PATHS} folders"))
+                    on:click=add><Icon name="plus" size=14/>"Add folder"</button>
+            </div>
+            <p class="field-hint">"Optional. Live folders, read-only or read-write alike, must be one of these folders or inside one."</p>
+            {move || (live.get() == Some(LiveMounts::Deny) || lockdown.get()).then(|| view! {
+                <p class="field-hint">"Live folders are off for the app and agents; these folders still limit mounts made with the command line."</p>
+            })}
+        </div>
+    }
+}
+
+fn runtime(ed: Ed, line: RwSignal<String>, inherited: Memo<Vec<String>>) -> impl IntoView {
     let argv = ed.memo(|r| r.command.clone());
     let interactive = ed.memo(|r| r.interactive);
     let agent = ed.memo(|r| r.agent.clone());
@@ -448,7 +532,7 @@ fn runtime(ed: Ed, line: RwSignal<String>) -> impl IntoView {
         })
     };
     let open = ed.recipe.with_untracked(|r| {
-        !r.command.is_empty() || r.interactive || r.live_mounts.is_some() || r.disposable_jobs.is_some() || r.tools_inside.is_some()
+        !r.command.is_empty() || r.interactive || r.live_mounts.is_some() || !r.live_mount_paths.is_empty() || r.disposable_jobs.is_some() || r.tools_inside.is_some()
     });
     section("terminal", "Agent & runtime", open, summary, view! {
         <div class="field">
@@ -514,6 +598,7 @@ fn runtime(ed: Ed, line: RwSignal<String>) -> impl IntoView {
                 {move || lockdown.get().then(|| view! {<span class="chip tone-slate"><Icon name="shield" size=12/>"Lockdown: deny"</span>})}
             </div>
         </div>
+        {live_paths(ed, live, inherited)}
         <div class="vgrid">
             <div class="field"><span class="field-label">"② Disposable jobs"</span>
                 {seg("Disposable jobs", &JOBS, jobs, Signal::stored(false), move |on| ed.set(|r| r.disposable_jobs = on))}
@@ -875,7 +960,8 @@ fn servers(ed: Ed, check: RwSignal<Option<Check>>) -> impl IntoView {
 }
 
 /// Guided forms for the profile options. Only mounted while the YAML parses.
-pub(super) fn visual(draft: RwSignal<Draft>, visual: RwSignal<bool>, check: RwSignal<Option<Check>>) -> impl IntoView {
+/// `inherited` are the live folders of the parent profile, which this profile can only narrow.
+pub(super) fn visual(draft: RwSignal<Draft>, visual: RwSignal<bool>, check: RwSignal<Option<Check>>, inherited: Memo<Vec<String>>) -> impl IntoView {
     let error = Memo::new(move |_| check.with(|c| c.as_ref().map_or_else(String::new, |c| c.error.clone())));
     let source = draft.with_untracked(|d| d.options.clone().unwrap_or_default());
     let ed = Ed { recipe: RwSignal::new(Recipe::parse(&source).unwrap_or_default()), draft };
@@ -906,11 +992,26 @@ pub(super) fn visual(draft: RwSignal<Draft>, visual: RwSignal<bool>, check: RwSi
                 <div class="recipe-note"><Icon name="info" size=14/><span>"Changes here rewrite the YAML without its comments."</span></div>
             })}
             {general(ed)}
-            {runtime(ed, line)}
+            {runtime(ed, line, inherited)}
             {network(ed, visual, error, draft)}
             {build(ed, visual)}
             {environment(ed)}
             {servers(ed, check)}
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::path_problem;
+
+    #[test]
+    fn a_folder_row_is_judged_once_it_has_text() {
+        assert_eq!(path_problem(""), None);
+        assert_eq!(path_problem("   "), None);
+        assert_eq!(path_problem(r"  C:\work  "), None);
+        assert_eq!(path_problem("/Users/me/work"), None);
+        assert!(path_problem("reports").unwrap().contains("fully qualified"));
+        assert!(path_problem(r"C:\work\..\other").is_some());
     }
 }

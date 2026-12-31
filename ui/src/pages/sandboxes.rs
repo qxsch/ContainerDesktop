@@ -728,9 +728,17 @@ fn default_target(path: &str) -> String {
     }
 }
 
-fn folder_row(draft: RwSignal<Draft>, index: usize, allow_write: bool) -> impl IntoView {
+/// Why a host folder cannot be mounted when the profile limits live folders (`runtime.liveMountPaths`); a folder still
+/// being typed is not judged.
+fn folder_problem(roots: &[String], host: &str) -> Option<String> {
+    let host = host.trim();
+    if host.is_empty() { None } else { cdsbx_spec::paths::problem(roots, host) }
+}
+
+fn folder_row(draft: RwSignal<Draft>, index: usize, allow_write: bool, roots: Memo<Vec<String>>) -> impl IntoView {
     let store = expect_context::<Store>();
     let row = move || draft.with(|d| d.mounts.get(index).cloned().unwrap_or_default());
+    let problem = move || roots.with(|r| draft.with(|d| d.mounts.get(index).and_then(|m| folder_problem(r, &m.host))));
     let set_host = move |path: String| {
         draft.update(|d| {
             let m = &mut d.mounts[index];
@@ -741,10 +749,11 @@ fn folder_row(draft: RwSignal<Draft>, index: usize, allow_write: bool) -> impl I
         });
     };
     let browse = move |_| {
-        let start = row().host;
+        let current = row().host;
+        let start = if current.trim().is_empty() { roots.with(|r| r.first().cloned()) } else { Some(current.trim().to_owned()) };
         leptos::task::spawn_local(async move {
-            match api::pick_path(true, "Choose a host folder", (!start.is_empty()).then_some(start.as_str()), &[]).await {
-                Ok(Some(path)) if draft.try_with_untracked(|d| d.mounts.get(index).is_some_and(|m| m.host == start)) == Some(true) => set_host(path),
+            match api::pick_path(true, "Choose a host folder", start.as_deref(), &[]).await {
+                Ok(Some(path)) if draft.try_with_untracked(|d| d.mounts.get(index).is_some_and(|m| m.host == current)) == Some(true) => set_host(path),
                 Ok(_) => {}
                 Err(e) => store.toast(ToastKind::Bad, e),
             }
@@ -755,6 +764,7 @@ fn folder_row(draft: RwSignal<Draft>, index: usize, allow_write: bool) -> impl I
             <div class="grant-folder">
                 <label><span class="field-label">"Host folder"</span>
                     <input class="input" spellcheck="false" placeholder=crate::platform::example_folder()
+                        aria-invalid=move ||problem().is_some().to_string()
                         prop:value=move ||row().host on:input=move |ev|set_host(event_target_value(&ev))/>
                 </label>
                 <button class="btn icon-only" title="Browse host folder" aria-label="Browse host folder" on:click=browse><Icon name="folder" size=16/></button>
@@ -772,11 +782,12 @@ fn folder_row(draft: RwSignal<Draft>, index: usize, allow_write: bool) -> impl I
             </label>
             <button class="btn ghost icon-only" title="Remove folder" aria-label="Remove folder"
                 on:click=move |_|draft.update(|d|{d.mounts.remove(index);})><Icon name="x" size=16/></button>
+            {move ||problem().map(|e|view!{<span class="chip-error" role="alert">{e}</span>})}
         </div>
     }
 }
 
-fn host_folders(draft: RwSignal<Draft>, level: RwSignal<LiveMounts>, existing: Vec<FolderMount>) -> impl IntoView {
+fn host_folders(draft: RwSignal<Draft>, level: RwSignal<LiveMounts>, roots: Memo<Vec<String>>, existing: Vec<FolderMount>) -> impl IntoView {
     if draft.with_untracked(|d| d.editing) {
         return (!existing.is_empty()).then(|| view! {
             <div class="field span-2">
@@ -800,9 +811,15 @@ fn host_folders(draft: RwSignal<Draft>, level: RwSignal<LiveMounts>, existing: V
                 LiveMounts::ReadOnly => "Read-only live folders, including hidden and untracked files. Use /workspace or a path below /mnt.",
                 LiveMounts::ReadWrite => "Live folders include hidden and untracked files. Use /workspace or a path below /mnt.",
             }}</p>
+            {move ||{
+                let folders = roots.get();
+                (!folders.is_empty() && level.get()!=LiveMounts::Deny).then(||view!{
+                    <p class="field-hint">"Folders must be inside: "<span class="selectable">{folders.join(", ")}</span></p>
+                })
+            }}
             {move || {
                 let allow_write = level.get()==LiveMounts::ReadWrite;
-                (0..count.get()).map(|i|folder_row(draft, i, allow_write)).collect_view()
+                (0..count.get()).map(|i|folder_row(draft, i, allow_write, roots)).collect_view()
             }}
             {move ||draft.with(|d|d.mounts.iter().any(|m|m.writable)).then(||view!{
                 <div class="live-mounts" role="note"><Icon name="alert" size=16/>
@@ -869,6 +886,18 @@ fn editor(p: Page, mut initial: Draft) -> impl IntoView {
     let level = RwSignal::new(draft.with_untracked(|d| {
         choices.iter().find(|r| r.name == d.profile).map(|r| r.live_mounts).unwrap_or_default()
     }));
+    // The folders live mounts must be inside: the chosen profile's, which a profile being edited can only narrow.
+    let roots = Memo::new(move |_| {
+        draft.with(|d| {
+            p.inventory.with(|i| {
+                i.as_ref()
+                    .and_then(|i| i.profiles.iter().find(|r| r.name == d.profile))
+                    .map(|r| r.mount_paths.clone())
+                    .unwrap_or_default()
+            })
+        })
+    });
+    let outside = move || roots.with(|r| draft.with(|d| d.mounts.iter().any(|m| folder_problem(r, &m.host).is_some())));
     let reviewing = move || review.with(Option::is_some);
     let check = RwSignal::new(None::<Check>);
     let pending = RwSignal::new(false);
@@ -968,7 +997,7 @@ fn editor(p: Page, mut initial: Draft) -> impl IntoView {
                                             title="Edit the recipe as YAML" on:click=move |_|visual.set(false)><Icon name="code" size=14/>"YAML"</button>
                                     </div>
                                 </div>
-                                {move ||show_visual.get().then(||visual::visual(draft, visual, check))}
+                                {move ||show_visual.get().then(||visual::visual(draft, visual, check, roots))}
                                 <div class:hidden=move ||show_visual.get()>
                                     <YamlEditor
                                         value=move ||draft.with(|d|d.options.clone().unwrap_or_default())
@@ -1000,7 +1029,7 @@ fn editor(p: Page, mut initial: Draft) -> impl IntoView {
                                     on:input=move |ev|draft.update(|d|d.workspace=event_target_value(&ev))/>
                                 <p class="field-hint">{if editing {"Edits preserve the disk, profile and workspace. Stop the sandbox before editing."} else {"Only tracked files are copied, including any tracked secrets. This copy is not synced. Start the sandbox after creation."}}</p>
                             </label>
-                            {host_folders(draft, level, existing)}
+                            {host_folders(draft, level, roots, existing)}
                         }.into_any()}}
                     </fieldset>
                     {move || review.get().map(|r|view! {
@@ -1013,7 +1042,7 @@ fn editor(p: Page, mut initial: Draft) -> impl IntoView {
                     <button class="btn" disabled=move ||p.busy.get() on:click=move |_| if reviewing(){review.set(None)}else{close()}>
                         {move ||if reviewing() {"Back"} else {"Cancel"}}
                     </button>
-                    <button class="btn primary" disabled=move ||p.busy.get() || draft.with(|d|d.name.is_empty()) on:click=save>
+                    <button class="btn primary" disabled=move ||p.busy.get() || draft.with(|d|d.name.is_empty()) || outside() on:click=save>
                         {move || if p.busy.get() {"Working…"} else if !reviewing() {"Review"} else if profile {"Build and save"} else if editing {"Save changes"} else {"Create sandbox"}}
                     </button>
                 </div>
@@ -1150,5 +1179,23 @@ pub fn Sandboxes(profiles: bool) -> impl IntoView {
         </div>
         {move ||p.editor.get().map(|d|editor(p,d))}
         {move ||p.detail.get().map(|r|details(p,r))}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::folder_problem;
+
+    #[test]
+    fn a_host_folder_must_be_inside_a_folder_the_profile_lists() {
+        let roots = [r"C:\work", r"D:\reference"].map(String::from);
+        for inside in [r"C:\work", r"C:\work\shop-web", r"c:\WORK\shop-web", r"D:\reference\docs", r"  C:\work\shop-web  ", ""] {
+            assert_eq!(folder_problem(&roots, inside), None, "{inside:?}");
+        }
+        for outside in [r"C:\works", r"C:\workstation", r"D:\other", r"C:\", "shop-web"] {
+            let why = folder_problem(&roots, outside).unwrap_or_default();
+            assert!(why.contains("runtime.liveMountPaths") && why.ends_with(r"C:\work, D:\reference"), "{outside}: {why:?}");
+        }
+        assert_eq!(folder_problem(&[], r"D:\other"), None, "a profile without folders allows every folder");
     }
 }

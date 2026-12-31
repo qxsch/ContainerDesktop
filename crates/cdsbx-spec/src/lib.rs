@@ -4,6 +4,7 @@
 pub mod diag;
 pub mod locate;
 pub mod network;
+pub mod paths;
 pub mod schema;
 pub mod target;
 

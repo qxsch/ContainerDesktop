@@ -199,7 +199,7 @@ fn check(text: &str) -> Vec<Finding> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::demo_sandboxes::{AGENT_DEV, SHOP_CI};
+    use crate::demo_sandboxes::{AGENT_DEV, SHARED_DEV, SHOP_CI};
     use crate::editor::Schema;
 
     fn found(text: &str) -> Vec<(Level, Option<usize>, String)> {
@@ -211,6 +211,7 @@ mod tests {
         for text in [
             SHOP_CI,
             AGENT_DEV,
+            SHARED_DEV,
             "network:\n  mode: allowlist\n  domains: [example.org]",
             "",
             "# only a comment\n",
@@ -258,6 +259,8 @@ mod tests {
         line_of("network:\n  mode: rules\n  upstream: nonsense\n  rules:\n    - allow: any\n", "upstream");
         line_of("network:\n  mode: rules\n  upstream: direct\n  auth: ntlm\n  rules:\n    - allow: any\n", "auth");
         line_of("network:\n  mode: allowlist\n  domains: [bad_name]\n", "domains");
+        let folder = line_of("runtime:\n  liveMountPaths:\n    - C:\\work\n    - reports\n", "reports");
+        assert!(folder.contains("fully qualified"), "{folder}");
     }
 
     #[test]
@@ -307,7 +310,13 @@ mod tests {
         // A key that is there already is not offered again, above or below the caret.
         assert!(labels("network:\n  mode: rules\n  mo|", false).is_empty());
         assert!(labels("network:\n  mo|\n  mode: rules", false).is_empty());
-        assert_eq!(labels("runtime:\n  liveMounts: deny\n  |\n  user: root", true), ["command", "workdir", "agent", "disposableJobs", "toolsInside"]);
+        assert_eq!(
+            labels("runtime:\n  liveMounts: deny\n  |\n  user: root", true),
+            ["command", "workdir", "agent", "liveMountPaths", "disposableJobs", "toolsInside"]
+        );
+        // The folders come next to the level of live mounts, with what they do.
+        assert_eq!(labels("runtime:\n  liveM|", false), ["liveMounts", "liveMountPaths"]);
+        assert!(labels("runtime:\n  liveMountPaths:\n    - C:\\work\n  liveMountP|", false).is_empty());
     }
 
     #[test]

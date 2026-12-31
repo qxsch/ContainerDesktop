@@ -308,6 +308,17 @@ pub(crate) fn local_dir(path: &Path) -> Result<PathBuf> {
     Ok(full)
 }
 
+/// The folders of `runtime.liveMountPaths` as the disk has them: a link or junction resolves to where it leads, as the
+/// folders that are shared do. A folder that cannot be resolved stays as written.
+fn resolved_roots(roots: &[String]) -> Vec<String> {
+    roots
+        .iter()
+        .map(|root| {
+            local_dir(Path::new(root)).map_or_else(|_| root.clone(), |dir| dir.display().to_string())
+        })
+        .collect()
+}
+
 pub(crate) fn sort_mounts(mounts: &mut [crate::Mount]) {
     mounts.sort_by(|left, right| {
         left.guest
@@ -524,11 +535,17 @@ impl Host {
             );
         }
         sort_mounts(&mut config.mounts);
+        let roots = resolved_roots(&config.mount_paths);
         for m in &mut config.mounts {
             m.host = local_dir(&m.host).context("invalid mount source")?;
             ensure!(
                 m.host.is_dir() && m.host.parent().is_some(),
                 "share an existing subdirectory, not a drive"
+            );
+            ensure!(
+                cdsbx_spec::paths::allows(&roots, &m.host.to_string_lossy()),
+                "{}",
+                cdsbx_spec::paths::refusal(&config.mount_paths, &m.host.display().to_string())
             );
             ensure!(
                 !root.starts_with(&m.host) && !m.host.starts_with(&root),

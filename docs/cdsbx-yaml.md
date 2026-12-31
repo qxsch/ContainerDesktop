@@ -69,7 +69,7 @@ idle: {pause: 15m, stop: 2h}
 | `runtime` | `command` (a list of arguments), `user` (`user` or `root`), `workdir` (an absolute Linux directory) and `agent`. |
 | `environment` | Non-secret variables, merged over the profile's by name. |
 | `workspace` | `{source, mode}`: a folder relative to this file, shown at `/workspace`. `mode` is `copy` (the tracked files, private to the sandbox), `clone` (the copy plus its Git history), `read-only` or `read-write` (the live folder). |
-| `mounts` | More live folders: a list of `{source, target, mode}`, with `mode` `read-only` or `read-write`. An agent can use a sandbox with live folders only if its profile sets `runtime.liveMounts`. |
+| `mounts` | More live folders: a list of `{source, target, mode}`, with `mode` `read-only` or `read-write`. An agent can use a sandbox with live folders only if its profile sets `runtime.liveMounts`, and a profile can limit where they may come from with `runtime.liveMountPaths`. |
 | `network` | What the sandbox can reach: a [network policy](#four-network-modes). Omit it to inherit the profile's. A rules-mode profile is a ceiling that the sandbox can only narrow. |
 | `lockdown` | `true` refuses every grant: no network, live folders or published ports. A `copy` or `clone` workspace still works. |
 | `publish` | Ports on the Windows loopback address: a list of `{host, guest}`, at most 32. `protocol` can only be `tcp`. |
@@ -77,7 +77,7 @@ idle: {pause: 15m, stop: 2h}
 | `idle` | `{pause, stop}`: [idle timers](#idle-timers). Both are off when omitted. |
 | `lifecycle` | The older spelling of `idle`. It still loads, with a warning, and `cdsbx fmt --write` rewrites it. Write one of the two. |
 
-`runtime.liveMounts`, `runtime.disposableJobs`, `runtime.toolsInside`, `build`, `mcpServers` and `requiredHttps` belong in a profile; a sandbox file that sets them is refused.
+`runtime.liveMounts`, `runtime.liveMountPaths`, `runtime.disposableJobs`, `runtime.toolsInside`, `build`, `mcpServers` and `requiredHttps` belong in a profile; a sandbox file that sets them is refused.
 
 ### Folder access
 
@@ -119,7 +119,7 @@ network:
 | `version`, `kind`, `name` | Required: `1`, `Profile` and a lowercase name. |
 | `extends` | The parent: `base`, `dev`, `docker` or a profile you built. |
 | `description` | What the profile is for. |
-| `resources`, `runtime`, `environment`, `lockdown` | As in a sandbox; sandboxes and child profiles inherit them. `runtime` also takes `liveMounts` (`deny`, `read-only` or `read-write`), `disposableJobs` and `toolsInside`. |
+| `resources`, `runtime`, `environment`, `lockdown` | As in a sandbox; sandboxes and child profiles inherit them. `runtime` also takes `liveMounts` (`deny`, `read-only` or `read-write`), `liveMountPaths` (the folders live folders must be or be inside, such as `[C:\work]`), `disposableJobs` and `toolsInside`. |
 | `network` | The network of its sandboxes. In rules mode it is a ceiling that sandboxes and child profiles can only narrow. |
 | `build` | `packages`, `npm` and `commands`, run once in a builder VM, with their own `network` and `environment`. |
 | `mcpServers` | Stdio MCP servers in the guest, by name: `command`, `args`, `env`, `cwd` and `description`. |

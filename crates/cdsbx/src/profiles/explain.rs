@@ -223,6 +223,9 @@ impl Host {
         if c.live_mounts != LiveMounts::Deny {
             set("runtime.liveMounts", serde_json::to_value(c.live_mounts)?, Origin::Profile);
         }
+        if !c.mount_paths.is_empty() {
+            set("runtime.liveMountPaths", json!(c.mount_paths), Origin::Profile);
+        }
         for (key, value) in &c.env {
             set(&format!("environment.{key}"), json!(value), origin(project.environment.contains_key(key), true));
         }
@@ -333,7 +336,7 @@ impl Explained {
     /// The effective sandbox as YAML, each value followed by `# set here`, `# from PROFILE` or `# default`.
     /// Values only a profile can set are shown as comments.
     pub fn yaml(&self) -> String {
-        const PROFILE_ONLY: [&str; 2] = ["requiredHttps", "runtime.liveMounts"];
+        const PROFILE_ONLY: [&str; 3] = ["requiredHttps", "runtime.liveMounts", "runtime.liveMountPaths"];
         let line = |text: String, comment: &str| format!("{text:<40} # {comment}\n");
         let file = self.file.display().to_string();
         let mut out = format!(
