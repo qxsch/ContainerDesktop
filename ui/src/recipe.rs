@@ -166,12 +166,24 @@ fn net(value: Option<&Value>) -> (Net, Vec<String>) {
 /// The build network, which may also allow every public destination.
 fn build_net(value: Option<&Value>) -> (Net, Vec<String>) {
     match value.and_then(Value::as_mapping) {
-        Some(map) if *map == open_policy() => (Net::Open, Vec::new()),
+        Some(map) if *map == open_policy() || *map == retired_open_policy() => (Net::Open, Vec::new()),
         _ => net(value),
     }
 }
 
+/// Every address and protocol, with the gateway resolving names. Private and reserved networks stay blocked.
 fn open_policy() -> Mapping {
+    let mut rule = Mapping::new();
+    rule.insert("allow".into(), "any".into());
+    let mut map = Mapping::new();
+    map.insert("mode".into(), "rules".into());
+    map.insert("dns".into(), "open".into());
+    map.insert("rules".into(), Value::Sequence(vec![Value::Mapping(rule)]));
+    map
+}
+
+/// The same network as older profiles wrote it. It is read as open, and written the current way.
+fn retired_open_policy() -> Mapping {
     let mut map = Mapping::new();
     map.insert("mode".into(), "firewall".into());
     map.insert("default".into(), "allow".into());
@@ -966,11 +978,15 @@ custom: kept
         assert!(build_suggestions(&recipe).is_empty() && recipe.preserved().is_empty() && recipe.check().is_ok());
         recipe.preset(Preset::Copilot);
         assert_eq!(recipe.build_network, Net::Open);
+        // The retired spelling is read, and saved the current way.
         let yaml = recipe.to_yaml();
-        assert!(yaml.contains("  network:\n    mode: firewall\n    default: allow\n    dns: true"), "{yaml}");
+        assert!(yaml.contains("  network:\n    mode: rules\n    dns: open\n    rules:\n      - allow: any"), "{yaml}");
+        assert!(!yaml.contains("firewall"), "{yaml}");
         assert_eq!(Recipe::parse(&yaml).unwrap().build_network, Net::Open);
         let narrower = Recipe::parse("build:\n  network: {mode: firewall, default: allow}").unwrap();
         assert_eq!(narrower.build_network, Net::Advanced("firewall".into()));
+        let rules = Recipe::parse("build:\n  network: {mode: rules, rules: [{allow: https://example.org}]}").unwrap();
+        assert_eq!(rules.build_network, Net::Advanced("rules".into()));
     }
 
     #[test]
@@ -1137,6 +1153,19 @@ custom: kept
         let mut recipe = Recipe::parse(firewall).unwrap();
         recipe.switch_network(hybrid);
         assert_eq!((recipe.policy.dns.as_str(), recipe.policy.rules[0].kind(policy::Mode::Hybrid)), ("open", policy::Kind::Native));
+    }
+
+    #[test]
+    fn the_retired_firewall_reads_both_spellings_of_dns_and_writes_the_current_one() {
+        for (text, open) in [("dns: open", true), ("dns: true", true), ("dns: off", false), ("dns: false", false), ("# no dns", false)] {
+            let recipe = Recipe::parse(&format!("network:\n  mode: firewall\n  {text}\n  rules:\n    - {{action: allow, protocol: udp, destinations: [10.0.0.9], ports: [123], private: true}}")).unwrap();
+            assert_eq!(recipe.policy.firewall_dns, open, "{text}");
+            let yaml = recipe.to_yaml();
+            assert_eq!(yaml.contains("dns: open"), open, "{yaml}");
+            assert!(!yaml.contains("dns: true"), "{yaml}");
+        }
+        let unreadable = Recipe::parse("network:\n  mode: firewall\n  dns: policy").unwrap();
+        assert_eq!(unreadable.network, Net::Advanced("firewall".into()));
     }
 
     #[test]

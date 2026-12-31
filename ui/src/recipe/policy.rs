@@ -233,7 +233,7 @@ pub struct Policy {
     pub enforce: String,
     /// Hybrid DNS: empty, `off`, `policy` or `open`.
     pub dns: String,
-    /// Firewall DNS: `dns: true` opens the Windows resolver.
+    /// Firewall DNS: `dns: open` opens the Windows resolver.
     pub firewall_dns: bool,
     pub transparent: bool,
     /// Empty or `direct`, `system`, or `pac:https://…`.
@@ -255,6 +255,18 @@ fn flag(value: Option<&Value>, path: &str) -> Result<bool, String> {
         None | Some(Value::Null) => Ok(false),
         Some(Value::Bool(on)) => Ok(*on),
         Some(_) => Err(format!("{path} must be true or false")),
+    }
+}
+
+/// The firewall's DNS: `open` opens the Windows resolver and `off` leaves it closed; `true` and `false` are the
+/// older spellings.
+fn firewall_dns(value: Option<&Value>, path: &str) -> Result<bool, String> {
+    match value {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => Ok(false),
+        Some(Value::Bool(true)) => Ok(true),
+        Some(Value::String(word)) if word == "open" => Ok(true),
+        Some(Value::String(word)) if word == "off" => Ok(false),
+        Some(_) => Err(format!("{path} must be off or open")),
     }
 }
 
@@ -888,7 +900,7 @@ impl Policy {
                     p.sets.push((name.as_str().unwrap_or("?").into(), kind));
                 }
             }
-            Mode::Firewall => p.firewall_dns = flag(map.get("dns"), "network.dns")?,
+            Mode::Firewall => p.firewall_dns = firewall_dns(map.get("dns"), "network.dns")?,
             Mode::Brokered => {}
         }
         p.rules = match map.get("rules") {
@@ -955,7 +967,7 @@ impl Policy {
                 put(&mut map, "enterpriseRoots", self.enterprise_roots.then_some(Value::Bool(true)));
                 put(&mut map, "auditLog", self.audit_log.then_some(Value::Bool(true)));
             }
-            Mode::Firewall => put(&mut map, "dns", self.firewall_dns.then_some(Value::Bool(true))),
+            Mode::Firewall => put(&mut map, "dns", self.firewall_dns.then(|| "open".into())),
             Mode::Brokered => {}
         }
         let mut rules: Vec<Value> = self.rules.iter().map(|r| r.to_value(mode)).collect();
