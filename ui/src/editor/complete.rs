@@ -205,7 +205,7 @@ fn type_label(node: Node) -> String {
         Node::Scalar(Ty::Int) => "number".into(),
         Node::Scalar(Ty::Bool) => "true | false".into(),
         Node::Scalar(Ty::Size) => "size".into(),
-        Node::Scalar(Ty::Enum(values)) => {
+        Node::Scalar(Ty::Enum(values) | Ty::Words(values, _)) => {
             let all = values.join(" | ");
             if all.len() <= 26 {
                 all
@@ -297,7 +297,7 @@ fn value_names(schema: &FieldSchema, node: Option<Node>, path: &str) -> Option<V
     }
     match node? {
         Node::Scalar(Ty::Bool) => Some(vec![("true".into(), String::new()), ("false".into(), String::new())]),
-        Node::Scalar(Ty::Enum(values)) => Some(values.iter().map(|v| ((*v).to_owned(), String::new())).collect()),
+        Node::Scalar(Ty::Enum(values) | Ty::Words(values, _)) => Some(values.iter().map(|v| ((*v).to_owned(), String::new())).collect()),
         Node::List(inner) | Node::Many(inner) => value_names(schema, Some(*inner), path),
         _ => None,
     }
