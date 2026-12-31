@@ -201,6 +201,7 @@ const MCP_SERVER: &[Field] = &[
     field("command", "The program to start.", TEXT),
     field("args", "Its arguments.", TEXTS),
     field("env", "Its environment.", Node::Dict(&TEXT)),
+    field("cwd", "The working directory of the server: an absolute guest path.", TEXT),
 ];
 
 pub const SANDBOX: &[Field] = &[
@@ -547,6 +548,12 @@ mod tests {
         let report = check_text(Kind::Sandbox, "version: 1\nkind: Sandbox\nname: x\nprofile: dev\nmounts: [{source: d, mode: read-only}]\n");
         assert_eq!(report.items[0].code, "missing-key");
         assert_eq!(report.items[0].path, "mounts[0]");
+    }
+
+    #[test]
+    fn an_mcp_server_can_set_its_working_directory() {
+        let report = check_text(Kind::Profile, "version: 1\nkind: Profile\nname: x\nextends: dev\nmcpServers: {repo: {command: x, cwd: /work}}\n");
+        assert!(report.items.is_empty(), "{report:?}");
     }
 
     #[test]

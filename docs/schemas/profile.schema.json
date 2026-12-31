@@ -395,6 +395,10 @@
             "description": "The program to start.",
             "type": "string"
           },
+          "cwd": {
+            "description": "The working directory of the server: an absolute guest path.",
+            "type": "string"
+          },
           "description": {
             "description": "What the server offers.",
             "type": "string"
