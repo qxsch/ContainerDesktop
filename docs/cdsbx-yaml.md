@@ -22,7 +22,7 @@ This page is the index: one table per kind of file, with links to the pages that
 | Network policy | `mode:` (or `network:`) | Only the network, shared between sandboxes with `--firewall FILE`. The same block is the `network:` of a sandbox or profile. `cdsbx init network` prints one. | [Network policies](cdsbx-firewall.md), [sets](cdsbx-sets.md) |
 | Verification recipes | `version: 1` and `verification:` | `containerdesktop.yaml` at a project's Git root: named test runs in a clean VM that an MCP client can ask for. | [Verification recipes](mcp.md#verification-recipes-full-edition) |
 
-`cdsbx validate`, `fmt`, `plan` and `init` read the first three. Container Desktop reads `containerdesktop.yaml` when an agent lists or runs recipes.
+`cdsbx validate`, `fmt`, `schema` and `init` support the first three. Use `cdsbx plan` for a sandbox and `cdsbx profile plan` for a profile. Container Desktop reads `containerdesktop.yaml` when an agent lists or runs recipes.
 
 ## Pages and MCP topics
 
@@ -138,7 +138,7 @@ A network policy is a file of its own or the `network:` block of a sandbox or pr
 | `denylist` | HTTPS to the public internet except the listed domains. |
 | `rules` | An ordered list of allow and deny rules over names, addresses, protocols and ports, with optional inspection, limits, expiry and tests. Everything no rule allows is blocked. |
 
-`rules` replaces the former `hybrid`, `brokered`, `firewall` and `services` modes. Old files still load, with a warning from `cdsbx validate`, and `cdsbx fmt --write` rewrites the mode. The visual editor offers the old modes only to files that already use them. See [migrating](#migrating-from-the-retired-modes).
+`rules` replaces the former `hybrid`, `brokered`, `firewall` and `services` modes. Old files still load. The visual editor offers the old modes only to files that already use them. See [migrating](#migrating-from-the-retired-modes).
 
 ## A rule is one line
 
@@ -241,7 +241,7 @@ The [verification recipes guide](mcp.md#verification-recipes-full-edition) shows
 | Idle timers of a sandbox | `idle: {pause: 15m, stop: 2h}` | `lifecycle: {idle: {pause, stop}}`, `lifecycle: {idle: {after, action}}` and `lifecycle: {stopAfter}` |
 | Network mode | `rules` | `hybrid`, `brokered`, `firewall`, `services` |
 
-`cdsbx validate` warns about each older spelling (`deprecated-spelling`, `deprecated-key` or `deprecated-mode`) and `cdsbx fmt --write` rewrites all of them, keeping comments. An older spelling resolves to the same sandbox, so it keeps an existing approval.
+`cdsbx validate` warns about older DNS, folder and timer spellings (`deprecated-spelling` or `deprecated-key`). `cdsbx fmt --write` rewrites them, keeping comments. Changing only these spellings preserves the resolved sandbox and its approval. If an inline layout is ambiguous, put the settings on separate lines and try again.
 
 ## Checking a file
 
@@ -304,4 +304,4 @@ idle:
 | `mode: firewall` | `mode: rules`, and give every IP rule explicit `destinations` (`any` for all addresses). `dns: true` becomes `dns: open` and `dns: false` becomes `dns: off`. |
 | `mode: services` | `call:` rules. |
 
-`cdsbx fmt --write` renames the mode. It stops and says why when a rule needs a decision from you, such as a firewall rule without destinations. It also rewrites the [older spellings](#one-spelling-for-each-value) of DNS, folder access and idle timers.
+`cdsbx fmt --write` renames `hybrid`, `advanced`, `brokered` and `firewall` to `rules` when the rewritten file validates. It stops and says why when a rule needs a decision from you, such as a firewall rule without destinations. Convert `services` to `call:` rules by hand. Review the resulting plan before approving a change of mode.

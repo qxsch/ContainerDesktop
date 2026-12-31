@@ -271,18 +271,19 @@ pub struct Upgraded {
     pub blocked: Option<Report>,
 }
 
-const RETIRED: [&str; 4] = ["hybrid", "advanced", "brokered", "firewall"];
-
 fn is_boundary_before(line: &str, at: usize) -> bool {
     at == 0 || line[..at].ends_with(|c: char| c.is_whitespace() || c == '{' || c == ',')
 }
 
 /// Replace `key: old` by `key: new` wherever it stands as a YAML key in a block or flow line.
-fn replace_value(line: &str, key: &str, olds: &[&str], new: &str) -> Option<String> {
+fn replace_value(line: &str, key: &str, old: &str, new: &str) -> Option<String> {
     let needle = format!("{key}:");
     let mut from = 0;
     while let Some(found) = line[from..].find(&needle) {
         let start = from + found;
+        if line[..start].contains('#') {
+            return None;
+        }
         from = start + needle.len();
         if !is_boundary_before(line, start) {
             continue;
@@ -291,9 +292,12 @@ fn replace_value(line: &str, key: &str, olds: &[&str], new: &str) -> Option<Stri
         let value = rest.trim_start();
         let value_start = from + (rest.len() - value.len());
         let word_end = value
-            .find(|c: char| c.is_whitespace() || matches!(c, ',' | '}' | '#'))
+            .find(|c: char| c.is_whitespace() || matches!(c, ',' | '}' | ']' | '#'))
             .unwrap_or(value.len());
-        if olds.contains(&&value[..word_end]) {
+        let word = &value[..word_end];
+        if word == old || (key == "mode" && (word == format!("'{old}'") || word == format!("\"{old}\"")))
+            || (key == "dns" && word.eq_ignore_ascii_case(old))
+        {
             return Some(format!(
                 "{}{new}{}",
                 &line[..value_start],
@@ -304,63 +308,12 @@ fn replace_value(line: &str, key: &str, olds: &[&str], new: &str) -> Option<Stri
     None
 }
 
-/// The older spellings of a shared host folder's access, in `mode:` of `workspace` and `mounts`.
-const ACCESS: [(&str, &str); 2] = [("ro", "read-only"), ("rw", "read-write")];
-
-/// `lifecycle:` as the one line of `idle:` that says the same, such as `idle: {pause: 15m, stop: 2h}`. None when the
-/// block cannot be read or says two things at once; `cdsbx validate` explains those.
-fn idle_line(lifecycle: &Value) -> Option<String> {
-    let text = |v: Option<&Value>| -> Option<Option<String>> {
-        match v {
-            None | Some(Value::Null) => Some(None),
-            Some(Value::String(s)) => Some(Some(s.clone())),
-            Some(_) => None,
-        }
-    };
-    let map = lifecycle.as_mapping()?;
-    if map.keys().any(|k| !matches!(k.as_str(), Some("idle" | "stopAfter"))) {
-        return None;
-    }
-    let idle = lifecycle.get("idle");
-    if let Some(idle) = idle.filter(|v| !v.is_null()) {
-        if idle.as_mapping()?.keys().any(|k| !matches!(k.as_str(), Some("pause" | "stop" | "after" | "action"))) {
-            return None;
-        }
-    }
-    let field = |key: &str| text(idle.and_then(|i| i.get(key)));
-    let (mut pause, mut stop) = (field("pause")?, field("stop")?);
-    match (field("after")?, field("action")?.as_deref()) {
-        (None, None) => {}
-        (Some(after), Some(action)) if pause.is_none() && stop.is_none() => match action {
-            "pause" => pause = Some(after),
-            "stop" => stop = Some(after),
-            _ => return None,
-        },
-        _ => return None,
-    }
-    if let Some(after) = text(lifecycle.get("stopAfter"))? {
-        if stop.is_some() {
-            return None;
-        }
-        stop = Some(after);
-    }
-    let timers: Vec<String> = [("pause", pause), ("stop", stop)]
-        .into_iter()
-        .filter_map(|(k, v)| v.map(|v| format!("{k}: {v}")))
-        .collect();
-    if timers.is_empty() {
-        return None;
-    }
-    Some(format!("idle: {{{}}}", timers.join(", ")))
-}
-
 /// Replace a top-level `lifecycle:` block by `idle:`, keeping its comments above the new line.
-fn upgrade_lifecycle(text: &str, lines: &mut Vec<String>, changes: &mut Vec<Change>) {
-    let Ok(doc) = serde_yaml::from_str::<Value>(text) else { return };
-    if doc.get("idle").is_some() || doc.get("kind").and_then(Value::as_str) != Some("Sandbox") {
-        return;
-    }
-    let Some(new) = doc.get("lifecycle").and_then(idle_line) else { return };
+fn upgrade_lifecycle(idle: &Value, lines: &mut Vec<String>, changes: &mut Vec<Change>) {
+    let timers: Vec<_> = ["pause", "stop"].into_iter().filter_map(|key| {
+        idle.get(key)?.as_str().map(|v| format!("{key}: {v}"))
+    }).collect();
+    let new = format!("idle: {{{}}}", timers.join(", "));
     let Some(start) = lines.iter().position(|l| l.starts_with("lifecycle:")) else { return };
     let indented = |l: &str| l.starts_with([' ', '\t']);
     let mut end = start + 1;
@@ -386,8 +339,7 @@ fn upgrade_lifecycle(text: &str, lines: &mut Vec<String>, changes: &mut Vec<Chan
         .unwrap_or_default();
     let mut replacement: Vec<String> = block[1..]
         .iter()
-        .filter(|l| l.trim_start().starts_with('#'))
-        .map(|l| l.trim().to_owned() + eol)
+        .filter_map(|l| l.find('#').map(|at| l[at..].trim_end().to_owned() + eol))
         .collect();
     replacement.push(format!("{new}{trailing}{eol}"));
     let from = match block.iter().filter(|l| !l.trim().is_empty()).count() {
@@ -403,22 +355,68 @@ fn upgrade_lifecycle(text: &str, lines: &mut Vec<String>, changes: &mut Vec<Chan
 /// and a sandbox's `lifecycle:` becomes `idle: {pause, stop}`. When the rewritten file would not validate, nothing is
 /// changed and the reason is returned.
 pub fn upgrade(text: &str) -> Upgraded {
+    let unchanged = |blocked| Upgraded { text: text.to_owned(), changes: Vec::new(), blocked };
+    let before = check(text);
+    if before.report.has_errors() {
+        return unchanged(Some(before.report));
+    }
+    let mut report = Report::default();
+    let Some(mut expected) = parse(text, &mut report) else { return unchanged(Some(report)) };
     let mut changes = Vec::new();
     let mut lines: Vec<String> = text.split('\n').map(str::to_owned).collect();
-    for (i, line) in lines.iter_mut().enumerate() {
-        let mut rewrites: Vec<(&str, &[&str], &str)> = vec![("mode", &RETIRED[..], "rules")];
-        rewrites.extend([("dns", &["true"][..], "open"), ("dns", &["false"][..], "off")]);
-        rewrites.extend(ACCESS.iter().map(|(old, new)| ("mode", std::slice::from_ref(old), *new)));
-        for (key, olds, new) in rewrites {
-            if let Some(next) = replace_value(line, key, olds, new) {
-                changes.push(Change { line: i + 1, from: line.trim().to_owned(), to: next.trim().to_owned() });
+    // Target real fields, never lookalikes in commands, comments, or environment variables.
+    let mut rewrite = |block: &mut Value, at: &str, key: &str| {
+        let Some(value) = block.get_mut(key) else { return };
+        let (old, new) = match (key, &*value) {
+            ("dns", Value::Bool(true)) => ("true", "open"),
+            ("dns", Value::Bool(false)) => ("false", "off"),
+            ("mode", Value::String(s)) => match s.as_str() {
+                "hybrid" | "advanced" | "brokered" | "firewall" => (s.as_str(), "rules"),
+                "ro" => ("ro", "read-only"),
+                "rw" => ("rw", "read-write"),
+                _ => return,
+            },
+            _ => return,
+        };
+        let path = if at.is_empty() { key.to_owned() } else { format!("{at}.{key}") };
+        if let Some((n, _)) = cdsbx_spec::locate::locate(text, &path) {
+            let line = &mut lines[n - 1];
+            if let Some(next) = replace_value(line, key, old, new) {
+                changes.push(Change { line: n, from: line.trim().to_owned(), to: next.trim().to_owned() });
                 *line = next;
             }
         }
+        *value = new.into();
+    };
+    if let Some(workspace) = expected.get_mut("workspace") {
+        rewrite(workspace, "workspace", "mode");
     }
-    upgrade_lifecycle(text, &mut lines, &mut changes);
-    if changes.is_empty() {
-        return Upgraded { text: text.to_owned(), changes, blocked: None };
+    if let Some(mounts) = expected.get_mut("mounts").and_then(Value::as_sequence_mut) {
+        for (i, mount) in mounts.iter_mut().enumerate() {
+            rewrite(mount, &format!("mounts[{i}]"), "mode");
+        }
+    }
+    for key in ["mode", "dns"] {
+        rewrite(&mut expected, "", key);
+        if let Some(block) = expected.get_mut("network") {
+            rewrite(block, "network", key);
+        }
+        if let Some(block) = expected.get_mut("build").and_then(|b| b.get_mut("network")) {
+            rewrite(block, "build.network", key);
+        }
+    }
+    if let Some(lifecycle) = expected.get("lifecycle") {
+        match profiles::legacy_idle(lifecycle) {
+            Ok(idle) => {
+                upgrade_lifecycle(&idle, &mut lines, &mut changes);
+                expected.as_mapping_mut().unwrap().remove("lifecycle");
+                expected["idle"] = idle;
+            }
+            Err(e) => {
+                report.error("invalid", "lifecycle", e.to_string());
+                return unchanged(Some(report));
+            }
+        }
     }
     // One line can carry several rewrites, such as `{mode: firewall, dns: true}`: report it once.
     changes.sort_by_key(|c| c.line);
@@ -430,10 +428,17 @@ pub fn upgrade(text: &str) -> Upgraded {
         }
     }
     let upgraded = lines.join("\n");
-    let before = check(text);
+    // A flow mapping may share a line with unrelated values. Refuse any unintended edit.
+    if parse(&upgraded, &mut report).as_ref() != Some(&expected) {
+        report.error("manual-format", "", "cannot safely rewrite this layout; put each older setting on its own line");
+        return unchanged(Some(report));
+    }
+    if merged.is_empty() {
+        return unchanged(None);
+    }
     let after = check(&upgraded);
-    if after.report.has_errors() && !before.report.has_errors() {
-        return Upgraded { text: text.to_owned(), changes: Vec::new(), blocked: Some(after.report) };
+    if after.report.has_errors() {
+        return unchanged(Some(after.report));
     }
     Upgraded { text: upgraded, changes: merged, blocked: None }
 }
@@ -589,6 +594,17 @@ mod tests {
         // Two stop timers are a mistake to fix by hand, not to guess.
         let both = "version: 1\nkind: Sandbox\nname: a\nprofile: dev\nlifecycle: {idle: {stop: 1h}, stopAfter: 2h}\n";
         assert!(upgrade(both).changes.is_empty());
+    }
+
+    #[test]
+    fn formatting_only_changes_deprecated_fields() {
+        let text = "version: 1\nkind: Sandbox\nname: a\nprofile: dev\n# use mode: ro for backups\nruntime: {command: [echo, 'say mode: ro please']}\nenvironment: {mode: rw}\nmounts: [{source: a, target: /mnt/a, mode: ro}, {source: b, target: /mnt/b, mode: 'ro'}]\nlifecycle:\n  stopAfter: 2h # keep the disk\n";
+        let up = upgrade(text);
+        assert!(up.blocked.is_none(), "{:?}", up.blocked);
+        assert!(up.text.starts_with(text.split("mounts:").next().unwrap()));
+        assert_eq!(up.text.matches("mode: read-only").count(), 2);
+        assert!(up.text.ends_with("# keep the disk\nidle: {stop: 2h}\n"));
+        assert!(upgrade(&up.text).changes.is_empty());
     }
 
     #[test]

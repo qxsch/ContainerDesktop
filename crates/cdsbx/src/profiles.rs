@@ -389,6 +389,18 @@ impl Lifecycle {
     }
 }
 
+/// Format the same timers that planning would apply, including legacy `after` and `stopAfter`.
+pub(crate) fn legacy_idle(value: &serde_yaml::Value) -> Result<serde_yaml::Value> {
+    let (pause, stop) = serde_yaml::from_value::<Lifecycle>(value.clone())?.timers()?;
+    let mut idle = serde_yaml::Mapping::new();
+    for (key, seconds) in [("pause", pause), ("stop", stop)] {
+        if let Some(n) = seconds {
+            idle.insert(key.into(), explain::duration(n).into());
+        }
+    }
+    Ok(serde_yaml::Value::Mapping(idle))
+}
+
 pub fn seconds(text: &str) -> Result<u64> {
     let scale = match text.as_bytes().last() {
         Some(b's') => 1,
