@@ -1,6 +1,7 @@
 //! Global application state, shared through Leptos context.
 
 use crate::fmt;
+use cd_models::sandbox::{CredentialSuggestion, Credentials};
 use cd_models::*;
 use leptos::prelude::*;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -38,6 +39,7 @@ pub enum Page {
     Agents,
     Sandboxes,
     Profiles,
+    SandboxCredentials,
     SandboxLogs,
     Resources,
     Settings,
@@ -309,6 +311,10 @@ pub struct Store {
     pub mcp_pending: RwSignal<usize>,
     /// The full edition runs sandboxes; the UI-only one hides them. Off until the backend says otherwise.
     pub sandbox_supported: RwSignal<bool>,
+    /// What the host offers as credentials, as of the last time a page or an editor asked.
+    pub credentials: RwSignal<Option<Credentials>>,
+    /// The names that the editors offer where a rule takes a credential.
+    pub credential_names: RwSignal<Vec<CredentialSuggestion>>,
     pub prompt: RwSignal<Option<Prompt>>,
     pub status: RwSignal<EngineStatus>,
     pub containers: RwSignal<Vec<ContainerSummary>>,
@@ -442,6 +448,7 @@ impl Store {
             Some("agents") => Page::Agents,
             Some("sandboxes") => Page::Sandboxes,
             Some("profiles") => Page::Profiles,
+            Some("sandbox-credentials") => Page::SandboxCredentials,
             Some("sandbox-logs") => Page::SandboxLogs,
             Some("resources") => Page::Resources,
             Some("settings") => Page::Settings,
@@ -452,6 +459,8 @@ impl Store {
             mcp_project: RwSignal::new(String::new()),
             mcp_pending: RwSignal::new(0),
             sandbox_supported: RwSignal::new(false),
+            credentials: RwSignal::new(None),
+            credential_names: RwSignal::new(Vec::new()),
             prompt: RwSignal::new(None),
             status: RwSignal::new(EngineStatus::default()),
             containers: RwSignal::new(Vec::new()),
@@ -545,6 +554,7 @@ impl Store {
             Page::Agents => "agents",
             Page::Sandboxes => "sandboxes",
             Page::Profiles => "profiles",
+            Page::SandboxCredentials => "sandbox-credentials",
             Page::SandboxLogs => "sandbox-logs",
             Page::Resources => "resources",
             Page::Settings => "settings",

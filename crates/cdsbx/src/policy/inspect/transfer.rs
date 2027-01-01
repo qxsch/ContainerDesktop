@@ -1,6 +1,7 @@
 //! Inspect one HTTP/1.1 exchange. Rebuild both heads and finish all checks on each body
 //! before releasing any part of that message to the other side.
 use super::{check_route, http, media_type, BrokerRule, Content, Inspection, FORWARDED};
+use crate::credentials::{self, Present, Refusal};
 use anyhow::{ensure, Context, Result};
 use std::{
     collections::BTreeMap,
@@ -87,15 +88,13 @@ fn check_request(
         );
     }
     if inspection.inject.is_some() {
-        // The Windows target does not include a query string or a non-default port.
+        // What a guest sends on its own could shadow or reveal a credential; only the host adds them.
         ensure!(
             port == 443
-                && rule.domains == [host]
                 && !fields.contains_key("authorization")
                 && !fields.contains_key("proxy-authorization")
-                && !fields.contains_key("cookie")
-                && (head.method != "POST" || mime == "application/json"),
-            "credential route or request denied"
+                && !fields.contains_key("cookie"),
+            "credential request denied"
         );
     }
     Ok(())
@@ -245,7 +244,7 @@ fn response(
     request: &http::Head,
     content: &Content,
     charge: &dyn Fn(usize, bool) -> std::io::Result<()>,
-) -> Result<u64> {
+) -> Result<(u16, u64)> {
     let raw = http::read_head(from, 64 * 1024)?;
     let mut headers = [httparse::EMPTY_HEADER; 128];
     let mut response = httparse::Response::new(&mut headers);
@@ -315,7 +314,26 @@ fn response(
     guest.write_all(b"\r\n")?;
     guest.write_all(&bytes)?;
     guest.flush()?;
-    Ok(bytes.len() as u64)
+    Ok((status, bytes.len() as u64))
+}
+
+/// What the guest is told when the credential a rule names could not be presented: the reason, which holds no secret.
+fn refuse(guest: &mut impl Write, refusal: &Refusal) -> std::io::Result<()> {
+    let text = format!("cdsbx: {refusal}\n");
+    write!(
+        guest,
+        "HTTP/1.1 {}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\n\r\n{text}",
+        refusal.status(),
+        text.len()
+    )?;
+    guest.flush()
+}
+
+/// A header a credential adds is a token and a printable value; nothing here can end a header or start a body.
+fn sendable(name: &str, value: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+        && value.bytes().all(|b| (0x20..0x7f).contains(&b))
 }
 
 pub(super) fn exchange<U: Read + Write>(
@@ -324,6 +342,7 @@ pub(super) fn exchange<U: Read + Write>(
     port: u16,
     guest: &mut (impl BufRead + Write),
     charge: &dyn Fn(usize, bool) -> std::io::Result<()>,
+    credentials: &dyn Present,
     connect: impl FnOnce() -> Result<U>,
 ) -> Result<(u64, u64)> {
     let inspection = rule.inspection.as_ref().context("inspection not enabled")?;
@@ -355,12 +374,31 @@ pub(super) fn exchange<U: Read + Write>(
     )?;
     let upload = bytes.len() as u64;
     charge(bytes.len(), true)?;
+    // What is sent is the path that was checked, in its canonical form.
+    let path = http::canonical_path(&request.target).context("inspection path denied")?;
+    let target = match request.target.split_once('?') {
+        Some((_, query)) => format!("{path}?{query}"),
+        None => path.clone(),
+    };
+    // Ask before connecting: a credential that cannot be had never costs an upstream connection.
+    let presented = match &inspection.inject {
+        Some(inject) => {
+            let asked = credentials::Request {
+                method: &request.method,
+                host,
+                path: &path,
+            };
+            match credentials.present(&inject.credential, &asked) {
+                Ok(presented) => Some((inject.credential.as_str(), presented)),
+                Err(refusal) => {
+                    let _ = refuse(guest, &refusal);
+                    return Err(refusal.into());
+                }
+            }
+        }
+        None => None,
+    };
     let mut upstream = connect()?;
-    let secret = inspection
-        .credential_target(rule)?
-        .as_deref()
-        .map(crate::services::credential)
-        .transpose()?;
     let authority = if port == 443 {
         host.to_owned()
     } else {
@@ -368,31 +406,39 @@ pub(super) fn exchange<U: Read + Write>(
     };
     write!(
         upstream,
-        "{} {} HTTP/1.1\r\nHost: {authority}\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
-        request.method, request.target
+        "{} {target} HTTP/1.1\r\nHost: {authority}\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
+        request.method
     )?;
-    if let Some(secret) = secret {
-        write!(upstream, "Authorization: Bearer {}\r\n", secret.as_str())?;
-        if request.method == "POST" {
-            upstream.write_all(b"Content-Type: application/json\r\n")?;
+    let added = |name: &str| {
+        presented
+            .as_ref()
+            .is_some_and(|(_, p)| p.headers.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)))
+    };
+    for name in FORWARDED {
+        if let Some(value) = fields.get(*name).filter(|_| !added(name)) {
+            write!(upstream, "{name}: {value}\r\n")?;
         }
-    } else {
-        for name in FORWARDED {
-            if let Some(value) = fields.get(*name) {
-                write!(upstream, "{name}: {value}\r\n")?;
-            }
+    }
+    if let Some((_, presented)) = &presented {
+        for (name, value) in &presented.headers {
+            ensure!(sendable(name, value), "credential header refused");
+            write!(upstream, "{name}: {}\r\n", value.as_str())?;
         }
     }
     write!(upstream, "Content-Length: {upload}\r\n\r\n")?;
     upstream.write_all(&bytes)?;
     upstream.flush()?;
     drop(bytes);
-    let download = response(
+    let (status, download) = response(
         &mut BufReader::new(upstream),
         guest,
         &request,
         content,
         charge,
     )?;
+    if let Some((name, _)) = presented.filter(|_| status == 401) {
+        // What was presented may have been revoked: the next request asks again.
+        credentials.reject(name);
+    }
     Ok((upload, download))
 }

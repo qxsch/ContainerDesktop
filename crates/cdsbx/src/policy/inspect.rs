@@ -46,39 +46,10 @@ pub enum Operation {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "InjectSpec", deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 pub struct Inject {
-    /// A service alias, never a token or a Windows credential target.
-    pub bearer: String,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged, deny_unknown_fields)]
-enum InjectSpec {
-    Bearer { bearer: String },
-    Named { header: String, credential: String },
-}
-
-impl TryFrom<InjectSpec> for Inject {
-    type Error = anyhow::Error;
-
-    fn try_from(spec: InjectSpec) -> Result<Self> {
-        let bearer = match spec {
-            InjectSpec::Bearer { bearer } => bearer,
-            InjectSpec::Named { header, credential } => {
-                ensure!(
-                    header.eq_ignore_ascii_case("Authorization"),
-                    "inject only supports Authorization"
-                );
-                credential
-                    .strip_prefix("cdsbx:")
-                    .context("inject needs cdsbx:ALIAS")?
-                    .to_owned()
-            }
-        };
-        crate::store::valid(&bearer).context("invalid bearer alias")?;
-        Ok(Self { bearer })
-    }
+    /// The name of a credential the host defines, never a secret.
+    pub credential: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,33 +106,6 @@ fn media_type(value: &str) -> bool {
         .is_some_and(|(t, sub)| token(t) && token(sub))
 }
 
-impl Inspection {
-    /// Derive exactly the same scoped Credential Manager target as `mode: services`.
-    pub fn credential_target(&self, rule: &BrokerRule) -> Result<Option<String>> {
-        let Some(inject) = &self.inject else {
-            return Ok(None);
-        };
-        ensure!(
-            rule.domains.len() == 1
-                && rule.methods.len() == 1
-                && rule.paths.len() == 1
-                && rule.ports.iter().all(|p| p.first == 443 && p.last == 443)
-                && !rule.private
-                && self.git.is_none(),
-            "inject needs one public DNS name on 443, one method, one exact path and no git"
-        );
-        let service = crate::Service {
-            name: "INSPECTION".into(),
-            domain: rule.domains[0].clone(),
-            method: rule.methods[0].clone(),
-            path: rule.paths[0].clone(),
-            bearer: Some(inject.bearer.clone()),
-        };
-        crate::Services::new(vec![service.clone()]).validate()?;
-        service.credential_target()
-    }
-}
-
 pub(super) fn validate(rule: &BrokerRule) -> Result<()> {
     let inspection = rule.inspection.as_ref().context("inspection not enabled")?;
     ensure!(
@@ -186,10 +130,6 @@ pub(super) fn validate(rule: &BrokerRule) -> Result<()> {
     );
     for pattern in &rule.paths {
         http::check_pattern(pattern)?;
-        ensure!(
-            safe_path(pattern.trim_end_matches('*')),
-            "use simple unescaped inspection paths"
-        );
     }
     if let Some(headers) = &inspection.headers {
         check_len(headers.require.len() + headers.deny.len(), "headers")?;
@@ -249,7 +189,17 @@ pub(super) fn validate(rule: &BrokerRule) -> Result<()> {
             );
         }
     }
-    inspection.credential_target(rule)?;
+    if let Some(inject) = &inspection.inject {
+        cdsbx_spec::credential::check_name(&inject.credential)
+            .map_err(anyhow::Error::msg)
+            .context("inject needs the name of a credential")?;
+        ensure!(
+            rule.ports.iter().all(|p| p.first == 443 && p.last == 443)
+                && !rule.private
+                && inspection.git.is_none(),
+            "inject needs public DNS names on port 443 and no git"
+        );
+    }
     Ok(())
 }
 
@@ -259,30 +209,23 @@ pub(super) fn simulate(rule: &BrokerRule, method: &str, path: &str) -> Result<()
 
 fn check_route(rule: &BrokerRule, method: &str, target: &str, mime: Option<&str>) -> Result<()> {
     let inspection = rule.inspection.as_ref().context("inspection not enabled")?;
-    let path = target.split('?').next().unwrap_or_default();
+    let path = http::canonical_path(target);
     ensure!(
-        safe_path(path)
+        path.as_deref().is_some_and(|path| rule.paths.is_empty()
+            || rule
+                .paths
+                .iter()
+                .any(|p| http::pattern_matches(p, path, false)))
             && !target.contains(['#', '\\'])
             && target.bytes().all(|b| b.is_ascii_graphic())
             && METHODS.contains(&method)
-            && (rule.methods.is_empty() || rule.methods.iter().any(|m| m == method))
-            && (rule.paths.is_empty()
-                || rule
-                    .paths
-                    .iter()
-                    .any(|p| http::pattern_matches(p, path, false))),
+            && (rule.methods.is_empty() || rule.methods.iter().any(|m| m == method)),
         "inspection method or path denied"
     );
     if let Some(git) = &inspection.git {
         ensure!(
             git.permits(method, target, mime),
             "Git operation or repository denied"
-        );
-    }
-    if inspection.inject.is_some() {
-        ensure!(
-            rule.methods == [method] && rule.paths == [target],
-            "credential route denied"
         );
     }
     Ok(())

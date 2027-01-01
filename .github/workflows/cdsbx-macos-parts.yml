@@ -9,7 +9,7 @@ name: cdsbx Linux parts for macOS
 on:
   workflow_call:
     inputs:
-      ref:
+      revision:
         description: Commit, branch or tag to check out.
         type: string
         required: true
@@ -25,7 +25,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ inputs.revision }}
 
       # build.sh compiles the kernels anyway when their stamp is not the key.
       - name: Key of the kernels

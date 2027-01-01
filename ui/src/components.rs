@@ -558,10 +558,11 @@ pub fn Sidebar() -> impl IntoView {
                     {nav_item(store, Page::Builds, "hammer", "Builds & cache", None)}
                     {nav_item(store, Page::Kubernetes, "kube", "Kubernetes", Some(kube_badge))}
                 })}
-                {move || store.sandbox_supported.get().then(|| nav_section(store, "Sandboxes", &[Page::Agents, Page::Sandboxes, Page::Profiles, Page::SandboxLogs], view! {
+                {move || store.sandbox_supported.get().then(|| nav_section(store, "Sandboxes", &[Page::Agents, Page::Sandboxes, Page::Profiles, Page::SandboxCredentials, Page::SandboxLogs], view! {
                     {nav_item(store, Page::Agents, "terminal", "Agents", None)}
                     {nav_item(store, Page::Sandboxes, "box", "Instances", None)}
                     {nav_item(store, Page::Profiles, "sliders", "Profiles", None)}
+                    {nav_item(store, Page::SandboxCredentials, "credential", "Credentials", None)}
                     {nav_item(store, Page::SandboxLogs, "list", "Logs", None)}
                 }))}
                 {nav_section(store, "System", &[Page::Diagnostics, Page::Mcp, Page::Resources, Page::Settings], view! {

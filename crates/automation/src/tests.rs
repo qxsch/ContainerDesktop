@@ -642,6 +642,144 @@ verification:
         Ok(())
     }
 
+    #[test]
+    fn a_profile_that_asks_more_of_a_credential_than_it_allows_is_not_saved() -> Result<()> {
+        use cd_models::sandbox::CredentialAction as Act;
+        let tmp = tempfile::tempdir()?;
+        fs::write(tmp.path().join("runtime.json"), "{}")?;
+        let b = setup(tmp.path(), tmp.path().into())?;
+        b.credentials(Act::Define {
+            name: "reader".into(),
+            yaml: "{env: CD_TEST_READER_TOKEN_NEVER_SET, scopes: ['GET https://api.example.org/v1/**']}".into(),
+            replace: false,
+        })?;
+        let draft = |name: &str, credential: &str, calls: &str| Draft {
+            name: name.into(),
+            profile: "dev".into(),
+            cpus: 2,
+            memory_mib: 1024,
+            disk_mib: 2048,
+            options: Some(format!(
+                "network:\n  mode: rules\n  rules:\n    - call: {calls}\n      as: API\n      credential: {credential}\n"
+            )),
+            ..Draft::default()
+        };
+        let checked = |draft: &Draft| -> Result<String> {
+            let review = b.manage(Manage::Check { draft: draft.clone() })?;
+            Ok(review.check.context("a check answers")?.error)
+        };
+        let inside = draft("inside", "reader", "'GET https://api.example.org/v1/models'");
+        assert_eq!(checked(&inside)?, "");
+        save(&b, &inside)?;
+
+        let beyond = draft("beyond", "reader", "['GET https://api.example.org/v1/models', 'POST https://api.example.org/v1/models']");
+        let shown = checked(&beyond)?;
+        assert!(shown.contains("credential `reader` does not allow POST https://api.example.org/v1/models"), "{shown}");
+        assert!(!shown.contains("GET"), "only the address beyond the scopes is named: {shown}");
+        let refused = b.manage(Manage::Save { draft: beyond.clone(), approval: None }).unwrap_err();
+        assert!(format!("{refused:#}").contains("does not allow POST"), "{refused:#}");
+        assert!(!b.inventory()?.profiles.iter().any(|p| p.name == "beyond"), "nothing was kept");
+
+        // A credential that nothing defines here is left to a start: the profile may be written for another host.
+        let elsewhere = draft("elsewhere", "nobody", "'POST https://api.example.org/v1/models'");
+        assert_eq!(checked(&elsewhere)?, "");
+        save(&b, &elsewhere)?;
+        Ok(())
+    }
+
+    #[test]
+    fn credentials_are_defined_listed_and_suggested_without_a_secret() -> Result<()> {
+        use cd_models::sandbox::{CredentialAction as Act, SecretText};
+        let tmp = tempfile::tempdir()?;
+        let b = setup(tmp.path(), tmp.path().into())?;
+        let listed = b.credentials(Act::List)?;
+        let github = listed.credentials.iter().find(|c| c.name == "github").context("github is built in")?;
+        assert_eq!(
+            (github.origin.as_str(), github.source.as_str(), github.detail.as_str()),
+            ("builtin", "provider", "provider gh")
+        );
+        assert!(listed.providers.iter().any(|p| p.name == "gh" && p.origin == "builtin"));
+        assert!(listed.folder.ends_with("test-vms"));
+
+        let team = |replace| Act::Define {
+            name: "team".into(),
+            yaml: "{env: CD_TEST_TEAM_TOKEN_NEVER_SET, scopes: ['GET https://api.example.org/**']}".into(),
+            replace,
+        };
+        let defined = b.credentials(team(false))?;
+        let row = defined.credentials.iter().find(|c| c.name == "team").context("team is defined")?;
+        assert_eq!((row.origin.as_str(), row.source.as_str(), row.state.as_str()), ("file", "env", "missing"));
+        assert!(defined.text.contains("team:") && defined.warnings.is_empty());
+        assert!(b.credentials(team(false)).unwrap_err().to_string().contains("already defined"));
+        b.credentials(team(true))?;
+
+        let wide = b.credentials(Act::Define {
+            name: "wide".into(),
+            yaml: "{env: CD_TEST_WIDE_TOKEN_NEVER_SET, scopes: ['https://api.example.org/**']}".into(),
+            replace: false,
+        })?;
+        assert!(wide.warnings.iter().any(|w| w.contains("is broad")), "{:?}", wide.warnings);
+        assert!(b.credentials(Act::Define { name: "Bad Name".into(), yaml: "{}".into(), replace: false }).is_err());
+        assert!(b.credentials(Act::Save { text: "version: 1\nkind: Credentials\ncredentials: {x: {nope: 1}}\n".into() }).is_err());
+
+        let tested = b.credentials(Act::Test { name: "team".into() })?.test.context("a test answers")?;
+        assert!(!tested.ok && tested.headers.is_empty());
+        let set = b.credentials(Act::Set { name: "team".into(), secret: SecretText("abc".into()) });
+        assert!(set.unwrap_err().to_string().contains("nothing to store"));
+
+        let offered = b.credentials(Act::Suggest { profile: None, here: vec!["mine".into()] })?.suggestions;
+        assert_eq!(offered[0].name, "mine");
+        assert!(offered[0].here && offered[0].origin.is_none());
+        let github = offered.iter().find(|s| s.name == "github").context("github is offered")?;
+        assert_eq!(github.origin.as_deref(), Some("builtin"));
+
+        b.credentials(Act::Remove { name: "team".into(), keep_secret: true })?;
+        let after = b.credentials(Act::List)?;
+        assert!(after.credentials.iter().all(|c| c.name != "team") && after.credentials.iter().any(|c| c.name == "wide"));
+        let builtin = b.credentials(Act::Remove { name: "github".into(), keep_secret: true });
+        assert!(builtin.unwrap_err().to_string().contains("built in"));
+        Ok(())
+    }
+
+    #[test]
+    fn provider_files_are_read_created_changed_and_removed_through_the_broker() -> Result<()> {
+        use cd_models::sandbox::CredentialAction as Act;
+        let tmp = tempfile::tempdir()?;
+        let b = setup(tmp.path(), tmp.path().into())?;
+        let starter = "version: 1\nkind: CredentialProvider\nname: acme\ncommand: [acme, token]\nscopes: ['GET https://api.example.org/**']\n".to_owned();
+
+        // A provider is named by its own text, and a second one of that name is refused.
+        let made = b.credentials(Act::SaveProvider { name: None, text: starter.clone() })?;
+        assert!(made.providers.iter().any(|p| p.name == "acme" && p.origin == "file"));
+        let twice = b.credentials(Act::SaveProvider { name: None, text: starter.clone() });
+        assert!(twice.unwrap_err().to_string().contains("exists already"));
+        assert_eq!(b.credentials(Act::ProviderText { name: "acme".into() })?.text, starter);
+
+        // A built-in provider is read as the file that would replace it, and replacing it is said out loud.
+        let builtin = b.credentials(Act::ProviderText { name: "gh".into() })?.text;
+        assert!(builtin.contains("name: gh"), "{builtin}");
+        let replaced = b.credentials(Act::SaveProvider { name: Some("gh".into()), text: builtin.clone() })?;
+        assert!(replaced.warnings.iter().any(|w| w.contains("built-in provider")), "{:?}", replaced.warnings);
+        assert!(replaced.providers.iter().any(|p| p.name == "gh" && p.origin == "file"));
+
+        // A credential that names a provider is left without one when the provider goes.
+        b.credentials(Act::Define { name: "uses-acme".into(), yaml: "{provider: acme}".into(), replace: false })?;
+        let gone = b.credentials(Act::RemoveProvider { name: "acme".into() })?;
+        assert!(gone.warnings.iter().any(|w| w.contains("uses-acme")), "{:?}", gone.warnings);
+        assert!(gone.providers.iter().all(|p| p.name != "acme"));
+        let back = b.credentials(Act::RemoveProvider { name: "gh".into() })?;
+        assert!(back.providers.iter().any(|p| p.name == "gh" && p.origin == "builtin"));
+        let again = b.credentials(Act::RemoveProvider { name: "gh".into() });
+        assert!(again.unwrap_err().to_string().contains("built in"));
+
+        // What cannot be used is refused, and a name cannot reach outside the folder.
+        let bad = b.credentials(Act::SaveProvider { name: Some("acme".into()), text: starter.replace("version: 1", "version: 9") });
+        assert!(bad.unwrap_err().to_string().contains("version"));
+        let far = b.credentials(Act::ProviderText { name: "../credentials".into() });
+        assert!(far.is_err());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn handover_survives_restart_but_not_rotation_revocation_or_disable() -> Result<()> {
         use cd_models::sandbox::{AgentGrant, Capability::*};

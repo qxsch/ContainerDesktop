@@ -21,7 +21,7 @@ pub enum Format {
 
 #[derive(Args)]
 pub struct ValidateArgs {
-    /// Sandbox, profile or network policy files; cdsbx.yaml when none is given.
+    /// Sandbox, profile, network policy, credentials or provider files; cdsbx.yaml when none is given.
     files: Vec<PathBuf>,
     #[arg(long, value_enum, default_value = "text")]
     format: Format,
@@ -34,6 +34,10 @@ pub struct ValidateArgs {
     /// Also resolve the file against the installed runtime; needs a runtime pack.
     #[arg(long)]
     resolve: bool,
+    /// Also check the credentials the rules name against this host: defined, allowed where the rules use them, and
+    /// ready. Reads credentials.yaml and the credential store; runs no program.
+    #[arg(long)]
+    check_credentials: bool,
 }
 
 #[derive(Args)]
@@ -53,6 +57,10 @@ pub enum SchemaKind {
     Sandbox,
     Profile,
     Network,
+    /// The host's credentials.yaml.
+    Credentials,
+    /// A provider file of the host's providers folder.
+    Provider,
 }
 
 #[derive(Args)]
@@ -220,6 +228,7 @@ pub fn validate(args: ValidateArgs) -> Result<i32> {
     let format = if args.json { Format::Json } else { args.format };
     let mut out = Vec::new();
     let mut unreadable = false;
+    let book = if args.check_credentials { Some(cdsbx::Host::local()?.credentials()) } else { None };
     for path in files(args.files) {
         let file = path.display().to_string();
         match read(&path) {
@@ -227,6 +236,11 @@ pub fn validate(args: ValidateArgs) -> Result<i32> {
                 let mut checked = validate::check(&text);
                 if args.resolve && !checked.report.has_errors() {
                     resolve(&path, checked.kind, &mut checked.report);
+                }
+                if let Some(book) = &book {
+                    if !checked.report.has_errors() {
+                        checked.report.extend(validate::check_credentials(&text, book));
+                    }
                 }
                 out.push(Outcome { file, checked });
             }
@@ -302,6 +316,8 @@ pub fn schema(kind: SchemaKind) -> Result<i32> {
         SchemaKind::Sandbox => FileKind::Sandbox,
         SchemaKind::Profile => FileKind::Profile,
         SchemaKind::Network => FileKind::Network,
+        SchemaKind::Credentials => FileKind::Credentials,
+        SchemaKind::Provider => FileKind::CredentialProvider,
     })?;
     println!("{}", serde_json::to_string_pretty(&value)?);
     Ok(0)

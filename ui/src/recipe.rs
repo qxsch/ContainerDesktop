@@ -197,9 +197,6 @@ fn retired_open_policy() -> Mapping {
 /// The runtime network, which may also be a policy with rules.
 fn runtime_net(value: Option<&Value>) -> (Net, Vec<String>, Policy) {
     let rules = value.and_then(Value::as_mapping).and_then(|map| {
-        if let Some(calls) = Policy::from_services(map) {
-            return Some((Net::Policy(policy::Mode::Hybrid), Vec::new(), calls));
-        }
         let mode = policy::Mode::parse(map.get("mode")?.as_str()?)?;
         let (policy, domains) = Policy::parse(mode, map).ok()?;
         Some((Net::Policy(mode), domains, policy))
@@ -1087,7 +1084,7 @@ custom: kept
       inspect: true
       methods: [POST]
       paths: [/chat/completions]
-      inject: {header: Authorization, credential: "cdsbx:copilot"}
+      inject: {credential: copilot}
       limits: {requestsPerMinute: 30, bytesPerSecond: 8388608, uploadBytes: 16777216}
     - name: postgres
       action: allow
@@ -1125,7 +1122,8 @@ custom: kept
     fn hybrid_policies_round_trip_and_keep_what_the_editor_does_not_model() {
         let mut recipe = Recipe::parse(ENTERPRISE).unwrap();
         assert_eq!(recipe.network, Net::Policy(policy::Mode::Hybrid));
-        assert_eq!(recipe.preserved(), ["network.quic", "network.sets", "network.rules[1].inject"]);
+        assert_eq!(recipe.preserved(), ["network.quic", "network.sets"]);
+        assert_eq!(recipe.policy.rules[1].inject, "copilot", "the credential of an inspected rule is modelled, not kept");
         assert_eq!(recipe.check(), Ok(()));
         let p = &recipe.policy;
         assert_eq!((p.dns.as_str(), p.transparent, p.upstream.as_str(), p.rules.len(), p.tests.len()), ("policy", true, "system", 5, 3));
@@ -1136,13 +1134,39 @@ custom: kept
         assert_eq!(yaml(&recipe.to_yaml()), yaml(ENTERPRISE));
 
         recipe.policy.rules[1].limits[0] = Some(60);
+        recipe.policy.rules[1].inject = "model-api".into();
         recipe.policy.rules.swap(3, 4);
         recipe.policy.tests.push(policy::Probe::default());
         let edited = Recipe::parse(&recipe.to_yaml()).unwrap();
         assert_eq!(edited.policy.rules[1].limits[0], Some(60));
         assert_eq!((edited.policy.rules[3].name.as_str(), edited.policy.tests.len()), ("no-home-lan", 3));
         assert_eq!(edited.preserved(), recipe.preserved());
-        assert_eq!(yaml(&edited.to_yaml())["network"]["rules"][1]["inject"], yaml(ENTERPRISE)["network"]["rules"][1]["inject"]);
+        assert_eq!(yaml(&edited.to_yaml())["network"]["rules"][1]["inject"], yaml("{credential: model-api}"));
+        recipe.policy.rules[1].inject.clear();
+        assert!(yaml(&recipe.to_yaml())["network"]["rules"][1].get("inject").is_none(), "clearing the credential removes the key");
+    }
+
+    #[test]
+    fn an_inspected_rule_names_its_credential_and_the_old_shapes_are_findings() {
+        let text = "network:\n  mode: rules\n  rules:\n    - allow: https://api.example.org\n      inspect: true\n      inject: {credential: github}\n";
+        let mut recipe = Recipe::parse(text).unwrap();
+        assert_eq!(recipe.network, Net::Policy(policy::Mode::Hybrid));
+        assert_eq!(recipe.policy.rules[0].inject, "github");
+        assert!(recipe.preserved().is_empty());
+        assert_eq!(
+            recipe.policy.rules[0].summary(policy::Mode::Hybrid),
+            "Allow HTTPS to api.example.org via broker, adding the credential github"
+        );
+        assert_eq!(yaml(&recipe.to_yaml())["network"]["rules"][0]["inject"], yaml("{credential: github}"));
+        recipe.policy.rules[0].inject = "Not A Name".into();
+        assert!(recipe.check().unwrap_err().contains("inject.credential"));
+        // The old shapes are not read: the policy stays as written, and the finding says what to write instead.
+        for old in ["{header: Authorization, credential: github}", "{bearer: github}"] {
+            let text = format!("network:\n  mode: rules\n  rules:\n    - allow: https://api.example.org\n      inspect: true\n      inject: {old}\n");
+            assert_eq!(Recipe::parse(&text).unwrap().network, Net::Advanced("rules".into()), "{old}");
+            let found = diagnose(&text);
+            assert!(found.iter().any(|d| d.message.contains("is gone from `inject`")), "{old}: {found:?}");
+        }
     }
 
     #[test]
@@ -1356,20 +1380,25 @@ custom: kept
   rules:
     - call: POST https://api.example.org/v1/run
       as: MODEL
-      bearer: dev
+      credential: dev
 ";
         let mut recipe = Recipe::parse(calls).unwrap();
         assert_eq!(recipe.network, Net::Policy(policy::Mode::Hybrid));
         assert_eq!((recipe.policy.rules.len(), recipe.policy.calls.len()), (0, 1));
         assert_eq!(recipe.check(), Ok(()));
         let call = &recipe.policy.calls[0];
-        assert_eq!((call.method.as_str(), call.url.as_str(), call.variable().as_str()), ("POST", "https://api.example.org/v1/run", "CDSBX_MODEL_URL"));
+        assert_eq!(
+            (call.addresses[0].method.as_str(), call.addresses[0].url.as_str(), call.variable().as_str()),
+            ("POST", "https://api.example.org/v1/run", "CDSBX_MODEL_BASE")
+        );
+        assert_eq!(call.credential, "dev");
+        assert!(call.exact(&recipe.policy.calls), "one literal path is also CDSBX_MODEL_URL");
         assert_eq!(call.line(), "call: POST https://api.example.org/v1/run");
         assert_eq!(yaml(&recipe.to_yaml()), yaml(calls));
 
-        recipe.policy.calls[0].method = "DELETE".into();
-        assert!(recipe.check().unwrap_err().contains("GET or a POST"));
-        recipe.policy.calls[0].method = "GET".into();
+        recipe.policy.calls[0].addresses[0].method = "TRACE".into();
+        assert!(recipe.check().unwrap_err().contains("is not a method"));
+        recipe.policy.calls[0].addresses[0].method = "GET".into();
         recipe.policy.calls.push(policy::Call::new());
         assert!(recipe.check().is_err(), "a new call has no address and no name yet");
         recipe.policy.calls.pop();
@@ -1377,6 +1406,251 @@ custom: kept
         recipe.policy.rules.push(policy::Template::Https.rule());
         assert!(recipe.check().unwrap_err().contains("calls cannot share a policy"));
         assert!(recipe.switch_loses(&Net::Offline));
+    }
+
+    #[test]
+    fn a_call_keeps_its_wildcards_credential_query_and_headers() {
+        let text = "network:
+  mode: rules
+  rules:
+    - call: GET|POST https://api.github.com/repos/*/issues/**
+      as: GITHUB
+      credential: github
+      query: [page, per_page]
+      send: {Accept: application/vnd.github+json}
+";
+        let mut recipe = Recipe::parse(text).unwrap();
+        assert_eq!(recipe.check(), Ok(()));
+        let call = &recipe.policy.calls[0];
+        assert_eq!(call.addresses[0].methods(), ["GET", "POST"]);
+        assert_eq!((call.host(), call.addresses[0].path()), ("api.github.com", "/repos/*/issues/**"));
+        assert!(!call.exact(&recipe.policy.calls), "a wildcard is not one path, so there is no CDSBX_GITHUB_URL");
+        assert_eq!(call.query, ["page", "per_page"]);
+        assert_eq!(call.send, [("Accept".to_owned(), "application/vnd.github+json".to_owned())]);
+        assert_eq!(call.summary(), "The sandbox may GET or POST https://api.github.com/repos/*/issues/** through CDSBX_GITHUB_BASE; the host adds the credential github");
+        assert_eq!(yaml(&recipe.to_yaml()), yaml(text));
+
+        let call = &mut recipe.policy.calls[0];
+        call.addresses[0].toggle_method("POST");
+        assert_eq!(call.addresses[0].method, "GET");
+        call.addresses[0].toggle_method("DELETE");
+        call.addresses[0].toggle_method("PUT");
+        assert_eq!(call.addresses[0].method, "GET|PUT|DELETE", "methods keep the order that the engine writes");
+        call.send.push(("Authorization".into(), "token x".into()));
+        assert!(recipe.check().unwrap_err().contains("Authorization"), "a credential sends that header, not a call");
+    }
+
+    #[test]
+    fn a_call_begins_from_a_credential_and_is_named_after_it() {
+        let mut call = policy::Call::new();
+        assert!(call.untouched());
+        call.use_credential(" model-api ");
+        assert_eq!((call.credential.as_str(), call.name.as_str()), ("model-api", "MODEL_API"));
+        assert!(!call.untouched());
+        call.name = "MINE".into();
+        call.use_credential("github");
+        assert_eq!(call.name, "MINE", "a name that was written stays");
+        call.use_credential("");
+        assert_eq!((call.credential.as_str(), call.name.as_str()), ("", "MINE"), "none takes the credential away and nothing else");
+        assert_eq!(policy::Call::name_after("a-1"), Some("A_1".into()));
+        assert_eq!((policy::Call::name_after(&"a".repeat(49)), policy::Call::name_after("")), (None, None));
+    }
+
+    #[test]
+    fn a_second_host_of_a_credential_gets_a_name_of_its_own() {
+        let text = "network:
+  mode: rules
+  rules:
+    - call: GET https://api.github.com/user
+      as: GITHUB
+      credential: github
+";
+        let mut recipe = Recipe::parse(text).unwrap();
+        recipe.policy.calls.push(policy::Call::new());
+        recipe.policy.pick_credential(1, "github", &[]);
+        assert_eq!(recipe.policy.calls[1].name, "GITHUB", "named after the credential before an address is chosen");
+        recipe.policy.add_scope(1, "", "https://uploads.github.com/**");
+        let second = &recipe.policy.calls[1];
+        assert_eq!((second.name.as_str(), second.addresses[0].url.as_str()), ("GITHUB_UPLOADS", "https://uploads.github.com/**"));
+        assert_eq!(recipe.check(), Ok(()));
+
+        // The same host is one service with several operations: the name stays.
+        recipe.policy.calls.push(policy::Call::new());
+        recipe.policy.pick_credential(2, "github", &[]);
+        recipe.policy.add_scope(2, "GET", "https://api.github.com/repos/*/issues/**");
+        assert_eq!(recipe.policy.calls[2].name, "GITHUB");
+        assert_eq!(recipe.check(), Ok(()));
+
+        // A name that was written is never replaced.
+        recipe.policy.calls[1].name = "MINE".into();
+        recipe.policy.calls[1].addresses = vec![policy::Address::new()];
+        recipe.policy.add_scope(1, "", "https://uploads.github.com/**");
+        assert_eq!(recipe.policy.calls[1].name, "MINE");
+
+        // Written by hand, the clash is found on the card of the second call and nowhere else.
+        recipe.policy.calls[1].name = "GITHUB".into();
+        let clash: Vec<_> = recipe.policy.issues(policy::Mode::Hybrid, &[]).into_iter().filter(|i| i.call.is_some()).collect();
+        assert_eq!(clash.len(), 1, "{clash:?}");
+        assert_eq!((clash[0].call, clash[0].row), (Some(1), None), "the name is the card's, not a row's");
+        assert!(clash[0].text.contains("`GITHUB` already names calls to api.github.com with credential `github`"), "{}", clash[0].text);
+        assert!(clash[0].text.contains("use another name"), "{}", clash[0].text);
+        assert!(recipe.check().unwrap_err().contains("already names calls to"));
+    }
+
+    #[test]
+    fn a_call_names_several_addresses_as_a_list_and_is_written_the_way_it_was_read() {
+        let text = "network:
+  mode: rules
+  rules:
+    - call:
+        - GET https://api.github.com/user
+        - GET|POST https://api.github.com/repos/*/issues/**
+      as: GITHUB
+      credential: github
+";
+        let mut recipe = Recipe::parse(text).unwrap();
+        assert_eq!(recipe.check(), Ok(()));
+        let call = &recipe.policy.calls[0];
+        assert_eq!(call.addresses.len(), 2);
+        assert_eq!((call.addresses[0].method.as_str(), call.addresses[0].url.as_str()), ("GET", "https://api.github.com/user"));
+        assert_eq!(call.addresses[1].methods(), ["GET", "POST"]);
+        assert_eq!(call.host(), "api.github.com");
+        assert!(!call.exact(&recipe.policy.calls), "two addresses are not one exact address, so there is no CDSBX_GITHUB_URL");
+        assert_eq!(
+            call.summary(),
+            "The sandbox may GET https://api.github.com/user and GET or POST https://api.github.com/repos/*/issues/** through CDSBX_GITHUB_BASE; the host adds the credential github"
+        );
+        assert_eq!(call.line(), "call:\n  - GET https://api.github.com/user\n  - GET|POST https://api.github.com/repos/*/issues/**");
+        assert_eq!(yaml(&recipe.to_yaml()), yaml(text));
+
+        // Written as a list, it stays a list with one address left.
+        recipe.policy.calls[0].addresses.pop();
+        let rule = &yaml(&recipe.to_yaml())["network"]["rules"][0]["call"];
+        assert_eq!(rule, &Value::Sequence(vec!["GET https://api.github.com/user".into()]));
+
+        // Written as text, it becomes a list only when it names several addresses, and a new one is on the same host.
+        let mut single = Recipe::parse("network:\n  mode: rules\n  rules:\n    - {call: GET https://api.github.com/user, as: GITHUB}\n").unwrap();
+        assert!(single.policy.calls[0].exact(&single.policy.calls), "one literal address is also CDSBX_GITHUB_URL");
+        assert_eq!(yaml(&single.to_yaml())["network"]["rules"][0]["call"], Value::from("GET https://api.github.com/user"));
+        single.policy.calls[0].add_address();
+        let added = single.policy.calls[0].addresses[1].clone();
+        assert_eq!((added.method.as_str(), added.url.as_str()), ("POST", "https://api.github.com/"));
+        single.policy.calls[0].addresses[1].url = "https://api.github.com/repos/*/issues".into();
+        assert_eq!(
+            yaml(&single.to_yaml())["network"]["rules"][0]["call"],
+            Value::Sequence(vec!["GET https://api.github.com/user".into(), "POST https://api.github.com/repos/*/issues".into()])
+        );
+        assert_eq!(single.check(), Ok(()));
+        for _ in 0..cdsbx_spec::network::MAX_ADDRESSES {
+            single.policy.calls[0].add_address();
+        }
+        assert_eq!(single.policy.calls[0].addresses.len(), cdsbx_spec::network::MAX_ADDRESSES, "no more than the engine reads");
+
+        // Calls of one name name their addresses together: two of them are not one address either.
+        let mut twice = Recipe::parse("network:\n  mode: rules\n  rules:\n    - {call: GET https://a.org/x, as: A}\n    - {call: GET https://a.org/y, as: A}\n").unwrap();
+        assert!(!twice.policy.calls[0].exact(&twice.policy.calls));
+        twice.policy.calls.pop();
+        assert!(twice.policy.calls[0].exact(&twice.policy.calls));
+    }
+
+    #[test]
+    fn what_is_wrong_with_a_call_is_pinned_to_the_address_that_it_is_about() {
+        let text = "network:\n  mode: rules\n  rules:\n    - call: [GET https://api.github.com/user, POST https://api.github.com/x]\n      as: GITHUB\n";
+        let mut recipe = Recipe::parse(text).unwrap();
+        let found = |recipe: &Recipe| recipe.policy.issues(policy::Mode::Hybrid, &[]).into_iter().filter(|i| i.call == Some(0)).collect::<Vec<_>>();
+        assert!(found(&recipe).is_empty());
+
+        recipe.policy.calls[0].addresses[1].url = "https://uploads.github.com/x".into();
+        let other_host = found(&recipe);
+        assert_eq!(other_host.len(), 1, "{other_host:?}");
+        assert_eq!(other_host[0].row, Some(1));
+        assert!(other_host[0].text.contains("a call has one host: this one is uploads.github.com, the first is api.github.com"), "{}", other_host[0].text);
+
+        recipe.policy.calls[0].addresses[1].url = "https://api.github.com/x".into();
+        recipe.policy.calls[0].addresses[0].method = String::new();
+        let no_method = found(&recipe);
+        assert_eq!((no_method.len(), no_method[0].row), (1, Some(0)), "{no_method:?}");
+        assert_eq!(no_method[0].text, "choose the methods of this address");
+
+        recipe.policy.calls[0].addresses[0].method = "FETCH".into();
+        let unknown = found(&recipe);
+        assert_eq!(unknown[0].row, Some(0));
+        assert!(unknown[0].text.contains("is not a method"), "what the engine says, when it says more than the card can: {}", unknown[0].text);
+
+        recipe.policy.calls[0].addresses = vec![policy::Address { method: "GET".into(), url: "http://api.github.com/x".into() }];
+        let one = found(&recipe);
+        assert_eq!(one[0].row, Some(0), "the only address is the one that the engine means, written as text or not");
+        assert!(one[0].text.contains("a call is an https:// URL"), "{}", one[0].text);
+
+        recipe.policy.calls[0].addresses.clear();
+        let none = found(&recipe);
+        assert_eq!(none[0].row, None);
+        assert!(none[0].text.contains("a call names 1 to 32 addresses"), "{}", none[0].text);
+
+        let not_text = Recipe::parse("network:\n  mode: rules\n  rules:\n    - call: [{a: b}]\n      as: X\n").unwrap();
+        assert!(matches!(not_text.network, Net::Advanced(_)), "a mapping is no address: the policy stays as written, for the YAML editor");
+    }
+
+    #[test]
+    fn a_credential_gives_a_call_its_addresses_and_offers_the_rest() {
+        let mut policy = policy::Policy::default();
+        policy.calls.push(policy::Call::new());
+        let scope = |methods: &str, address: &str| (methods.to_owned(), address.to_owned());
+        let github = [
+            scope("GET", "https://api.github.com/user"),
+            scope("", "https://api.github.com/repos/*/issues/**"),
+            scope("GET", "https://uploads.github.com/**"),
+        ];
+        let texts = |call: &policy::Call| call.addresses.iter().map(policy::Address::text).collect::<Vec<_>>();
+        policy.pick_credential(0, "github", &github);
+        assert_eq!(policy.calls[0].name, "GITHUB");
+        assert_eq!(
+            texts(&policy.calls[0]),
+            ["GET https://api.github.com/user", "GET https://api.github.com/repos/*/issues/**"],
+            "the scopes on the first host; a scope for every method starts with reading"
+        );
+
+        // Another scope on the host is another address; on another host it is a call of its own, with the same credential.
+        policy.add_scope(0, "POST|PUT", "https://api.github.com/repos/*/*/pulls/**");
+        assert_eq!(policy.calls[0].addresses.len(), 3);
+        assert_eq!(policy.calls[0].addresses[2].text(), "POST|PUT https://api.github.com/repos/*/*/pulls/**");
+        policy.add_scope(0, "GET", "https://uploads.github.com/**");
+        assert_eq!(policy.calls.len(), 2);
+        let other = &policy.calls[1];
+        assert_eq!((other.credential.as_str(), other.name.as_str(), texts(other)), ("github", "GITHUB_UPLOADS", vec!["GET https://uploads.github.com/**".to_owned()]));
+        assert_eq!(policy.calls[0].name, "GITHUB", "the first call keeps its name");
+
+        // What was written is not widened by a pick, and a credential that names no scope leaves the card as it is.
+        let mut written = policy::Call::new();
+        written.addresses[0].url = "https://api.example.org/v1/run".into();
+        policy.calls.push(written);
+        policy.pick_credential(2, "github", &github);
+        assert_eq!(texts(&policy.calls[2]), ["POST https://api.example.org/v1/run"]);
+        policy.calls.push(policy::Call::new());
+        policy.pick_credential(3, "model-api", &[]);
+        assert_eq!((policy.calls[3].credential.as_str(), policy.calls[3].name.as_str()), ("model-api", "MODEL_API"));
+        assert_eq!(policy.calls[3].addresses, vec![policy::Address::new()], "no scope, no address to begin with");
+
+        let mut row = policy::Address::new();
+        row.type_url("get|post https://api.example.org/v1/**");
+        assert_eq!((row.method.as_str(), row.url.as_str()), ("GET|POST", "https://api.example.org/v1/**"), "methods typed in front are picked, in order");
+        row.type_url("https://api.example.org/v2");
+        assert_eq!((row.method.as_str(), row.url.as_str()), ("GET|POST", "https://api.example.org/v2"));
+        row.type_url("DELETE https://api.example.org/v3");
+        assert_eq!(row.methods(), ["GET", "POST", "DELETE"]);
+    }
+
+    #[test]
+    fn bearer_is_gone_and_the_finding_says_what_to_write() {
+        let old = "network:\n  mode: rules\n  rules:\n    - {call: POST https://api.example.org/v1/run, as: MODEL, bearer: dev}\n";
+        let recipe = Recipe::parse(old).unwrap();
+        let error = recipe.check().unwrap_err();
+        assert!(error.contains("`bearer` is gone") && error.contains("credential: github"), "{error}");
+        // The retired services mode is no longer read as calls: it stays as written, for the YAML editor.
+        let services = "network:\n  mode: services\n  services:\n    - {name: MODEL, domain: api.example.org, path: /v1/run, method: POST}\n";
+        let recipe = Recipe::parse(services).unwrap();
+        assert_eq!(recipe.network, Net::Advanced("services".into()));
+        assert_eq!(yaml(&recipe.to_yaml()), yaml(services));
     }
 
     #[test]
@@ -1403,20 +1677,6 @@ custom: kept
         assert!(first.message.contains("expected a URL"), "{}", first.message);
         assert!(diagnose("network:\n  mode: rulez\n").iter().any(|d| d.hint.as_deref().is_some_and(|h| h.contains("rules"))));
         assert!(diagnose(FLUENT).is_empty() && diagnose("description: x").is_empty() && diagnose("a: [").is_empty());
-    }
-
-    #[test]
-    fn the_retired_services_mode_reads_as_calls() {
-        let old = "network:\n  mode: services\n  services:\n    - {name: MODEL, domain: api.example.org, path: /v1/run, method: POST, bearer: dev}\n";
-        let recipe = Recipe::parse(old).unwrap();
-        assert_eq!(recipe.network, Net::Policy(policy::Mode::Hybrid));
-        assert_eq!(recipe.check(), Ok(()));
-        assert_eq!(recipe.policy.calls[0].line(), "call: POST https://api.example.org/v1/run");
-        let written = recipe.to_yaml();
-        assert_eq!(yaml(&written), yaml("network:\n  mode: rules\n  rules:\n    - {call: POST https://api.example.org/v1/run, as: MODEL, bearer: dev}"), "{written}");
-        // Anything services say that calls do not keeps the block as written.
-        let other = "network:\n  mode: services\n  services:\n    - {name: MODEL, domain: a.org, path: /x, method: GET, retries: 3}\n";
-        assert_eq!(Recipe::parse(other).unwrap().network, Net::Advanced("services".into()));
     }
 
     #[test]

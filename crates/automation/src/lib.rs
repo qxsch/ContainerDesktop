@@ -3,6 +3,8 @@ mod diagnostics;
 mod guest;
 mod handover;
 #[cfg(feature = "sandbox")]
+mod credentials;
+#[cfg(feature = "sandbox")]
 mod inventory;
 #[cfg(feature = "sandbox")]
 mod logs;

@@ -11,6 +11,7 @@ pub static PROFILE_OPTIONS: FieldSchema = FieldSchema {
     retired: &["default", "services", "logging", "presets"],
     exclusive: &[&["allow", "deny", "call", "action"]],
     values,
+    dynamic,
     keys,
     check,
 };
@@ -38,6 +39,10 @@ const TARGETS: Named = &[
 const CALLS: Named = &[
     ("GET https://", "the host fetches this URL for the sandbox"),
     ("POST https://", "the host sends this request for the sandbox"),
+    ("GET|POST https://", "several methods in one call; `*` is one path segment and `**` everything below"),
+    ("PUT https://", "the host sends this request for the sandbox"),
+    ("PATCH https://", "the host sends this request for the sandbox"),
+    ("DELETE https://", "the host sends this request for the sandbox"),
 ];
 const METHODS: Named = &[
     ("GET", ""),
@@ -76,6 +81,12 @@ fn values(path: &str) -> Option<Named> {
         p if ends_with(p, "tests[].expect") => VERDICTS,
         _ => return None,
     })
+}
+
+/// The values that come from outside the tables: the credentials a rule may name, ranked for the document being
+/// edited, from the profiles and sandboxes of the host.
+fn dynamic(path: &str, text: &str) -> Option<Vec<(String, String)>> {
+    (ends_with(path, "rules[].credential") || ends_with(path, "rules[].inject.credential")).then(|| crate::credentials::offered(text))
 }
 
 /// What the tables leave open for a mapping: its keys.
@@ -290,6 +301,33 @@ mod tests {
     }
 
     #[test]
+    fn credentials_are_offered_from_the_host_and_ranked_for_the_document() {
+        use cd_models::sandbox::CredentialSuggestion;
+        let suggestion = |name: &str, used_by: &[&str], origin: &str| CredentialSuggestion {
+            name: name.into(),
+            used_by: used_by.iter().map(|s| (*s).into()).collect(),
+            origin: Some(origin.into()),
+            ..CredentialSuggestion::default()
+        };
+        crate::credentials::keep(vec![
+            suggestion("github", &[], "builtin"),
+            suggestion("model-api", &["profile dev", "profile ci"], "file"),
+            suggestion("registry", &["profile ci"], "file"),
+        ]);
+        let call = "network:\n  mode: rules\n  rules:\n    - call: GET https://a.org/x\n      as: X\n      credential: ";
+        assert_eq!(labels(&format!("{call}|"), false), ["model-api", "registry", "github"], "the most used first");
+        assert_eq!(labels(&format!("{call}re|"), false), ["registry"]);
+        // What the document names already comes first, even when other profiles use something else more.
+        let named = "network:\n  mode: rules\n  rules:\n    - call: GET https://b.org/y\n      as: Y\n      credential: github\n    - call: GET https://a.org/x\n      as: X\n      credential: ";
+        assert_eq!(labels(&format!("{named}|"), false)[0], "github");
+        // `inject` of an inspected rule names a credential the same way.
+        let inject = "network:\n  mode: rules\n  rules:\n    - allow: https://api.example.org\n      inspect: true\n      inject:\n        credential: ";
+        assert_eq!(labels(&format!("{inject}|"), false)[0], "model-api");
+        // Only the keys that take a credential do.
+        assert!(labels("network:\n  mode: rules\n  rules:\n    - call: GET https://a.org/x\n      as: |", false).is_empty());
+    }
+
+    #[test]
     fn keys_are_offered_for_the_mapping_at_the_caret() {
         // The form's keys are not offered at the top.
         assert_eq!(
@@ -360,7 +398,8 @@ mod tests {
         // A value typed in full is not offered again unless asked for, and is then the first choice.
         assert!(labels("network:\n  rules:\n    - allow: any|", false).is_empty());
         assert_eq!(labels("network:\n  rules:\n    - allow: any|", true), ["any", "any://"]);
-        assert_eq!(labels("network:\n  rules:\n    - call: P|", false), ["POST https://"]);
+        assert_eq!(labels("network:\n  rules:\n    - call: P|", false), ["POST https://", "PUT https://", "PATCH https://"]);
+        assert_eq!(labels("network:\n  rules:\n    - call: GET|", true), ["GET https://", "GET|POST https://"]);
         assert_eq!(labels("network:\n  rules:\n    - allow: any\n      methods: |", false)[0], "GET");
         assert_eq!(labels("network:\n  tests:\n    - expect: |", false), ["allow", "deny"]);
         assert_eq!(labels("network:\n  rules:\n    - protocol: |", false), ["https", "http", "tcp", "udp", "icmp", "any"]);

@@ -22,9 +22,8 @@ pub(crate) fn reject_host_addresses(addresses: &[SocketAddr]) -> Result<()> {
     }
     let list = List(head);
     let mut entry = list.0;
-    while !entry.is_null() {
-        // getifaddrs returns a linked list that stays valid until freeifaddrs.
-        let ifa = unsafe { &*entry };
+    // getifaddrs returns a linked list that stays valid until freeifaddrs.
+    while let Some(ifa) = unsafe { entry.as_ref() } {
         if !ifa.ifa_addr.is_null() && i32::from(unsafe { (*ifa.ifa_addr).sa_family }) == libc::AF_INET {
             let address = unsafe { &*ifa.ifa_addr.cast::<libc::sockaddr_in>() };
             let local = Ipv4Addr::from(u32::from_be(address.sin_addr.s_addr));

@@ -42,3 +42,8 @@ pub fn file_manager() -> &'static str {
 pub fn example_folder() -> &'static str {
     if is_mac() { "/Users/you/project" } else { "C:\\Users\\you\\project" }
 }
+
+/// Where the computer keeps the secrets of its users.
+pub fn secret_store() -> &'static str {
+    if is_mac() { "macOS Keychain" } else { "Windows Credential Manager" }
+}

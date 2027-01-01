@@ -625,9 +625,9 @@ fn effective_calls_and_inspection_are_yaml_not_storage_records() -> Result<()> {
     let host = host(&dir)?;
     let path = dir.path().join("cdsbx.yaml");
     for block in [
-        "rules: [{call: POST https://api.example.org/run, as: MODEL, bearer: work}]",
+        "rules:\n    - {call: POST https://api.example.org/run, as: MODEL, credential: work}\n    - {call: 'GET|POST https://api.example.org/jobs/*/**', as: MODEL, credential: work, query: [state], send: {Accept: application/json}}",
         "transparent: true\n  sets: {api: {domains: [api.example.org]}}\n  rules:
-    - {action: allow, protocol: https, domains: $api, inspect: true, methods: [POST], paths: [/run], inject: {bearer: work}, limits: {requestsPerMinute: 3}}
+    - {action: allow, protocol: https, domains: $api, inspect: true, methods: [POST], paths: [/run], inject: {credential: work}, limits: {requestsPerMinute: 3}}
     - {allow: tcp://host.cdsbx.internal:8080}",
     ] {
         fs::write(&path, format!("version: 1\nkind: Sandbox\nname: demo\nprofile: dev\nnetwork:\n  mode: rules\n  {block}\n"))?;
@@ -638,11 +638,15 @@ fn effective_calls_and_inspection_are_yaml_not_storage_records() -> Result<()> {
         if block.contains("call:") {
             assert!(network.get("dns").is_none());
             assert_eq!(network["rules"][0]["as"], "MODEL");
+            assert_eq!(network["rules"][0]["credential"], "work");
+            assert_eq!(network["rules"][1]["call"], "GET|POST https://api.example.org/jobs/*/**");
+            assert_eq!(network["rules"][1]["query"][0], "state");
         } else {
             assert_eq!(network["dns"], "policy");
             assert_eq!(output["sources"]["network.dns"], "default");
             assert_eq!(network["rules"][0]["domains"][0], "api.example.org");
             assert_eq!(network["rules"][0]["inspect"], true);
+            assert_eq!(network["rules"][0]["inject"]["credential"], "work");
         }
         let yaml: serde_yaml::Value = serde_yaml::from_str(&explained.yaml())?;
         assert_eq!(Policy::from_yaml(yaml["network"].clone())?, explained.plan.config.network);

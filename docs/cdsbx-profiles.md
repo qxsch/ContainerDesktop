@@ -168,7 +168,7 @@ The `mcp.d` files use the `.mcp.json` format: `{"mcpServers": {"name": {"command
 
 ## Restrict HTTPS to one operation instead of an entire domain
 
-Normal HTTPS tunnels are encrypted: allowing `github.com` allows more than its login path. For a client whose request URL you control, use a **call** rule instead. There is no general-purpose tunnel: the host constructs one HTTPS request to the configured destination, method and exact path. The guest cannot supply a different host, URL, query string or authorization header. This is not transparent to arbitrary vendor clients.
+Normal HTTPS tunnels are encrypted: allowing `github.com` allows more than its login path. For a client whose request URL you control, use a **call** rule instead. There is no general-purpose tunnel: the host constructs one HTTPS request to the configured destination, method and path. The guest cannot supply a different host, URL, unlisted query parameter or authorization header. This is not transparent to arbitrary vendor clients.
 
 ```yaml
 version: 1
@@ -180,12 +180,22 @@ network:
   rules:
     - call: POST https://api.example.org/v1/inference
       as: MODEL
-      bearer: work
+      credential: work
 ```
 
-Replace the example destination with your trusted API. `as` names the variable the guest receives (`CDSBX_MODEL_URL`). `bearer` is an optional alias, **never a token**. A sandbox with calls cannot also have allow or deny rules yet, and the former `mode: services` spelling still loads with a warning. Build the recipe and create a sandbox. Run `cdsbx network inspect NAME` to see the exact Windows Credential Manager target. For authenticated requests, create a Generic Credential for that target with a descriptive username and the scoped bearer token as the password. The target is bound to the alias, domain, method and path. Windows credentials remain external to cdsbx and are not deleted by `reset`.
+Replace the example destination with your trusted API. `as` names the variable the guest receives (`CDSBX_MODEL_BASE`, and `CDSBX_MODEL_URL` for a call that is one exact address). `credential` names a credential that the **host** defines, and is **never a token**. The path can use `*` (one segment) and `**` (everything below), so `/v1/**` covers a whole API; see [paths and wildcards](cdsbx-yaml.md#paths-and-wildcards). A call can also be a list of addresses on the same host, which share the credential and the variable. A sandbox with calls cannot also have allow or deny rules yet, and the former `mode: services` spelling still loads with a warning.
 
-Inside the guest, use `curl --noproxy '*' -d '{}' "$CDSBX_MODEL_URL"`. The URL is an ephemeral capability for this VM’s permitted operation. Do not print it, save it to a shared directory or forward it. The internal HTTP hop goes only to the host broker; the broker validates TLS upstream. It accepts `GET` or fixed-length `POST` (JSON, at most 4 MiB), forwards no guest headers, follows no redirects and returns the response body. Only grant access to services you trust not to reflect authentication information. Any code in this VM may exercise the granted operation and incur costs. Service access is not available to profile builds.
+Define the credential once on the host and reuse it in any number of calls and profiles. `github` is built in and uses the login of the GitHub CLI. For your own:
+
+```powershell
+cdsbx credential add work --scope "POST https://api.example.org/v1/**"
+cdsbx credential set work          # asks for the token without echo and keeps it in Credential Manager or the Keychain
+cdsbx credential check             # is everything that profiles and sandboxes name defined, allowed and ready?
+```
+
+The scope says where the token may be sent, so a broad rule cannot leak it to another API. See [credentials and calls](cdsbx-credentials.md) for sources such as environment variables and programs, the commands and the errors. Credentials are external to cdsbx and are not deleted by `reset`.
+
+Inside the guest, use `curl --noproxy '*' -d '{}' "$CDSBX_MODEL_URL"`. The URL is an ephemeral capability for this VM’s permitted operation. Do not print it, save it to a shared directory or forward it. The internal HTTP hop goes only to the host broker; the broker validates TLS upstream. It accepts `GET`, `POST`, `PUT`, `PATCH` and `DELETE` as the call lists them, with a fixed-length body of at most 4 MiB, forwards only `Accept`, `If-None-Match` and `Content-Type`, follows no redirects and returns the response body. Only grant access to services you trust not to reflect authentication information. Any code in this VM may exercise the granted operation and incur costs. Service access is not available to profile builds.
 
 ## Mix domain and IP grants on any base
 

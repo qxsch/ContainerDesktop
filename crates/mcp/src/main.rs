@@ -387,11 +387,11 @@ impl Adapter {
         };
         Ok(match self.forward(call).await {
             Ok(data) => serde_json::from_value(data).unwrap_or_else(|_| {
-                CallToolResult::error(vec![Content::text(
+                CallToolResult::error(vec![ContentBlock::text(
                     "The guest MCP server returned an invalid tool result",
                 )])
             }),
-            Err(e) => CallToolResult::error(vec![Content::text(e.to_string())]),
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(e.to_string())]),
         })
     }
 }
@@ -571,7 +571,7 @@ impl ServerHandler for Adapter {
                 .ok_or_else(|| {
                     ErrorData::invalid_params("Choose one listed documentation topic", None)
                 })?;
-            return Ok(CallToolResult::success(vec![Content::text(body)]));
+            return Ok(CallToolResult::success(vec![ContentBlock::text(body)]));
         }
         let call = serde_json::from_value(json!({"tool":request.name,"arguments":args}))
             .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
@@ -582,7 +582,7 @@ impl ServerHandler for Adapter {
         }
         Ok(match self.forward(call).await {
             Ok(data) => CallToolResult::structured(data),
-            Err(e) => CallToolResult::error(vec![Content::text(e.to_string())]),
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(e.to_string())]),
         })
     }
 }

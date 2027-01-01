@@ -24,6 +24,7 @@ pub mod ops;
 pub mod overview;
 pub mod registries;
 pub mod resources;
+pub mod sandbox_credentials;
 pub mod sandbox_logs;
 pub mod sandboxes;
 pub mod scanners;

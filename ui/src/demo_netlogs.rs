@@ -19,11 +19,32 @@ struct Dest {
     rule: &'static str,
     method: &'static str,
     path: &'static str,
+    /// The credential the host added, for a call.
+    credential: &'static str,
 }
 
 const fn dest(host: &'static str, port: u16, proto: &'static str, rule: &'static str, method: &'static str, path: &'static str) -> Dest {
-    Dest { host, port, proto, rule, method, path }
+    Dest { host, port, proto, rule, method, path, credential: "" }
 }
+
+/// A call of a `call:` rule: named by its `as:`, made with a credential unless it was refused.
+const fn call(host: &'static str, rule: &'static str, method: &'static str, path: &'static str, credential: &'static str) -> Dest {
+    Dest { host, port: 443, proto: "https", rule, method, path, credential }
+}
+
+/// The profile of the demo whose rules are calls.
+const CALLS_PROFILE: &str = "model-dev";
+
+const CALLS_ALLOWED: [Dest; 3] = [
+    call("api.github.com", "GITHUB", "GET", "/repos/shop/app/issues", "github"),
+    call("api.github.com", "GITHUB", "POST", "/repos/shop/app/issues/42/comments", "github"),
+    call("api.example.org", "MODEL", "POST", "/v1/chat", "model-api"),
+];
+const CALLS_REFUSED: [Dest; 3] = [
+    call("api.github.com", "GITHUB", "DELETE", "/repos/shop/app", ""),
+    call("api.github.com", "GITHUB", "GET", "/user/keys", ""),
+    call("api.example.org", "MODEL", "GET", "/v2/models", ""),
+];
 
 const RULES_ALLOWED: [Dest; 6] = [
     dest("registry-1.docker.io", 443, "https", "docker-hub", "", ""),
@@ -85,6 +106,7 @@ fn with(vm: &Item, time: u64, action: &str, d: &Dest, h: u64) -> NetEvent {
         method: some(d.method),
         path: some(d.path),
         rule: some(d.rule),
+        credential: some(d.credential),
         ..NetEvent::default()
     }
 }
@@ -100,7 +122,14 @@ fn event(vm: &Item, i: u64, time: u64) -> NetEvent {
             ..NetEvent::default()
         };
     }
-    let allowed = if rules(vm) { &RULES_ALLOWED[..] } else { &ALLOWLIST_ALLOWED[..] };
+    let calls = vm.profile == CALLS_PROFILE;
+    let allowed = if calls {
+        &CALLS_ALLOWED[..]
+    } else if rules(vm) {
+        &RULES_ALLOWED[..]
+    } else {
+        &ALLOWLIST_ALLOWED[..]
+    };
     let unmatched = |h: u64| {
         let d = pick(&UNMATCHED, h);
         if vm.audit_traffic {
@@ -120,14 +149,20 @@ fn event(vm: &Item, i: u64, time: u64) -> NetEvent {
         },
         60..=69 => {
             let d = pick(if h % 3 == 0 { &UNMATCHED[..] } else { allowed }, h);
-            let event = with(vm, time, "dns", &Dest { rule: "", port: 0, ..*d }, h);
+            let event = with(vm, time, "dns", &Dest { rule: "", port: 0, credential: "", ..*d }, h);
             NetEvent { port: None, resolved: event.address.clone().into_iter().collect(), ..event }
         }
         70..=91 => unmatched(h),
         _ if rules(vm) => {
-            let d = pick(&REFUSED, h);
-            let reason = if d.method == "POST" { "method POST is not allowed by this rule" } else { "denied by rule" };
-            NetEvent { reason: Some(reason.into()), ..with(vm, time, "deny", d, h) }
+            let d = pick(if calls { &CALLS_REFUSED[..] } else { &REFUSED[..] }, h);
+            let reason = if calls {
+                format!("no call allows {} https://{}{}", d.method, d.host, d.path)
+            } else if d.method == "POST" {
+                "method POST is not allowed by this rule".into()
+            } else {
+                "denied by rule".into()
+            };
+            NetEvent { reason: Some(reason), ..with(vm, time, "deny", d, h) }
         }
         _ => unmatched(h),
     }
@@ -241,5 +276,17 @@ mod tests {
         assert!(audited.host.is_some() && audited.reason.is_some());
         let closed = (1..300).map(|i| event(&vm, i, i)).find(|e| e.action == "close").unwrap();
         assert!(closed.bytes_in > 0 && closed.duration_ms > 0);
+    }
+
+    #[test]
+    fn calls_show_the_credential_the_host_added_and_refusals_show_none() {
+        let vm = Item { name: "model-agent".into(), profile: CALLS_PROFILE.into(), network: "Rules".into(), ..Item::default() };
+        let events: Vec<_> = (1..300).map(|i| event(&vm, i, i)).collect();
+        let allowed: Vec<_> = events.iter().filter(|e| e.action == "allow").collect();
+        assert!(!allowed.is_empty() && allowed.iter().all(|e| e.credential.is_some() && e.rule.is_some()), "{allowed:?}");
+        let refused: Vec<_> = events.iter().filter(|e| e.action == "deny" && e.rule.as_deref() != Some("default")).collect();
+        assert!(!refused.is_empty() && refused.iter().all(|e| e.credential.is_none() && e.reason.as_deref().is_some_and(|r| r.starts_with("no call allows "))), "{refused:?}");
+        let shop = Item { name: "shop".into(), profile: "shop-ci".into(), network: "Rules".into(), ..Item::default() };
+        assert!((1..300).map(|i| event(&shop, i, i)).all(|e| e.credential.is_none()));
     }
 }

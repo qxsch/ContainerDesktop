@@ -112,14 +112,7 @@ fn network_settings(
             return Ok(());
         }
         Policy::Services(calls) => {
-            for (i, service) in calls.services.iter().enumerate() {
-                let mut rule = json!({
-                    "call": format!("{} https://{}{}", service.method, service.domain, service.path),
-                    "as": service.name,
-                });
-                if let Some(alias) = &service.bearer {
-                    rule["bearer"] = alias.clone().into();
-                }
+            for (i, rule) in calls.rules().into_iter().enumerate() {
                 set(&format!("network.rules[{i}]"), rule, source);
             }
             return Ok(());

@@ -204,7 +204,7 @@ pub enum Needs {
     Key,
 }
 
-pub fn secret_missing(needs: Needs) -> anyhow::Error {
+pub fn unlock_required(needs: Needs) -> anyhow::Error {
     match needs {
         Needs::Passphrase => anyhow!("This archive is encrypted with a passphrase. Enter the passphrase to open it."),
         Needs::Key => anyhow!("This archive is encrypted to an age key. Enter the secret key (AGE-SECRET-KEY-1…) to open it."),
@@ -266,7 +266,7 @@ fn layers(mut input: Box<dyn BufRead + Send>, secret: Option<&Secret>, depth: u8
         Some(Format::Age) if depth == 0 => {
             let decryptor = age::Decryptor::new_buffered(input).map_err(|e| anyhow!("The encrypted archive cannot be read: {e}"))?;
             let scrypt = decryptor.is_scrypt();
-            let secret = secret.filter(|s| !s.is_empty()).ok_or_else(|| secret_missing(if scrypt { Needs::Passphrase } else { Needs::Key }))?;
+            let secret = secret.filter(|s| !s.is_empty()).ok_or_else(|| unlock_required(if scrypt { Needs::Passphrase } else { Needs::Key }))?;
             let reader = if scrypt {
                 let mut identity = age::scrypt::Identity::new(SecretString::from(secret.expose().to_string()));
                 identity.set_max_work_factor(22);

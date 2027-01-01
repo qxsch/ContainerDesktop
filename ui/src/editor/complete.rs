@@ -33,6 +33,13 @@ pub trait Source {
         None
     }
 
+    /// The values that depend on the document being edited or on what the host offers, such as the credentials a rule
+    /// may name. Tried before [`Source::values`].
+    fn values_in(&self, path: &str, text: &str) -> Option<Vec<(String, String)>> {
+        let _ = (path, text);
+        None
+    }
+
     /// The keys of a mapping that the shapes leave open, by the path of the mapping.
     fn keys(&self, path: &str) -> Option<Vec<(String, String)>> {
         let _ = path;
@@ -382,12 +389,13 @@ fn shape_values(node: Node) -> Option<Vec<(String, String)>> {
 }
 
 /// What a value of `node` can be: a flag, a choice, or what the schema lists for the path.
-fn value_names(src: &dyn Source, node: Option<Node>, path: &str) -> Option<Vec<(String, String)>> {
-    src.values(path).or_else(|| shape_values(node?))
+fn value_names(src: &dyn Source, text: &str, node: Option<Node>, path: &str) -> Option<Vec<(String, String)>> {
+    src.values_in(path, text).or_else(|| src.values(path)).or_else(|| shape_values(node?))
 }
 
 fn value_items(
     src: &dyn Source,
+    text: &str,
     node: Option<Node>,
     path: &str,
     word: &str,
@@ -397,7 +405,9 @@ fn value_items(
 ) -> Option<Completion> {
     let lower = word.to_lowercase();
     let lead = if after_colon { " " } else { "" };
-    let mut items: Vec<Suggestion> = value_names(src, node, path)?
+    // The word being typed is not yet something that the document names, so sources that rank by the text do not see it.
+    let others = format!("{}{}", &text[..caret - word.len()], &text[caret..]);
+    let mut items: Vec<Suggestion> = value_names(src, &others, node, path)?
         .into_iter()
         .filter(|(label, _)| label.to_lowercase().starts_with(&lower))
         .map(|(label, detail)| Suggestion {
@@ -451,12 +461,12 @@ pub fn complete(src: &dyn Source, text: &str, caret: usize, explicit: bool) -> O
             Some(item @ Node::Scalar(ty)) => {
                 let opens_keys = matches!(ty, Ty::Any) && src.keys(&format!("{}[]", top.path)).is_some();
                 if !opens_keys {
-                    return value_items(src, Some(item), &top.path.clone(), rest, caret, false, explicit);
+                    return value_items(src, text, Some(item), &top.path.clone(), rest, caret, false, explicit);
                 }
             }
             Some(Node::Either(forms)) => {
-                if let Some(text) = forms.iter().copied().find(|form| matches!(form, Node::Scalar(_))) {
-                    names = value_items(src, Some(text), &top.path.clone(), rest, caret, false, explicit);
+                if let Some(form) = forms.iter().copied().find(|form| matches!(form, Node::Scalar(_))) {
+                    names = value_items(src, text, Some(form), &top.path.clone(), rest, caret, false, explicit);
                 }
             }
             _ => {}
@@ -466,7 +476,7 @@ pub fn complete(src: &dyn Source, text: &str, caret: usize, explicit: bool) -> O
     if let Some((key, tail)) = split_key(rest) {
         scan.ensure(col, Shape::Map);
         let (node, path) = child_of(scan.top(), &unquote(key));
-        return value_items(src, node, &path, tail.trim_start(), caret, tail.is_empty(), explicit);
+        return value_items(src, text, node, &path, tail.trim_start(), caret, tail.is_empty(), explicit);
     }
 
     // A key: only plain words are keys, and an empty one needs a request, unless it follows a dash.

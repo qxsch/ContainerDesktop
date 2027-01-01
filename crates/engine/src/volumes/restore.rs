@@ -82,14 +82,14 @@ impl RestorePlan {
 fn needs_message(kind: EncryptionKind) -> Option<anyhow::Error> {
     match kind {
         EncryptionKind::None => None,
-        EncryptionKind::Passphrase => Some(archive::secret_missing(Needs::Passphrase)),
-        EncryptionKind::Recipient => Some(archive::secret_missing(Needs::Key)),
+        EncryptionKind::Passphrase => Some(archive::unlock_required(Needs::Passphrase)),
+        EncryptionKind::Recipient => Some(archive::unlock_required(Needs::Key)),
     }
 }
 
 fn check_secret(path: &Path, secret: Option<&Secret>) -> Result<()> {
     match archive::needs_secret(path)? {
-        Some(needs) if secret.is_none() => Err(archive::secret_missing(needs)),
+        Some(needs) if secret.is_none() => Err(archive::unlock_required(needs)),
         _ => Ok(()),
     }
 }

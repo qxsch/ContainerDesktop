@@ -57,6 +57,11 @@ def apply(peers):
     run("wg", "syncconf", "cdwg", "/dev/stdin", input=config, text=True)
 
 
+def hash_token(token, salt):
+    # Salted and memory-hard like any password, though the invitation is already 256 random bits.
+    return hashlib.scrypt(token.encode(), salt=salt, n=2**14, r=8, p=1, dklen=32).hex()
+
+
 def change(action, prefix="", key="", username="", password=""):
     with open("registry.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -74,16 +79,17 @@ def change(action, prefix="", key="", username="", password=""):
         if action == "invite":
             if not re.fullmatch("[a-zA-Z0-9_.@-]{1,100}", username):
                 raise ValueError("Invalid user name")
-            password = secrets.token_urlsafe(32)
+            token = secrets.token_urlsafe(32)
+            salt = secrets.token_bytes(16)
             grants[username] = dict(prefix=prefix, expires=time.time()+900,
-                                    digest=hashlib.sha256(password.encode()).hexdigest())
+                                    salt=salt.hex(), digest=hash_token(token, salt))
         else:
             if not re.fullmatch("[A-Za-z0-9+/]{43}=", key) or base64.b64encode(base64.b64decode(key)).decode() != key:
                 raise ValueError("Invalid public key")
             if action == "redeem":
                 grant = grants.get(username)
                 if not grant or grant["prefix"] != prefix or grant["expires"] < time.time() or not hmac.compare_digest(
-                    grant["digest"], hashlib.sha256(password.encode()).hexdigest()
+                    grant["digest"], hash_token(password, bytes.fromhex(grant.get("salt", "")))
                 ) or grant.get("key", key) != key:
                     raise ValueError("Invalid or expired enrollment")
                 grant["key"] = key  # Allow retry only for the identical device and prefix.
@@ -108,7 +114,7 @@ def change(action, prefix="", key="", username="", password=""):
             apply(peers)
         tmp.replace(registry)
         if action == "invite":
-            return password
+            return token
         return subprocess.check_output(["wg", "show", "cdwg", "public-key"], text=True).strip()
 
 

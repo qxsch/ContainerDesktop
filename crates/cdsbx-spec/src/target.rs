@@ -165,7 +165,7 @@ fn classify(text: &str) -> Result<Host, String> {
     }
     if text.contains('/') {
         return Err(
-            "put URL paths in `paths:` (for example `paths: [/v1/*]` with `inspect: true`), not in the target".into(),
+            "put URL paths in `paths:` (for example `paths: [/v1/**]` with `inspect: true`), not in the target".into(),
         );
     }
     if text.is_empty() || text.contains(char::is_whitespace) {

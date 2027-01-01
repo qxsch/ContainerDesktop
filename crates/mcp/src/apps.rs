@@ -54,10 +54,9 @@ fn app_meta() -> Meta {
 
 pub fn list() -> impl Iterator<Item = Resource> {
     VIEWS.iter().map(|&(uri, name, _)| {
-        RawResource::new(uri, name)
+        Resource::new(uri, name)
             .with_mime_type(MIME)
             .with_meta(app_meta())
-            .no_annotation()
     })
 }
 

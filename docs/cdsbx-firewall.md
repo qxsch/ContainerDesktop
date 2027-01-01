@@ -85,7 +85,7 @@ Rules mode always blocks direct DNS on TCP/UDP 53 except the explicit `open` gat
 
 ### Enterprise example
 
-This is an illustrative policy, not a complete agent recipe. It is written in the long form because it uses sets, inspection, credentials and limits; the same rules can be written as `allow:` and `deny:` lines. It requires a corporate proxy that accepts numeric CONNECT, a separately provisioned Windows credential and a client compatible with inspected HTTP/1.1. The unpinned `github-meta` shorthand expands to only `github.com` and `api.github.com`. Use a reviewed hash-pinned feed for live metadata.
+This is an illustrative policy, not a complete agent recipe. It is written in the long form because it uses sets, inspection, credentials and limits; the same rules can be written as `allow:` and `deny:` lines. It requires a corporate proxy that accepts numeric CONNECT, a credential named `copilot-api` that you define on the host (see [credentials and calls](cdsbx-credentials.md)) and a client compatible with inspected HTTP/1.1. The unpinned `github-meta` shorthand expands to only `github.com` and `api.github.com`. Use a reviewed hash-pinned feed for live metadata.
 
 ```yaml
 version: 1
@@ -111,7 +111,7 @@ network:
       inspect: true
       methods: [POST]
       paths: [/chat/completions]
-      inject: {header: Authorization, credential: "cdsbx:copilot"}
+      inject: {credential: copilot-api}
       limits: {requestsPerMinute: 30, bytesPerSecond: 8388608, uploadBytes: 16777216}
     - name: postgres
       action: allow
@@ -141,7 +141,7 @@ Inline `tests` reject the plan if a simulated verdict differs from `expect`, and
 |---|---|
 | Reusable names, networks and ports | [Sets and pinned feeds](cdsbx-sets.md). `cdsbx network refresh FILE` verifies snapshots; it never advances pins or changes a running sandbox. |
 | Corporate proxy or CA trust | [WinHTTP, PAC, WPAD, SSPI and enterprise roots](cdsbx-upstream.md). `upstream: direct` is the default. No direct fallback from a required proxy. |
-| URL, Git, header and body restrictions | [Opt-in HTTPS inspection](cdsbx-inspection.md). `inspect: true` terminates guest TLS on Windows for exact approved names. Never put bearer tokens in YAML. |
+| URL, Git, header and body restrictions | [Opt-in HTTPS inspection](cdsbx-inspection.md). `inspect: true` terminates guest TLS on Windows for exact approved names. Tokens never go in YAML: a rule names a [credential](cdsbx-credentials.md) that the host defines. |
 | Central collection | [Audit and learning](cdsbx-audit.md). `auditLog: true` enables a chained OCSF journal for named VMs. `cdsbx network verify NAME` checks its local chain. |
 | Observe missing permissions | `enforce: audit` **allows** otherwise unmatched public broker HTTP/80 and HTTPS/443. It does not relax explicit denies or native rules. Review `cdsbx network learn NAME` manually; it never applies suggestions. |
 
@@ -197,7 +197,7 @@ network:
       protocol: http
       domains: [mirror.example.org]
       methods: [GET, HEAD]  # http only
-      paths: ["/v1/*"]      # http only
+      paths: ["/v1/**"]     # http only; * is one segment, a last ** is everything below
     - name: database
       action: allow
       protocol: tcp
@@ -242,7 +242,7 @@ The broker evaluates each request as follows:
 2. **Allow rules, in order.** The first matching rule decides, and rules with a protocol are compared as follows:
    - `https` allows `CONNECT host:port` when the TLS ClientHello's SNI equals the requested name. A missing, different or unreadable SNI is refused. The broker relays the TLS stream unchanged and cannot see its URLs, headers or content.
    - `tcp` relays a raw `CONNECT` stream, such as SSH or a database protocol, without inspecting it. Raw TCP rules must list ports, and nothing reaches raw TCP through the default.
-   - `http` allows absolute-form `http://` requests. Optional `methods` (uppercase) and `paths` filter them. A path matches exactly, or as a prefix when the pattern ends in `*`. Allow paths are case-sensitive. A path containing encoded separators, encoded or literal dot segments or `//` matches no allow path, and the query string is never compared.
+   - `http` allows absolute-form `http://` requests. Optional `methods` (uppercase) and `paths` filter them. `paths` are [path patterns](cdsbx-yaml.md#paths-and-wildcards): `/v1/models` matches one path, `*` matches one segment and a last `**` matches everything below, so `/v1/**` covers `/v1` and all beneath it. Allow paths are case-sensitive. A path containing encoded separators, encoded or literal dot segments or `//` matches no allow path, and the query string is never compared.
 3. **The default.** Everything that no rule allows is refused. The legacy `denylist` mode admits HTTPS on 443 only, and the retired `brokered` mode with `default: allow` admitted HTTPS on 443 and HTTP on 80 to public addresses.
 
 After a decision, the broker resolves the name once over IPv4 and vets every address before connecting:
@@ -275,7 +275,7 @@ network:
     - name: package-mirror
       allow: http://mirror.example.org
       methods: [GET, HEAD]
-      paths: ["/alpine/*"]
+      paths: ["/alpine/**"]
     - name: git-ssh
       allow: tcp://git.example.com:22
     - name: internal-api

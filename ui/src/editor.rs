@@ -96,6 +96,10 @@ pub fn YamlEditor(
     /// Stops the editing for as long as it is true.
     #[prop(optional, into)]
     disabled: Signal<bool>,
+    /// More problems of a text that is valid YAML, for what only the owner of the text knows, such as the name of the
+    /// file it is saved as. They are shown with the ones of the schema.
+    #[prop(optional)]
+    extra_check: Option<Callback<String, Vec<Finding>>>,
 ) -> impl IntoView {
     let n = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let root = NodeRef::<leptos::html::Div>::new();
@@ -124,7 +128,13 @@ pub fn YamlEditor(
             let syntax_error = if several { syntax::check_documents(text) } else { syntax::check(text) };
             let mut found = match syntax_error {
                 Some(error) => vec![error],
-                None => schema.map(|s| s.validate(text)).unwrap_or_default(),
+                None => {
+                    let mut found = schema.map(|s| s.validate(text)).unwrap_or_default();
+                    if let Some(extra) = extra_check {
+                        found.extend(extra.run(text.clone()));
+                    }
+                    found
+                }
             };
             found.sort_by(|a, b| {
                 a.line.unwrap_or(usize::MAX).cmp(&b.line.unwrap_or(usize::MAX)).then(b.level.cmp(&a.level))

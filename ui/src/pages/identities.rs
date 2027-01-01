@@ -383,6 +383,61 @@ pub fn IdentityDialogs() -> impl IntoView {
     view! { {move || store.identity_add.get().then(|| view! { <AddIdentityDialog/> })} }
 }
 
+/// Stands where the list of applications will be while Azure PowerShell answers, which takes a minute or more. The
+/// seconds that have passed show that it is still working.
+fn lookup_panel(text: &'static str) -> impl IntoView {
+    let started = fmt::now_ms();
+    let waited = RwSignal::new(0u64);
+    if let Ok(handle) = set_interval_with_handle(
+        move || {
+            let _ = waited.try_set(((fmt::now_ms() - started) / 1000.0) as u64);
+        },
+        std::time::Duration::from_secs(1),
+    ) {
+        on_cleanup(move || handle.clear());
+    }
+    view! {
+        <div class="ident-apps ident-loading" role="status" aria-live="polite" aria-busy="true">
+            <div class="ident-loading-head">
+                <span class="spin-dot"></span>
+                <strong>{text}</strong>
+                // Not read out: it would be announced every second.
+                <span class="faint" aria-hidden="true">{move || format!("{} s", waited.get())}</span>
+            </div>
+            <div class="ident-loading-rows" aria-hidden="true">
+                {[70, 58, 64].into_iter().map(|w| view! {
+                    <div class="ident-loading-row"><div class="skeleton" style=format!("width:{w}%")></div><div class="skeleton"></div></div>
+                }).collect_view()}
+            </div>
+            <p class="field-hint">"Azure PowerShell starts for every lookup, so this can take a minute or more."</p>
+        </div>
+    }
+}
+
+/// The applications that were found, one of them to choose.
+fn applications_table(list: Vec<AzApplication>, app: RwSignal<String>) -> impl IntoView {
+    view! {
+        <div class="ident-apps">
+            <table class="table compact" role="radiogroup" aria-label="Application">
+                <thead><tr><th></th><th>"Name"</th><th>"Client ID"</th></tr></thead>
+                <tbody>
+                    {list.into_iter().map(|a| {
+                        let id = StoredValue::new(a.client_id.clone());
+                        let picked = move || app.with(|p| id.with_value(|id| p == id));
+                        view! {
+                            <tr class="row clickable" class:selected=picked on:click=move |_| app.set(id.get_value())>
+                                <td><input type="radio" name="ident-app" aria-label=a.display_name.clone() prop:checked=picked on:change=move |_| app.set(id.get_value())/></td>
+                                <td>{a.display_name}</td>
+                                <td class="mono">{a.client_id}</td>
+                            </tr>
+                        }
+                    }).collect_view()}
+                </tbody>
+            </table>
+        </div>
+    }
+}
+
 #[component]
 fn AddIdentityDialog() -> impl IntoView {
     let store = expect_context::<Store>();
@@ -410,16 +465,25 @@ fn AddIdentityDialog() -> impl IntoView {
     };
     load_contexts();
 
+    // A lookup starts Azure PowerShell and takes a while, and lookups do not finish in the order they began: only the
+    // latest one may answer, or a late answer would replace the list, or end the loading, of a newer lookup.
+    let lookups = RwSignal::new(0u32);
     let find = move || {
         let ctx = context.get_untracked();
         if ctx.is_empty() {
             return;
         }
         let text = search.get_untracked();
+        lookups.update(|n| *n += 1);
+        let mine = lookups.get_untracked();
         searching.set(true);
         error.set(None);
         spawn_local(async move {
-            match api::identity_applications(&ctx, &text).await {
+            let reply = api::identity_applications(&ctx, &text).await;
+            if lookups.try_get_untracked() != Some(mine) {
+                return;
+            }
+            match reply {
                 Ok(list) => {
                     let _ = app.try_set(list.first().map(|a| a.client_id.clone()).unwrap_or_default());
                     let _ = apps.try_set(Some(list));
@@ -518,30 +582,17 @@ fn AddIdentityDialog() -> impl IntoView {
                                     <input class="input" placeholder="Name prefix or client ID; empty lists the ones you own" prop:value=move || search.get() on:input=move |ev| search.set(event_target_value(&ev))/>
                                     <button class="btn" type="submit" disabled=move || searching.get()><Icon name="search" size=14/>{move || if searching.get() { "Searching…" } else { "Search" }}</button>
                                 </form>
-                                {move || apps.get().map(|list| if list.is_empty() {
-                                    view! { <p class="field-hint">"No application found."</p> }.into_any()
+                                {move || if contexts.with(Option::is_none) {
+                                    Some(lookup_panel("Waiting for your Azure sign-ins…").into_any())
+                                } else if searching.get() {
+                                    Some(lookup_panel("Looking up applications in Azure…").into_any())
                                 } else {
-                                    view! {
-                                        <div class="ident-apps">
-                                            <table class="table compact" role="radiogroup" aria-label="Application">
-                                                <thead><tr><th></th><th>"Name"</th><th>"Client ID"</th></tr></thead>
-                                                <tbody>
-                                                    {list.into_iter().map(|a| {
-                                                        let id = StoredValue::new(a.client_id.clone());
-                                                        let picked = move || app.with(|p| id.with_value(|id| p == id));
-                                                        view! {
-                                                            <tr class="row clickable" class:selected=picked on:click=move |_| app.set(id.get_value())>
-                                                                <td><input type="radio" name="ident-app" aria-label=a.display_name.clone() prop:checked=picked on:change=move |_| app.set(id.get_value())/></td>
-                                                                <td>{a.display_name}</td>
-                                                                <td class="mono">{a.client_id}</td>
-                                                            </tr>
-                                                        }
-                                                    }).collect_view()}
-                                                </tbody>
-                                            </table>
-                                        </div>
-                                    }.into_any()
-                                })}
+                                    apps.get().map(|list| if list.is_empty() {
+                                        view! { <p class="field-hint">"No application found."</p> }.into_any()
+                                    } else {
+                                        applications_table(list, app).into_any()
+                                    })
+                                }}
                             </div>
                         }.into_any()
                     } else {

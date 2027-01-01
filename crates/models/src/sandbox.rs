@@ -507,6 +507,9 @@ pub struct NetEvent {
     pub rule: Option<String>,
     #[serde(default)]
     pub reason: Option<String>,
+    /// The name of the credential that the request carried. Never the secret.
+    #[serde(default)]
+    pub credential: Option<String>,
 }
 
 /// The events of one sandbox since its cursor.
@@ -532,6 +535,196 @@ pub struct Logged {
     /// The VM log tail, or the result of a verification.
     #[serde(default)]
     pub text: String,
+}
+
+/// A secret on its way to the host. Its `Debug` output hides it, so it cannot end up in a log by accident.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SecretText(pub String);
+
+impl std::fmt::Debug for SecretText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretText(…)")
+    }
+}
+
+/// Desktop-only management of the credentials that sandbox rules name. Like the other management commands, these are
+/// not MCP tools, and nothing here ever returns a secret.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CredentialAction {
+    /// What the host offers, with the profiles and sandboxes that name each credential. Nothing is run.
+    List,
+    /// The text of `credentials.yaml`, or what a new one starts as.
+    Text,
+    /// Replace `credentials.yaml`. The text must have no errors; the file it replaces is kept as `credentials.yaml.bak`.
+    Save { text: String },
+    /// Add a credential, or with `replace` change the one of that name. `yaml` is what follows the name in
+    /// `credentials.yaml`. The file is written again as plain YAML, without comments, like `cdsbx credential add`.
+    Define {
+        name: String,
+        yaml: String,
+        #[serde(default)]
+        replace: bool,
+    },
+    /// Store the secret of a credential that keeps it in the credential store.
+    Set { name: String, secret: SecretText },
+    /// Remove the stored secret of a credential.
+    Clear { name: String },
+    /// Ask a credential for its secret now and say whether it works.
+    Test { name: String },
+    /// Remove the definition of a credential, and its stored secret unless `keep_secret`.
+    Remove {
+        name: String,
+        #[serde(default)]
+        keep_secret: bool,
+    },
+    /// The file of a provider, as text: what is written, or for a built-in provider what it is defined by. A file that
+    /// cannot be used is read all the same, so that it can be repaired.
+    ProviderText { name: String },
+    /// Write a provider file. With `name`, it changes the file of that provider, and the text must say `name: NAME`.
+    /// Without, it is a new provider named by the `name:` in the text, and a provider that has a file already is
+    /// refused. The text must have no errors. A file it replaces is kept as `NAME.yaml.bak`.
+    SaveProvider {
+        #[serde(default)]
+        name: Option<String>,
+        text: String,
+    },
+    /// Take the file of a provider away, keeping it as `NAME.yaml.bak`. A built-in provider that the file replaced is in
+    /// use again.
+    RemoveProvider { name: String },
+    /// Names to offer where a rule takes a credential. `profile` is the profile being edited: what its saved version
+    /// names does not count as another profile's. `here` are the names its draft already uses.
+    Suggest {
+        #[serde(default)]
+        profile: Option<String>,
+        #[serde(default)]
+        here: Vec<String>,
+    },
+}
+
+/// A credential as a list shows it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CredentialItem {
+    pub name: String,
+    /// `builtin` (part of cdsbx, there on every update) or `file` (defined in `credentials.yaml`).
+    pub origin: String,
+    #[serde(default)]
+    pub description: String,
+    /// `stored`, `env`, `provider` or `command`. Empty when the definition cannot be used.
+    #[serde(default)]
+    pub source: String,
+    /// Where exactly, such as `env GITHUB_TOKEN` or `provider gh`.
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default)]
+    pub auth: String,
+    /// The requests the credential may be used for, such as `GET https://api.github.com/**`. Empty with a `source`
+    /// means it may be used for any address and method; with no `source` the definition cannot be used at all.
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    /// The reminder date of a stored secret.
+    #[serde(default)]
+    pub expires: Option<String>,
+    /// `ready`, `missing`, `unchecked`, `invalid` or `error`.
+    pub state: String,
+    /// What to do, or what is wrong.
+    #[serde(default)]
+    pub note: Option<String>,
+    /// The profiles and sandboxes whose rules name it, such as `profile dev`.
+    #[serde(default)]
+    pub used_by: Vec<String>,
+}
+
+/// A program that gives a credential its secret, and the headers that go with it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ProviderItem {
+    pub name: String,
+    pub origin: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub parameters: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub format: String,
+    #[serde(default)]
+    pub auth: String,
+    #[serde(default)]
+    pub ttl: String,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    /// Whether the program is on the PATH.
+    #[serde(default)]
+    pub installed: bool,
+    #[serde(default)]
+    pub setup: Option<String>,
+    /// A file of the name of a built-in provider, which it replaces. Removing the file brings the built-in one back.
+    #[serde(default)]
+    pub replaces_builtin: bool,
+}
+
+/// The outcome of asking a credential for its secret.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CredentialTest {
+    pub name: String,
+    pub ok: bool,
+    pub message: String,
+    /// Seconds until the secret stops working, when the source says.
+    #[serde(default)]
+    pub expires_in: Option<u64>,
+    /// The names of the headers it would set, never their values.
+    #[serde(default)]
+    pub headers: Vec<String>,
+}
+
+/// A name to offer where a rule takes a credential.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CredentialSuggestion {
+    pub name: String,
+    /// The profile being edited names it already.
+    #[serde(default)]
+    pub here: bool,
+    /// The other profiles and sandboxes that name it, such as `profile dev`.
+    #[serde(default)]
+    pub used_by: Vec<String>,
+    /// `builtin` or `file`. `None` when nothing defines it yet, which a rule that names it will find out.
+    #[serde(default)]
+    pub origin: Option<String>,
+    #[serde(default)]
+    pub description: String,
+}
+
+/// The answer to a [`CredentialAction`]. `List`, `Save`, `Define`, `Set`, `Clear`, `Remove`, `SaveProvider` and
+/// `RemoveProvider` fill in what the host offers, so a page can show the result of a change without asking again; the
+/// other actions fill in only their own part.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Credentials {
+    /// Why nothing can be presented, when `credentials.yaml` cannot be used.
+    #[serde(default)]
+    pub broken: Option<String>,
+    #[serde(default)]
+    pub credentials: Vec<CredentialItem>,
+    #[serde(default)]
+    pub providers: Vec<ProviderItem>,
+    /// Provider files that cannot be used, by file name.
+    #[serde(default)]
+    pub problems: std::collections::BTreeMap<String, String>,
+    /// The folder that holds `credentials.yaml` and the providers.
+    #[serde(default)]
+    pub folder: String,
+    /// `credentials.yaml` for `Text` and `Save`, or a provider's file for `ProviderText`.
+    #[serde(default)]
+    pub text: String,
+    /// What the host found worth saying about a `Save`, `Define` or `SaveProvider` that went through, such as a scope
+    /// that is broad.
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(default)]
+    pub test: Option<CredentialTest>,
+    #[serde(default)]
+    pub suggestions: Vec<CredentialSuggestion>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
