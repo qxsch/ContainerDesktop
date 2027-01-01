@@ -41,10 +41,9 @@ fn blob(target: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
             }
             return Err(error).context("cannot read the Windows credential");
         }
-        if entry.is_null() {
+        let Some(credential) = entry.as_ref() else {
             bail!("Credential Manager returned no credential");
-        }
-        let credential = &*entry;
+        };
         let bytes = if credential.CredentialBlobSize == 0 || credential.CredentialBlob.is_null() {
             Vec::new()
         } else {

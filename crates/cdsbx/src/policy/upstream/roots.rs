@@ -90,7 +90,10 @@ unsafe fn trusted_for_tls(cert: &CERT_CONTEXT) -> bool {
     {
         return false;
     }
-    let trusted = (*chain).TrustStatus.dwErrorStatus == CERT_TRUST_NO_ERROR;
+    let Some(context) = chain.as_ref() else {
+        return false;
+    };
+    let trusted = context.TrustStatus.dwErrorStatus == CERT_TRUST_NO_ERROR;
     CertFreeCertificateChain(chain);
     trusted
 }
@@ -175,6 +178,7 @@ mod tests {
                     CertCreateCertificateContext(X509_ASN_ENCODING, der.as_ptr(), der.len() as u32);
                 assert!(!cert.is_null());
                 assert_eq!(is_root(&*cert), ca);
+                assert!(!trusted_for_tls(&*cert), "no store vouches for a generated certificate");
                 CertFreeCertificateContext(cert);
             }
             let mut pem = String::new();
