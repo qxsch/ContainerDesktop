@@ -1,6 +1,6 @@
 //! Windows Credential Manager: a generic credential whose password is the secret as UTF-16, the form the Windows
 //! "Add a generic credential" dialog and `cmdkey /generic:cdsbx:NAME /user:cdsbx /pass:SECRET` both write.
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use std::{io, ptr};
 use windows_sys::Win32::{
     Foundation::FILETIME,
@@ -40,6 +40,9 @@ fn blob(target: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
                 return Ok(None);
             }
             return Err(error).context("cannot read the Windows credential");
+        }
+        if entry.is_null() {
+            bail!("Credential Manager returned no credential");
         }
         let credential = &*entry;
         let bytes = if credential.CredentialBlobSize == 0 || credential.CredentialBlob.is_null() {
