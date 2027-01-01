@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 
 mod insights;
 pub use insights::*;
+mod identity;
+pub use identity::*;
 mod kube;
 pub use kube::*;
 mod security;
@@ -332,6 +334,8 @@ pub mod events {
     /// A `GpuSnapshot` every few seconds while a GPU view is open.
     pub const GPU: &str = "cd://gpu";
     pub const KUBE: &str = "cd://kube";
+    /// A token request was answered or the managed identities changed.
+    pub const IDENTITIES: &str = "cd://identities";
     pub const RD: &str = "cd://rd";
     /// `true` while live statistics are paused because the window is in the tray.
     pub const STATS_PAUSED: &str = "cd://stats-paused";

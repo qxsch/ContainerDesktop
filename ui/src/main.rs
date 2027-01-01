@@ -11,6 +11,7 @@ mod demo_create;
 mod demo_credentials;
 mod demo_extra;
 mod demo_gpu;
+mod demo_identity;
 mod demo_image_ops;
 mod demo_images;
 mod demo_logs;

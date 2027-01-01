@@ -34,6 +34,8 @@ The backend is a system disk (an ext4 file system in a VHDX) that the app regist
 | ca-certificates (Mozilla CA bundle) | MPL-2.0 | https://curl.se/docs/caextract.html |
 | xz, pigz | 0BSD / public domain, zlib | https://tukaani.org/xz/, https://zlib.net/pigz/ |
 
+The system disk also holds `cd-imds`, the managed identity endpoint. It is built from this repository (`crates/imds-agent`) and statically links the Rust standard library (MIT or Apache-2.0, https://github.com/rust-lang/rust) and musl libc (MIT, https://musl.libc.org). The macOS full edition bundles the same program as `backend/guest/cd-imds`.
+
 The Alpine packages come from the Alpine release named in `backend/versions.json`, together with the libraries they need. `licenses\system` in the installation folder has:
 
 - `packages.txt`: every Alpine package in the system disk with its version, license, origin and the aports commit it was built from;

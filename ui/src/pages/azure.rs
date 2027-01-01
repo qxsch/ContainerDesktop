@@ -79,7 +79,7 @@ fn open_shell(store: Store, install: bool) {
 }
 
 /// What to do when Az PowerShell cannot be used yet.
-fn problem_view(store: Store, problem: AzProblem, retry: impl Fn() + Copy + Send + Sync + 'static) -> impl IntoView {
+pub(crate) fn problem_view(store: Store, problem: AzProblem, retry: impl Fn() + Copy + Send + Sync + 'static) -> impl IntoView {
     let again = move |_| retry();
     match problem {
         AzProblem::NoPowerShell => view! {

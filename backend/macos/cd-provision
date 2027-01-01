@@ -31,6 +31,7 @@ if ! command -v btrfs >/dev/null || ! command -v mkfs.btrfs >/dev/null; then
   dpkg -i "$GUEST/liblzo2-2.deb" "$GUEST/libreiserfscore0t64.deb" "$GUEST/btrfs-progs.deb" || fail "cannot install the data disk utilities"
 fi
 install -m 0755 "$GUEST/cd-snapshot" /usr/local/sbin/cd-snapshot
+install -m 0755 "$GUEST/cd-imds" /usr/local/sbin/cd-imds
 status=0
 signature=$(blkid -p -o export "$disk") || status=$?
 if [ "$status" = 2 ] && [ -z "$signature" ] && [ "$(lsblk -nr -o NAME "$disk")" = vdb ]; then

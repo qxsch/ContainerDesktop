@@ -415,6 +415,10 @@ Need a gateway first? Follow the [Azure VPN Gateway setup guide](docs/azure-vpn-
 - A tunnel that was up and drops gets 188 seconds of patience on its last connection before the NAT is asked for another address, because an outage is not a rejection.
 
 
+## Managed identities
+
+Assign an Entra ID service principal to a running container on the **Identities** page, and the container gets tokens from `http://169.254.169.254/metadata/identity/oauth2/token`, as on an Azure VM. The client secret stays on your computer and is renewed automatically. See [Managed identities for containers](docs/managed-identities.md) for setup and limitations.
+
 ## Kubernetes
 
 Kubernetes is off until you enable it on the Kubernetes page. It runs as one k3s container (`cd-k3s`) with one data volume (`cd-k3s-data`), publishes the API on `127.0.0.1:6443`, ingress on `8880`/`8443` and NodePorts `30000-30009`, and writes its kubeconfig to `~\.kube\container-desktop.yaml`. Merging it into `~\.kube\config` is optional; the first merge keeps a backup as `config.cd-backup`. "Remove completely" deletes the container, the volume and the kubeconfig entries, and optionally the k3s images.

@@ -56,6 +56,9 @@
     "platforms": "arm64,arm,riscv64,ppc64le,s390x",
     "arm64Platforms": "amd64,arm,riscv64,ppc64le,s390x"
   },
+  "rust": {
+    "image": "rust:1.101-alpine@sha256:8d4d01b8a90fa378730b35ca7a07c6dae02c95a3b4ca5e4905807206f26ae997"
+  },
   "cdsbx": {
     "nvxRelease": "v0.1.0-dev.ce29402fe272",
     "nvxCommit": "ce29402fe272736fb2edb30e6e27a1ea84d7794e",

@@ -149,7 +149,7 @@ pub(crate) fn owns(endpoint: &str) -> bool {
     owned(endpoint, imp::is_bundled(), imp::is_alive())
 }
 
-fn guest_command() -> Result<tokio::process::Command> {
+pub(crate) fn guest_command() -> Result<tokio::process::Command> {
     #[cfg(target_os = "macos")]
     let cmd = {
         let mut cmd = imp::lima_command(&imp::limactl().ok_or_else(|| anyhow::anyhow!("Lima unavailable"))?);

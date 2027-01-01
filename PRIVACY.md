@@ -1,6 +1,6 @@
 # Container Desktop privacy policy
 
-Last updated: 29 December 2026
+Last updated: 1 January 2027
 
 This policy covers **Container Desktop** (`qxsch.ContainerDesktop`, full edition) and **Container Desktop UI** (`qxsch.ContainerDesktop.UI`, UI-only edition), published by [qxsch](https://github.com/qxsch). It applies to version 0.10.0 and later, including the macOS app where available. Features described below apply only to versions and platforms that include them.
 
@@ -27,6 +27,10 @@ Running locally does not mean working offline. Your selected engine, workloads a
 The app caches short-lived Azure Resource Manager tokens in memory and sends authenticated requests to Microsoft for discovery and to configure gateways, connections, IP addresses and subnets. Public IP detection during setup can contact ipify, Amazon or Cloudflare. WireGuard enrollment can send a public key, subnet and invitation credentials to your relay.
 
 The gateway stores keys and configuration in a Docker volume accessible to engine administrators. Connected networks exchange traffic in both directions, and configured DNS servers receive queries.
+
+## Optional managed identities
+
+[Managed identities](docs/managed-identities.md) are off until you add one and assign it to a container. The app then uses your Az PowerShell context to create or select applications and their client secrets in Entra ID, including automatic renewal of those secrets. Secrets are kept in the operating system's credential store and are sent only to Microsoft to request tokens. Assigned containers receive the access tokens, and the app keeps the last 100 token requests (time, container, identity, resource and result) in memory. Removing an identity removes it from the app and asks Entra ID to remove the secret the app added.
 
 ## Network requests and diagnostics
 
