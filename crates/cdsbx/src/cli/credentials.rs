@@ -148,7 +148,7 @@ pub struct AddArgs {
     /// The name rules write after `credential:`: lowercase letters, digits and `-`.
     name: String,
     /// Where the secret may be sent: `[METHODS ]https://HOST/PATH`, such as `GET|POST https://api.example.org/v1/**`.
-    /// Repeat for several.
+    /// Repeat for several. Without any, the secret may be sent to any address, with any method.
     #[arg(long = "scope", value_name = "SCOPE")]
     scopes: Vec<String>,
     /// Take the secret from this environment variable of the process that runs the sandbox.
@@ -471,7 +471,7 @@ fn provider_file(book: &Book, name: &str, create: bool, file: Option<&Path>) -> 
         &format!("{name}.yaml"),
         &original,
         create,
-        Book::check_provider_text,
+        |text| Book::check_provider_text(name, text),
         |text| book.save_provider(name, text, create),
     )
 }
@@ -564,6 +564,9 @@ fn show(host: &Host, book: &Book, name: &str, json: bool) -> Result<i32> {
     }
     row("source", summary.detail.clone());
     row("auth", summary.auth.clone());
+    if summary.scopes.is_empty() && !summary.source.is_empty() {
+        row("scopes", "none: any address, any method".into());
+    }
     for (i, scope) in summary.scopes.iter().enumerate() {
         row(if i == 0 { "scopes" } else { "" }, scope.clone());
     }

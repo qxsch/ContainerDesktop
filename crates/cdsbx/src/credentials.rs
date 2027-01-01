@@ -19,7 +19,10 @@ pub mod status;
 
 use anyhow::Result;
 use base64::{engine::general_purpose::STANDARD, Engine};
-use cdsbx_spec::credential::{Auth, Format};
+use cdsbx_spec::{
+    credential::{Auth, Format},
+    scope::permits,
+};
 use provider::{Failure, Fetched};
 pub use registry::{Origin, Registry, Resolved, Sourced};
 pub use status::{Listing, ProviderSummary, State, Summary, Test};
@@ -358,7 +361,7 @@ impl Book {
     pub fn present(&self, credential: &str, request: &Request<'_>) -> Result<Presented, Refusal> {
         let registry = self.registry();
         let resolved = registry.resolve(credential)?;
-        if !resolved.scopes.iter().any(|s| s.matches(request.method, request.host, request.path)) {
+        if !permits(&resolved.scopes, request.method, request.host, request.path) {
             return Err(Refusal::Scope {
                 name: credential.to_owned(),
                 request: request.to_string(),

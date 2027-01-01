@@ -586,6 +586,15 @@ fn check_provider(text: &str) -> Vec<Finding> {
     report.items.into_iter().map(Finding::from).collect()
 }
 
+/// A provider that has a file keeps its name, which is the name of the file: what the text says otherwise is an error
+/// on its `name:` line.
+fn check_kept_name(kept: &str, text: &str) -> Vec<Finding> {
+    let Ok(doc) = serde_yaml::from_str::<Value>(text) else { return Vec::new() };
+    let mut report = credential::check_provider_name(kept, &doc);
+    report.locate(text);
+    report.items.into_iter().map(Finding::from).collect()
+}
+
 static PROVIDER_FILE: FieldSchema = FieldSchema {
     root: credential::PROVIDER,
     hidden: &[],
@@ -625,6 +634,9 @@ fn provider_dialog(p: Page, edit: ProviderEdit) -> impl IntoView {
         let name = name.clone();
         move || format!("providers/{}.yaml", name.clone().or_else(|| provider_name(&text.get())).unwrap_or_else(|| "NAME".into()))
     };
+    // A new provider is named by its text; one that has a file cannot be renamed here.
+    let kept = name.clone();
+    let extra_check = Callback::new(move |body: String| kept.as_deref().map(|kept| check_kept_name(kept, &body)).unwrap_or_default());
     let close = move || {
         if !p.busy.get_untracked() {
             p.provider.set(None);
@@ -667,6 +679,7 @@ fn provider_dialog(p: Page, edit: ProviderEdit) -> impl IntoView {
                             value=move || text.get()
                             on_change=move |body: String| text.set(body)
                             schema={&PROVIDER_FILE as &'static dyn Schema}
+                            extra_check=extra_check
                             labelled_by="provider-file"
                             disabled=Signal::derive(move || p.busy.get())
                             rows=18/>
@@ -978,5 +991,17 @@ mod tests {
         assert_eq!(all.len(), 1, "{all:?}");
         assert_eq!(all[0].1, Some(4), "{all:?}");
         assert!(found("credentials: [").is_empty(), "text that is not YAML is the editor's to report");
+    }
+
+    #[test]
+    fn a_provider_that_has_a_file_cannot_be_renamed_in_its_editor() {
+        use crate::editor::Level;
+        let text = credential::provider_skeleton("azure");
+        assert!(check_kept_name("azure", &text).is_empty());
+        let found = check_kept_name("azure", &text.replace("name: azure", "name: azure2"));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!((found[0].level, found[0].line), (Level::Error, Some(4)), "the `name:` line: {found:?}");
+        assert!(found[0].message.contains("not `azure2`") && found[0].hint.as_deref().is_some_and(|h| h.contains("create the new one")), "{found:?}");
+        assert!(check_kept_name("azure", "name: [").is_empty(), "text that is not YAML is the editor's to report");
     }
 }

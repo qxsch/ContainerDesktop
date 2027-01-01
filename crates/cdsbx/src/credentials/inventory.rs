@@ -3,7 +3,7 @@
 //! The index is read from the YAML the host already keeps. It never looks into a credential store and never runs a
 //! provider: whether a secret is there is asked one name at a time, when there is a reason to warn.
 use super::{
-    registry::{Origin, Sourced},
+    registry::{Origin, Registry, Resolved, Sourced},
     status::{expired, State},
     Book, Refusal,
 };
@@ -12,7 +12,7 @@ use cdsbx_spec::{
     credential::{check_name, Need, Role},
     pathpat::Pattern,
     scope::{uncovered, Scope, METHODS},
-    Report,
+    Diagnostic, Report, Severity,
 };
 use serde::Serialize;
 use std::{
@@ -248,6 +248,69 @@ impl Index {
     }
 }
 
+/// What the definitions alone say about one rule that names a credential: the credential is defined and can be used,
+/// and allows everything the rule sends. A rule must stay inside the scopes of its credential, so going beyond them is
+/// an error, not a warning. Gives the credential when it can be used.
+fn check_definition(need: &Need, registry: &Registry, report: &mut Report) -> Option<Resolved> {
+    let resolved = match registry.resolve(&need.name) {
+        Ok(resolved) => resolved,
+        Err(Refusal::Unknown(_)) => {
+            report
+                .error("credential-unknown", &need.at, format!("no credential is named `{}`", need.name))
+                .hint(format!(
+                    "`cdsbx credential add {}` defines it, `cdsbx credential ls` lists the ones there are",
+                    need.name
+                ));
+            return None;
+        }
+        Err(other) => {
+            report.error("credential-unusable", &need.at, other.to_string());
+            return None;
+        }
+    };
+    for scope in &need.scopes {
+        if let Some(refused) = uncovered(&resolved.scopes, scope) {
+            report
+                .error(
+                    "credential-scope",
+                    &need.at,
+                    format!("credential `{}` does not allow {}, so these requests are refused", need.name, refused.text()),
+                )
+                .hint("narrow the rule to what the credential allows, or widen the credential's scopes");
+        }
+    }
+    Some(resolved)
+}
+
+/// What the definitions say about the credentials that rules name: defined, usable, and allowing what the rules send.
+/// Reads no secret and runs no program, so a start can ask it. Every finding is an error.
+pub fn check_rules(needs: &[Need], book: &Book) -> Report {
+    let registry = book.registry();
+    let mut report = Report::default();
+    for need in needs {
+        check_definition(need, &registry, &mut report);
+    }
+    report
+}
+
+/// Refuses a policy whose rules name a credential this host does not have, or ask more of one than its scopes allow.
+/// It runs when a sandbox starts, so a sandbox never runs with a call that its credential would refuse. A missing
+/// secret is not refused here: it can be set after the start, and the host answers `502` until then.
+pub fn ensure_usable(policy: &Policy, book: &Book) -> anyhow::Result<()> {
+    let report = check_rules(&needs_of(policy), book);
+    let errors: Vec<String> = report
+        .items
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .map(Diagnostic::text)
+        .collect();
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        anyhow::bail!("the network rules cannot use their credentials: {}", errors.join("; "))
+    }
+}
+
 /// Whether the credentials that rules name can be used, as far as can be told without asking a provider: defined,
 /// allowing what the rules send, with a secret or a program that is there, and not marked as expired.
 pub fn check(needs: &[Need], book: &Book) -> Report {
@@ -255,33 +318,9 @@ pub fn check(needs: &[Need], book: &Book) -> Report {
     let mut report = Report::default();
     let mut asked = BTreeSet::new();
     for need in needs {
-        let resolved = match registry.resolve(&need.name) {
-            Ok(resolved) => resolved,
-            Err(Refusal::Unknown(_)) => {
-                report
-                    .error("credential-unknown", &need.at, format!("no credential is named `{}`", need.name))
-                    .hint(format!(
-                        "`cdsbx credential add {}` defines it, `cdsbx credential ls` lists the ones there are",
-                        need.name
-                    ));
-                continue;
-            }
-            Err(other) => {
-                report.error("credential-unusable", &need.at, other.to_string());
-                continue;
-            }
+        let Some(resolved) = check_definition(need, &registry, &mut report) else {
+            continue;
         };
-        for scope in &need.scopes {
-            if let Some(refused) = uncovered(&resolved.scopes, scope) {
-                report
-                    .warning(
-                        "credential-scope",
-                        &need.at,
-                        format!("credential `{}` does not allow {}, so these requests are refused", need.name, refused.text()),
-                    )
-                    .hint("widen the credential's scopes or narrow the rule");
-            }
-        }
         if !asked.insert(need.name.as_str()) {
             continue;
         }

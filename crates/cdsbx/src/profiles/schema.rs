@@ -8,7 +8,7 @@ use crate::{policy, validate::FileKind};
 use anyhow::Result;
 use cdsbx_spec::{
     credential::{self, Grants, Provider, FORBIDDEN_HEADERS, FORBIDDEN_PREFIXES, MAX_CREDENTIALS, MAX_SCOPES},
-    network::CALL_KEYS,
+    network::{CALL_KEYS, MAX_ADDRESSES},
     schema::{self, Field, Node, Ty},
     scope::METHODS,
     target::TARGET_KEYS,
@@ -133,11 +133,16 @@ fn rule_schema(rule: &mut Value) -> Result<()> {
             "type": "string", "pattern": "^\\s*(?:[aA][nN][yY]|(?:[hH][tT][tT][pP][sS]?|[tT][cC][pP]|[uU][dD][pP]|[iI][cC][mM][pP]|[aA][nN][yY])://\\S.*)\\s*$"
         }});
     }
-    p["call"] = json!({"type": "string", "pattern": format!(
+    // One address, or a list of them that share a host: the same line a scope uses, with the methods written out.
+    let address = json!({"type": "string", "pattern": format!(
         "^\\s*{}\\s+https://[a-z0-9.-]+(?:{})?\\s*$",
         methods_pattern(),
         PATH.trim_start_matches('^').trim_end_matches('$')
     )});
+    p["call"] = json!({"anyOf": [
+        address,
+        {"type": "array", "minItems": 1, "maxItems": MAX_ADDRESSES, "items": address}
+    ]});
     p["as"] = json!({"type": "string", "pattern": "^[A-Z0-9_]{1,48}$"});
     p["credential"] = json!({"type": "string", "pattern": CREDENTIAL});
     p["query"] = json!({"type": "array", "minItems": 1, "items": {"type": "string", "pattern": QUERY_NAME}});
@@ -328,9 +333,6 @@ fn grant(grant: &mut Value) {
     ]});
     grant["dependentRequired"] = json!({"with": ["provider"], "format": ["command"]});
     grant["allOf"] = json!([
-        // A provider brings the scopes it is allowed to send to; everything else says where.
-        {"if": {"not": {"required": ["provider"]}},
-         "then": {"required": ["scopes"], "properties": {"scopes": {"minItems": 1}}}},
         // Only a program says how long its secret lasts; the store and the environment are read on every request.
         {"if": {"required": ["ttl"]},
          "then": {"anyOf": [{"required": ["provider"]}, has_command()]}},

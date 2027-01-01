@@ -303,7 +303,8 @@ pub enum Format {
 pub struct Grant {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    /// Where the secret may be sent. A provider can bring its own; these replace them.
+    /// Where the secret may be sent. A provider can bring its own; these replace them. With none at all, the secret may
+    /// be sent anywhere, with any method.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub scopes: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -419,7 +420,7 @@ pub struct Provider {
 
 const GRANT: &[Field] = &[
     field("description", "What the credential is for.", TEXT),
-    field("scopes", "Where the secret may be sent: `[METHODS ]https://HOST/PATH`, for example `GET|POST https://api.github.com/repos/*/*/issues/**`. In the path `*` is one segment and `**` everything below. A rule only gets what both the rule and a scope allow.", TEXTS),
+    field("scopes", "Where the secret may be sent: `[METHODS ]https://HOST/PATH`, for example `GET|POST https://api.github.com/repos/*/*/issues/**`. In the path `*` is one segment and `**` everything below. A rule only gets what both the rule and a scope allow, and a call must stay inside them. Without scopes the secret may be sent to any address, with any method; a provider brings its own.", TEXTS),
     field("env", "Take the secret from this environment variable of the process that runs the sandbox.", TEXT),
     field("provider", "Ask a provider for the secret: `gh` is the GitHub CLI; `cdsbx provider ls` lists the others.", TEXT),
     field("with", "Settings for the provider, such as `hostname: github.com`.", Node::Dict(&TEXT)),
@@ -521,18 +522,16 @@ fn check_grant(name: &str, grant: &Grant, at: &str, report: &mut Report) {
                 error(report, "bad-provider", &format!("{at}.provider"), message);
             }
         }
-        Ok(Source::Stored) => {
-            if grant.scopes.is_empty() {
-                error(report, "no-scopes", &format!("{at}.scopes"), format!(
-                    "say where `{name}` may be sent, for example `scopes: [GET https://api.example.org/**]`"
-                ));
-            }
-        }
+        Ok(Source::Stored) => {}
     }
-    if grant.scopes.is_empty() && matches!(grant.source(), Ok(Source::Env(_) | Source::Command(_))) {
-        error(report, "no-scopes", &format!("{at}.scopes"), format!(
-            "say where `{name}` may be sent, for example `scopes: [GET https://api.example.org/**]`"
-        ));
+    if grant.scopes.is_empty() && matches!(grant.source(), Ok(Source::Stored | Source::Env(_) | Source::Command(_))) {
+        report
+            .warning(
+                "no-scopes",
+                &format!("{at}.scopes"),
+                format!("`{name}` names no scopes, so its secret may be sent to any address, with any method"),
+            )
+            .hint("say where it may go to limit it, for example `scopes: [GET https://api.example.org/**]`");
     }
     check_scopes(&grant.scopes, &format!("{at}.scopes"), report);
     if !grant.with.is_empty() && grant.provider.is_none() {
@@ -667,6 +666,18 @@ pub fn check_provider(doc: &Value) -> Report {
                 }
             }
         }
+    }
+    report
+}
+
+/// A provider's file is `providers/NAME.yaml` and says `name: NAME`, so the name of a provider is the name of its file.
+/// A file that says another name is an error on its `name`: a rename is a new provider and the removal of the old one.
+pub fn check_provider_name(name: &str, doc: &Value) -> Report {
+    let mut report = Report::default();
+    if let Some(said) = doc.get("name").and_then(Value::as_str).filter(|said| *said != name) {
+        report
+            .error("provider-name", "name", format!("this is providers/{name}.yaml, so the name stays `{name}`, not `{said}`"))
+            .hint("to rename a provider, create the new one and remove this one");
     }
     report
 }
@@ -808,11 +819,7 @@ pub fn needs(doc: &Value) -> Vec<Need> {
                         name,
                         at,
                         role: Role::Call,
-                        scopes: vec![Scope {
-                            methods: call.methods,
-                            host: call.host,
-                            path: call.path,
-                        }],
+                        scopes: call.scopes(),
                     });
                 }
             }
@@ -962,8 +969,6 @@ credentials:
         let head = "version: 1\nkind: Credentials\ncredentials:\n";
         for (body, path, code) in [
             ("  Bad: {scopes: [GET https://a.org/x]}", "credentials.Bad", "bad-name"),
-            ("  a: {}", "credentials.a.scopes", "no-scopes"),
-            ("  a: {env: KEY}", "credentials.a.scopes", "no-scopes"),
             ("  a: {scopes: [GET https://a.org/x*]}", "credentials.a.scopes[0]", "bad-scope"),
             ("  a: {scopes: [https://a.org/x]}", "credentials.a.scopes[0]", "scope-broad"),
             ("  a: {scopes: [GET https://a.org/x], env: K, provider: gh}", "credentials.a", "two-sources"),
@@ -986,6 +991,18 @@ credentials:
         let found = finding("version: 1\nkind: Profile\ncredentials: {}");
         assert!(found.contains(&("kind".to_owned(), "unknown-kind")), "{found:?}");
         assert!(finding("version: 2\nkind: Credentials").contains(&("version".to_owned(), "bad-version")));
+    }
+
+    #[test]
+    fn a_credential_without_scopes_is_a_warning_and_not_an_error() {
+        for body in ["  a: {}", "  a: {env: KEY}", "  a: {command: [x]}"] {
+            let report = check_grants(&yaml(&format!("version: 1\nkind: Credentials\ncredentials:\n{body}")));
+            assert!(!report.has_errors(), "{body}: {report:?}");
+            assert_eq!((report.items[0].code, report.items[0].path.as_str()), ("no-scopes", "credentials.a.scopes"), "{body}");
+        }
+        // A provider brings its own scopes, so there is nothing to say about the file alone.
+        let report = check_grants(&yaml("version: 1\nkind: Credentials\ncredentials:\n  a: {provider: gh}"));
+        assert!(report.items.is_empty(), "{report:?}");
     }
 
     #[test]
@@ -1013,6 +1030,20 @@ credentials:
         assert!(check_provider(&yaml(&good.replace("ttl: 5m", "maxTtl: soon"))).has_errors());
         assert_eq!(fill("--hostname={hostname}", &[("hostname".to_owned(), "a.org".to_owned())].into()).unwrap(), "--hostname=a.org");
         assert!(fill("{missing}", &BTreeMap::new()).is_err());
+    }
+
+    #[test]
+    fn a_provider_file_keeps_the_name_of_its_file() {
+        let text = provider_skeleton("acme");
+        assert!(check_provider_name("acme", &yaml(&text)).items.is_empty());
+        let report = check_provider_name("acme", &yaml(&text.replace("name: acme", "name: other")));
+        let found: Vec<_> = report.items.iter().map(|d| (d.severity, d.path.as_str(), d.code)).collect();
+        assert_eq!(found, [(Severity::Error, "name", "provider-name")]);
+        let said = report.items[0].text();
+        assert!(said.contains("providers/acme.yaml") && said.contains("not `other`") && said.contains("create the new one"), "{said}");
+        // What is no name at all is for `check_provider` to say.
+        assert!(check_provider_name("acme", &yaml("version: 1\nkind: CredentialProvider\nname: [a]\n")).items.is_empty());
+        assert!(check_provider_name("acme", &yaml("version: 1\nkind: CredentialProvider\n")).items.is_empty());
     }
 
     #[test]
@@ -1098,6 +1129,10 @@ network:
         assert_eq!(found[1].scopes[0].text(), "POST https://api.anthropic.com/v1/messages");
         assert_eq!(found[2].scopes[0].text(), "https://a.org/**");
         assert!(needs(&yaml("mode: rules\nrules: [{call: GET https://a.org/x, as: A, credential: k}]"))[0].name == "k");
+        let listed = needs(&yaml("mode: rules\nrules: [{call: [GET https://a.org/x, POST https://a.org/y/**], as: A, credential: k}]"));
+        assert_eq!(listed.len(), 1, "one rule is one need, whatever the number of its addresses");
+        assert_eq!(listed[0].scopes.iter().map(Scope::text).collect::<Vec<_>>(), ["GET https://a.org/x", "POST https://a.org/y/**"]);
+        assert!(needs(&yaml("mode: rules\nrules: [{call: [GET https://a.org/x, GET https://b.org/x], as: A, credential: k}]")).is_empty(), "a call that is wrong has nothing to check");
         assert!(needs(&yaml("version: 1")).is_empty());
     }
 }

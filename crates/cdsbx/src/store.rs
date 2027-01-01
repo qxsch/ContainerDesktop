@@ -724,6 +724,7 @@ impl Host {
         }
         let config = &record.info.config;
         config.check_grants()?;
+        crate::credentials::inventory::ensure_usable(&config.network, &self.credentials())?;
         for m in &config.mounts {
             ensure!(local_dir(&m.host)? == m.host, "mount source changed");
         }

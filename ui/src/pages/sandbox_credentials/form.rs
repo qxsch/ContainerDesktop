@@ -703,7 +703,11 @@ pub fn dialog(p: Page, initial: Form) -> impl IntoView {
                             <span class="field-label">"Where it may be sent"</span>
                             {scope_rows(form)}
                             <p class="field-hint">
-                                {move || if via.get() == Via::Provider { "Optional for a provider, which brings its own. " } else { "Required: a secret is only ever sent where a scope says. " }}
+                                {move || if via.get() == Via::Provider {
+                                    "Optional: a provider brings its own. Scopes you list here replace them. "
+                                } else {
+                                    "Optional: with none, the secret may be sent to any address with any method. List scopes to limit it; a call that uses the credential must stay inside them. "
+                                }}
                                 "Pick the methods that may be used; with none picked every method is allowed. In the path "<code>"*"</code>" is one segment and "<code>"**"</code>" everything below."
                             </p>
                         </div>
@@ -748,11 +752,15 @@ mod tests {
     }
 
     #[test]
-    fn a_credential_in_the_store_needs_scopes_and_says_so() {
+    fn a_credential_without_scopes_may_go_anywhere_and_says_so() {
         let mut form = Form { name: "team".into(), ..Form::default() };
-        let all = errors(&form);
+        assert!(errors(&form).is_empty(), "no scopes is allowed: {:?}", errors(&form));
+        let all = form.issues();
         assert_eq!(all.len(), 1, "{all:?}");
-        assert!(all[0].starts_with("scopes: say where `team` may be sent"), "{all:?}");
+        assert!(
+            !all[0].error && all[0].text.starts_with("scopes: `team` names no scopes, so its secret may be sent to any address, with any method"),
+            "{all:?}"
+        );
         form.scopes.push("GET https://api.example.org/**".into());
         assert!(form.issues().is_empty(), "{:?}", form.issues());
         assert_eq!(form.body(), "scopes:\n- GET https://api.example.org/**\n");
@@ -919,7 +927,8 @@ credentials:
         form.name = "team".into();
         form.scopes.push("  ".into());
         assert!(form.grant().scopes.is_empty(), "a row nobody wrote in is left out");
-        assert!(errors(&form)[0].starts_with("scopes: say where"), "{:?}", errors(&form));
+        assert!(errors(&form).is_empty(), "rows that are empty leave the secret free to go anywhere: {:?}", errors(&form));
+        assert!(form.issues()[0].text.starts_with("scopes: `team` names no scopes"), "{:?}", form.issues());
         assert_eq!(scope_problem(""), None);
         assert!(scope_problem("GET").unwrap().contains("a scope is"));
         form.scopes[0] = "GET ".into();

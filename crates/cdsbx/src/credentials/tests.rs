@@ -415,7 +415,7 @@ fn a_check_names_what_this_host_lacks() {
     let dir = tempfile::tempdir().unwrap();
     file(
         dir.path(),
-        "  narrow:\n    env: SET\n    scopes: ['GET https://api.example.org/v1/**']\n  split:\n    env: SET\n    scopes: ['GET https://api.example.org/v1/**', 'POST https://api.example.org/v1/**']\n  stored:\n    scopes: ['https://api.example.org/**']\n  tool:\n    command: [cdsbx-test-no-such-program]\n    scopes: ['https://api.example.org/**']\n  old:\n    scopes: ['https://api.example.org/**']\n    expires: 2033-01-01\n  fresh:\n    scopes: ['https://api.example.org/**']\n    expires: 2099-01-01\n",
+        "  narrow:\n    env: SET\n    scopes: ['GET https://api.example.org/v1/**']\n  open:\n    env: SET\n  split:\n    env: SET\n    scopes: ['GET https://api.example.org/v1/**', 'POST https://api.example.org/v1/**']\n  stored:\n    scopes: ['https://api.example.org/**']\n  tool:\n    command: [cdsbx-test-no-such-program]\n    scopes: ['https://api.example.org/**']\n  old:\n    scopes: ['https://api.example.org/**']\n    expires: 2033-01-01\n  fresh:\n    scopes: ['https://api.example.org/**']\n    expires: 2099-01-01\n",
     );
     let (book, fake) = book(Some(dir.path()));
     fake.env.lock().unwrap().insert("SET".into(), "s".into());
@@ -429,11 +429,13 @@ fn a_check_names_what_this_host_lacks() {
     assert!(check("narrow", "GET https://api.example.org/v1/models").items.is_empty());
     let scope = check("narrow", "POST https://api.example.org/v1/models");
     assert_eq!(codes(&scope), ["credential-scope"]);
-    assert_eq!(scope.items[0].severity, Severity::Warning);
+    assert_eq!(scope.items[0].severity, Severity::Error);
     assert!(scope.items[0].message.contains("POST https://api.example.org/v1/models"), "{:?}", scope.items[0]);
     // Several wildcards under one scope are judged by what they can match, not by their text.
     assert!(check("narrow", "GET https://api.example.org/v1/*/items/**").items.is_empty());
     assert_eq!(codes(&check("narrow", "GET https://api.example.org/**")), ["credential-scope"]);
+    // A credential that names no scopes may be used for any address and method.
+    assert!(check("open", "DELETE https://anywhere.example.org/x").items.is_empty());
     // Scopes that each name one method together allow a call that names both, and a refusal names only what fails.
     assert!(check("split", "GET|POST https://api.example.org/v1/models").items.is_empty());
     let partly = check("split", "GET|POST|DELETE https://api.example.org/v1/models");
@@ -457,6 +459,41 @@ fn a_check_names_what_this_host_lacks() {
     twice.extend(calling("stored", "GET https://api.example.org/b"));
     fake.forget("stored").unwrap();
     assert_eq!(codes(&inventory::check(&twice, &book)), ["credential-secret-missing"]);
+}
+
+#[test]
+fn rules_must_stay_inside_the_scopes_of_their_credential_before_a_sandbox_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    file(
+        dir.path(),
+        "  narrow:\n    env: SET\n    scopes: ['GET https://api.example.org/v1/**']\n  open:\n    env: SET\n  stored:\n    scopes: ['https://api.example.org/**']\n",
+    );
+    let (book, fake) = book(Some(dir.path()));
+    let calling = |credential: &str, call: &str| {
+        format!("mode: rules\nrules:\n  - {{call: {call}, as: API, credential: {credential}}}\n")
+    };
+    let ensure = |text: String| inventory::ensure_usable(&policy(&text), &book);
+
+    ensure(calling("narrow", "'GET https://api.example.org/v1/models'")).unwrap();
+    ensure(calling("narrow", "['GET https://api.example.org/v1/models', 'GET https://api.example.org/v1/keys/*']")).unwrap();
+    // No scopes: any address and method, in a list as well.
+    ensure(calling("open", "['DELETE https://api.example.org/x', 'POST https://api.example.org/y']")).unwrap();
+    // A secret that is not stored yet can be stored after the start, so it does not stop one.
+    ensure(calling("stored", "'GET https://api.example.org/x'")).unwrap();
+    assert!(!fake.has_stored("stored").unwrap());
+
+    // One address outside the scopes is enough, and only that one is named.
+    let list = "['GET https://api.example.org/v1/models', 'POST https://api.example.org/v1/models']";
+    let refused = ensure(calling("narrow", list)).unwrap_err().to_string();
+    assert!(refused.contains("does not allow POST https://api.example.org/v1/models"), "{refused}");
+    assert!(!refused.contains("GET"), "{refused}");
+    let unknown = ensure(calling("nobody", "'GET https://api.example.org/x'")).unwrap_err().to_string();
+    assert!(unknown.contains("no credential is named `nobody`"), "{unknown}");
+
+    // The definitions are enough to tell: no secret is read and no program is run.
+    let needs = inventory::needs_of(&policy(&calling("narrow", list)));
+    assert_eq!(codes(&inventory::check_rules(&needs, &book)), ["credential-scope"]);
+    assert_eq!(fake.fetches(), 0);
 }
 
 #[test]
@@ -526,7 +563,10 @@ fn providers_are_created_changed_and_removed_through_the_book() {
     assert!(book.registry().providers.contains_key("acme"), "what was written is read at once");
     assert_eq!(book.provider_text("acme").unwrap(), text);
     assert_eq!(Book::provider_named(&text).unwrap(), "acme");
-    assert!(Book::check_provider_text("a: [").has_errors());
+    assert!(Book::check_provider_text("acme", "a: [").has_errors());
+    let renamed = Book::check_provider_text("acme", &text.replace("name: acme", "name: other"));
+    assert!(renamed.items.iter().any(|d| d.code == "provider-name" && d.path == "name"), "{renamed:?}");
+    assert!(Book::check_provider_text("other", &text).has_errors(), "the file of another provider keeps its own name");
 
     file(dir.path(), "  uses-acme:\n    provider: acme\n  github-too:\n    provider: gh\n    scopes: ['GET https://api.github.com/**']\n");
     assert!(book.summary("uses-acme").is_some_and(|s| s.state != State::Invalid), "the provider gives it scopes and a program");

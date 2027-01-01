@@ -95,9 +95,9 @@ impl Book {
         self.folder().is_ok_and(|root| registry::has_provider_file(root, name))
     }
 
-    /// Check the text of a provider file.
-    pub fn check_provider_text(text: &str) -> Report {
-        registry::check_provider_text(text)
+    /// Check the text of the file `providers/NAME.yaml`: what a provider file asks for, and that it says `name: NAME`.
+    pub fn check_provider_text(name: &str, text: &str) -> Report {
+        registry::check_provider_text(name, text)
     }
 
     /// The `name:` that the text of a provider gives itself, which is also the name of its file.

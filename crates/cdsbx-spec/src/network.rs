@@ -7,7 +7,7 @@
 use crate::credential;
 use crate::diag::{closest, Diagnostic, Report, Severity};
 use crate::pathpat::Pattern;
-use crate::scope::{check_host, parse_methods};
+use crate::scope::{check_host, parse_methods, Scope};
 use crate::target::{self, Target, ANY, TARGET_KEYS};
 use serde_yaml::{Mapping, Value};
 use std::collections::BTreeMap;
@@ -163,22 +163,59 @@ pub fn desugar(rule: &Mapping, at: &str) -> Result<Mapping, Diagnostic> {
     Ok(long)
 }
 
-/// One `call:` rule, read.
+/// One address a call may reach: some methods on an exact host, at a path pattern, on port 443.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Call {
-    pub name: String,
+pub struct Address {
     pub methods: Vec<String>,
     pub host: String,
     pub path: Pattern,
+}
+
+impl Address {
+    /// As the scope of a credential, to ask whether the credential allows it.
+    pub fn scope(&self) -> Scope {
+        Scope {
+            methods: self.methods.clone(),
+            host: self.host.clone(),
+            path: self.path.clone(),
+        }
+    }
+
+    /// The `METHODS https://HOST/PATH` line that says it.
+    pub fn text(&self) -> String {
+        self.scope().text()
+    }
+}
+
+/// One `call:` rule, read: the addresses it names, and what they share.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Call {
+    pub name: String,
+    /// One or more, all on one host.
+    pub addresses: Vec<Address>,
     pub credential: Option<String>,
-    /// The query parameters the sandbox may add.
+    /// The query parameters the sandbox may add to any of the addresses.
     pub query: Vec<String>,
-    /// Plain headers the host adds.
+    /// Plain headers the host adds to requests to any of the addresses.
     pub send: BTreeMap<String, String>,
+}
+
+impl Call {
+    /// The one host the addresses share.
+    pub fn host(&self) -> &str {
+        self.addresses.first().map_or("", |a| a.host.as_str())
+    }
+
+    /// What the call asks of its credential: one scope for each address.
+    pub fn scopes(&self) -> Vec<Scope> {
+        self.addresses.iter().map(Address::scope).collect()
+    }
 }
 
 /// The keys of a call rule.
 pub const CALL_KEYS: [&str; 5] = ["call", "as", "credential", "query", "send"];
+/// The most addresses that one call names.
+pub const MAX_ADDRESSES: usize = 32;
 /// The most query parameters and headers that one call names.
 pub const MAX_QUERY: usize = 16;
 pub const MAX_SEND: usize = 8;
@@ -188,11 +225,11 @@ pub const CALL_CONFLICT_HINT: &str = "calls that share a name share a host and a
 /// Why `call` cannot have the name of `first`, a call that came before it: calls that share a name are one service, so
 /// they share a host and a credential.
 pub fn call_conflict(first: &Call, call: &Call) -> Option<String> {
-    (first.host != call.host || first.credential != call.credential).then(|| {
+    (first.host() != call.host() || first.credential != call.credential).then(|| {
         format!(
             "`{}` already names calls to {} with {}",
             call.name,
-            first.host,
+            first.host(),
             first.credential.as_deref().map_or("no credential".to_owned(), |c| format!("credential `{c}`")),
         )
     })
@@ -201,6 +238,29 @@ pub fn call_conflict(first: &Call, call: &Call) -> Option<String> {
 fn hinted(mut d: Diagnostic, hint: &str) -> Diagnostic {
     d.hint(hint);
     d
+}
+
+/// Read one `METHODS https://HOST/PATH` address of a call, written at `at`. The error says what to write instead.
+pub fn parse_address(text: &str, at: &str) -> Result<Address, Diagnostic> {
+    let fail = |message: String| Diagnostic::new(Severity::Error, "bad-call", at, message);
+    let (method_text, url) = text
+        .trim()
+        .split_once(char::is_whitespace)
+        .map(|(m, u)| (m.trim(), u.trim()))
+        .ok_or_else(|| fail("write the method and the URL: `call: GET|POST https://api.example.org/v1/**`".into()))?;
+    let methods = parse_methods(method_text).map_err(&fail)?;
+    let rest = url.strip_prefix("https://").ok_or_else(|| fail("a call is an https:// URL".into()))?;
+    let (host, path) = rest.find('/').map_or((rest, "/"), |i| (&rest[..i], &rest[i..]));
+    if host.contains('*') {
+        return Err(fail("a call names one exact host; only the path takes `*` and `**`".into()));
+    }
+    check_host(host).map_err(&fail)?;
+    let path = Pattern::parse(path).map_err(&fail)?;
+    Ok(Address {
+        methods,
+        host: host.to_owned(),
+        path,
+    })
 }
 
 /// Read a `call:` rule. The error says what to write instead.
@@ -221,25 +281,45 @@ pub fn parse_call(rule: &Mapping, at: &str) -> Result<Call, Diagnostic> {
             ));
         }
     }
-    let text = rule
-        .get("call")
-        .and_then(Value::as_str)
-        .ok_or_else(|| fail(here.clone(), "write the request as `call: GET https://api.example.org/v1/**`".into()))?;
-    let (method_text, url) = text
-        .trim()
-        .split_once(char::is_whitespace)
-        .map(|(m, u)| (m.trim(), u.trim()))
-        .ok_or_else(|| fail(here.clone(), "write the method and the URL: `call: GET|POST https://api.example.org/v1/**`".into()))?;
-    let methods = parse_methods(method_text).map_err(|m| fail(here.clone(), m))?;
-    let rest = url
-        .strip_prefix("https://")
-        .ok_or_else(|| fail(here.clone(), "a call is an https:// URL".into()))?;
-    let (host, path) = rest.find('/').map_or((rest, "/"), |i| (&rest[..i], &rest[i..]));
-    if host.contains('*') {
-        return Err(fail(here, "a call names one exact host; only the path takes `*` and `**`".into()));
+    let entries: Vec<(String, &str)> = match rule.get("call") {
+        Some(Value::String(text)) => vec![(here.clone(), text.as_str())],
+        Some(Value::Sequence(items)) => {
+            if items.is_empty() || items.len() > MAX_ADDRESSES {
+                return Err(fail(here, format!("a call names 1 to {MAX_ADDRESSES} addresses")));
+            }
+            let mut entries = Vec::with_capacity(items.len());
+            for (i, item) in items.iter().enumerate() {
+                let path = format!("{here}[{i}]");
+                let text = item
+                    .as_str()
+                    .ok_or_else(|| fail(path.clone(), "an address is text: `GET|POST https://api.example.org/v1/**`".into()))?;
+                entries.push((path, text));
+            }
+            entries
+        }
+        _ => {
+            return Err(fail(
+                here,
+                "write the request as `call: GET https://api.example.org/v1/**`, or several as a list".into(),
+            ))
+        }
+    };
+    let mut addresses: Vec<Address> = Vec::with_capacity(entries.len());
+    for (path, text) in &entries {
+        let address = parse_address(text, path)?;
+        if let Some(first) = addresses.first().filter(|first| first.host != address.host) {
+            return Err(hinted(
+                Diagnostic::new(
+                    Severity::Error,
+                    "call-host",
+                    path.clone(),
+                    format!("a call has one host: this one is {}, the first is {}", address.host, first.host),
+                ),
+                "write a second call for the other host; the sandbox gets one base URL, CDSBX_NAME_BASE, for each call",
+            ));
+        }
+        addresses.push(address);
     }
-    check_host(host).map_err(|m| fail(here.clone(), m))?;
-    let path = Pattern::parse(path).map_err(|m| fail(here.clone(), m))?;
     let name = rule
         .get("as")
         .and_then(Value::as_str)
@@ -302,30 +382,29 @@ pub fn parse_call(rule: &Mapping, at: &str) -> Result<Call, Diagnostic> {
     }
     Ok(Call {
         name: name.to_owned(),
-        methods,
-        host: host.to_owned(),
-        path,
+        addresses,
         credential,
         query,
         send,
     })
 }
 
-/// The calls that share a name, as the one service the engine runs.
+/// The calls that share a name, as the one service the engine runs: each address of each call is an operation.
 fn service(calls: &[Call]) -> Mapping {
     let first = &calls[0];
     let mut service = Mapping::new();
     service.insert("name".into(), first.name.clone().into());
-    service.insert("domain".into(), first.host.clone().into());
+    service.insert("domain".into(), first.host().into());
     if let Some(credential) = &first.credential {
         service.insert("credential".into(), credential.clone().into());
     }
     let operations = calls
         .iter()
-        .map(|call| {
+        .flat_map(|call| call.addresses.iter().map(move |address| (call, address)))
+        .map(|(call, address)| {
             let mut op = Mapping::new();
-            op.insert("methods".into(), Value::Sequence(call.methods.iter().map(|m| m.clone().into()).collect()));
-            op.insert("path".into(), call.path.as_str().into());
+            op.insert("methods".into(), Value::Sequence(address.methods.iter().map(|m| m.clone().into()).collect()));
+            op.insert("path".into(), address.path.as_str().into());
             if !call.query.is_empty() {
                 op.insert("query".into(), Value::Sequence(call.query.iter().map(|q| q.clone().into()).collect()));
             }
@@ -595,6 +674,11 @@ mod tests {
             ("mode: rules\nrules: [{call: GET https://a.org/x, as: M, send: {Accept: [a]}}]", "bad-call", "header value is text"),
             ("mode: rules\nrules: [{call: GET https://a.org/x, as: M},{call: GET https://b.org/x, as: M}]", "call-conflict", "share a host"),
             ("mode: rules\nrules: [{call: GET https://a.org/x, as: M, credential: a},{call: GET https://a.org/y, as: M}]", "call-conflict", "credential `a`"),
+            ("mode: rules\nrules: [{call: [GET https://a.org/x, GET https://b.org/x], as: M}]", "call-host", "one host"),
+            ("mode: rules\nrules: [{call: [], as: M}]", "bad-call", "1 to 32 addresses"),
+            ("mode: rules\nrules: [{call: [GET https://a.org/x, 5], as: M}]", "bad-call", "an address is text"),
+            ("mode: rules\nrules: [{call: {a: b}, as: M}]", "bad-call", "or several as a list"),
+            ("mode: rules\nrules: [{call: [GET https://a.org/x, TRACE https://a.org/y], as: M}]", "bad-call", "not a method"),
             ("mode: rules\nrules: [{allow: https://a.org, inspect: true, inject: {bearer: work}}]", "bad-inject", "name a credential"),
             ("mode: rules\nrules: [{allow: https://a.org, inspect: true, inject: {header: Authorization, credential: work}}]", "bad-inject", "`header` is gone"),
             ("mode: rules\nrules: [{allow: https://a.org, inspect: true, inject: {credential: Work}}]", "bad-inject", "not a credential name"),
@@ -645,8 +729,47 @@ mod tests {
     fn a_call_reads_into_its_parts() {
         let rule: Mapping = serde_yaml::from_str("{call: 'post|get https://api.example.org', as: M, query: page, credential: k}").unwrap();
         let call = parse_call(&rule, "r").unwrap();
-        assert_eq!((call.methods.as_slice(), call.host.as_str(), call.path.as_str()), (&["GET".to_owned(), "POST".to_owned()][..], "api.example.org", "/"));
+        let [address] = call.addresses.as_slice() else { panic!("one address: {call:?}") };
+        assert_eq!(
+            (address.methods.as_slice(), address.host.as_str(), address.path.as_str()),
+            (&["GET".to_owned(), "POST".to_owned()][..], "api.example.org", "/")
+        );
+        assert_eq!(address.text(), "GET|POST https://api.example.org/");
         assert_eq!((call.query, call.credential.as_deref()), (vec!["page".to_owned()], Some("k")));
+    }
+
+    #[test]
+    fn a_call_names_one_address_or_a_list_of_them() {
+        let (value, report) = canonical(
+            "mode: rules\nrules:\n  - call:\n      - GET|POST https://api.github.com/repos/*/*/issues/**\n      - GET https://api.github.com/user\n    as: GITHUB\n    credential: github\n    query: [page]\n    send: {Accept: application/vnd.github+json}",
+        );
+        assert!(report.items.is_empty(), "{report:?}");
+        let expected: Value = serde_yaml::from_str(
+            "{mode: services, services: [{name: GITHUB, domain: api.github.com, credential: github, operations: [
+                {methods: [GET, POST], path: '/repos/*/*/issues/**', query: [page], send: {Accept: application/vnd.github+json}},
+                {methods: [GET], path: /user, query: [page], send: {Accept: application/vnd.github+json}}]}]}",
+        )
+        .unwrap();
+        assert_eq!(value, expected);
+        // A list of one is the address alone, and a list is the same as one rule for each address.
+        same("mode: rules\nrules: [{call: [GET https://a.org/x], as: M}]", "mode: rules\nrules: [{call: GET https://a.org/x, as: M}]");
+        same(
+            "mode: rules\nrules: [{call: [GET https://a.org/x, POST https://a.org/y], as: M, credential: k}]",
+            "mode: rules\nrules: [{call: GET https://a.org/x, as: M, credential: k}, {call: POST https://a.org/y, as: M, credential: k}]",
+        );
+    }
+
+    #[test]
+    fn a_mistake_in_a_list_points_at_its_entry() {
+        for (text, path) in [
+            ("mode: rules\nrules: [{call: [GET https://a.org/x, TRACE https://a.org/y], as: M}]", "network.rules[0].call[1]"),
+            ("mode: rules\nrules: [{call: [GET https://a.org/x, GET https://b.org/x], as: M}]", "network.rules[0].call[1]"),
+            ("mode: rules\nrules: [{call: [GET https://a.org/x, 5], as: M}]", "network.rules[0].call[1]"),
+            ("mode: rules\nrules: [{call: TRACE https://a.org/x, as: M}]", "network.rules[0].call"),
+        ] {
+            let (_, report) = canonical(text);
+            assert_eq!(report.items[0].path, path, "{text}");
+        }
     }
 
     #[test]

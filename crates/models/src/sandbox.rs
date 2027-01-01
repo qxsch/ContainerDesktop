@@ -619,7 +619,8 @@ pub struct CredentialItem {
     pub detail: String,
     #[serde(default)]
     pub auth: String,
-    /// The requests the credential may be used for, such as `GET https://api.github.com/**`.
+    /// The requests the credential may be used for, such as `GET https://api.github.com/**`. Empty with a `source`
+    /// means it may be used for any address and method; with no `source` the definition cannot be used at all.
     #[serde(default)]
     pub scopes: Vec<String>,
     /// The reminder date of a stored secret.

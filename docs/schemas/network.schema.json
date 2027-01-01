@@ -404,9 +404,22 @@
                 "type": "string"
               },
               "call": {
-                "description": "A request the host performs for the sandbox: `GET|POST https://api.example.org/v1/**`. In the path `*` is one segment and `**` everything below. The sandbox never sees the credential.",
-                "pattern": "^\\s*(?:[gG][eE][tT]|[pP][oO][sS][tT]|[pP][uU][tT]|[pP][aA][tT][cC][hH]|[dD][eE][lL][eE][tT][eE])(?:\\|(?:[gG][eE][tT]|[pP][oO][sS][tT]|[pP][uU][tT]|[pP][aA][tT][cC][hH]|[dD][eE][lL][eE][tT][eE]))*\\s+https://[a-z0-9.-]+(?:/[A-Za-z0-9._~:*/-]*)?\\s*$",
-                "type": "string"
+                "anyOf": [
+                  {
+                    "pattern": "^\\s*(?:[gG][eE][tT]|[pP][oO][sS][tT]|[pP][uU][tT]|[pP][aA][tT][cC][hH]|[dD][eE][lL][eE][tT][eE])(?:\\|(?:[gG][eE][tT]|[pP][oO][sS][tT]|[pP][uU][tT]|[pP][aA][tT][cC][hH]|[dD][eE][lL][eE][tT][eE]))*\\s+https://[a-z0-9.-]+(?:/[A-Za-z0-9._~:*/-]*)?\\s*$",
+                    "type": "string"
+                  },
+                  {
+                    "items": {
+                      "pattern": "^\\s*(?:[gG][eE][tT]|[pP][oO][sS][tT]|[pP][uU][tT]|[pP][aA][tT][cC][hH]|[dD][eE][lL][eE][tT][eE])(?:\\|(?:[gG][eE][tT]|[pP][oO][sS][tT]|[pP][uU][tT]|[pP][aA][tT][cC][hH]|[dD][eE][lL][eE][tT][eE]))*\\s+https://[a-z0-9.-]+(?:/[A-Za-z0-9._~:*/-]*)?\\s*$",
+                      "type": "string"
+                    },
+                    "maxItems": 32,
+                    "minItems": 1,
+                    "type": "array"
+                  }
+                ],
+                "description": "A request the host performs for the sandbox: `GET|POST https://api.example.org/v1/**`. In the path `*` is one segment and `**` everything below. The sandbox never sees the credential."
               },
               "content": {
                 "additionalProperties": false,

@@ -276,12 +276,9 @@ impl Demo {
         }
         let doc: serde_yaml::Value = serde_yaml::from_str(&text).map_err(|e| format!("not valid YAML: {e}"))?;
         let mut report = credential::check_provider(&doc);
+        report.extend(credential::check_provider_name(&name, &doc));
         if let Some(error) = report.first_error() {
             return Err(error.text());
-        }
-        let said = provider_named(&text)?;
-        if said != name {
-            return Err(format!("this is providers/{name}.yaml, so it says `name: {name}`, not `name: {said}`; to rename a provider, create the new one and remove this one"));
         }
         let exists = self.files.contains_key(&name);
         if create && exists {
@@ -536,7 +533,7 @@ mod tests {
         assert!(d.save_provider(None, starter.clone()).unwrap().is_empty(), "the starting point has nothing to say");
         assert!(d.save_provider(None, starter.clone()).unwrap_err().contains("exists already"));
         assert_eq!(d.provider_text("acme").unwrap(), starter);
-        assert!(d.save_provider(Some("acme".into()), starter.replace("name: acme", "name: other")).unwrap_err().contains("not `name: other`"));
+        assert!(d.save_provider(Some("acme".into()), starter.replace("name: acme", "name: other")).unwrap_err().contains("not `other`"));
         assert!(d.save_provider(Some("acme".into()), starter.replace("version: 1", "version: 9")).is_err());
         assert!(d.provider_text("nope").unwrap_err().contains("no provider is named"));
 
@@ -588,7 +585,10 @@ mod tests {
         assert!(d.define("wide", "{}", false).unwrap_err().contains("already defined"));
         assert!(d.define("Bad Name", "{}", false).is_err());
         assert!(d.define("odd", "{nope: 1}", false).is_err());
-        assert!(d.define("odd", "{}", false).unwrap_err().contains("scopes"), "a stored secret needs somewhere to go");
+        let open = d.define("odd", "{}", false).unwrap();
+        assert!(open.iter().any(|n| n.contains("names no scopes")), "a secret without scopes may go anywhere, and that is said: {open:?}");
+        assert!(row(&d, "odd").scopes.is_empty());
+        d.remove("odd", false).unwrap();
         d.define("wide", "{env: WIDE_TOKEN, scopes: ['GET https://api.example.org/**']}", true).unwrap();
         assert_eq!(row(&d, "wide").scopes, ["GET https://api.example.org/**"]);
         assert!(d.text.starts_with("# yaml-language-server: $schema="), "the schema line stays");

@@ -93,6 +93,7 @@ pub struct Resolved {
     pub name: String,
     pub origin: Origin,
     pub description: String,
+    /// Where the secret may go. Empty means anywhere, with any method: see [`cdsbx_spec::scope::permits`].
     pub scopes: Vec<Scope>,
     pub source: Sourced,
     pub auth: Auth,
@@ -325,11 +326,6 @@ impl Registry {
                 })
             }
         };
-        if scopes.is_empty() {
-            return Err(invalid(format!(
-                "it says nowhere it may be sent; add `scopes: [GET https://api.example.org/**]` to `{name}`"
-            )));
-        }
         if allow.is_empty() {
             allow = vec!["Authorization".into()];
         }
@@ -506,10 +502,15 @@ pub fn provider_text(root: &Path, name: &str) -> Result<String> {
     builtin_provider_text(name).with_context(|| format!("no provider is named `{name}`"))
 }
 
-/// Check the text of a provider file. Errors and warnings, each with where and what to write.
-pub fn check_provider_text(text: &str) -> Report {
+/// Check the text of the file `providers/NAME.yaml`: what a provider file asks for, and that it says `name: NAME`. Errors
+/// and warnings, each with where and what to write.
+pub fn check_provider_text(name: &str, text: &str) -> Report {
     match parse(text) {
-        Ok(doc) => credential::check_provider(&doc),
+        Ok(doc) => {
+            let mut report = credential::check_provider(&doc);
+            report.extend(credential::check_provider_name(name, &doc));
+            report
+        }
         Err(e) => {
             let mut report = Report::default();
             report.error("bad-yaml", "", e.to_string());
@@ -536,15 +537,10 @@ pub fn write_provider(root: &Path, name: &str, text: &str, create: bool) -> Resu
         "a provider file is larger than {} KiB",
         MAX_PROVIDER_FILE / 1024
     );
-    let mut report = check_provider_text(text);
+    let mut report = check_provider_text(name, text);
     if let Some(error) = report.first_error() {
         bail!("{}", error.text());
     }
-    let said = provider_named(text)?;
-    ensure!(
-        said == name,
-        "this is {PROVIDERS}/{name}.yaml, so it says `name: {name}`, not `name: {said}`; to rename a provider, create the new one and remove this one"
-    );
     let _lock = lock(root)?;
     let exists = path.is_file();
     ensure!(!(create && exists), "{PROVIDERS}/{name}.yaml exists already; edit it instead");
@@ -677,14 +673,26 @@ mod tests {
     }
 
     #[test]
-    fn a_credential_without_scopes_is_not_usable() {
+    fn a_credential_without_scopes_is_usable_and_may_go_anywhere() {
         let dir = temp();
+        fs::create_dir(dir.path().join(PROVIDERS)).unwrap();
         fs::write(
-            dir.path().join(FILE),
-            "version: 1\nkind: Credentials\ncredentials:\n  loose:\n    command: [x]\n    scopes: []\n",
+            dir.path().join(PROVIDERS).join("open.yaml"),
+            "version: 1\nkind: CredentialProvider\nname: open\ncommand: [open, token]\n",
         )
         .unwrap();
-        assert!(Registry::load(Some(dir.path())).broken.is_some());
+        fs::write(
+            dir.path().join(FILE),
+            "version: 1\nkind: Credentials\ncredentials:\n  loose:\n    command: [x]\n  stored: {}\n  fetched:\n    provider: open\n  github-own:\n    provider: gh\n",
+        )
+        .unwrap();
+        let registry = Registry::load(Some(dir.path()));
+        assert!(registry.broken.is_none(), "{:?}", registry.broken);
+        for name in ["loose", "stored", "fetched"] {
+            assert!(registry.resolve(name).unwrap().scopes.is_empty(), "{name} has no scopes, so it may go anywhere");
+        }
+        // A provider that names scopes still limits the credentials that do not say otherwise.
+        assert_eq!(registry.resolve("github-own").unwrap().scopes.len(), 2);
     }
 
     #[test]
@@ -740,7 +748,7 @@ mod tests {
 
         for (name, body, why) in [
             ("acme", text.replace("command: [my-tool, token]", "command: []"), "command"),
-            ("acme", text.replace("name: acme", "name: other"), "not `name: other`"),
+            ("acme", text.replace("name: acme", "name: other"), "not `other`"),
             ("acme", "a: [".to_owned(), "not valid YAML"),
             ("..", text.clone(), "not a credential name"),
             ("a/b", text.clone(), "not a credential name"),

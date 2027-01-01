@@ -8,6 +8,9 @@
 //!
 //! The host is an exact, lowercase name or `*.domain` for every subdomain at any depth, never the apex. The port is
 //! always 443. The path is a [`Pattern`].
+//!
+//! A credential that names no scopes may be sent to any address with any method. A credential that names some is a
+//! ceiling: the calls that use it must stay inside it ([`uncovered`] finds what does not).
 use crate::pathpat::Pattern;
 
 /// The methods a `call:` and a credential scope can name. `HEAD` and the rest are not forwarded.
@@ -168,10 +171,24 @@ impl Scope {
     }
 }
 
+/// Whether a credential with these scopes may be sent with a request. A credential that names no scopes may be sent
+/// anywhere, with any method.
+pub fn permits(scopes: &[Scope], method: &str, host: &str, path: &str) -> bool {
+    if scopes.is_empty() {
+        METHODS.contains(&method)
+    } else {
+        scopes.iter().any(|scope| scope.matches(method, host, path))
+    }
+}
+
 /// What a rule sends that no scope allows: the methods that none of the scopes covers for this host and path, or `None`
 /// when every method is covered. Each method is looked at alone, so `GET` and `POST` scopes together allow a `GET|POST`
-/// call. A path is compared with one scope at a time, so the answer can be a warning too many, never one too few.
+/// call. A path is compared with one scope at a time, so the answer can be a finding too many, never one too few. No
+/// scopes at all allow everything, so nothing is left over.
 pub fn uncovered(allowed: &[Scope], need: &Scope) -> Option<Scope> {
+    if allowed.is_empty() {
+        return None;
+    }
     let methods: Vec<String> = if need.methods.is_empty() {
         METHODS.iter().map(|m| (*m).to_owned()).collect()
     } else {
@@ -278,6 +295,18 @@ mod tests {
         assert!(scope("GET https://*.a.org/**").covers(&scope("GET https://*.b.a.org/x")));
         assert!(!scope("GET https://*.b.a.org/**").covers(&scope("GET https://*.a.org/x")));
         assert!(scope("https://a.org/**").covers(&scope("GET|POST|PUT|PATCH|DELETE https://a.org/x")));
+    }
+
+    #[test]
+    fn no_scopes_allow_any_address_and_method_but_only_the_ones_that_are_forwarded() {
+        for method in METHODS {
+            assert!(permits(&[], method, "any.example.org", "/any/path"), "{method}");
+        }
+        assert!(!permits(&[], "HEAD", "a.org", "/") && !permits(&[], "TRACE", "a.org", "/"));
+        assert_eq!(uncovered(&[], &scope("DELETE https://a.org/**")), None);
+        let one = [scope("GET https://a.org/x/**")];
+        assert!(permits(&one, "GET", "a.org", "/x/y") && !permits(&one, "GET", "a.org", "/y") && !permits(&one, "POST", "a.org", "/x/y"));
+        assert_eq!(uncovered(&one, &scope("GET|POST https://a.org/x/y")).map(|s| s.text()), Some("POST https://a.org/x/y".into()));
     }
 
     #[test]
