@@ -8,6 +8,7 @@ mod debug;
 mod files;
 mod gpu;
 mod host;
+mod identity;
 mod image_ops;
 mod insights;
 mod login;
@@ -269,6 +270,7 @@ fn cleanup(app: &AppHandle) {
     state.agent_terminals.lock().unwrap().clear();
     cd_engine::fs::clear_image_cache();
     state.manager.connections().save();
+    identity::shutdown(app);
     if let Some(engine) = state.manager.engine() {
         tauri::async_runtime::block_on(async {
             let _ = tokio::time::timeout(Duration::from_secs(4), cd_engine::fs::sweep_helpers(&engine, Duration::ZERO)).await;
@@ -342,6 +344,8 @@ pub fn run() {
             let emitter: Arc<dyn cd_engine::Emitter> = Arc::new(TauriEmitter(app.handle().clone()));
             tauri::async_runtime::spawn(manager.clone().run(emitter));
 
+            identity::setup(app.handle(), manager.clone());
+
             host::watch_backend(app.handle());
             host::autostart_backend();
 
@@ -366,6 +370,12 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            identity::identities_status,
+            identity::identity_applications,
+            identity::identity_create,
+            identity::identity_delete,
+            identity::identity_renew,
+            identity::identity_assign,
             registry::registry_action,
             automation::mcp_dashboard,
             automation::mcp_admin,

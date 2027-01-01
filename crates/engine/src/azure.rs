@@ -174,6 +174,23 @@ pub fn open_shell(install: bool) -> Result<()> {
     }
 }
 
+/// Runs a script with the PowerShell that has the Az module; `{"error": ...}` becomes an error.
+pub(crate) async fn run_az(script: &str, env: &[(&str, &str)], timeout: Duration) -> Result<Value> {
+    let known = az_shell().lock().unwrap().clone();
+    let shell = match known {
+        Some(s) => s,
+        None => {
+            contexts().await;
+            az_shell().lock().unwrap().clone().ok_or_else(|| anyhow!("the Az PowerShell module is not installed"))?
+        }
+    };
+    let v = run_ps(&shell, script, env, timeout).await?;
+    match v.get("error").and_then(Value::as_str) {
+        Some(err) => Err(anyhow!("{err}")),
+        None => Ok(v),
+    }
+}
+
 fn token_cache() -> &'static Mutex<HashMap<String, (String, u64)>> {
     static CACHE: OnceLock<Mutex<HashMap<String, (String, u64)>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -229,7 +246,7 @@ pub fn resource_group(id: &str) -> String {
         .unwrap_or_default()
 }
 
-fn encode_query(v: &str) -> String {
+pub(crate) fn encode_query(v: &str) -> String {
     v.bytes()
         .map(|b| match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),

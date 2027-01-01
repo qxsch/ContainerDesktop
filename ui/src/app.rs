@@ -121,6 +121,8 @@ pub fn App() -> impl IntoView {
             store.close_container_dialog();
         } else if store.azure_network.get_untracked().is_some() {
             store.azure_network.set(None);
+        } else if store.identity_add.get_untracked() {
+            store.identity_add.set(false);
         } else if store.network_create.get_untracked() {
             store.network_create.set(false);
         } else if store.network_detail.get_untracked().is_some() {
@@ -151,6 +153,7 @@ pub fn App() -> impl IntoView {
                     Page::Security => view! { <crate::pages::security::Security/> }.into_any(),
                     Page::Volumes => view! { <Volumes/> }.into_any(),
                     Page::Networks => view! { <Networks/> }.into_any(),
+                    Page::Identities => view! { <crate::pages::identities::Identities/> }.into_any(),
                     Page::Builds => view! { <Builds/> }.into_any(),
                     Page::Kubernetes => view! { <Kubernetes/> }.into_any(),
                     Page::Diagnostics => view! { <crate::pages::diagnostics::Diagnostics/> }.into_any(),
@@ -169,6 +172,7 @@ pub fn App() -> impl IntoView {
             <VolumeDrawer/>
             <VolumeDialogs/>
             <NetworkDialogs/>
+            <crate::pages::identities::IdentityDialogs/>
             <CreateDialogs/>
             <crate::pages::image_dialogs::ImageOpsHost/>
             <DeployDialog/>

@@ -408,6 +408,27 @@ pub async fn network_diagnose(source_id: &str, destination: &str, port: u16, pro
     })).await
 }
 
+// ----- managed identities -----
+
+pub async fn identities_status() -> Result<IdentitiesStatus, String> {
+    call("identities_status", &NoArgs {}).await
+}
+pub async fn identity_applications(context: &str, search: &str) -> Result<Vec<AzApplication>, String> {
+    call("identity_applications", &serde_json::json!({ "context": context, "search": search })).await
+}
+pub async fn identity_create(request: &NewIdentity) -> Result<Identity, String> {
+    call("identity_create", &serde_json::json!({ "request": request })).await
+}
+pub async fn identity_delete(id: &str, delete_app: bool) -> Result<(), String> {
+    call("identity_delete", &serde_json::json!({ "id": id, "delete_app": delete_app })).await
+}
+pub async fn identity_renew(id: &str) -> Result<(), String> {
+    call("identity_renew", &serde_json::json!({ "id": id })).await
+}
+pub async fn identity_assign(container: &str, identity: Option<&str>) -> Result<(), String> {
+    call("identity_assign", &serde_json::json!({ "container": container, "identity": identity })).await
+}
+
 // ----- Azure site-to-site -----
 
 pub async fn az_contexts() -> Result<AzContexts, String> {

@@ -262,6 +262,11 @@ pub fn init(store: Store) {
             store.soft_reload();
         }
     });
+    api::listen::<()>(events::IDENTITIES, move |_| {
+        if store.page.get_untracked() == Page::Identities {
+            store.soft_reload();
+        }
+    });
     api::listen::<(u32, PullProgress)>(events::PULL, |(id, progress)| route_pull(id, progress));
     api::listen::<(String, VolumeJob)>(events::VOLUME_JOB, move |(endpoint, job)| {
         if store.status.with_untracked(|s| s.connected && s.endpoint == endpoint) {
@@ -500,6 +505,15 @@ async fn refresh(store: Store, page: Page, force: bool) {
             }
             store.networks_loaded.set(true);
         }
+        Page::Identities => match api::identities_status().await {
+            Ok(status) => {
+                // Unchanged status keeps an open dropdown from being rebuilt.
+                if store.identities.with_untracked(|s| s.as_ref() != Some(&status)) {
+                    store.identities.set(Some(status));
+                }
+            }
+            Err(e) => store.toast(ToastKind::Bad, e),
+        },
         Page::Builds | Page::Settings => {
             if let Ok(b) = api::list_builders().await {
                 store.builders.set(Some(b));

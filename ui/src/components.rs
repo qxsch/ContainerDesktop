@@ -544,7 +544,7 @@ pub fn Sidebar() -> impl IntoView {
                 <div class="brand-text"><strong>"Container Desktop"</strong><span>"Local container workspace"</span></div>
             </div>
             <nav class="nav">
-                {nav_section(store, "Workspace", &[Page::Overview, Page::Containers, Page::Compose, Page::Images, Page::Security, Page::Volumes, Page::Networks], view! {
+                {nav_section(store, "Workspace", &[Page::Overview, Page::Containers, Page::Compose, Page::Images, Page::Security, Page::Volumes, Page::Networks, Page::Identities], view! {
                     {nav_item(store, Page::Overview, "dashboard", "Overview", None)}
                     {nav_item(store, Page::Containers, "box", "Containers", Some(running))}
                     {nav_item(store, Page::Compose, "stack", "Compose", Some(projects))}
@@ -552,6 +552,7 @@ pub fn Sidebar() -> impl IntoView {
                     {nav_item(store, Page::Security, "shield", "Security", Some(risky))}
                     {nav_item(store, Page::Volumes, "database", "Volumes", None)}
                     {nav_item(store, Page::Networks, "network", "Networks", None)}
+                    {nav_item(store, Page::Identities, "key", "Identities", None)}
                 })}
                 {nav_section(store, "Build", &[Page::Builds, Page::Kubernetes], view! {
                     {nav_item(store, Page::Builds, "hammer", "Builds & cache", None)}
