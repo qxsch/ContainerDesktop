@@ -46,6 +46,12 @@ jobs:
       - name: UI tests
         run: cargo test -p cd-ui --locked
 
+      - name: Managed identity endpoint (runs in the engine VM)
+        run: |
+          cargo test --locked -p cd-imds
+          rustup target add x86_64-unknown-linux-musl
+          cargo check --locked -p cd-imds --target x86_64-unknown-linux-musl
+
       - name: Check the UI (wasm)
         run: cargo check -p cd-ui --target wasm32-unknown-unknown --locked
 

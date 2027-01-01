@@ -30,6 +30,7 @@ pub enum Page {
     Security,
     Volumes,
     Networks,
+    Identities,
     Builds,
     Kubernetes,
     Diagnostics,
@@ -362,6 +363,8 @@ pub struct Store {
     /// The network whose topology dialog is open.
     pub network_topology: RwSignal<Option<String>>,
     pub network_create: RwSignal<bool>,
+    pub identities: RwSignal<Option<cd_models::IdentitiesStatus>>,
+    pub identity_add: RwSignal<bool>,
     pub container_create: RwSignal<Option<ContainerDialog>>,
     pub volume_create: RwSignal<Option<VolumeTarget>>,
     /// Only the current dialog's request can update its progress. Hidden jobs keep running.
@@ -431,6 +434,7 @@ impl Store {
             Some("security") => Page::Security,
             Some("volumes") => Page::Volumes,
             Some("networks") => Page::Networks,
+            Some("identities") => Page::Identities,
             Some("builds") => Page::Builds,
             Some("kubernetes") => Page::Kubernetes,
             Some("diagnostics") => Page::Diagnostics,
@@ -488,6 +492,8 @@ impl Store {
             network_detail: RwSignal::new(None),
             network_topology: RwSignal::new(None),
             network_create: RwSignal::new(false),
+            identities: RwSignal::new(None),
+            identity_add: RwSignal::new(false),
             container_create: RwSignal::new(None),
             volume_create: RwSignal::new(None),
             pull: RwSignal::new((0, None)),
@@ -531,6 +537,7 @@ impl Store {
             Page::Security => "security",
             Page::Volumes => "volumes",
             Page::Networks => "networks",
+            Page::Identities => "identities",
             Page::Builds => "builds",
             Page::Kubernetes => "kubernetes",
             Page::Diagnostics => "diagnostics",
@@ -735,6 +742,7 @@ impl Store {
         self.network_detail.set(None);
         self.network_topology.set(None);
         self.network_create.set(false);
+        self.identities.set(None);
         self.azure_network.set(None);
         self.compose_deploy.set(false);
         self.build_dialog.set(None);

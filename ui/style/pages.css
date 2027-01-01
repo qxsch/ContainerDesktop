@@ -443,6 +443,30 @@ button.card:hover {
 .scale .num { min-width: 20px; text-align: center; font-weight: 650; font-size: 12.5px; }
 .scale .btn.primary.sm { height: 24px; padding: 0 8px; }
 .card.flush { padding: 0; overflow: hidden; }
+.page > .card.flush { margin-bottom: 14px; }
+.ident-card > .card-head { padding: 14px 16px 12px; margin: 0; }
+.ident-endpoint { display: flex; align-items: center; gap: 12px; margin-bottom: 14px; }
+.ident-endpoint .names { flex: 1; }
+.ident-endpoint .names > span { white-space: normal; overflow-wrap: anywhere; }
+.ident-id { font-size: 12px; }
+.ident-sub { font-size: 11.5px; }
+.table td.ident-client { width: 100%; max-width: 0; }
+.ident-client .names > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.table td.ident-secret { white-space: nowrap; }
+.ident-problem { margin-top: 4px; }
+.ident-detail { margin-left: 8px; }
+.ident-select { min-width: 220px; }
+.ident-filters { display: flex; gap: 8px; margin-left: auto; }
+.ident-card .ident-filters .ident-app { width: 300px; }
+.ident-clear { display: flex; justify-content: center; margin-top: 10px; }
+.ident-search { display: flex; gap: 8px; }
+.ident-search .input { flex: 1; }
+.ident-apps { max-height: 260px; overflow-y: auto; margin-top: 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.ident-apps th { position: sticky; top: 0; background: var(--panel-2); }
+.ident-apps td { overflow-wrap: anywhere; }
+.ident-apps td:first-child { width: 1%; }
+.ident-apps input { display: block; accent-color: var(--accent); }
+.ident-apps td.mono { white-space: nowrap; font-size: 12px; }
 .compose-logs { height: min(620px, calc(100vh - 330px)); min-height: 360px; display: flex; flex-direction: column; }
 .compose-files { display: grid; gap: 12px; }
 .file-head { display: flex; align-items: center; gap: 10px; padding: 10px 12px 10px 16px; border-bottom: 1px solid var(--border); background: var(--panel-2); font-size: 12.5px; min-width: 0; }

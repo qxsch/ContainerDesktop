@@ -9,6 +9,7 @@ pub mod debug_shell;
 pub mod drawer;
 pub mod files;
 pub mod gpu;
+pub mod identities;
 pub mod image_dialogs;
 pub mod image_drawer;
 pub mod image_ops;

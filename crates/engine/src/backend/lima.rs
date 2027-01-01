@@ -456,7 +456,7 @@ async fn sync_guest(pkg: &Package) -> Result<()> {
             }
         }
         use std::os::unix::fs::PermissionsExt;
-        for name in [PROVISION, "cd-snapshot", "btrfs-progs.deb", "liblzo2-2.deb", "libreiserfscore0t64.deb"] {
+        for name in [PROVISION, "cd-snapshot", "cd-imds", "btrfs-progs.deb", "liblzo2-2.deb", "libreiserfscore0t64.deb"] {
             let dest = to.join(name);
             let wanted = std::fs::read(from.join(name)).map_err(|e| anyhow!("could not read the backend files: {e}. Reinstall Container Desktop."))?;
             if std::fs::read(&dest).ok().as_deref() != Some(wanted.as_slice()) {
