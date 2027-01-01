@@ -5,6 +5,8 @@ pub fn inner(name: &str) -> &'static str {
         "dashboard" => "<rect x='3.5' y='3.5' width='7.5' height='9.5' rx='2'/><rect x='13' y='3.5' width='7.5' height='5.5' rx='2'/><rect x='13' y='11' width='7.5' height='9.5' rx='2'/><rect x='3.5' y='15' width='7.5' height='5.5' rx='2'/>",
         "filter" => "<path d='M4 5h16l-6 7.5V19l-4-2v-4.5z'/>",
         "key" => "<path d='M13.5 13.6A6 6 0 1 1 10.4 10.5L18.5 2.4H21.6V5.5L18.9 8.2V10.4H16.7V12.6H14.5Z'/><circle cx='6.6' cy='17.4' r='1.7'/>",
+        // The shape of `key` turned a quarter clockwise, so that it points down: identities and credentials both are keys, and this one tells them apart.
+        "credential" => "<g transform='rotate(90 12 12)'><path d='M13.5 13.6A6 6 0 1 1 10.4 10.5L18.5 2.4H21.6V5.5L18.9 8.2V10.4H16.7V12.6H14.5Z'/><circle cx='6.6' cy='17.4' r='1.7'/></g>",
         "box" => "<path d='M12 3l8 4.5v9L12 21l-8-4.5v-9z'/><path d='M12 12l8-4.5M12 12v9M12 12L4 7.5'/>",
         "layers" => "<path d='M12 3l9 5-9 5-9-5z'/><path d='M3 12.5l9 5 9-5'/><path d='M3 16.5l9 5 9-5' opacity='.55'/>",
         "database" => "<ellipse cx='12' cy='5.5' rx='8' ry='3'/><path d='M4 5.5v6.5c0 1.7 3.6 3 8 3s8-1.3 8-3V5.5'/><path d='M4 12v6.5c0 1.7 3.6 3 8 3s8-1.3 8-3V12'/>",
@@ -73,7 +75,6 @@ pub fn inner(name: &str) -> &'static str {
         "zap" => "<path d='M13 3L5 13.5h6L10 21l8-10.5h-6z'/>",
         "more" => "<path d='M5.5 12h.01M12 12h.01M18.5 12h.01' stroke-width='3'/>",
         "pin" => "<path d='M9 3.5h6M10 3.5l-.5 6L6.5 13h11l-3-3.5-.5-6'/><path d='M12 13v7.5'/>",
-        "key" => "<circle cx='8' cy='15.5' r='3.5'/><path d='M10.6 13L20 3.5M16.5 7l3 3M13.5 10l2.2 2.2'/>",
         _ => "<circle cx='12' cy='12' r='8'/>",
     }
 }

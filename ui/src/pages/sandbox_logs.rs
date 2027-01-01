@@ -357,7 +357,7 @@ fn event_row(row: Row, cx: Ctx) -> impl IntoView {
             </div></td>
             <td><div class="nl-rule">
                 <span class="mono">{e.rule.clone().unwrap_or_default()}</span>
-                {e.credential.clone().map(|c| view! { <span class="nl-credential" title="The credential the host added to this request"><Icon name="key" size=11/>{c}</span> })}
+                {e.credential.clone().map(|c| view! { <span class="nl-credential" title="The credential the host added to this request"><Icon name="credential" size=11/>{c}</span> })}
             </div></td>
             <td><div class="names"><strong>{e.sandbox.clone()}</strong>{(!profile.is_empty()).then(|| view! { <span>{profile.clone()}</span> })}</div></td>
             <td class="faint num">{traffic}</td>

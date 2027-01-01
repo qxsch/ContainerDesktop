@@ -562,7 +562,7 @@ pub fn Sidebar() -> impl IntoView {
                     {nav_item(store, Page::Agents, "terminal", "Agents", None)}
                     {nav_item(store, Page::Sandboxes, "box", "Instances", None)}
                     {nav_item(store, Page::Profiles, "sliders", "Profiles", None)}
-                    {nav_item(store, Page::SandboxCredentials, "key", "Credentials", None)}
+                    {nav_item(store, Page::SandboxCredentials, "credential", "Credentials", None)}
                     {nav_item(store, Page::SandboxLogs, "list", "Logs", None)}
                 }))}
                 {nav_section(store, "System", &[Page::Diagnostics, Page::Mcp, Page::Resources, Page::Settings], view! {

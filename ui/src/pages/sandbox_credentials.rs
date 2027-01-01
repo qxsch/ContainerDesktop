@@ -253,7 +253,7 @@ fn row(p: Page, c: CredentialItem, today: String) -> impl IntoView {
     };
     let secret = stored.then(|| {
         let name = name.clone();
-        p.button("key", "Store the secret", move || p.secret.set(Some(name.clone())))
+        p.button("credential", "Store the secret", move || p.secret.set(Some(name.clone())))
     });
     let clear = (stored && c.state == "ready").then(|| {
         let name = name.clone();
@@ -299,7 +299,7 @@ fn row(p: Page, c: CredentialItem, today: String) -> impl IntoView {
     view! {
         <tr class="row">
             <td><div class="cell-main">
-                <Icon name="key" size=17/>
+                <Icon name="credential" size=17/>
                 <span class="names" title=sub.clone()><strong>{name}</strong><span>{sub.clone()}</span></span>
                 {builtin.then(|| view! { <span class="badge">"Built in"</span> })}
             </div></td>
@@ -802,11 +802,11 @@ pub fn SandboxCredentials() -> impl IntoView {
                 {move || {
                     if list.with(Option::is_none) {
                         return if p.error.get().is_empty() { skeleton_rows(4).into_any() } else {
-                            empty_state("key", "Credentials are not available", "Sandboxes need the full edition.").into_any()
+                            empty_state("credential", "Credentials are not available", "Sandboxes need the full edition.").into_any()
                         };
                     }
                     if all.with(Vec::is_empty) {
-                        return empty_state("key", "No credentials yet", "Add one, or name the built-in github credential in a rule.").into_any();
+                        return empty_state("credential", "No credentials yet", "Add one, or name the built-in github credential in a rule.").into_any();
                     }
                     if rows.with(Vec::is_empty) {
                         return empty_state("search", "No matches", "Try another search or filter.").into_any();
