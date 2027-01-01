@@ -6,12 +6,12 @@ use anyhow::{bail, ensure, Context, Result};
 use cdsbx::{
     credentials::{
         inventory::{self, Index},
-        Book, Origin, State, Summary,
+        registry, Book, Origin, State, Summary,
     },
     validate, Host,
 };
 use cdsbx_spec::{
-    credential::{Auth, Format, Grant},
+    credential::{command_summary, Auth, Format, Grant},
     Report, Severity,
 };
 use clap::{Args, Subcommand, ValueEnum};
@@ -102,6 +102,37 @@ pub enum Providers {
         #[arg(long)]
         json: bool,
     },
+    /// Write a new provider as providers/NAME.yaml. Your editor ($VISUAL or $EDITOR) opens a starting point, and the
+    /// file is checked before it is saved.
+    #[command(after_help = "\
+A provider runs a program that prints a secret, or a JSON document with a token and when it expires, and a credential
+that names it as its `provider:` gets the secret from it. The file is YAML:
+
+  version: 1
+  kind: CredentialProvider
+  name: my-tool
+  command: [my-tool, token]
+  scopes: ['GET https://api.example.org/**']
+
+Without an editor, give the file: `cdsbx provider new my-tool --file my-tool.yaml`, or `--file -` for standard input.")]
+    New {
+        /// The name credentials write after `provider:`: lowercase letters, digits and `-`. It is the name of the file.
+        name: String,
+        /// Take the provider from this file, or from standard input with `-`, instead of opening the editor.
+        #[arg(long, value_name = "FILE")]
+        file: Option<PathBuf>,
+    },
+    /// Change a provider in your editor, and check it before it is saved. A built-in provider opens as the file that
+    /// would take its place.
+    Edit {
+        name: String,
+        /// Take the provider from this file, or from standard input with `-`, instead of opening the editor.
+        #[arg(long, value_name = "FILE")]
+        file: Option<PathBuf>,
+    },
+    /// Take the file of a provider away, keeping it as NAME.yaml.bak. A built-in provider that the file replaced is in
+    /// use again.
+    Rm { name: String },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -213,10 +244,11 @@ fn state_name(state: State) -> &'static str {
     }
 }
 
-fn origin_name(origin: Origin) -> &'static str {
+/// Where a provider comes from: the program itself, or the file in `providers/` that defines it.
+fn provider_origin(name: &str, origin: Origin) -> String {
     match origin {
-        Origin::Builtin => "built in",
-        Origin::File => "credentials.yaml",
+        Origin::Builtin => "built in".to_owned(),
+        Origin::File => format!("{}/{name}.yaml", registry::PROVIDERS),
     }
 }
 
@@ -327,11 +359,19 @@ fn editor() -> Vec<String> {
     vec![if cfg!(windows) { "notepad" } else { "vi" }.to_owned()]
 }
 
-fn edit(book: &Book) -> Result<i32> {
-    let original = book.text()?;
+/// Edit `original` in the editor until it passes `check` and `save` takes it. `label` is how messages name the file,
+/// `file` what the editor opens. With `must_change`, leaving the text as it was saves nothing: it is a starting point.
+fn edit_text(
+    label: &str,
+    file: &str,
+    original: &str,
+    must_change: bool,
+    check: impl Fn(&str) -> Report,
+    save: impl Fn(&str) -> Result<Report>,
+) -> Result<i32> {
     let dir = tempfile::tempdir()?;
-    let path = dir.path().join("credentials.yaml");
-    fs::write(&path, &original)?;
+    let path = dir.path().join(file);
+    fs::write(&path, original)?;
     let command = editor();
     loop {
         let status = Command::new(&command[0])
@@ -342,28 +382,98 @@ fn edit(book: &Book) -> Result<i32> {
         ensure!(status.success(), "{} failed ({status})", command[0]);
         let text = fs::read_to_string(&path)?;
         if text == original {
-            println!("credentials.yaml is unchanged");
+            if must_change {
+                eprintln!("Nothing was saved: {label} is still the example");
+                return Ok(1);
+            }
+            println!("{label} is unchanged");
             return Ok(0);
         }
-        let report = Book::check_text(&text);
-        print_report("credentials.yaml", &report);
-        if report.has_errors() {
+        let report = check(&text);
+        print_report(label, &report);
+        let mut failed = report.has_errors();
+        if !failed {
+            match save(&text) {
+                Ok(saved) => {
+                    print_report(label, &saved);
+                    println!("Saved {label}");
+                    return Ok(0);
+                }
+                Err(e) => {
+                    eprintln!("{label}: {e:#}");
+                    failed = true;
+                }
+            }
+        }
+        if failed {
             if !io::stdin().is_terminal() {
-                bail!("not saved: credentials.yaml has errors");
+                bail!("not saved: {label} has errors");
             }
             eprint!("Edit again? [Y/n] ");
             io::stderr().flush()?;
             let mut answer = String::new();
             io::stdin().read_line(&mut answer)?;
             if answer.trim().to_ascii_lowercase().starts_with('n') {
-                bail!("not saved: credentials.yaml has errors");
+                bail!("not saved: {label} has errors");
             }
-            continue;
         }
-        book.save_text(&text)?;
-        println!("Saved credentials.yaml");
+    }
+}
+
+fn edit(book: &Book) -> Result<i32> {
+    let original = book.text()?;
+    edit_text(
+        registry::FILE,
+        registry::FILE,
+        &original,
+        false,
+        Book::check_text,
+        |text| book.save_text(text),
+    )
+}
+
+/// What a provider file says, read from a file or from standard input (`-`).
+fn read_provider_text(file: &Path) -> Result<String> {
+    // One byte more than a provider file may hold, so that a file that is too large is refused and not cut short.
+    let limit = 64 * 1024 + 1;
+    let mut text = String::new();
+    if file == Path::new("-") {
+        io::stdin().lock().take(limit).read_to_string(&mut text)?;
+    } else {
+        fs::File::open(file)
+            .with_context(|| format!("cannot read {}", file.display()))?
+            .take(limit)
+            .read_to_string(&mut text)
+            .with_context(|| format!("cannot read {}", file.display()))?;
+    }
+    Ok(text)
+}
+
+/// `provider new` and `provider edit`: the file of a provider, from a file or standard input, or in the editor.
+fn provider_file(book: &Book, name: &str, create: bool, file: Option<&Path>) -> Result<i32> {
+    let label = format!("{}/{name}.yaml", registry::PROVIDERS);
+    if let Some(file) = file {
+        let report = book.save_provider(name, &read_provider_text(file)?, create)?;
+        print_report(&label, &report);
+        println!("Saved {label}");
         return Ok(0);
     }
+    // Asked for before the editor opens, so a name that cannot be a file stops here.
+    cdsbx_spec::credential::check_name(name).map_err(anyhow::Error::msg)?;
+    let original = if create {
+        ensure!(!book.has_provider_file(name), "{label} exists already; `cdsbx provider edit {name}` changes it");
+        cdsbx_spec::credential::provider_skeleton(name)
+    } else {
+        book.provider_text(name)?
+    };
+    edit_text(
+        &label,
+        &format!("{name}.yaml"),
+        &original,
+        create,
+        Book::check_provider_text,
+        |text| book.save_provider(name, text, create),
+    )
 }
 
 fn list(host: &Host, book: &Book, json: bool) -> Result<i32> {
@@ -596,9 +706,10 @@ pub fn credential(action: Credentials) -> Result<i32> {
 
 pub fn provider(action: Providers) -> Result<i32> {
     let host = Host::local()?;
-    let listing = host.credentials().list();
+    let book = host.credentials();
     match action {
         Providers::Ls { json } => {
+            let listing = book.list();
             if json {
                 println!(
                     "{}",
@@ -613,9 +724,9 @@ pub fn provider(action: Providers) -> Result<i32> {
             for p in &listing.providers {
                 rows.push(vec![
                     p.name.clone(),
-                    p.command.join(" "),
+                    command_summary(&p.command),
                     if p.installed { "yes" } else { "no" }.into(),
-                    origin_name(p.origin).into(),
+                    provider_origin(&p.name, p.origin),
                 ]);
             }
             table(&rows);
@@ -625,20 +736,30 @@ pub fn provider(action: Providers) -> Result<i32> {
             Ok(0)
         }
         Providers::Show { name, json } => {
+            let listing = book.list();
             let Some(p) = listing.providers.iter().find(|p| p.name == name) else {
+                if let Some(problem) = listing.problems.get(&format!("{name}.yaml")) {
+                    bail!(
+                        "{}/{name}.yaml cannot be used: {problem}; `cdsbx provider edit {name}` fixes it",
+                        registry::PROVIDERS
+                    );
+                }
                 bail!("no provider is named `{name}`; `cdsbx provider ls` lists them");
             };
             if json {
                 println!("{}", serde_json::to_string_pretty(p)?);
                 return Ok(0);
             }
-            println!("{} ({})", p.name, origin_name(p.origin));
+            println!("{} ({})", p.name, provider_origin(&p.name, p.origin));
+            if p.replaces_builtin {
+                println!("  it takes the place of the built-in provider of that name; `cdsbx provider rm {name}` brings that one back");
+            }
             let mut rows: Vec<Vec<String>> = Vec::new();
             let mut row = |label: &str, value: String| rows.push(vec![format!("  {label}"), value]);
             if !p.description.is_empty() {
                 row("what", p.description.clone());
             }
-            row("runs", p.command.join(" "));
+            row("runs", command_summary(&p.command));
             row("installed", if p.installed { "yes".into() } else { "no".into() });
             row("prints", p.format.clone());
             row("auth", p.auth.clone());
@@ -653,6 +774,22 @@ pub fn provider(action: Providers) -> Result<i32> {
                 row("setup", setup.clone());
             }
             table(&rows);
+            Ok(0)
+        }
+        Providers::New { name, file } => provider_file(&book, &name, true, file.as_deref()),
+        Providers::Edit { name, file } => provider_file(&book, &name, false, file.as_deref()),
+        Providers::Rm { name } => {
+            let left = book.remove_provider(&name)?;
+            println!("Removed {}/{name}.yaml; it is kept as {name}.yaml.bak", registry::PROVIDERS);
+            if book.registry().providers.get(&name).is_some_and(|p| p.origin == Origin::Builtin) {
+                println!("The built-in provider `{name}` is in use again");
+            }
+            if !left.is_empty() {
+                eprintln!(
+                    "provider `{name}` is gone, so {} cannot get a secret until it is defined again",
+                    left.iter().map(|c| format!("`{c}`")).collect::<Vec<_>>().join(", ")
+                );
+            }
             Ok(0)
         }
     }

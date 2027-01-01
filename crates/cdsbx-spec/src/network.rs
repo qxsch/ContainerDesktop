@@ -182,6 +182,21 @@ pub const CALL_KEYS: [&str; 5] = ["call", "as", "credential", "query", "send"];
 /// The most query parameters and headers that one call names.
 pub const MAX_QUERY: usize = 16;
 pub const MAX_SEND: usize = 8;
+/// What to do about a [`call_conflict`].
+pub const CALL_CONFLICT_HINT: &str = "calls that share a name share a host and a credential; use another name";
+
+/// Why `call` cannot have the name of `first`, a call that came before it: calls that share a name are one service, so
+/// they share a host and a credential.
+pub fn call_conflict(first: &Call, call: &Call) -> Option<String> {
+    (first.host != call.host || first.credential != call.credential).then(|| {
+        format!(
+            "`{}` already names calls to {} with {}",
+            call.name,
+            first.host,
+            first.credential.as_deref().map_or("no credential".to_owned(), |c| format!("credential `{c}`")),
+        )
+    })
+}
 
 fn hinted(mut d: Diagnostic, hint: &str) -> Diagnostic {
     d.hint(hint);
@@ -476,17 +491,12 @@ pub fn canonicalize(value: &mut Value, at: &str) -> Report {
     let mut groups: Vec<Vec<Call>> = Vec::new();
     for (here, call) in calls {
         match groups.iter_mut().find(|g| g[0].name == call.name) {
-            Some(group) if group[0].host != call.host || group[0].credential != call.credential => {
-                report
-                    .error("call-conflict", &format!("{here}.as"), format!(
-                        "`{}` already names calls to {} with {}",
-                        call.name,
-                        group[0].host,
-                        group[0].credential.as_deref().map_or("no credential".to_owned(), |c| format!("credential `{c}`")),
-                    ))
-                    .hint("calls that share a name share a host and a credential; use another name");
-            }
-            Some(group) => group.push(call),
+            Some(group) => match call_conflict(&group[0], &call) {
+                Some(message) => {
+                    report.error("call-conflict", &format!("{here}.as"), message).hint(CALL_CONFLICT_HINT);
+                }
+                None => group.push(call),
+            },
             None => groups.push(vec![call]),
         }
     }

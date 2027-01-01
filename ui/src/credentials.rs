@@ -292,6 +292,164 @@ pub fn used_by(recipe: &crate::recipe::Recipe) -> Vec<String> {
     names
 }
 
+/// Whether a credential in this state needs something done before it works.
+pub fn needs_attention(state: &str) -> bool {
+    matches!(state, "missing" | "invalid" | "error")
+}
+
+/// A state in words; for a credential that cannot be had yet, what is missing.
+pub fn state_label(state: &str, source: &str) -> &'static str {
+    match (state, source) {
+        ("ready", _) => "Ready",
+        ("missing", "stored") => "No secret",
+        ("missing", "env") => "Not set",
+        ("missing", _) => "Not ready",
+        ("unchecked", _) => "Not checked",
+        ("invalid", _) => "Invalid",
+        ("error", _) => "Error",
+        _ => "Unknown",
+    }
+}
+
+pub fn state_class(state: &str) -> &'static str {
+    match state {
+        "ready" => "badge ok",
+        "missing" => "badge warn",
+        "invalid" | "error" => "badge bad",
+        _ => "badge",
+    }
+}
+
+/// A credential to choose from where a rule takes one, with what the host says about it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Pick {
+    pub name: String,
+    pub description: String,
+    /// `builtin` or `file`. `None` when nothing defines it yet, which is a name that a profile brought along.
+    pub origin: Option<String>,
+    /// The profile being edited names it already.
+    pub here: bool,
+    /// The other profiles and sandboxes that name it, such as `profile dev`.
+    pub used_by: Vec<String>,
+    /// `ready`, `missing`, … and the source of the secret, as the host lists it. `None` for a name nothing defines.
+    pub state: Option<(String, String)>,
+    /// What is wrong, or what to do about it.
+    pub note: Option<String>,
+    /// The requests it may be used for, such as `GET https://api.github.com/**`.
+    pub scopes: Vec<String>,
+    /// Whether its scopes allow everything that the rule sends. `None` when that is not known: the rule has no address
+    /// yet, or nothing defines the credential.
+    pub fits: Option<bool>,
+}
+
+impl Pick {
+    /// Whether the name, the description or a scope has the words of `query` in it.
+    pub fn matches(&self, query: &str) -> bool {
+        let query = query.trim().to_lowercase();
+        query.is_empty()
+            || [self.name.as_str(), self.description.as_str()]
+                .into_iter()
+                .chain(self.scopes.iter().map(String::as_str))
+                .any(|text| text.to_lowercase().contains(&query))
+    }
+
+    /// What the list says beside the name: what it is, and who uses it.
+    pub fn says(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if !self.description.is_empty() {
+            parts.push(plain(&self.description));
+        }
+        if self.here {
+            parts.push("used in this profile".into());
+        }
+        if !self.used_by.is_empty() {
+            parts.push(format!("used by {}", few(&self.used_by)));
+        }
+        match self.origin.as_deref() {
+            None => parts.push("not defined yet".into()),
+            Some("builtin") => parts.push("built in".into()),
+            Some(_) => {}
+        }
+        parts.join(" · ")
+    }
+
+    /// The first requests that it may be used for, and how many more there are.
+    pub fn allows(&self) -> String {
+        match self.scopes.len() {
+            0..=2 => self.scopes.join(" · "),
+            n => format!("{} +{}", self.scopes[..2].join(" · "), n - 2),
+        }
+    }
+}
+
+/// The credentials to choose from, for a rule of the profile that names `here` already and that sends `wants`. What
+/// fits the request comes first, then what this profile names, then what the host defines, then what other profiles
+/// use most. A name that nothing defines is still offered when a profile names it, so that a choice made elsewhere
+/// can be kept.
+pub fn picks(offered: &[CredentialSuggestion], list: Option<&Credentials>, here: &[String], wants: &[Scope]) -> Vec<Pick> {
+    let defined = |name: &str| list.and_then(|l| l.credentials.iter().find(|c| c.name == name));
+    let mut names: Vec<&str> = Vec::new();
+    let all = offered
+        .iter()
+        .map(|s| s.name.as_str())
+        .chain(list.into_iter().flat_map(|l| l.credentials.iter().map(|c| c.name.as_str())))
+        .chain(here.iter().map(String::as_str));
+    for name in all.filter(|n| !n.is_empty()) {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    let mut picks: Vec<Pick> = names
+        .into_iter()
+        .map(|name| {
+            let suggestion = offered.iter().find(|s| s.name == name);
+            let item = defined(name);
+            let description = item
+                .map(|c| c.description.clone())
+                .filter(|d| !d.is_empty())
+                .or_else(|| suggestion.map(|s| s.description.clone()))
+                .unwrap_or_default();
+            let used_by = suggestion.map(|s| s.used_by.clone()).or_else(|| item.map(|c| c.used_by.clone())).unwrap_or_default();
+            let fits = item.filter(|_| !wants.is_empty()).map(|c| {
+                let allowed: Vec<Scope> = c.scopes.iter().filter_map(|s| Scope::parse(s).ok()).collect();
+                wants.iter().all(|want| uncovered(&allowed, want).is_none())
+            });
+            Pick {
+                name: name.to_owned(),
+                description,
+                origin: item.map(|c| c.origin.clone()).or_else(|| suggestion.and_then(|s| s.origin.clone())),
+                here: here.iter().any(|n| n == name),
+                used_by,
+                state: item.map(|c| (c.state.clone(), c.source.clone())),
+                note: item.and_then(|c| c.note.clone()),
+                scopes: item.map(|c| c.scopes.clone()).unwrap_or_default(),
+                fits,
+            }
+        })
+        .collect();
+    let fit_rank = |p: &Pick| match p.fits {
+        Some(true) => 0,
+        None => 1,
+        Some(false) => 2,
+    };
+    picks.sort_by_key(|p| (fit_rank(p), !p.here, p.origin.is_none(), std::cmp::Reverse(p.used_by.len()), p.name.clone()));
+    picks
+}
+
+/// The addresses that the scopes of a credential offer a call to begin with, as `(methods, address)`: the methods are
+/// empty when the scope allows every method. A scope whose host has a wildcard is left out, because a call names one
+/// exact host.
+pub fn starts(scopes: &[String]) -> Vec<(String, String)> {
+    let mut found: Vec<(String, String)> = Vec::new();
+    for scope in scopes.iter().filter_map(|s| Scope::parse(s).ok()).filter(|s| !s.host.contains('*')) {
+        let start = (scope.methods.join("|"), format!("https://{}{}", scope.host, scope.path));
+        if !found.contains(&start) {
+            found.push(start);
+        }
+    }
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -441,5 +599,122 @@ mod tests {
         assert_eq!(empty[0].text, "Credential empty: store it with cdsbx credential set empty");
         let broken = Credentials { broken: Some("line 3".into()), ..Credentials::default() };
         assert!(call_notes(&call("GET", "https://api.example.org/x", "github"), &broken)[0].text.contains("line 3"));
+    }
+
+    fn defined(name: &str, description: &str, scopes: &[&str], state: &str) -> CredentialItem {
+        CredentialItem { description: description.into(), ..item(name, state, scopes, None) }
+    }
+
+    fn suggestion(name: &str, used_by: &[&str], origin: Option<&str>) -> CredentialSuggestion {
+        CredentialSuggestion {
+            name: name.into(),
+            used_by: used_by.iter().map(|s| (*s).into()).collect(),
+            origin: origin.map(Into::into),
+            ..CredentialSuggestion::default()
+        }
+    }
+
+    #[test]
+    fn the_picker_offers_what_fits_first_and_keeps_the_names_nothing_defines() {
+        let list = Credentials {
+            credentials: vec![
+                CredentialItem {
+                    origin: "builtin".into(),
+                    ..defined("github", "GitHub", &["https://api.github.com/**", "https://uploads.github.com/**"], "unchecked")
+                },
+                defined("model-api", "The model", &["POST https://api.example.org/v1/**"], "missing"),
+                defined("registry", "", &["GET https://registry.example.org/v2/**"], "ready"),
+            ],
+            ..Credentials::default()
+        };
+        let offered = vec![
+            suggestion("registry", &["profile ci", "sandbox x"], Some("file")),
+            suggestion("team-only", &["profile ci"], None),
+            suggestion("github", &[], Some("builtin")),
+        ];
+        let names = |picks: &[Pick]| picks.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+
+        let nothing_asked = picks(&offered, Some(&list), &[], &[]);
+        assert_eq!(names(&nothing_asked), ["registry", "github", "model-api", "team-only"], "defined names before a name nothing defines, the most used first");
+        assert!(nothing_asked.iter().all(|p| p.fits.is_none()), "nothing is asked of them yet");
+
+        let here = vec!["team-only".to_owned(), "model-api".to_owned()];
+        assert_eq!(names(&picks(&offered, Some(&list), &here, &[])), ["model-api", "team-only", "registry", "github"], "this profile's names first, a defined one before one that is not");
+
+        let wants = vec![Scope::parse("POST https://api.example.org/v1/run").unwrap()];
+        let asked = picks(&offered, Some(&list), &here, &wants);
+        assert_eq!(names(&asked), ["model-api", "team-only", "registry", "github"]);
+        let fits = |name: &str| asked.iter().find(|p| p.name == name).unwrap().fits;
+        assert_eq!((fits("model-api"), fits("github"), fits("registry"), fits("team-only")), (Some(true), Some(false), Some(false), None));
+
+        let wants = vec![Scope::parse("GET https://api.github.com/user").unwrap()];
+        let asked = picks(&offered, Some(&list), &here, &wants);
+        assert_eq!(names(&asked), ["github", "team-only", "model-api", "registry"], "what fits comes before what the profile names, and what is unknown before what does not fit");
+
+        let github = asked.iter().find(|p| p.name == "github").unwrap();
+        assert_eq!((github.description.as_str(), github.origin.as_deref(), github.here), ("GitHub", Some("builtin"), false));
+        assert_eq!(github.state, Some(("unchecked".to_owned(), String::new())));
+        let team = asked.iter().find(|p| p.name == "team-only").unwrap();
+        assert_eq!((team.origin.clone(), team.state.clone(), team.used_by.clone(), team.here), (None, None, vec!["profile ci".to_owned()], true));
+
+        let before_the_host_answered = picks(&[], None, &["kept".to_owned()], &wants);
+        assert_eq!(names(&before_the_host_answered), ["kept"], "a name in the profile is kept whatever the host says");
+    }
+
+    #[test]
+    fn a_credential_is_found_by_what_it_says_about_itself() {
+        let pick = Pick {
+            name: "github".into(),
+            description: "The GitHub CLI's login".into(),
+            scopes: vec!["https://api.github.com/**".into()],
+            ..Pick::default()
+        };
+        assert!(pick.matches("") && pick.matches("  GIT ") && pick.matches("cli's login") && pick.matches("api.github"));
+        assert!(!pick.matches("gitlab"));
+    }
+
+    #[test]
+    fn an_option_says_what_it_is_and_who_uses_it() {
+        let mut pick = Pick { name: "github".into(), origin: Some("builtin".into()), ..Pick::default() };
+        assert_eq!((pick.says().as_str(), pick.allows().as_str()), ("built in", ""));
+        pick.description = "GitHub".into();
+        pick.here = true;
+        pick.used_by = vec!["profile dev".into(), "profile ci".into(), "sandbox x".into()];
+        pick.scopes = vec!["https://api.github.com/**".into(), "https://uploads.github.com/**".into(), "GET https://x.org/a".into()];
+        assert_eq!(pick.says(), "GitHub · used in this profile · used by profile dev, profile ci and 1 more · built in");
+        assert_eq!(pick.allows(), "https://api.github.com/** · https://uploads.github.com/** +1");
+        pick.origin = Some("file".into());
+        pick.scopes.truncate(2);
+        assert_eq!(pick.allows(), "https://api.github.com/** · https://uploads.github.com/**");
+        assert!(!pick.says().contains("built in"));
+        pick.origin = None;
+        assert!(pick.says().ends_with("not defined yet"));
+        pick.description = "GitHub, through the login (`gh auth login`).".into();
+        assert!(pick.says().starts_with("GitHub, through the login (gh auth login). · "));
+    }
+
+    #[test]
+    fn the_scopes_of_a_credential_are_addresses_to_begin_with() {
+        let scopes: Vec<String> = [
+            "https://api.github.com/**",
+            "GET|POST https://uploads.github.com/repos/*/releases",
+            "https://*.example.org/**",
+            "GET https://api.github.com/**",
+            "https://api.github.com/**",
+            "not a scope",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(
+            starts(&scopes),
+            [
+                (String::new(), "https://api.github.com/**".to_owned()),
+                ("GET|POST".to_owned(), "https://uploads.github.com/repos/*/releases".to_owned()),
+                ("GET".to_owned(), "https://api.github.com/**".to_owned()),
+            ],
+            "a wildcard host cannot be a call, and a repeat is offered once"
+        );
+        assert!(starts(&[]).is_empty());
     }
 }

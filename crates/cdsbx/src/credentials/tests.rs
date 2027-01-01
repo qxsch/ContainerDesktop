@@ -516,3 +516,31 @@ fn credentials_are_defined_changed_and_removed_through_the_book() {
     assert!(book.summary("a").is_some());
     assert_eq!(book.text().unwrap(), good);
 }
+
+#[test]
+fn providers_are_created_changed_and_removed_through_the_book() {
+    let dir = tempfile::tempdir().unwrap();
+    let (book, _) = book(Some(dir.path()));
+    let text = cdsbx_spec::credential::provider_skeleton("acme");
+    assert!(book.save_provider("acme", &text, true).unwrap().items.is_empty());
+    assert!(book.registry().providers.contains_key("acme"), "what was written is read at once");
+    assert_eq!(book.provider_text("acme").unwrap(), text);
+    assert_eq!(Book::provider_named(&text).unwrap(), "acme");
+    assert!(Book::check_provider_text("a: [").has_errors());
+
+    file(dir.path(), "  uses-acme:\n    provider: acme\n  github-too:\n    provider: gh\n    scopes: ['GET https://api.github.com/**']\n");
+    assert!(book.summary("uses-acme").is_some_and(|s| s.state != State::Invalid), "the provider gives it scopes and a program");
+    assert_eq!(book.remove_provider("acme").unwrap(), ["uses-acme"], "the credentials left without a provider");
+    assert_eq!(book.summary("uses-acme").unwrap().state, State::Invalid);
+
+    // A file of the name of the built-in provider takes its place, and removing it brings the built-in one back.
+    let builtin = book.provider_text("gh").unwrap();
+    book.save_provider("gh", &builtin.replace("ttl: 5m", "ttl: 2m"), false).unwrap();
+    assert_eq!(book.registry().providers["gh"].origin, Origin::File);
+    let replaces = |book: &Book| book.list().providers.iter().find(|p| p.name == "gh").map(|p| p.replaces_builtin);
+    assert_eq!(replaces(&book), Some(true));
+    assert_eq!(book.remove_provider("gh").unwrap(), Vec::<String>::new());
+    assert_eq!(book.registry().providers["gh"].origin, Origin::Builtin);
+    assert_eq!(replaces(&book), Some(false));
+    assert!(book.remove_provider("gh").unwrap_err().to_string().contains("built in"));
+}

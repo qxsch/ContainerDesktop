@@ -559,10 +559,18 @@ fn check_grant(name: &str, grant: &Grant, at: &str, report: &mut Report) {
     check_auth_headers(&grant.auth, &grant.allow_headers, at, report);
 }
 
+/// A setting name, which is also what a placeholder holds between its braces: letters, digits and `_`, starting with a
+/// letter.
+fn is_setting_name(name: &str) -> bool {
+    name.len() <= 32
+        && name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
 /// A parameter name and value of a provider: plain words, so nothing is taken for an option or a separator.
 fn check_setting(key: &str, value: &str) -> Result<(), String> {
-    if key.is_empty() || key.len() > 32 || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-        return Err(format!("{key:?} is not a setting name: use letters, digits and `_`"));
+    if !is_setting_name(key) {
+        return Err(format!("{key:?} is not a setting name: use letters, digits and `_`, starting with a letter"));
     }
     if value.is_empty() || value.len() > 256 || !value.bytes().all(|b| b.is_ascii_alphanumeric() || b"._:/@-".contains(&b)) {
         return Err(format!("{value:?} is not a plain setting: use letters, digits and `. _ : / @ -`"));
@@ -579,7 +587,9 @@ fn check_doc(fields: &[Field], kind: &str, doc: &Value, report: &mut Report) -> 
     }
     if let Some(version) = doc.get("version").filter(|v| v.as_u64() != Some(1)) {
         if version.is_number() {
-            error(report, "bad-version", "version", "the version is 1");
+            let shown = serde_yaml::to_string(version).unwrap_or_default();
+            let message = format!("`version: {}` is not supported; write `version: 1`", shown.trim());
+            error(report, "bad-version", "version", message);
         }
     }
     !report.has_errors()
@@ -661,16 +671,28 @@ pub fn check_provider(doc: &Value) -> Report {
     report
 }
 
-/// The names inside `{...}` of a command word.
+/// The names inside `{...}` of a command word. Only a setting name makes a placeholder, so the braces of a script, such
+/// as PowerShell's `{ ... }` and `@{ ... }`, or of JSON, are plain text.
 pub fn placeholders(word: &str) -> Vec<&str> {
     let mut found = Vec::new();
     let mut rest = word;
     while let Some(start) = rest.find('{') {
-        let Some(end) = rest[start..].find('}') else { break };
-        found.push(&rest[start + 1..start + end]);
-        rest = &rest[start + end + 1..];
+        rest = &rest[start + 1..];
+        let Some(end) = rest.find('}') else { break };
+        if is_setting_name(&rest[..end]) {
+            found.push(&rest[..end]);
+            rest = &rest[end + 1..];
+        }
     }
     found
+}
+
+/// What a new provider file starts as: a shape that passes the checks, with the line that gives an editor the schema.
+pub fn provider_skeleton(name: &str) -> String {
+    format!(
+        "# yaml-language-server: $schema={}\nversion: 1\nkind: {PROVIDER_KIND}\nname: {name}\ndescription: What the provider fetches, in a few words.\ncommand: [my-tool, token]\nformat: text\nttl: 5m\nscopes:\n  - GET https://api.example.org/**\ncheck: [my-tool, status]\nsetup: Install my-tool and run `my-tool login`.\n",
+        crate::schema::schema_url("provider")
+    )
 }
 
 /// Fill `{name}` in a command word from the settings.
@@ -681,6 +703,24 @@ pub fn fill(word: &str, settings: &BTreeMap<String, String>) -> Result<String, S
         text = text.replace(&format!("{{{name}}}"), value);
     }
     Ok(text)
+}
+
+/// A provider's command as one short line for a table. A word that is a script, or very long, is cut after its first line.
+pub fn command_summary(command: &[String]) -> String {
+    const LONGEST: usize = 40;
+    let words: Vec<String> = command
+        .iter()
+        .map(|word| {
+            let first = word.lines().next().unwrap_or_default();
+            if word.contains('\n') || first.chars().count() > LONGEST {
+                let cut: String = first.chars().take(LONGEST).collect();
+                format!("{}…", cut.trim_end())
+            } else {
+                word.clone()
+            }
+        })
+        .collect();
+    words.join(" ")
 }
 
 // What YAML asks for.
@@ -973,6 +1013,53 @@ credentials:
         assert!(check_provider(&yaml(&good.replace("ttl: 5m", "maxTtl: soon"))).has_errors());
         assert_eq!(fill("--hostname={hostname}", &[("hostname".to_owned(), "a.org".to_owned())].into()).unwrap(), "--hostname=a.org");
         assert!(fill("{missing}", &BTreeMap::new()).is_err());
+    }
+
+    #[test]
+    fn the_braces_of_a_script_are_text_and_only_a_setting_name_is_a_placeholder() {
+        let script = "$t = Get-AzAccessToken -ResourceUrl '{resource}'; if ($t) { $t.Token } else { exit 1 }; @{ a = 1 } | ConvertTo-Json; '{0}' -f 1; '{\"v\":1}'";
+        assert_eq!(placeholders(script), ["resource"]);
+        assert_eq!(placeholders("{a}{b_2}"), ["a", "b_2"]);
+        assert_eq!(placeholders("{ {a} }"), ["a"], "an inner placeholder is found inside script braces");
+        for text in ["{}", "{ }", "{0}", "{a b}", "{a=1}", "{a.b}", "{\"v\":1}", "{a", "a}", "{_a}"] {
+            assert!(placeholders(text).is_empty(), "{text}");
+        }
+        let settings: BTreeMap<String, String> = [("resource".to_owned(), "https://management.azure.com/".to_owned())].into();
+        assert_eq!(
+            fill(script, &settings).unwrap(),
+            script.replace("{resource}", "https://management.azure.com/"),
+            "only the placeholder changes"
+        );
+        let doc = format!("version: 1\nkind: CredentialProvider\nname: azure\ncommand: [pwsh, -NoProfile, -Command, {script:?}]\nparameters: {{resource: 'https://management.azure.com/'}}\nscopes: ['https://management.azure.com/**']\n");
+        let report = check_provider(&yaml(&doc));
+        assert!(!report.has_errors(), "{report:?}");
+        assert!(check_provider(&yaml(&doc.replace("parameters: {resource: 'https://management.azure.com/'}\n", ""))).has_errors());
+        for name in ["a", "A1", "tenant_id"] {
+            assert!(check_setting(name, "x").is_ok(), "{name}");
+        }
+        for name in ["", "1a", "_a", "a-b", "a b"] {
+            assert!(check_setting(name, "x").is_err(), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn a_script_is_cut_to_one_line_for_a_table() {
+        let plain: Vec<String> = ["gh", "auth", "token"].map(String::from).into();
+        assert_eq!(command_summary(&plain), "gh auth token");
+        let script: Vec<String> = ["pwsh", "-Command", "$t = Get-AzAccessToken\nsecond line"].map(String::from).into();
+        assert_eq!(command_summary(&script), "pwsh -Command $t = Get-AzAccessToken…");
+        let long: Vec<String> = vec!["x".repeat(100)];
+        assert_eq!(command_summary(&long).chars().count(), 41);
+    }
+
+    #[test]
+    fn a_new_provider_starts_from_a_file_that_passes_the_checks() {
+        let text = provider_skeleton("acme");
+        assert!(text.starts_with("# yaml-language-server: $schema="), "{text}");
+        let report = check_provider(&yaml(&text));
+        assert!(report.items.is_empty(), "a starting point has nothing to say: {report:?}");
+        assert_eq!(serde_yaml::from_str::<Provider>(&text).unwrap().name, "acme");
+        assert!(check_provider(&yaml(&provider_skeleton("Not Valid"))).has_errors());
     }
 
     #[test]

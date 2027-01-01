@@ -12,6 +12,12 @@ use std::{
 
 const FOLDER: &str = r"C:\Users\demo\AppData\Local\cdsbx";
 
+/// The built-in provider: the file cdsbx ships.
+const GH: &str = include_str!("../../crates/cdsbx/src/credentials/builtin/gh.yaml");
+
+/// The programs that this demo computer has.
+const INSTALLED: [&str; 1] = ["gh"];
+
 const BODY: &str = "version: 1
 kind: Credentials
 credentials:
@@ -28,18 +34,48 @@ credentials:
     scopes:
       - GET|POST https://registry.example.org/v2/**
   azure:
-    description: Azure management, through the Azure CLI login
+    description: Azure management, through the Az PowerShell login
     provider: azure
+";
+
+/// The one provider file that the demo starts with.
+const AZURE: &str = "version: 1
+kind: CredentialProvider
+name: azure
+description: An Azure access token from Az PowerShell.
+command:
+  - pwsh
+  - -NoLogo
+  - -NoProfile
+  - -NonInteractive
+  - -Command
+  - |
+    $t = Get-AzAccessToken -ResourceUrl '{resource}'
+    $token = if ($t.Token -is [securestring]) { [System.Net.NetworkCredential]::new('', $t.Token).Password } else { $t.Token }
+    @{ version = 1; token = $token; expiresIn = [int]($t.ExpiresOn - [DateTimeOffset]::UtcNow).TotalSeconds } | ConvertTo-Json -Compress
+parameters:
+  resource: https://management.azure.com/
+format: json
+scopes:
+  - GET https://management.azure.com/**
+check: [pwsh, -NoLogo, -NoProfile, -NonInteractive, -Command, 'if (Get-AzContext) { exit 0 } else { exit 1 }']
+setup: Run `Install-Module Az.Accounts`, then `Connect-AzAccount`.
 ";
 
 fn header() -> String {
     format!("# yaml-language-server: $schema={}\n", cdsbx_spec::schema::schema_url("credentials"))
 }
 
+fn provider_header() -> String {
+    format!("# yaml-language-server: $schema={}\n", cdsbx_spec::schema::schema_url("provider"))
+}
+
 struct Demo {
     text: String,
     /// The credentials whose secret is in the credential store.
     stored: BTreeSet<String>,
+    /// What `providers/NAME.yaml` holds, by name.
+    files: BTreeMap<String, String>,
 }
 
 thread_local! { static DEMO: RefCell<Demo> = RefCell::new(Demo::new()); }
@@ -49,39 +85,56 @@ struct Entry {
     origin: &'static str,
 }
 
-fn words(list: &[&str]) -> Vec<String> {
-    list.iter().map(|w| (*w).to_owned()).collect()
+/// A provider file as the host lists it, or what is wrong with it.
+fn provider_item(origin: &str, text: &str) -> Result<ProviderItem, String> {
+    let doc: serde_yaml::Value = serde_yaml::from_str(text).map_err(|e| format!("not valid YAML: {e}"))?;
+    if let Some(error) = credential::check_provider(&doc).first_error() {
+        return Err(error.text());
+    }
+    let p: credential::Provider = serde_yaml::from_value(doc).map_err(|e| e.to_string())?;
+    let installed = p.command.first().is_some_and(|program| INSTALLED.contains(&program.as_str()));
+    Ok(ProviderItem {
+        name: p.name,
+        origin: origin.into(),
+        description: p.description,
+        command: p.command,
+        parameters: p.parameters,
+        format: if p.format.unwrap_or_default() == credential::Format::Json { "json" } else { "text" }.into(),
+        auth: p.auth.unwrap_or_default().describe(),
+        ttl: p.ttl.unwrap_or_else(|| "5m".into()),
+        scopes: p.scopes,
+        installed,
+        setup: p.setup,
+        replaces_builtin: false,
+    })
 }
 
-fn providers() -> Vec<ProviderItem> {
-    vec![
-        ProviderItem {
-            name: "gh".into(),
-            origin: "builtin".into(),
-            description: "The GitHub CLI's login. Run `gh auth login` once; cdsbx asks `gh` for the token when a rule needs it, and never stores it.".into(),
-            command: words(&["gh", "auth", "token", "--hostname", "{hostname}"]),
-            parameters: BTreeMap::from([("hostname".to_owned(), "github.com".to_owned())]),
-            format: "text".into(),
-            auth: "bearer".into(),
-            ttl: "5m".into(),
-            scopes: words(&["https://api.github.com/**", "https://uploads.github.com/**"]),
-            installed: true,
-            setup: Some("Install the GitHub CLI from https://cli.github.com and run `gh auth login`.".into()),
-        },
-        ProviderItem {
-            name: "azure".into(),
-            origin: "file".into(),
-            description: "Access tokens of the Azure CLI login.".into(),
-            command: words(&["az", "account", "get-access-token", "--resource", "{resource}", "--query", "accessToken", "-o", "tsv"]),
-            parameters: BTreeMap::from([("resource".to_owned(), "https://management.azure.com".to_owned())]),
-            format: "text".into(),
-            auth: "bearer".into(),
-            ttl: "30m".into(),
-            scopes: words(&["https://management.azure.com/**"]),
-            installed: false,
-            setup: Some("Install the Azure CLI and run `az login`.".into()),
-        },
-    ]
+/// The providers the host offers, and the files that cannot be used. A file takes the place of a built-in provider of
+/// its name.
+fn providers(files: &BTreeMap<String, String>) -> (Vec<ProviderItem>, BTreeMap<String, String>) {
+    let mut all: BTreeMap<String, ProviderItem> = BTreeMap::new();
+    let mut problems = BTreeMap::new();
+    if let Ok(builtin) = provider_item("builtin", GH) {
+        all.insert(builtin.name.clone(), builtin);
+    }
+    for (name, text) in files {
+        match provider_item("file", text) {
+            Ok(mut provider) => {
+                provider.replaces_builtin = all.get(&provider.name).is_some_and(|p| p.origin == "builtin");
+                all.insert(provider.name.clone(), provider);
+            }
+            Err(why) => {
+                problems.insert(format!("{name}.yaml"), why);
+            }
+        }
+    }
+    (all.into_values().collect(), problems)
+}
+
+/// The `name:` a provider gives itself.
+fn provider_named(text: &str) -> Result<String, String> {
+    let doc: serde_yaml::Value = serde_yaml::from_str(text).map_err(|e| format!("not valid YAML: {e}"))?;
+    doc.get("name").and_then(|name| name.as_str()).map(str::to_owned).ok_or_else(|| "the provider has no `name:`".to_owned())
 }
 
 fn builtin() -> Entry {
@@ -103,16 +156,16 @@ fn entries(text: &str) -> Result<BTreeMap<String, Entry>, String> {
     Ok(all)
 }
 
-fn scopes_of(grant: &Grant) -> Vec<String> {
+fn scopes_of(grant: &Grant, providers: &[ProviderItem]) -> Vec<String> {
     if !grant.scopes.is_empty() {
         return grant.scopes.clone();
     }
     let provider = grant.provider.as_deref().unwrap_or_default();
-    providers().into_iter().find(|p| p.name == provider).map(|p| p.scopes).unwrap_or_default()
+    providers.iter().find(|p| p.name == provider).map(|p| p.scopes.clone()).unwrap_or_default()
 }
 
 /// Where the secret comes from, whether it can be had, and what to say when it cannot.
-fn readiness(name: &str, grant: &Grant, stored: &BTreeSet<String>) -> (&'static str, String, &'static str, Option<String>) {
+fn readiness(name: &str, grant: &Grant, stored: &BTreeSet<String>, providers: &[ProviderItem]) -> (&'static str, String, &'static str, Option<String>) {
     match grant.source() {
         Ok(Source::Stored) if stored.contains(name) => ("stored", format!("credential store cdsbx:{name}"), "ready", None),
         Ok(Source::Stored) => ("stored", format!("credential store cdsbx:{name}"), "missing", Some(format!("store it with `cdsbx credential set {name}`"))),
@@ -122,9 +175,9 @@ fn readiness(name: &str, grant: &Grant, stored: &BTreeSet<String>) -> (&'static 
             "missing",
             Some(format!("set the environment variable {var} for the process that runs the sandbox")),
         ),
-        Ok(Source::Provider(provider)) => match providers().into_iter().find(|p| p.name == provider) {
+        Ok(Source::Provider(provider)) => match providers.iter().find(|p| p.name == provider) {
             Some(p) if !p.installed => {
-                let setup = p.setup.map(|s| format!("; {s}")).unwrap_or_default();
+                let setup = p.setup.as_ref().map(|s| format!("; {s}")).unwrap_or_default();
                 ("provider", format!("provider {provider}"), "missing", Some(format!("`{}` is not installed or not on the PATH{setup}", p.command[0])))
             }
             Some(_) => ("provider", format!("provider {provider}"), "unchecked", Some(format!("not asked yet; `cdsbx credential test {name}` asks the program"))),
@@ -140,8 +193,8 @@ fn readiness(name: &str, grant: &Grant, stored: &BTreeSet<String>) -> (&'static 
     }
 }
 
-fn item(name: &str, entry: &Entry, stored: &BTreeSet<String>, used: &BTreeMap<String, Vec<String>>) -> CredentialItem {
-    let (source, detail, state, note) = readiness(name, &entry.grant, stored);
+fn item(name: &str, entry: &Entry, stored: &BTreeSet<String>, used: &BTreeMap<String, Vec<String>>, providers: &[ProviderItem]) -> CredentialItem {
+    let (source, detail, state, note) = readiness(name, &entry.grant, stored, providers);
     let mut used_by = used.get(name).cloned().unwrap_or_default();
     used_by.sort();
     used_by.dedup();
@@ -152,7 +205,7 @@ fn item(name: &str, entry: &Entry, stored: &BTreeSet<String>, used: &BTreeMap<St
         source: source.into(),
         detail,
         auth: entry.grant.auth().describe(),
-        scopes: scopes_of(&entry.grant),
+        scopes: scopes_of(&entry.grant, providers),
         expires: entry.grant.expires.clone(),
         state: state.into(),
         note,
@@ -176,19 +229,100 @@ fn used(skip: Option<&str>) -> BTreeMap<String, Vec<String>> {
 
 impl Demo {
     fn new() -> Self {
-        Self { text: format!("{}{BODY}", header()), stored: BTreeSet::from(["model-api".to_owned()]) }
+        Self {
+            text: format!("{}{BODY}", header()),
+            stored: BTreeSet::from(["model-api".to_owned()]),
+            files: BTreeMap::from([("azure".to_owned(), format!("{}{AZURE}", provider_header()))]),
+        }
     }
 
     fn list(&self, used: &BTreeMap<String, Vec<String>>, with_text: bool, warnings: Vec<String>) -> Result<Credentials, String> {
         let entries = entries(&self.text)?;
+        let (providers, problems) = providers(&self.files);
         Ok(Credentials {
-            credentials: entries.iter().map(|(name, entry)| item(name, entry, &self.stored, used)).collect(),
-            providers: providers(),
+            credentials: entries.iter().map(|(name, entry)| item(name, entry, &self.stored, used, &providers)).collect(),
+            providers,
+            problems,
             folder: FOLDER.into(),
             text: if with_text { self.text.clone() } else { String::new() },
             warnings,
             ..Credentials::default()
         })
+    }
+
+    /// What `providers/NAME.yaml` holds, or for a built-in provider what it is defined by.
+    fn provider_text(&self, name: &str) -> Result<String, String> {
+        credential::check_name(name)?;
+        if let Some(text) = self.files.get(name) {
+            return Ok(text.clone());
+        }
+        if name == "gh" {
+            return Ok(format!("{}{GH}", provider_header()));
+        }
+        Err(format!("no provider is named `{name}`"))
+    }
+
+    /// Writes a provider file, like the host. With a name it changes that provider's file; without, the text names a new
+    /// provider, and one that has a file already is refused.
+    fn save_provider(&mut self, name: Option<String>, text: String) -> Result<Vec<String>, String> {
+        let create = name.is_none();
+        let name = match name {
+            Some(name) => name,
+            None => provider_named(&text)?,
+        };
+        credential::check_name(&name)?;
+        if text.len() > 64 * 1024 {
+            return Err("a provider file is larger than 64 KiB".into());
+        }
+        let doc: serde_yaml::Value = serde_yaml::from_str(&text).map_err(|e| format!("not valid YAML: {e}"))?;
+        let mut report = credential::check_provider(&doc);
+        if let Some(error) = report.first_error() {
+            return Err(error.text());
+        }
+        let said = provider_named(&text)?;
+        if said != name {
+            return Err(format!("this is providers/{name}.yaml, so it says `name: {name}`, not `name: {said}`; to rename a provider, create the new one and remove this one"));
+        }
+        let exists = self.files.contains_key(&name);
+        if create && exists {
+            return Err(format!("providers/{name}.yaml exists already; edit it instead"));
+        }
+        if !exists {
+            if self.files.len() >= 64 {
+                return Err("at most 64 provider files".into());
+            }
+            if name == "gh" {
+                report.warning(
+                    "replaces-builtin",
+                    "name",
+                    format!("`{name}` takes the place of the built-in provider of that name; removing the file brings the built-in one back"),
+                );
+            }
+        }
+        let notes = report.items.iter().map(|d| d.text()).collect();
+        self.files.insert(name, text);
+        Ok(notes)
+    }
+
+    /// Takes a provider file away, like the host. What comes back are the credentials that are left without a provider.
+    fn remove_provider(&mut self, name: &str) -> Result<Vec<String>, String> {
+        credential::check_name(name)?;
+        if self.files.remove(name).is_none() {
+            return Err(if name == "gh" {
+                format!("provider `{name}` is built in; there is no providers/{name}.yaml to remove")
+            } else {
+                format!("there is no providers/{name}.yaml")
+            });
+        }
+        let (left, _) = providers(&self.files);
+        if left.iter().any(|p| p.name == name) {
+            return Ok(Vec::new());
+        }
+        Ok(entries(&self.text)?
+            .into_iter()
+            .filter(|(_, entry)| entry.grant.provider.as_deref() == Some(name))
+            .map(|(credential, _)| format!("{credential} has no provider now: it gets no secret until `{name}` is defined again"))
+            .collect())
     }
 
     /// Replaces the file, like the host: the text must have no errors. What it has to say besides comes back.
@@ -228,7 +362,7 @@ impl Demo {
 
     fn set(&mut self, name: &str, secret: &str) -> Result<(), String> {
         let entry = self.entry(name)?;
-        let (_, detail, _, _) = readiness(name, &entry.grant, &self.stored);
+        let (_, detail, _, _) = readiness(name, &entry.grant, &self.stored, &providers(&self.files).0);
         if entry.grant.source() != Ok(Source::Stored) {
             return Err(format!("credential `{name}` gets its secret from {detail}; there is nothing to store"));
         }
@@ -256,7 +390,7 @@ impl Demo {
             Ok(entry) => entry,
             Err(message) => return failed(message),
         };
-        let (source, detail, state, _) = readiness(name, &entry.grant, &self.stored);
+        let (source, detail, state, _) = readiness(name, &entry.grant, &self.stored, &providers(&self.files).0);
         match (source, state) {
             ("stored", "missing") => return failed(format!("credential `{name}` has no secret: store it with `cdsbx credential set {name}`")),
             ("env", _) => return failed(format!("credential `{name}` has no secret: set the environment variable for the process that runs the sandbox")),
@@ -328,6 +462,9 @@ pub fn handle(args: Value) -> Result<String, String> {
         match action {
             CredentialAction::List => return ok(d.list(&used(None), false, Vec::new())?),
             CredentialAction::Text => return ok(Credentials { text: d.text.clone(), folder: FOLDER.into(), ..Credentials::default() }),
+            CredentialAction::ProviderText { name } => {
+                return ok(Credentials { text: d.provider_text(&name)?, folder: FOLDER.into(), ..Credentials::default() })
+            }
             CredentialAction::Test { name } => return ok(Credentials { test: Some(d.test(&name)), ..Credentials::default() }),
             CredentialAction::Suggest { profile, here } => {
                 return ok(Credentials { suggestions: d.suggest(&used(profile.as_deref()), &here)?, ..Credentials::default() })
@@ -346,6 +483,8 @@ pub fn handle(args: Value) -> Result<String, String> {
                 d.remove(&name, keep_secret)?;
                 (true, Vec::new())
             }
+            CredentialAction::SaveProvider { name, text } => (false, d.save_provider(name, text)?),
+            CredentialAction::RemoveProvider { name } => (false, d.remove_provider(&name)?),
             _ => unreachable!("answered above"),
         };
         ok(d.list(&used(None), with_text, warnings)?)
@@ -381,7 +520,43 @@ mod tests {
         assert!(registry.note.unwrap().contains("REGISTRY_TOKEN"));
         let azure = row(&d, "azure");
         assert_eq!(azure.state, "missing");
-        assert!(azure.note.unwrap().contains("`az` is not installed"), "the provider is not there");
+        assert!(azure.note.unwrap().contains("`pwsh` is not installed"), "the provider's program is not on this computer");
+        assert_eq!(azure.scopes, ["GET https://management.azure.com/**"], "the provider's file brings the scopes");
+    }
+
+    #[test]
+    fn provider_files_are_listed_created_changed_and_removed_like_on_the_host() {
+        let mut d = Demo::new();
+        let listed = d.list(&none(), false, Vec::new()).unwrap();
+        let names: Vec<_> = listed.providers.iter().map(|p| (p.name.as_str(), p.origin.as_str(), p.installed)).collect();
+        assert_eq!(names, [("azure", "file", false), ("gh", "builtin", true)]);
+        assert!(listed.providers[0].command.iter().any(|w| w.contains('\n')), "a script is one word of the command");
+
+        let starter = credential::provider_skeleton("acme");
+        assert!(d.save_provider(None, starter.clone()).unwrap().is_empty(), "the starting point has nothing to say");
+        assert!(d.save_provider(None, starter.clone()).unwrap_err().contains("exists already"));
+        assert_eq!(d.provider_text("acme").unwrap(), starter);
+        assert!(d.save_provider(Some("acme".into()), starter.replace("name: acme", "name: other")).unwrap_err().contains("not `name: other`"));
+        assert!(d.save_provider(Some("acme".into()), starter.replace("version: 1", "version: 9")).is_err());
+        assert!(d.provider_text("nope").unwrap_err().contains("no provider is named"));
+
+        // A built-in provider is read as the file that replaces it, and that is said out loud.
+        let builtin = d.provider_text("gh").unwrap();
+        assert!(builtin.contains("name: gh"));
+        let notes = d.save_provider(Some("gh".into()), builtin).unwrap();
+        assert!(notes.iter().any(|n| n.contains("built-in provider")), "{notes:?}");
+        let listed = d.list(&none(), false, Vec::new()).unwrap();
+        assert!(listed.providers.iter().any(|p| p.name == "gh" && p.origin == "file" && p.replaces_builtin));
+        assert_eq!(d.remove_provider("gh").unwrap(), Vec::<String>::new(), "the built-in provider is back");
+        assert!(d.remove_provider("gh").unwrap_err().contains("built in"));
+
+        // A credential is left without a provider when the provider goes, and a broken file is listed apart.
+        assert_eq!(d.remove_provider("azure").unwrap(), ["azure has no provider now: it gets no secret until `azure` is defined again"]);
+        assert_eq!(row(&d, "azure").state, "invalid");
+        d.files.insert("broken".into(), "version: 1\nkind: CredentialProvider\nname: broken\n".into());
+        let listed = d.list(&none(), false, Vec::new()).unwrap();
+        assert!(listed.problems["broken.yaml"].contains("command"), "{:?}", listed.problems);
+        assert_eq!(d.provider_text("broken").unwrap().lines().count(), 3, "a broken file can still be read to be repaired");
     }
 
     #[test]

@@ -806,6 +806,39 @@ impl Call {
         Call { method: "POST".into(), url: "https://".into(), ..Call::default() }
     }
 
+    /// Nothing has been written into the card since it was added.
+    pub fn untouched(&self) -> bool {
+        *self == Call::new()
+    }
+
+    /// The name that the sandbox's variable gets after a credential: `model-api` is `MODEL_API`, so the sandbox gets
+    /// `CDSBX_MODEL_API_BASE`. `None` when that would not be a name.
+    pub fn name_after(credential: &str) -> Option<String> {
+        let name: String = credential.trim().chars().map(|c| if c == '-' { '_' } else { c.to_ascii_uppercase() }).collect();
+        let valid = (1..=48).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+        valid.then_some(name)
+    }
+
+    /// Takes a credential, or none with an empty name. A call that has no name yet is named after it, because the
+    /// sandbox needs one.
+    pub fn use_credential(&mut self, credential: &str) {
+        self.credential = credential.trim().to_owned();
+        if self.name.trim().is_empty() {
+            if let Some(name) = Call::name_after(credential) {
+                self.name = name;
+            }
+        }
+    }
+
+    /// Begins from one scope of a credential: its address, and its methods when it names any. A scope that allows every
+    /// method leaves the methods of the call as they are.
+    pub fn start_from(&mut self, methods: &str, address: &str) {
+        if !methods.is_empty() {
+            self.method = methods.to_owned();
+        }
+        self.url = address.to_owned();
+    }
+
     fn parse(rule: &Mapping, at: &str) -> Result<Self, String> {
         let request = text(rule.get("call"), &format!("{at}.call"))?;
         let request = request.trim();
@@ -838,9 +871,9 @@ impl Call {
         map
     }
 
-    /// What the engine says about the call, without the path.
-    fn problem(&self) -> Option<String> {
-        spec::parse_call(&self.to_mapping(), "call").err().map(|d| match d.hint {
+    /// The call as the engine reads it, or what the engine says is wrong with it, without the path.
+    fn parsed(&self) -> Result<spec::Call, String> {
+        spec::parse_call(&self.to_mapping(), "call").map_err(|d| match d.hint {
             Some(hint) => format!("{} ({hint})", d.message),
             None => d.message,
         })
@@ -1153,6 +1186,28 @@ impl Policy {
         }
     }
 
+    /// Begins the call `j` from one scope of its credential, see [`Call::start_from`]. A call that is named after its
+    /// credential, and whose name a call to another host has already, takes the first label of its own host as well:
+    /// the second address of `github` becomes `GITHUB_UPLOADS`, because calls that share a name share a host.
+    pub fn start_call_from(&mut self, j: usize, methods: &str, address: &str) {
+        let Some(mut call) = self.calls.get(j).cloned() else { return };
+        call.start_from(methods, address);
+        let taken = |name: &str| {
+            self.calls
+                .iter()
+                .enumerate()
+                .any(|(i, c)| i != j && c.name.trim() == name && (c.host() != call.host() || c.credential.trim() != call.credential.trim()))
+        };
+        let named_after_it = Call::name_after(&call.credential).is_some_and(|name| name == call.name.trim());
+        if named_after_it && taken(call.name.trim()) {
+            let label = call.host().split('.').next().unwrap_or_default();
+            if let Some(name) = Call::name_after(&format!("{}-{label}", call.credential.trim())).filter(|name| !taken(name)) {
+                call.name = name;
+            }
+        }
+        self.calls[j] = call;
+    }
+
     /// Errors as the backend reports them, then warnings the backend accepts.
     pub fn issues(&self, mode: Mode, domains: &[String]) -> Vec<Issue> {
         let hybrid = mode == Mode::Hybrid;
@@ -1231,8 +1286,20 @@ impl Policy {
         for (i, rule) in self.rules.iter().enumerate() {
             rule.issues(i, mode, self, &mut out);
         }
+        // Calls with one name are one service: the first of a name decides its host and its credential.
+        let mut firsts: Vec<spec::Call> = Vec::new();
         for (j, call) in self.calls.iter().enumerate() {
-            if let Some(text) = call.problem() {
+            let text = match call.parsed() {
+                Err(text) => Some(text),
+                Ok(parsed) => match firsts.iter().find(|first| first.name == parsed.name) {
+                    Some(first) => spec::call_conflict(first, &parsed).map(|text| format!("{text} ({})", spec::CALL_CONFLICT_HINT)),
+                    None => {
+                        firsts.push(parsed);
+                        None
+                    }
+                },
+            };
+            if let Some(text) = text {
                 out.push(Issue { rule: None, call: Some(j), text, warning: false });
             }
         }

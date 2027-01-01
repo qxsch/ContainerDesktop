@@ -57,6 +57,8 @@ pub struct ProviderSummary {
     /// Whether the program is on the PATH.
     pub installed: bool,
     pub setup: Option<String>,
+    /// A file of the name of a built-in provider, which it replaces. Removing the file brings the built-in one back.
+    pub replaces_builtin: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -252,6 +254,7 @@ impl Book {
                     scopes: provider.scopes.clone(),
                     installed: provider.command.first().is_some_and(|p| super::provider::find(p).is_some()),
                     setup: provider.setup.clone(),
+                    replaces_builtin: entry.origin == Origin::File && super::registry::is_builtin_provider(&provider.name),
                 }
             })
             .collect();

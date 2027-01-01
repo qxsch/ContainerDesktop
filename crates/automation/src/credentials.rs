@@ -74,6 +74,7 @@ fn offered(book: &Book, index: &Index) -> Credentials {
                 scopes: p.scopes,
                 installed: p.installed,
                 setup: p.setup,
+                replaces_builtin: p.replaces_builtin,
             })
             .collect(),
         problems,
@@ -145,6 +146,28 @@ impl Broker {
             CredentialAction::Remove { name, keep_secret } => {
                 book.remove(&name, keep_secret)?;
                 after(true, Vec::new())
+            }
+            CredentialAction::ProviderText { name } => Ok(Credentials {
+                text: book.provider_text(&name)?,
+                folder: folder(&book),
+                ..Credentials::default()
+            }),
+            CredentialAction::SaveProvider { name, text } => {
+                let create = name.is_none();
+                let name = match name {
+                    Some(name) => name,
+                    None => Book::provider_named(&text)?,
+                };
+                let report = book.save_provider(&name, &text, create)?;
+                after(false, notes(&report))
+            }
+            CredentialAction::RemoveProvider { name } => {
+                let left = book.remove_provider(&name)?;
+                let warnings = left
+                    .iter()
+                    .map(|credential| format!("{credential} has no provider now: it gets no secret until `{name}` is defined again"))
+                    .collect();
+                after(false, warnings)
             }
             CredentialAction::Suggest { profile, here } => {
                 let mut index = Index::scan(&host);

@@ -290,6 +290,32 @@
 button.vrule-yaml { font-family: inherit; }
 .vcall-try .vline > .input { flex: 1 1 280px; min-width: 0; width: auto; }
 .vcall-why { max-width: 100%; height: auto; white-space: normal; overflow-wrap: anywhere; }
+.vcall-hint { margin: 0; }
+.vcall-name { max-width: 280px; }
+.vcall-from .chip { max-width: 100%; height: auto; min-height: 23px; padding-top: 2px; padding-bottom: 2px; white-space: normal; overflow-wrap: anywhere; text-align: left; }
+/* The picker of a credential: the choice so far on a button, and the list right under it. */
+.vpick-btn.input { display: flex; align-items: center; gap: 8px; width: 100%; padding: 0 10px; text-align: left; cursor: pointer; color: var(--text); }
+.vpick-btn .vpick-none { flex: 1; min-width: 0; color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vpick-btn > .icon { flex: none; margin-left: auto; color: var(--text-3); transition: transform .16s var(--ease); }
+.vpick-btn[aria-expanded="true"] > .icon { transform: rotate(180deg); }
+.vpick-btn .vpick-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vpick-panel { display: grid; gap: 6px; margin-top: 6px; padding: 6px; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); background: var(--panel); animation: fade-in .14s var(--ease); }
+.vpick-panel .field-hint { margin: 0; padding: 2px 6px 4px; }
+.field .input.vpick-find { width: 100%; height: 30px; }
+.vpick-list { display: grid; gap: 2px; max-height: 264px; margin: 0; padding: 0; overflow-y: auto; list-style: none; overscroll-behavior: contain; }
+.vpick-opt { display: grid; gap: 2px; width: 100%; padding: 7px 10px; text-align: left; cursor: pointer; color: var(--text); border: 1px solid transparent; border-radius: 7px; background: transparent; }
+.vpick-opt:hover { background: var(--hover); }
+.vpick-opt:focus-visible { outline: none; background: var(--hover); box-shadow: var(--ctl-ring); }
+.vpick-opt.on { border-color: rgba(var(--accent-rgb), 0.45); background: rgba(var(--accent-rgb), 0.1); }
+.vpick-opt.nofit .vpick-name { color: var(--text-2); }
+.vpick-line { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0; }
+.vpick-name { font-weight: 600; }
+.vpick-none { color: var(--text-2); }
+.vpick-sub, .vpick-scopes { font-size: 12px; color: var(--text-3); overflow-wrap: anywhere; }
+.vpick-scopes { font-family: var(--mono); font-size: 11.5px; }
+.vpick-fit { display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; font-weight: 600; }
+.vpick-fit.ok { color: var(--ok); }
+.vpick-fit.no { color: var(--warn); }
 .vfindings { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
 .vfindings li { display: flex; align-items: flex-start; gap: 8px; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--panel); font-size: 12.5px; }
 .vfindings li.error { border-color: rgba(248, 113, 113, 0.5); }

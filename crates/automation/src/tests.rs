@@ -696,6 +696,45 @@ verification:
         Ok(())
     }
 
+    #[test]
+    fn provider_files_are_read_created_changed_and_removed_through_the_broker() -> Result<()> {
+        use cd_models::sandbox::CredentialAction as Act;
+        let tmp = tempfile::tempdir()?;
+        let b = setup(tmp.path(), tmp.path().into())?;
+        let starter = "version: 1\nkind: CredentialProvider\nname: acme\ncommand: [acme, token]\nscopes: ['GET https://api.example.org/**']\n".to_owned();
+
+        // A provider is named by its own text, and a second one of that name is refused.
+        let made = b.credentials(Act::SaveProvider { name: None, text: starter.clone() })?;
+        assert!(made.providers.iter().any(|p| p.name == "acme" && p.origin == "file"));
+        let twice = b.credentials(Act::SaveProvider { name: None, text: starter.clone() });
+        assert!(twice.unwrap_err().to_string().contains("exists already"));
+        assert_eq!(b.credentials(Act::ProviderText { name: "acme".into() })?.text, starter);
+
+        // A built-in provider is read as the file that would replace it, and replacing it is said out loud.
+        let builtin = b.credentials(Act::ProviderText { name: "gh".into() })?.text;
+        assert!(builtin.contains("name: gh"), "{builtin}");
+        let replaced = b.credentials(Act::SaveProvider { name: Some("gh".into()), text: builtin.clone() })?;
+        assert!(replaced.warnings.iter().any(|w| w.contains("built-in provider")), "{:?}", replaced.warnings);
+        assert!(replaced.providers.iter().any(|p| p.name == "gh" && p.origin == "file"));
+
+        // A credential that names a provider is left without one when the provider goes.
+        b.credentials(Act::Define { name: "uses-acme".into(), yaml: "{provider: acme}".into(), replace: false })?;
+        let gone = b.credentials(Act::RemoveProvider { name: "acme".into() })?;
+        assert!(gone.warnings.iter().any(|w| w.contains("uses-acme")), "{:?}", gone.warnings);
+        assert!(gone.providers.iter().all(|p| p.name != "acme"));
+        let back = b.credentials(Act::RemoveProvider { name: "gh".into() })?;
+        assert!(back.providers.iter().any(|p| p.name == "gh" && p.origin == "builtin"));
+        let again = b.credentials(Act::RemoveProvider { name: "gh".into() });
+        assert!(again.unwrap_err().to_string().contains("built in"));
+
+        // What cannot be used is refused, and a name cannot reach outside the folder.
+        let bad = b.credentials(Act::SaveProvider { name: Some("acme".into()), text: starter.replace("version: 1", "version: 9") });
+        assert!(bad.unwrap_err().to_string().contains("version"));
+        let far = b.credentials(Act::ProviderText { name: "../credentials".into() });
+        assert!(far.is_err());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn handover_survives_restart_but_not_rotation_revocation_or_disable() -> Result<()> {
         use cd_models::sandbox::{AgentGrant, Capability::*};

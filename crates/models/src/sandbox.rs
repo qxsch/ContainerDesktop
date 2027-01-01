@@ -579,6 +579,20 @@ pub enum CredentialAction {
         #[serde(default)]
         keep_secret: bool,
     },
+    /// The file of a provider, as text: what is written, or for a built-in provider what it is defined by. A file that
+    /// cannot be used is read all the same, so that it can be repaired.
+    ProviderText { name: String },
+    /// Write a provider file. With `name`, it changes the file of that provider, and the text must say `name: NAME`.
+    /// Without, it is a new provider named by the `name:` in the text, and a provider that has a file already is
+    /// refused. The text must have no errors. A file it replaces is kept as `NAME.yaml.bak`.
+    SaveProvider {
+        #[serde(default)]
+        name: Option<String>,
+        text: String,
+    },
+    /// Take the file of a provider away, keeping it as `NAME.yaml.bak`. A built-in provider that the file replaced is in
+    /// use again.
+    RemoveProvider { name: String },
     /// Names to offer where a rule takes a credential. `profile` is the profile being edited: what its saved version
     /// names does not count as another profile's. `here` are the names its draft already uses.
     Suggest {
@@ -645,6 +659,9 @@ pub struct ProviderItem {
     pub installed: bool,
     #[serde(default)]
     pub setup: Option<String>,
+    /// A file of the name of a built-in provider, which it replaces. Removing the file brings the built-in one back.
+    #[serde(default)]
+    pub replaces_builtin: bool,
 }
 
 /// The outcome of asking a credential for its secret.
@@ -678,8 +695,9 @@ pub struct CredentialSuggestion {
     pub description: String,
 }
 
-/// The answer to a [`CredentialAction`]. `List`, `Save`, `Define`, `Set`, `Clear` and `Remove` fill in what the host
-/// offers, so a page can show the result of a change without asking again; the other actions fill in only their own part.
+/// The answer to a [`CredentialAction`]. `List`, `Save`, `Define`, `Set`, `Clear`, `Remove`, `SaveProvider` and
+/// `RemoveProvider` fill in what the host offers, so a page can show the result of a change without asking again; the
+/// other actions fill in only their own part.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Credentials {
     /// Why nothing can be presented, when `credentials.yaml` cannot be used.
@@ -695,10 +713,11 @@ pub struct Credentials {
     /// The folder that holds `credentials.yaml` and the providers.
     #[serde(default)]
     pub folder: String,
-    /// `credentials.yaml`, for `Text` and `Save`.
+    /// `credentials.yaml` for `Text` and `Save`, or a provider's file for `ProviderText`.
     #[serde(default)]
     pub text: String,
-    /// What the host found worth saying about a `Save` or `Define` that went through, such as a scope that is broad.
+    /// What the host found worth saying about a `Save`, `Define` or `SaveProvider` that went through, such as a scope
+    /// that is broad.
     #[serde(default)]
     pub warnings: Vec<String>,
     #[serde(default)]

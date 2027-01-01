@@ -1,6 +1,7 @@
 //! The editor of rules networks (and the retired brokered and firewall ones): options, ordered rules, calls and tests.
 //! Every control writes the same YAML that the YAML editor shows, including the one-line `allow:` and `deny:` rules.
 use super::*;
+use super::pick::credential_picker;
 use crate::platform::{host, is_mac};
 use cdsbx_spec::network::MAX_SEND;
 use rp::{Kind, Target};
@@ -293,17 +294,20 @@ fn sets(cx: Ctx) -> impl IntoView {
 fn inject_field(cx: Ctx, i: usize, rule: Memo<rp::Rule>) -> impl IntoView {
     let store = expect_context::<Store>();
     let inject = Memo::new(move |_| rule.with(|r| r.inject.clone()));
+    let wants = Memo::new(move |_| rule.with(crate::credentials::wants_of_rule));
     let wrong = Memo::new(move |_| rule.with(|r| r.inject_name().err()));
     let notes = Memo::new(move |_| {
         store.credentials.with(|list| list.as_ref().map(|list| rule.with(|r| crate::credentials::rule_notes(r, list))).unwrap_or_default())
     });
     view! {
-        <label class="field" title="The host adds this credential to each request that the rule lets through. The sandbox never sees the secret.">
-            <span class="field-label">"Credential"</span>
-            <input class="input mono" list="vcredentials" placeholder="none: requests go as they are" spellcheck="false" autocomplete="off"
-                prop:value=move || inject.get() aria-invalid=move || wrong.with(Option::is_some).to_string()
-                on:input=move |ev| { let v = event_target_value(&ev).trim().to_ascii_lowercase(); cx.rule(i, |r| r.inject = v) }/>
-        </label>
+        {credential_picker(
+            cx.ed,
+            inject,
+            wants,
+            "The host adds this credential to each request that the rule lets through. The sandbox never sees the secret.",
+            "None: requests go as they are",
+            move |name| cx.rule(i, |r| r.inject = name),
+        )}
         {move || wrong.get().map(|e| view! {<span class="chip-error" role="alert">{e}</span>})}
         {move || notes.get().into_iter().map(credential_note).collect_view()}
     }
@@ -591,21 +595,6 @@ fn credential_note(note: crate::credentials::Note) -> impl IntoView {
     view! {<div class="recipe-note warn" role="note"><Icon name="alert" size=14/><span>{note.text}</span></div>}
 }
 
-/// The names that a credential field offers, as a `<datalist>`: what the profile names first, then what the other
-/// profiles and sandboxes use.
-fn credential_names(ed: Ed) -> impl IntoView {
-    let store = expect_context::<Store>();
-    let options = Memo::new(move |_| {
-        let here = ed.recipe.with(crate::credentials::used_by);
-        store.credential_names.with(|offered| crate::credentials::rank(offered, &here))
-    });
-    view! {
-        <datalist id="vcredentials">
-            {move || options.get().into_iter().map(|(name, what)| view! {<option value=name label=what></option>}).collect_view()}
-        </datalist>
-    }
-}
-
 /// `Try a request`: types a request and says whether the call lets it through, and why not when it does not.
 fn call_try(call: Memo<rp::Call>) -> impl IntoView {
     let request = RwSignal::new(String::new());
@@ -709,6 +698,30 @@ fn call_card(cx: Ctx, j: usize) -> impl IntoView {
             named.then(|| (c.variable(), calls.with(|all| c.exact(all)).then(|| c.url_variable())))
         })
     });
+    // A card that was just added says nothing is wrong until the address or the name has been left.
+    let calm = RwSignal::new(call.with_untracked(rp::Call::untouched));
+    let addressed = Memo::new(move |_| call.with(|c| !c.host().is_empty()));
+    let credential = Memo::new(move |_| call.with(|c| c.credential.clone()));
+    let wants = Memo::new(move |_| call.with(crate::credentials::wants_of));
+    // The addresses that the credential allows, except the one that the call has.
+    let starts = Memo::new(move |_| {
+        let name = credential.get();
+        let current = call.with(|c| c.url.trim().to_owned());
+        let all = store.credentials.with(|list| {
+            list.as_ref()
+                .and_then(|list| list.credentials.iter().find(|c| c.name == name))
+                .map(|c| crate::credentials::starts(&c.scopes))
+                .unwrap_or_default()
+        });
+        all.into_iter().filter(|(_, address)| *address != current).collect::<Vec<_>>()
+    });
+    let choose = move |name: String| {
+        ed.set(|r| {
+            if let Some(c) = r.policy.calls.get_mut(j) {
+                c.use_credential(&name)
+            }
+        })
+    };
     let open = call.with_untracked(|c| !c.query.is_empty() || !c.send.is_empty());
     let summary = move || {
         call.with(|c| {
@@ -733,18 +746,41 @@ fn call_card(cx: Ctx, j: usize) -> impl IntoView {
         }
     };
     view! {
-        <div class="vrule vcall" role="group" aria-label=format!("Call {}", j + 1) class:invalid=move || mine.with(|m| !m.is_empty())>
+        <div class="vrule vcall" role="group" aria-label=format!("Call {}", j + 1) class:invalid=move || !calm.get() && mine.with(|m| !m.is_empty())>
             <div class="vrule-head">
                 <span class="vrule-num" title="A call allows one fixed HTTPS operation"><Icon name="plug" size=15/></span>
-                <span class="badge info" title="The broker makes the request for the sandbox and adds the credential, so the sandbox never holds the secret">"Call"</span>
+                <span class="badge info" title="The host makes the request for the sandbox and adds the credential, so the sandbox never holds the secret">"Call"</span>
                 <input class="input mono" placeholder="https://api.example.org/v1/chat/**" spellcheck="false" aria-label="Address"
-                    prop:value=move || call.with(|c| c.url.clone()) on:input=write(|c, v| c.url = v.trim().to_owned())/>
+                    prop:value=move || call.with(|c| c.url.clone()) on:input=write(|c, v| c.url = v.trim().to_owned())
+                    on:blur=move |_| calm.set(false)/>
                 <div class="vrule-tools">
                     <button type="button" class="btn ghost icon-only sm" title="Remove" aria-label="Remove call"
                         on:click=move |_| ed.set(|r| if j < r.policy.calls.len() { r.policy.calls.remove(j); })>
                         <Icon name="trash" size=14/></button>
                 </div>
             </div>
+            {move || (!addressed.get()).then(|| view! {
+                <p class="field-hint vcall-hint">"Write the address, or pick a credential and start from where it may be sent."</p>
+            })}
+            {move || {
+                let list = starts.get();
+                (!list.is_empty()).then(|| view! {
+                    <div class="field vcall-from">
+                        <span class="field-label" title="The requests that the credential may be used for. Pick one to begin with, then narrow it down.">
+                            "Where the credential may be sent"</span>
+                        <div class="vline">
+                            {list.into_iter().map(|(methods, address)| {
+                                let text = if methods.is_empty() { address.clone() } else { format!("{methods} {address}") };
+                                view! {
+                                    <button type="button" class="chip tone-slate" title="Use this address"
+                                        on:click=move |_| ed.set(|r| r.policy.start_call_from(j, &methods, &address))>
+                                        {text}</button>
+                                }
+                            }).collect_view()}
+                        </div>
+                    </div>
+                })
+            }}
             <div class="field"><span class="field-label" title="The methods that the sandbox may use on this address">"Methods"</span>
                 <div class="chip-toggles" role="group" aria-label="Methods">
                     {rp::CALL_METHODS.into_iter().map(|m| view! {
@@ -754,22 +790,18 @@ fn call_card(cx: Ctx, j: usize) -> impl IntoView {
                     }).collect_view()}
                 </div>
             </div>
-            <div class="vrule-sum">{move || call.with(|c| c.summary())}</div>
-            <code class="vrule-yaml" title="How this call reads in YAML">{move || call.with(|c| c.line())}</code>
-            <div class="vgrid">
-                <label class="field" title="The sandbox gets the address of this call as CDSBX_NAME_BASE"><span class="field-label">"Name"</span>
-                    <input class="input mono" maxlength="48" placeholder="MODEL" spellcheck="false" autocomplete="off"
-                        prop:value=move || call.with(|c| c.name.clone())
-                        on:input=write(|c, v| c.name = v.trim().to_ascii_uppercase())/>
-                </label>
-                <label class="field" title="The credential that the host adds to the request. The sandbox never sees the secret.">
-                    <span class="field-label">"Credential"</span>
-                    <input class="input mono" list="vcredentials" placeholder="none: the request goes as it is" spellcheck="false" autocomplete="off"
-                        prop:value=move || call.with(|c| c.credential.clone())
-                        on:input=write(|c, v| c.credential = v.trim().to_ascii_lowercase())/>
-                </label>
-            </div>
+            {credential_picker(ed, credential, wants, "The credential that the host adds to the request. The sandbox never sees the secret.", "None: the request goes as it is", choose)}
             {move || notes.get().into_iter().map(credential_note).collect_view()}
+            <label class="field vcall-name" title="The sandbox gets the address of this call as CDSBX_NAME_BASE"><span class="field-label">"Name"</span>
+                <input class="input mono" maxlength="48" placeholder="MODEL" spellcheck="false" autocomplete="off"
+                    prop:value=move || call.with(|c| c.name.clone())
+                    on:input=write(|c, v| c.name = v.trim().to_ascii_uppercase())
+                    on:blur=move |_| calm.set(false)/>
+            </label>
+            {move || addressed.get().then(|| view! {
+                <div class="vrule-sum">{move || call.with(|c| c.summary())}</div>
+                <code class="vrule-yaml" title="How this call reads in YAML">{move || call.with(|c| c.line())}</code>
+            })}
             {move || variables.get().map(|(base, exact)| view! {
                 <div class="vrule-sum"><Icon name="info" size=13/>
                     <span>"The sandbox gets "<code>{base}</code>
@@ -786,7 +818,7 @@ fn call_card(cx: Ctx, j: usize) -> impl IntoView {
                 </div>
             </details>
             {call_try(call)}
-            {move || mine.get().into_iter().map(|x| view! {<span class="chip-error" role="alert">{x.text}</span>}).collect_view()}
+            {move || (!calm.get()).then(|| mine.get().into_iter().map(|x| view! {<span class="chip-error" role="alert">{x.text}</span>}).collect_view())}
         </div>
     }
 }
@@ -879,7 +911,6 @@ pub(super) fn editor(ed: Ed, mode: rp::Mode, error: Memo<String>, visual: RwSign
                     </div>
                 </div>
             })}
-            {cx.hybrid().then(|| credential_names(ed))}
             {cx.hybrid().then(|| tests(cx))}
         </div>
     }

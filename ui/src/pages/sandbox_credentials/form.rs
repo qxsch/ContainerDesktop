@@ -5,7 +5,7 @@ use super::{plain, Page};
 use crate::{components::*, platform, store::ToastKind};
 use cd_models::sandbox::{CredentialAction, CredentialItem, ProviderItem};
 use cdsbx_spec::credential::{self, Auth, Format, Grant, Grants};
-use cdsbx_spec::scope::Scope;
+use cdsbx_spec::scope::{parse_methods, Scope, METHODS};
 use cdsbx_spec::Severity;
 use leptos::prelude::*;
 use std::collections::BTreeMap;
@@ -49,6 +49,8 @@ impl Via {
 pub struct Issue {
     pub error: bool,
     pub text: String,
+    /// The form shows it where the mistake is, so that it is not listed again below.
+    pub inline: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -83,6 +85,11 @@ fn given(text: &str) -> Option<String> {
 }
 
 impl Form {
+    /// A credential to begin: with an empty row to write its first scope in.
+    pub fn new() -> Self {
+        Self { scopes: vec![String::new()], ..Self::default() }
+    }
+
     fn words(&self) -> Vec<String> {
         self.command.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect()
     }
@@ -117,7 +124,7 @@ impl Form {
         let provider = self.via == Via::Provider;
         Grant {
             description: given(&self.description),
-            scopes: self.scopes.clone(),
+            scopes: self.scopes.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).map(str::to_owned).collect(),
             env: (self.via == Via::Env).then(|| self.env.trim().to_owned()),
             provider: provider.then(|| self.provider.trim().to_owned()),
             with: if provider {
@@ -155,7 +162,7 @@ impl Form {
     /// What the spec says about the credential as written, in the words of the form.
     pub fn issues(&self) -> Vec<Issue> {
         if self.via == Via::Command && self.words().is_empty() {
-            return vec![Issue { error: true, text: "command: write the program, then its arguments, one to a line".into() }];
+            return vec![Issue { error: true, text: "command: write the program, then its arguments, one to a line".into(), inline: false }];
         }
         let name = self.name.trim();
         let key = if name.is_empty() { "name" } else { name };
@@ -173,7 +180,7 @@ impl Form {
                 if let Some(hint) = &d.hint {
                     text.push_str(&format!(" ({hint})"));
                 }
-                Issue { error: d.severity == Severity::Error, text }
+                Issue { error: d.severity == Severity::Error, text, inline: d.code == "bad-scope" }
             })
             .collect()
     }
@@ -223,6 +230,10 @@ impl Form {
         let grants: Grants = serde_yaml::from_str(text)
             .map_err(|e| format!("credentials.yaml cannot be read as a form: {e}. Edit the file as YAML instead."))?;
         let grant = grants.credentials.get(name).ok_or_else(|| format!("credentials.yaml has no credential named {name}"))?;
+        // Each line of the form is one word of the command, so a word of several lines would be cut in pieces.
+        if grant.command.iter().any(|word| word.contains('\n')) {
+            return Err(format!("the command of {name} has a word of several lines, which the form cannot show. Edit the file as YAML instead."));
+        }
         Ok(Self::from_grant(name, grant, true))
     }
 
@@ -275,59 +286,122 @@ fn seg<T: Copy + PartialEq + Send + Sync + 'static>(
     }
 }
 
-/// The lists of the form that are edited as chips.
-#[derive(Clone, Copy, PartialEq)]
-enum Chips {
-    Scopes,
-    Headers,
+/// The methods and the URL of a scope as it is written: `GET|POST https://host/path` is `[GET, POST]` and
+/// `https://host/path`. A scope that names no method allows every method.
+fn split(text: &str) -> (Vec<&'static str>, String) {
+    if let Some((first, rest)) = text.split_once(char::is_whitespace) {
+        if !first.contains("://") {
+            if let Ok(named) = parse_methods(first) {
+                return (METHODS.into_iter().filter(|m| named.iter().any(|n| n == m)).collect(), rest.trim().to_owned());
+            }
+        }
+    }
+    (Vec::new(), text.trim().to_owned())
 }
 
-impl Chips {
-    fn of(self, f: &Form) -> &Vec<String> {
-        match self {
-            Chips::Scopes => &f.scopes,
-            Chips::Headers => &f.allow,
-        }
-    }
-
-    fn of_mut(self, f: &mut Form) -> &mut Vec<String> {
-        match self {
-            Chips::Scopes => &mut f.scopes,
-            Chips::Headers => &mut f.allow,
-        }
-    }
-
-    /// What separates two entries. A scope has spaces in it, so only `;` and a new line do.
-    fn separators(self) -> &'static [char] {
-        match self {
-            Chips::Scopes => &[';', '\n', '\r'],
-            Chips::Headers => &[',', ';', ' ', '\n', '\r'],
-        }
-    }
-
-    fn parse(self, text: &str) -> Result<String, String> {
-        match self {
-            Chips::Scopes => Scope::parse(text).map(|s| s.text()),
-            Chips::Headers => credential::check_header_name(text.trim()).map(|()| text.trim().to_owned()),
-        }
+/// The scope that the methods and the URL of a row make. With no URL yet, the methods still stand.
+fn join(methods: &[&str], url: &str) -> String {
+    if methods.is_empty() {
+        url.trim().to_owned()
+    } else {
+        format!("{} {}", methods.join("|"), url.trim())
     }
 }
 
-/// Enter or `;` adds what is typed; Backspace in the empty input removes the last chip.
-fn chips(form: RwSignal<Form>, which: Chips, label: &'static str, placeholder: &'static str) -> impl IntoView {
-    let items = Memo::new(move |_| form.with(|f| which.of(f).clone()));
+/// What is wrong with a scope that has been written, in the words of the spec. A row that is still empty is not.
+fn scope_problem(text: &str) -> Option<String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    Scope::parse(text).err()
+}
+
+/// One scope: the methods to pick, and the address. With no method picked, every method is allowed.
+fn scope_row(form: RwSignal<Form>, i: usize) -> impl IntoView {
+    let text = move || form.with(|f| f.scopes.get(i).cloned().unwrap_or_default());
+    let methods = Memo::new(move |_| split(&text()).0);
+    let problem = Memo::new(move |_| scope_problem(&text()));
+    // An address that is still being typed is not called wrong until the field has been left.
+    let left = RwSignal::new(false);
+    let write = move |methods: &[&str], url: &str| {
+        let row = join(methods, url);
+        form.update(|f| {
+            if let Some(scope) = f.scopes.get_mut(i) {
+                *scope = row;
+            }
+        });
+    };
+    view! {
+        <div class="cr-scope-item">
+            <div class="cr-scope-row" class:invalid=move || left.get() && problem.with(Option::is_some)>
+                <div class="chip-toggles" role="group" aria-label="Methods" title="The methods that may be used. With none picked, every method is allowed.">
+                    {METHODS.into_iter().map(|m| view! {
+                        <button type="button" class="chip-toggle" class:on=move || methods.with(|on| on.contains(&m))
+                            aria-pressed=move || methods.with(|on| on.contains(&m)).to_string()
+                            on:click=move |_| {
+                                let mut now = methods.get_untracked();
+                                match now.iter().position(|x| *x == m) {
+                                    Some(at) => { now.remove(at); }
+                                    None => now.push(m),
+                                }
+                                now.sort_by_key(|x| METHODS.iter().position(|y| y == x));
+                                write(&now, &split(&text()).1);
+                            }>{m}</button>
+                    }).collect_view()}
+                </div>
+                <input class="input mono" placeholder="https://api.example.org/v1/**" spellcheck="false" autocomplete="off" aria-label="Address"
+                    prop:value=move || split(&text()).1
+                    on:input=move |ev| {
+                        // `GET ` typed in front of the address picks the method.
+                        let (typed, url) = split(&event_target_value(&ev));
+                        let mut now = methods.get_untracked();
+                        for m in typed {
+                            if !now.contains(&m) { now.push(m); }
+                        }
+                        now.sort_by_key(|x| METHODS.iter().position(|y| y == x));
+                        write(&now, &url);
+                    }
+                    on:blur=move |_| left.set(true)/>
+                <button type="button" class="btn ghost icon-only sm" title="Remove" aria-label="Remove scope"
+                    on:click=move |_| form.update(|f| if i < f.scopes.len() { f.scopes.remove(i); })><Icon name="x" size=14/></button>
+            </div>
+            {move || left.get().then(|| problem.get()).flatten().map(|e| view! { <span class="chip-error" role="alert">{e}</span> })}
+        </div>
+    }
+}
+
+/// The scopes of the credential, a row each.
+fn scope_rows(form: RwSignal<Form>) -> impl IntoView {
+    let count = Memo::new(move |_| form.with(|f| f.scopes.len()));
+    view! {
+        <div class="cr-scopes">
+            {move || (0..count.get()).map(|i| scope_row(form, i)).collect_view()}
+        </div>
+        <div class="vsect-actions">
+            <button type="button" class="btn ghost sm" disabled={move || count.get() >= credential::MAX_SCOPES}
+                on:click=move |_| form.update(|f| f.scopes.push(String::new()))>
+                <Icon name="plus" size=14/>"Add a scope"</button>
+        </div>
+    }
+}
+
+/// The headers a program may set, as chips. A comma, a space, `;` or Enter adds what is typed; Backspace in the empty
+/// input removes the last one.
+fn header_chips(form: RwSignal<Form>) -> impl IntoView {
+    const SEPARATORS: &[char] = &[',', ';', ' ', '\n', '\r'];
+    let items = Memo::new(move |_| form.with(|f| f.allow.clone()));
     let text = RwSignal::new(String::new());
     let error = RwSignal::new(None::<String>);
     let input = NodeRef::<leptos::html::Input>::new();
     let commit = move |typed: String| {
         let mut left: Vec<String> = Vec::new();
         let mut problem = None;
-        for part in typed.split(which.separators()).map(str::trim).filter(|p| !p.is_empty()) {
-            match which.parse(part) {
-                Ok(item) => form.update(|f| {
-                    let list = which.of_mut(f);
-                    if !list.contains(&item) {
-                        list.push(item);
+        for part in typed.split(SEPARATORS).map(str::trim).filter(|p| !p.is_empty()) {
+            match credential::check_header_name(part) {
+                Ok(()) => form.update(|f| {
+                    if !f.allow.iter().any(|h| h == part) {
+                        f.allow.push(part.to_owned());
                     }
                 }),
                 Err(e) => {
@@ -347,20 +421,20 @@ fn chips(form: RwSignal<Form>, which: Chips, label: &'static str, placeholder: &
                     <button type="button" class="chip-x" title="Remove" aria-label=format!("Remove {item}")
                         on:click=move |ev| {
                             ev.stop_propagation();
-                            form.update(|f| { let list = which.of_mut(f); if i < list.len() { list.remove(i); } });
+                            form.update(|f| if i < f.allow.len() { f.allow.remove(i); });
                         }><Icon name="x" size=11/></button>
                 </span>
             }).collect_view()}
-            <input class="input plain" node_ref=input aria-label=label spellcheck="false"
-                placeholder=move || if items.with(Vec::is_empty) { placeholder } else { "" }
+            <input class="input plain" node_ref=input aria-label="Headers the program may set" spellcheck="false"
+                placeholder=move || if items.with(Vec::is_empty) { "Authorization" } else { "" }
                 prop:value=move || text.get()
                 on:input=move |ev| {
                     let value = event_target_value(&ev);
-                    if value.contains(which.separators()) { commit(value) } else { error.set(None); text.set(value) }
+                    if value.contains(SEPARATORS) { commit(value) } else { error.set(None); text.set(value) }
                 }
                 on:keydown=move |ev| match ev.key().as_str() {
                     "Enter" => { ev.prevent_default(); commit(text.get_untracked()) }
-                    "Backspace" if text.with_untracked(String::is_empty) => form.update(|f| { which.of_mut(f).pop(); }),
+                    "Backspace" if text.with_untracked(String::is_empty) => form.update(|f| { f.allow.pop(); }),
                     _ => {}
                 }
                 on:blur=move |_| if !text.with_untracked(|t| t.trim().is_empty()) { commit(text.get_untracked()) }/>
@@ -406,7 +480,7 @@ fn provider_fields(form: RwSignal<Form>, providers: Memo<Vec<ProviderItem>>) -> 
                 on:input=move |ev| form.update(|f| f.ttl = event_target_value(&ev))/>
         </label>
         {move || current.get().map(|p| {
-            let runs = p.command.join(" ");
+            let runs = credential::command_summary(&p.command);
             let scopes = if p.scopes.is_empty() { String::new() } else { format!(" It is sent to {} unless you list scopes below.", p.scopes.join(" and ")) };
             view! {
                 <div class="field span-2 recipe-note" role="note"><Icon name="info" size=14/>
@@ -533,7 +607,7 @@ fn style_fields(form: RwSignal<Form>) -> impl IntoView {
             }.into_any(),
             Style::Headers => view! {
                 <div class="field span-2"><span class="field-label">"Headers the program may set"</span>
-                    {chips(form, Chips::Headers, "Headers the program may set", "Authorization")}
+                    {header_chips(form)}
                     <p class="field-hint">"Leave it empty to allow Authorization only."</p>
                 </div>
             }.into_any(),
@@ -627,10 +701,10 @@ pub fn dialog(p: Page, initial: Form) -> impl IntoView {
                         }}
                         <div class="field span-2">
                             <span class="field-label">"Where it may be sent"</span>
-                            {chips(form, Chips::Scopes, "Scopes", "GET|POST https://api.example.org/v1/**")}
+                            {scope_rows(form)}
                             <p class="field-hint">
                                 {move || if via.get() == Via::Provider { "Optional for a provider, which brings its own. " } else { "Required: a secret is only ever sent where a scope says. " }}
-                                "A scope is METHODS, then the URL. In the path "<code>"*"</code>" is one segment and "<code>"**"</code>" everything below."
+                                "Pick the methods that may be used; with none picked every method is allowed. In the path "<code>"*"</code>" is one segment and "<code>"**"</code>" everything below."
                             </p>
                         </div>
                         <div class="field span-2">
@@ -643,7 +717,7 @@ pub fn dialog(p: Page, initial: Form) -> impl IntoView {
                         <span class="field-label">"In credentials.yaml"</span>
                         <pre class="pre selectable cr-preview">{move || preview.get()}</pre>
                     </div>
-                    {move || begun.get().then(|| issues.get().into_iter().map(|i| if i.error {
+                    {move || begun.get().then(|| issues.get().into_iter().filter(|i| !i.inline).map(|i| if i.error {
                         view! { <div class="form-error">{plain(&i.text)}</div> }.into_any()
                     } else {
                         view! { <div class="recipe-note warn" role="note"><Icon name="alert" size=14/><span>{plain(&i.text)}</span></div> }.into_any()
@@ -822,10 +896,48 @@ credentials:
     }
 
     #[test]
-    fn entries_of_the_lists_are_checked_as_they_are_typed() {
-        assert_eq!(Chips::Scopes.parse("get|post https://api.example.org/v1/**").unwrap(), "GET|POST https://api.example.org/v1/**");
-        assert!(Chips::Scopes.parse("api.example.org").unwrap_err().contains("a scope is"));
-        assert_eq!(Chips::Headers.parse(" x-api-key ").unwrap(), "x-api-key");
-        assert!(Chips::Headers.parse("proxy-authorization").is_err());
+    fn a_scope_row_is_its_methods_and_its_address() {
+        let url = |text: &str| text.to_owned();
+        assert_eq!(split("GET|POST https://api.example.org/**"), (vec!["GET", "POST"], url("https://api.example.org/**")));
+        assert_eq!(split("post|get https://a.org/x"), (vec!["GET", "POST"], url("https://a.org/x")), "in the order of the spec, however it was typed");
+        assert_eq!(split("https://a.org/x"), (vec![], url("https://a.org/x")), "no method: every method");
+        assert_eq!(split("GET "), (vec!["GET"], String::new()), "a method that is picked before the address is written");
+        assert_eq!(split("GET"), (vec![], url("GET")), "nothing tells that this is a method");
+        assert_eq!(split("FETCH https://a.org/x").0, Vec::<&str>::new(), "a word that is not a method is left alone");
+        assert_eq!(join(&["GET", "POST"], " https://a.org/x "), "GET|POST https://a.org/x");
+        assert_eq!(join(&[], " https://a.org/x "), "https://a.org/x");
+        assert_eq!(join(&["GET"], ""), "GET ");
+        for text in ["GET https://a.org/x", "GET|POST https://a.org/v1/**", "https://a.org/**", "DELETE https://*.a.org/x/*"] {
+            let (methods, address) = split(text);
+            assert_eq!(join(&methods, &address), text, "a row reads back as it was written");
+        }
+    }
+
+    #[test]
+    fn empty_rows_are_not_scopes_and_a_half_written_one_is_an_error() {
+        let mut form = Form::new();
+        form.name = "team".into();
+        form.scopes.push("  ".into());
+        assert!(form.grant().scopes.is_empty(), "a row nobody wrote in is left out");
+        assert!(errors(&form)[0].starts_with("scopes: say where"), "{:?}", errors(&form));
+        assert_eq!(scope_problem(""), None);
+        assert!(scope_problem("GET").unwrap().contains("a scope is"));
+        form.scopes[0] = "GET ".into();
+        assert!(form.issues().iter().any(|i| i.error && i.inline), "the row says it, the list below does not: {:?}", form.issues());
+        form.scopes[0] = "GET https://api.example.org/**".into();
+        assert!(form.issues().is_empty(), "{:?}", form.issues());
+        assert_eq!(form.grant().scopes, ["GET https://api.example.org/**"]);
+    }
+
+    #[test]
+    fn a_command_word_of_several_lines_cannot_be_shown_as_lines() {
+        let text = "version: 1\nkind: Credentials\ncredentials:\n  x:\n    command: [pwsh, -Command, \"a\\nb\"]\n    scopes: ['GET https://a.org/**']\n";
+        assert!(Form::from_text("x", text).unwrap_err().contains("several lines"));
+    }
+
+    #[test]
+    fn a_header_that_a_program_may_set_is_checked_as_it_is_typed() {
+        assert!(credential::check_header_name("x-api-key").is_ok());
+        assert!(credential::check_header_name("proxy-authorization").is_err());
     }
 }

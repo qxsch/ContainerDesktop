@@ -82,6 +82,19 @@ A `call` lets a sandbox make exactly one kind of HTTPS request, with no tunnel. 
 
 Rules with the same `as` are one service with several operations. They must name the same host and the same credential. That is how the example above puts two operations behind `$CDSBX_GITHUB_BASE`.
 
+### The address of a call and the scopes of a credential
+
+A credential already lists where its secret may go, so why does a call name an address too? They say different things:
+
+| | Where it lives | What it says | Who uses it |
+|---|---|---|---|
+| `scopes` of the credential | `credentials.yaml`, on the host | The most that the secret may ever be used for, by any sandbox | The host, on every request |
+| `call` | A profile or a sandbox | What this sandbox may ask for, and under which name | The host matches requests against it, and the sandbox gets `CDSBX_NAME_BASE` |
+
+So a call can be narrower than its credential: `github` allows all of `api.github.com`, and a sandbox that only reads issues gets a call for `GET https://api.github.com/repos/*/*/issues/**` and nothing more. A credential that reaches several hosts, as `github` does with `api.github.com` and `uploads.github.com`, needs one call for each host, because a call names one exact host and the sandbox needs a base URL for each. A call that is wider than its credential is not an error: the host answers the part that the scopes do not allow with a `403`, and the editors warn about it first.
+
+You do not have to type the address. In the desktop, pick the credential and the scopes that it allows are offered as starting points (see [in the desktop app](#in-the-desktop-app)), and `cdsbx credential show NAME` lists them in a terminal. A wildcard host in a scope, such as `*.example.org`, is not offered, because a call names one exact host.
+
 - **What the host forwards.** `Accept`, `If-None-Match` and `Content-Type` from the sandbox, and a fixed-length body of at most 4 MiB for every method but `GET`. The request has its own `User-Agent` (`cdsbx/VERSION`), so GitHub accepts it.
 - **What comes back.** The status, the body, and `Content-Type`, `ETag`, `Last-Modified`, `Retry-After`, `X-RateLimit-*` and `Link`, which is rewritten to the base URL so that pagination keeps working. No cookies, and redirects are not followed.
 - **A refusal is a status.** `403` when the call, the scope or the credential does not allow the request, and `502` when the credential has no secret or its provider failed. The text says which credential and why, and never shows a secret.
@@ -191,6 +204,8 @@ The broker sets some headers itself, so no credential and no call can: `Host`, `
 
 A provider is a program that prints a secret and, if it can, says how long the secret works. The built-in provider `gh` runs `gh auth token --hostname github.com`, so the token is as fresh as your GitHub CLI login and cdsbx never stores it. `cdsbx provider ls` lists the providers and `cdsbx provider show NAME` shows one.
 
+You do not have to find the folder to add or change one. In the desktop, **Sandboxes > Credentials** has a **New provider** button and an **Edit** button on every provider. In a terminal, `cdsbx provider new NAME` and `cdsbx provider edit NAME` open the file in `$VISUAL` or `$EDITOR`. Both start from a text that passes every check, and nothing is saved until the file is valid.
+
 To add your own, save a file as `providers/NAME.yaml` in the state folder. The file name and `name` must match, and a provider of the same name replaces a built-in one:
 
 ```yaml
@@ -233,6 +248,56 @@ credentials:
 | `scopes` | Where the secret may be sent unless a credential says otherwise. |
 | `check` | A program that exits `0` when the provider is ready, such as `gh auth status`. `cdsbx credential check` runs it, so a logged-out tool is a warning before any request fails. |
 | `setup` | What to do when it is not ready. Shown when the program cannot be found. |
+
+### Creating, changing and removing a provider
+
+| Where | Create | Change | Remove |
+|---|---|---|---|
+| Desktop | **New provider** | **Edit**, which is **Customize** on a built-in provider | **Remove**, on a provider that has a file |
+| Terminal | `cdsbx provider new NAME` | `cdsbx provider edit NAME` | `cdsbx provider rm NAME` |
+| Script or agent | `cdsbx provider new NAME --file FILE` | `cdsbx provider edit NAME --file FILE` | `cdsbx provider rm NAME` |
+
+`--file -` reads the file from standard input. Nothing is written when the file has an error, when `name` is not the file name or when it is bigger than 64 KiB, and there can be at most 64 provider files. A save keeps the text that the file had before as `NAME.yaml.bak`. Editing a built-in provider starts from its text and saves a file of that name, which replaces the built-in one, and a new file named like a built-in provider says so. `provider rm` takes the file away and keeps it as `NAME.yaml.bak`, so the built-in provider of that name is in use again. A credential whose provider is gone gets no secret until the provider is defined again, and the desktop and `provider rm` name those credentials.
+
+Only a plain setting name in braces, such as `{hostname}`, is a placeholder. The braces of a script, such as PowerShell's `{ ... }` and `@{ ... }`, or of a JSON text, are left as they are. A block of one bare word still reads as a placeholder, so write `{ break }` with spaces.
+
+### Example: a token from Az PowerShell
+
+On Windows the Azure CLI is a `.cmd` file, which the host does not run, so ask Az PowerShell instead. Sign in once with `Connect-AzAccount`. This provider starts `pwsh`, asks for an Azure Resource Manager token and says when it ends:
+
+```yaml
+# yaml-language-server: $schema=https://raw.githubusercontent.com/qxsch/ContainerDesktop/main/docs/schemas/provider.schema.json
+version: 1
+kind: CredentialProvider
+name: azure
+description: An Azure access token from Az PowerShell.
+command:
+  - pwsh
+  - -NoLogo
+  - -NoProfile
+  - -NonInteractive
+  - -Command
+  - |
+    $ErrorActionPreference = 'Stop'
+    $t = Get-AzAccessToken -ResourceUrl '{resource}'
+    $token = if ($t.Token -is [securestring]) { [System.Net.NetworkCredential]::new('', $t.Token).Password } else { $t.Token }
+    @{ version = 1; token = $token; expiresIn = [int]($t.ExpiresOn - [DateTimeOffset]::UtcNow).TotalSeconds } | ConvertTo-Json -Compress
+parameters:
+  resource: https://management.azure.com/
+format: json
+scopes:
+  - GET https://management.azure.com/**
+check: [pwsh, -NoLogo, -NoProfile, -NonInteractive, -Command, "if (Get-AzContext) { exit 0 } else { exit 1 }"]
+setup: Run `Install-Module Az.Accounts`, then `Connect-AzAccount`.
+```
+
+```powershell
+cdsbx provider new azure --file azure.yaml
+cdsbx credential add arm --provider azure
+cdsbx credential test arm        # ok, and the names of the headers it would set
+```
+
+The script is one word of the command, so it keeps its lines. Starting PowerShell and loading `Az.Accounts` takes 2 to 4 seconds, and longer on a cold start, while the host waits 10 seconds for a program. That cost is paid once per token, because the answer is reused until it ends, which is about an hour for Azure. Another resource, such as `https://graph.microsoft.com/`, is a `with: {resource: ...}` on the credential, together with scopes for its host.
 
 ### What a program prints
 
@@ -294,11 +359,19 @@ Missing secrets are warnings because the same profile runs on other hosts, where
 | Used by | The profiles and saved sandboxes whose rules name the credential. The list comes from the YAML only; the store is never listed. |
 | State | Ready, or what is missing: No secret (store one), Not set (an environment variable), Not ready (the provider's or command's program is not installed), Not checked (a program that has not been asked yet), Invalid or Error. These are the `ready`, `missing`, `unchecked`, `invalid` and `error` of `cdsbx credential ls`. A reminder shows when `expires` has passed. |
 
-Each row offers the actions that make sense for it. **Store the secret** asks for the secret once in a masked field and hands it straight to Credential Manager or the Keychain; it is never shown again. **Test** asks for the secret now and lists the names of the headers it would send. You can remove the stored secret, edit the credential and remove it. **New credential** opens a form for where the secret comes from, how it is sent and where it may go, and shows the YAML it writes as you type. **Edit YAML** opens the whole `credentials.yaml` in the YAML editor, which marks mistakes the way `cdsbx validate` does and saves a file only when it has no errors. The providers are listed below the table, with whether their program is installed.
+Each row offers the actions that make sense for it. **Store the secret** asks for the secret once in a masked field and hands it straight to Credential Manager or the Keychain; it is never shown again. **Test** asks for the secret now and lists the names of the headers it would send. You can remove the stored secret, edit the credential and remove it. **New credential** opens a form for where the secret comes from, how it is sent and where it may go, and shows the YAML it writes as you type. **Where it may be sent** has a row for each scope: switch on the methods that may be used (with none on, every method is allowed) and write the address, which is the `https://HOST/PATH` of a scope. **Edit YAML** opens the whole `credentials.yaml` in the YAML editor, which marks mistakes the way `cdsbx validate` does and saves a file only when it has no errors.
 
-The form and the row actions write `credentials.yaml` in canonical form, like `credential add`. **Edit YAML** keeps your text, comments included, and the version it replaces is kept as `credentials.yaml.bak`.
+The providers are listed below the table, with whether their program is installed. **New provider** opens a starter file in the YAML editor, and each provider has **Edit**, which is **Customize** for a built-in one: it saves a file that replaces the built-in provider and is marked **Replaces built-in**. **Remove** is there for a provider that has a file. It keeps the file as `NAME.yaml.bak`, brings the built-in provider of that name back and asks first, naming the credentials that use it. A provider file that cannot be used is listed with its error and an **Edit the file** button. The folder that holds the files is one click away.
 
-In a profile, the **Calls** section has a card for each `call:` rule: the methods, the address with its `*` and `**`, the name (`CDSBX_NAME_BASE`, and `CDSBX_NAME_URL` when the call is one exact address), the credential, the query parameters and the headers. The credential field offers the names in the order described above. A note says when the name is not defined, has no secret yet or does not allow what the call sends. **Try a request** says whether the call lets a request through, and why not, before anything runs. An inspected HTTPS rule has the same **Credential** field under **More**. **Sandboxes > Logs** shows the name of the credential that a request used, never the secret.
+The form and the row actions write `credentials.yaml` in canonical form, like `credential add`. **Edit YAML** keeps your text, comments included, and the version it replaces is kept as `credentials.yaml.bak`. The form cannot show a credential whose command has a script of several lines: the page says so, and **Edit YAML** keeps the script.
+
+In a profile, the **Calls** section has a card for each `call:` rule: the address with its `*` and `**`, the methods, the credential, the name (`CDSBX_NAME_BASE`, and `CDSBX_NAME_URL` when the call is one exact address), the query parameters and the headers.
+
+- **Credential picker.** The credential is chosen from a list, not typed. When the call has an address, the credentials that allow it come first. Within each group, the ones that this profile uses come first, then the ones that the host defines, then names that only other profiles use. Each entry shows its state, what it is, who uses it and what it allows, and says **Allows these requests** or **Does not allow these requests**. Type in the box to filter the list, or to use a name that nothing defines yet, for a profile that you share with a computer that does. Picking a credential names a call that has no name yet after it: `model-api` becomes `MODEL_API`. When another call already has that name for a different host, starting from a scope gives the call its host as well, so the second address of `github` is `GITHUB_UPLOADS`: calls that share a name share a host.
+- **Start from a scope.** With a credential chosen, its scopes are offered under the address as **Where the credential may be sent**. One click fills in the address, and the methods when the scope names any. Then narrow the path and the methods down to what the sandbox needs.
+- **Notes and trying.** A note says when the name is not defined, has no secret yet or does not allow what the call sends. A card also says when another call has its name but another host or credential. **Try a request** says whether the call lets a request through, and why not, before anything runs. A new card stays calm until you have left the address or the name, so an empty call is not shown as a mistake.
+
+An inspected HTTPS rule has the same credential picker under **More**. **Sandboxes > Logs** shows the name of the credential that a request used, never the secret.
 
 ## Windows and macOS
 
@@ -350,9 +423,12 @@ On macOS an app that was started from the Dock has a shorter `PATH` than a termi
 | `cdsbx credential test NAME [--json]` | Asks for the secret now and says whether it works. It prints the names of the headers it would send, never a secret. |
 | `cdsbx credential check [FILE...] [--json] [--deny-warnings]` | Checks that the named credentials are defined, allowed and ready. |
 | `cdsbx provider ls`, `cdsbx provider show NAME` | Lists the providers, or shows one. |
+| `cdsbx provider new NAME [--file FILE\|-]` | Creates `providers/NAME.yaml`. Without `--file` it opens a starter file in `$VISUAL` or `$EDITOR`, and nothing is saved until the file is valid. |
+| `cdsbx provider edit NAME [--file FILE\|-]` | Changes a provider's file. For a built-in provider it starts from the built-in text and saves a file that replaces it. |
+| `cdsbx provider rm NAME` | Takes the file away and keeps it as `NAME.yaml.bak`. A built-in provider of that name is in use again. |
 | `cdsbx validate FILE --check-credentials` | Validates the file, then checks its credentials like `credential check`. |
 
-`credential add` and `credential rm` write `credentials.yaml` in canonical form, which drops comments (the schema line stays) and puts keys in a fixed order. Use `credential edit` to keep yours. In the desktop, **Sandboxes > Credentials** has both: the form and the row actions write the canonical form, and **Edit YAML** keeps your text. The rule editors offer the credential names in a list.
+`credential add` and `credential rm` write `credentials.yaml` in canonical form, which drops comments (the schema line stays) and puts keys in a fixed order. Use `credential edit` to keep yours. In the desktop, **Sandboxes > Credentials** has both: the form and the row actions write the canonical form, and **Edit YAML** keeps your text. The rule editors let you pick a credential from a list.
 
 ### Editor support
 

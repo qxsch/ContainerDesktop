@@ -690,7 +690,7 @@ mod tests {
         }
         assert_eq!(
             kinds,
-            [Some("Profile"), Some("network"), Some("Credentials"), Some("CredentialProvider"), Some("Credentials")]
+            [Some("Profile"), Some("network"), Some("Credentials"), Some("CredentialProvider"), Some("Credentials"), Some("CredentialProvider")]
         );
     }
 

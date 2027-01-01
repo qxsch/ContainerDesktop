@@ -4,7 +4,7 @@
 mod form;
 
 use crate::credentials as host;
-use crate::credentials::plain;
+use crate::credentials::{needs_attention, plain, state_class};
 use crate::editor::{ends_with, FieldSchema, Finding, Named, Schema, YamlEditor};
 use crate::{
     api,
@@ -30,6 +30,18 @@ struct Page {
     form: RwSignal<Option<form::Form>>,
     /// The text of `credentials.yaml`, while it is edited.
     file: RwSignal<Option<String>>,
+    /// The file of a provider, while it is written.
+    provider: RwSignal<Option<ProviderEdit>>,
+}
+
+/// A provider file being written.
+#[derive(Clone)]
+struct ProviderEdit {
+    /// The provider whose file it is. `None` for a new provider, which its text names.
+    name: Option<String>,
+    /// The provider is built in, so that saving writes a file that takes its place.
+    builtin: bool,
+    text: String,
 }
 
 impl Page {
@@ -117,6 +129,31 @@ impl Page {
         });
     }
 
+    /// Opens the dialog for the file of a provider, read from the host. A built-in provider opens as the file that would
+    /// take its place.
+    fn edit_provider(self, name: String, builtin: bool) {
+        if self.busy.get_untracked() {
+            return;
+        }
+        self.busy.set(true);
+        leptos::task::spawn_local(async move {
+            let result = host::ask(CredentialAction::ProviderText { name: name.clone() }).await;
+            if self.busy.is_disposed() {
+                return;
+            }
+            self.busy.set(false);
+            match result {
+                Ok(reply) => self.provider.set(Some(ProviderEdit { name: Some(name), builtin, text: reply.text })),
+                Err(e) => self.store.toast(ToastKind::Bad, plain(&e)),
+            }
+        });
+    }
+
+    /// Opens the dialog for a provider that does not exist yet, starting from a file that passes the checks.
+    fn new_provider(self) {
+        self.provider.set(Some(ProviderEdit { name: None, builtin: false, text: credential::provider_skeleton("my-tool") }));
+    }
+
     /// Opens the form for a credential, read from the file it is defined in.
     fn edit(self, item: CredentialItem) {
         if item.origin == "builtin" {
@@ -162,30 +199,8 @@ fn test_text(t: &CredentialTest) -> String {
     text
 }
 
-fn needs_attention(state: &str) -> bool {
-    matches!(state, "missing" | "invalid" | "error")
-}
-
 fn state_label(c: &CredentialItem) -> &'static str {
-    match (c.state.as_str(), c.source.as_str()) {
-        ("ready", _) => "Ready",
-        ("missing", "stored") => "No secret",
-        ("missing", "env") => "Not set",
-        ("missing", _) => "Not ready",
-        ("unchecked", _) => "Not checked",
-        ("invalid", _) => "Invalid",
-        ("error", _) => "Error",
-        _ => "Unknown",
-    }
-}
-
-fn state_class(state: &str) -> &'static str {
-    match state {
-        "ready" => "badge ok",
-        "missing" => "badge warn",
-        "invalid" | "error" => "badge bad",
-        _ => "badge",
-    }
+    host::state_label(&c.state, &c.source)
 }
 
 /// Whether the day `expires` (YYYY-MM-DD) is before `today`. Both are ISO dates, which compare as text.
@@ -303,22 +318,50 @@ fn row(p: Page, c: CredentialItem, today: String) -> impl IntoView {
     }
 }
 
-fn provider_row(p: ProviderItem) -> impl IntoView {
-    let runs = p.command.join(" ");
-    let reuse = if p.ttl.is_empty() { "each time".to_owned() } else { format!("for {}", p.ttl) };
-    let setup = plain(&p.setup.clone().unwrap_or_default());
+fn provider_row(p: Page, item: ProviderItem, users: Vec<String>) -> impl IntoView {
+    let runs = credential::command_summary(&item.command);
+    let full = item.command.join(" ");
+    let reuse = if item.ttl.is_empty() { "each time".to_owned() } else { format!("for {}", item.ttl) };
+    let setup = plain(&item.setup.clone().unwrap_or_default());
+    let name = item.name.clone();
+    let builtin = item.origin == "builtin";
+    let edit = {
+        let name = name.clone();
+        p.button("edit", if builtin { "Customize: save it as a file in providers/" } else { "Edit the provider file" }, move || {
+            p.edit_provider(name.clone(), builtin)
+        })
+    };
+    let remove = (!builtin).then(|| {
+        let replaces = item.replaces_builtin;
+        let name = name.clone();
+        let label = if replaces { "Remove the file and use the built-in provider again" } else { "Remove the provider file" };
+        p.button("trash", label, move || {
+            let action = CredentialAction::RemoveProvider { name: name.clone() };
+            let done = format!("Provider {name} removed");
+            let (message, list) = if replaces {
+                (format!("providers/{name}.yaml is removed and the built-in provider {name} is used again. The file is kept as {name}.yaml.bak."), Vec::new())
+            } else if users.is_empty() {
+                (format!("providers/{name}.yaml is removed. The file is kept as {name}.yaml.bak."), Vec::new())
+            } else {
+                (format!("providers/{name}.yaml is removed, kept as {name}.yaml.bak. These credentials get no secret until it is defined again:"), users.clone())
+            };
+            p.store.confirm_list(format!("Remove {name}?"), message, list, "Remove", true, move || p.change(action.clone(), done.clone()));
+        })
+    });
     view! {
         <tr class="row">
             <td><div class="cell-main"><Icon name="plug" size=17/>
-                <span class="names" title=plain(&p.description)><strong>{p.name.clone()}</strong><span>{plain(&p.description)}</span></span>
-                {(p.origin == "builtin").then(|| view! { <span class="badge">"Built in"</span> })}
+                <span class="names" title=plain(&item.description)><strong>{item.name.clone()}</strong><span>{plain(&item.description)}</span></span>
+                {builtin.then(|| view! { <span class="badge">"Built in"</span> })}
+                {item.replaces_builtin.then(|| view! { <span class="badge" title="The file takes the place of the built-in provider of this name">"Replaces built-in"</span> })}
             </div></td>
-            <td class="ellipsis mono cr-runs" title=runs.clone()>{runs.clone()}</td>
-            <td><div class="cell-main"><span class="names"><strong>{reuse}</strong><span>{format!("sent as {}", if p.auth.is_empty() { "bearer" } else { p.auth.as_str() })}</span></span></div></td>
+            <td class="ellipsis mono cr-runs" title=full>{runs}</td>
+            <td><div class="cell-main"><span class="names"><strong>{reuse}</strong><span>{format!("sent as {}", if item.auth.is_empty() { "bearer" } else { item.auth.as_str() })}</span></span></div></td>
             <td><div class="cr-state" title=setup.clone()>
-                <span class=if p.installed { "badge ok" } else { "badge warn" }>{if p.installed { "Installed" } else { "Not installed" }}</span>
-                {(!p.installed && !setup.is_empty()).then(|| view! { <span class="cr-note">{setup.clone()}</span> })}
+                <span class=if item.installed { "badge ok" } else { "badge warn" }>{if item.installed { "Installed" } else { "Not installed" }}</span>
+                {(!item.installed && !setup.is_empty()).then(|| view! { <span class="cr-note">{setup.clone()}</span> })}
             </div></td>
+            <td class="right"><span class="row-actions pinned">{edit}{remove}</span></td>
         </tr>
     }
 }
@@ -519,6 +562,129 @@ fn file_dialog(p: Page, initial: String) -> impl IntoView {
     }
 }
 
+fn provider_values(path: &str) -> Option<Named> {
+    match path {
+        "auth" => Some(AUTH),
+        "scopes" => Some(SCOPES),
+        _ => None,
+    }
+}
+
+fn provider_keys(path: &str) -> Option<Named> {
+    (path == "auth" || ends_with(path, "auth")).then_some(AUTH_KEYS)
+}
+
+fn no_values(_path: &str, _text: &str) -> Option<Vec<(String, String)>> {
+    None
+}
+
+/// What the spec says about the text of a provider file. Nothing when the text is not YAML: the editor says that.
+fn check_provider(text: &str) -> Vec<Finding> {
+    let Ok(doc) = serde_yaml::from_str::<Value>(text) else { return Vec::new() };
+    let mut report = credential::check_provider(&doc);
+    report.locate(text);
+    report.items.into_iter().map(Finding::from).collect()
+}
+
+static PROVIDER_FILE: FieldSchema = FieldSchema {
+    root: credential::PROVIDER,
+    hidden: &[],
+    retired: &[],
+    exclusive: &[],
+    values: provider_values,
+    dynamic: no_values,
+    keys: provider_keys,
+    check: check_provider,
+};
+
+/// The `name:` a provider file gives itself, which is also the name of its file.
+fn provider_name(text: &str) -> Option<String> {
+    let doc = serde_yaml::from_str::<Value>(text).ok()?;
+    doc.get("name")?.as_str().map(str::to_owned).filter(|name| !name.is_empty())
+}
+
+fn provider_dialog(p: Page, edit: ProviderEdit) -> impl IntoView {
+    let ProviderEdit { name, builtin, text: initial } = edit;
+    let text = RwSignal::new(initial);
+    let error = RwSignal::new(String::new());
+    let (title, hint) = match (&name, builtin) {
+        (None, _) => (
+            "New provider".to_owned(),
+            "A provider runs a program that prints a secret. It is saved as providers/NAME.yaml, named after `name:`, and a credential uses it with `provider: NAME`.".to_owned(),
+        ),
+        (Some(name), true) => (
+            format!("Customize {name}"),
+            format!("{name} is built in. Saving writes providers/{name}.yaml, which takes its place; removing that file brings the built-in provider back."),
+        ),
+        (Some(name), false) => (
+            format!("Edit {name}"),
+            format!("Saved as providers/{name}.yaml, which keeps saying `name: {name}`. The version you replace is kept as {name}.yaml.bak."),
+        ),
+    };
+    let file = {
+        let name = name.clone();
+        move || format!("providers/{}.yaml", name.clone().or_else(|| provider_name(&text.get())).unwrap_or_else(|| "NAME".into()))
+    };
+    let close = move || {
+        if !p.busy.get_untracked() {
+            p.provider.set(None);
+        }
+    };
+    let target = name.clone();
+    let save = move |_| {
+        let body = text.get_untracked();
+        let name = target.clone();
+        error.set(String::new());
+        p.busy.set(true);
+        leptos::task::spawn_local(async move {
+            let result = p.apply(CredentialAction::SaveProvider { name: name.clone(), text: body.clone() }).await;
+            if p.busy.is_disposed() {
+                return;
+            }
+            p.busy.set(false);
+            match result {
+                Ok(reply) => {
+                    p.provider.set(None);
+                    for warning in reply.warnings {
+                        p.store.toast(ToastKind::Info, plain(&warning));
+                    }
+                    let saved = name.or_else(|| provider_name(&body)).unwrap_or_default();
+                    p.store.toast(ToastKind::Ok, format!("Provider {saved} saved"));
+                }
+                Err(e) => error.set(plain(&e)),
+            }
+        });
+    };
+    let label = title.clone();
+    view! {
+        <div class="modal-wrap" on:click=move |_| close()>
+            <div class="modal mid recipe-modal" role="dialog" aria-label=label on:click=|ev| ev.stop_propagation()>
+                <div class="modal-head"><h3>{title}</h3><button class="btn ghost icon-only" title="Close" on:click=move |_| close()><Icon name="x"/></button></div>
+                <div class="modal-body pad">
+                    <div class="field">
+                        <span class="field-label mono" id="provider-file">{file}</span>
+                        <YamlEditor
+                            value=move || text.get()
+                            on_change=move |body: String| text.set(body)
+                            schema={&PROVIDER_FILE as &'static dyn Schema}
+                            labelled_by="provider-file"
+                            disabled=Signal::derive(move || p.busy.get())
+                            rows=18/>
+                        <p class="field-hint">{hint}</p>
+                    </div>
+                    {move || (!error.get().is_empty()).then(|| view! { <div class="form-error">{error.get()}</div> })}
+                </div>
+                <div class="modal-actions pad">
+                    <button class="btn" disabled=move || p.busy.get() on:click=move |_| close()>"Cancel"</button>
+                    <button class="btn primary" disabled=move || p.busy.get() on:click=save>
+                        {move || if p.busy.get() { "Working…" } else { "Save provider" }}
+                    </button>
+                </div>
+            </div>
+        </div>
+    }
+}
+
 fn page() -> Page {
     let p = Page {
         store: expect_context(),
@@ -527,11 +693,15 @@ fn page() -> Page {
         secret: RwSignal::new(None),
         form: RwSignal::new(None),
         file: RwSignal::new(None),
+        provider: RwSignal::new(None),
     };
     p.refresh();
     if let Ok(handle) = set_interval_with_handle(
         move || {
-            let editing = p.secret.with_untracked(Option::is_some) || p.form.with_untracked(Option::is_some) || p.file.with_untracked(Option::is_some);
+            let editing = p.secret.with_untracked(Option::is_some)
+                || p.form.with_untracked(Option::is_some)
+                || p.file.with_untracked(Option::is_some)
+                || p.provider.with_untracked(Option::is_some);
             if !p.busy.get_untracked() && !editing && !p.store.stats_paused.get_untracked() {
                 p.refresh();
             }
@@ -545,6 +715,7 @@ fn page() -> Page {
             p.secret.set(None);
             p.form.set(None);
             p.file.set(None);
+            p.provider.set(None);
         }
     });
     on_cleanup(move || key.remove());
@@ -577,7 +748,7 @@ pub fn SandboxCredentials() -> impl IntoView {
         })
     });
     let cols = ColumnSizes::new(&[(250., 160.), (200., 130.), (250., 150.), (170., 110.), (210., 130.), (184., 184.)]);
-    let provider_cols = ColumnSizes::new(&[(230., 170.), (340., 200.), (150., 120.), (230., 150.)]);
+    let provider_cols = ColumnSizes::new(&[(230., 170.), (310., 180.), (150., 120.), (230., 150.), (96., 96.)]);
     let filters = [("all", "All"), ("attention", "Needs attention"), ("unused", "Not used")];
     let reveal = move |_| {
         let folder = folder.get_untracked();
@@ -605,7 +776,7 @@ pub fn SandboxCredentials() -> impl IntoView {
                     <button class="btn" title="How credentials work" on:click=docs><Icon name="external" size=15/>"Docs"</button>
                     <button class="btn" title="Read the credentials again" disabled=move || p.busy.get() on:click=move |_| p.refresh()><Icon name="refresh" size=15/>"Refresh"</button>
                     <button class="btn" title="Edit credentials.yaml as YAML" disabled=move || p.busy.get() on:click=move |_| p.edit_file()><Icon name="code" size=15/>"Edit YAML"</button>
-                    <button class="btn primary" disabled=move || p.busy.get() on:click=move |_| p.form.set(Some(form::Form::default()))>
+                    <button class="btn primary" disabled=move || p.busy.get() on:click=move |_| p.form.set(Some(form::Form::new()))>
                         <Icon name="plus" size=15/>"New credential"</button>
                 })}
             <div class="row-between vm-toolbar">
@@ -659,9 +830,13 @@ pub fn SandboxCredentials() -> impl IntoView {
             </div>
             {move || (!providers.with(Vec::is_empty)).then(|| view! {
                 <div class="cr-heading">
-                    <h2>"Providers"</h2>
-                    <span>"Programs that fetch a secret when it is needed, so that nothing is stored. Add your own as YAML files in "
-                        <button class="link-button" title="Show the folder" on:click=reveal>{move || folder.get()}</button>"."</span>
+                    <h2 title="Programs that fetch a secret when it is needed, so that nothing is stored">"Providers"</h2>
+                    <div class="cr-heading-actions">
+                        <button class="btn ghost icon-only sm" title="Show the folder with credentials.yaml and the provider files" aria-label="Show the folder"
+                            on:click=reveal><Icon name="folder" size=15/></button>
+                        <button class="btn sm" title="Write a provider file" disabled=move || p.busy.get() on:click=move |_| p.new_provider()>
+                            <Icon name="plus" size=14/>"New provider"</button>
+                    </div>
                 </div>
                 <div class="table-wrap cr-providers" node_ref=provider_cols.wrap()>
                     <table class=provider_cols.table_class() style=provider_cols.table_style()>
@@ -670,9 +845,17 @@ pub fn SandboxCredentials() -> impl IntoView {
                             <th>"Provider"{provider_cols.handle(0)}</th>
                             <th title="The program cdsbx runs to get a secret">"Runs"{provider_cols.handle(1)}</th>
                             <th title="How long a secret is kept before the program is asked again, and how it goes on the request">"Token"{provider_cols.handle(2)}</th>
-                            <th>"Status"</th>
+                            <th>"Status"{provider_cols.handle(3)}</th>
+                            <th class="right">"Actions"</th>
                         </tr></thead>
-                        <tbody>{providers.get().into_iter().map(provider_row).collect_view()}</tbody>
+                        <tbody>{
+                            let credentials = all.get();
+                            providers.get().into_iter().map(|item| {
+                                let wanted = format!("provider {}", item.name);
+                                let users = credentials.iter().filter(|c| c.detail == wanted).map(|c| c.name.clone()).collect();
+                                provider_row(p, item, users)
+                            }).collect_view()
+                        }</tbody>
                     </table>
                 </div>
             })}
@@ -680,8 +863,15 @@ pub fn SandboxCredentials() -> impl IntoView {
                 let found = problems.get();
                 (!found.is_empty()).then(|| view! {
                     <div class="cr-problems">
-                        {found.into_iter().map(|(file, why)| view! {
-                            <div class="recipe-note warn" role="note"><Icon name="alert" size=14/><span><code>{file}</code>" cannot be used: "{plain(&why)}</span></div>
+                        {found.into_iter().map(|(file, why)| {
+                            let name = file.strip_suffix(".yaml").filter(|n| credential::check_name(n).is_ok()).map(str::to_owned);
+                            view! {
+                                <div class="recipe-note warn" role="note"><Icon name="alert" size=14/><span><code>{format!("providers/{file}")}</code>" cannot be used: "{plain(&why)}</span>
+                                    {name.map(|name| view! {
+                                        <button class="btn sm" disabled=move || p.busy.get() on:click=move |_| p.edit_provider(name.clone(), false)>"Edit the file"</button>
+                                    })}
+                                </div>
+                            }
                         }).collect_view()}
                     </div>
                 })
@@ -690,6 +880,7 @@ pub fn SandboxCredentials() -> impl IntoView {
         {move || p.secret.get().map(|name| secret_dialog(p, name))}
         {move || p.form.get().map(|f| form::dialog(p, f))}
         {move || p.file.get().map(|text| file_dialog(p, text))}
+        {move || p.provider.get().map(|edit| provider_dialog(p, edit))}
     }
 }
 

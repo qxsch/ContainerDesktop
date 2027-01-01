@@ -136,6 +136,11 @@ fn builtin_provider() -> Provider {
     provider
 }
 
+/// Whether a provider of this name is built in, so that a file of that name replaces it.
+pub fn is_builtin_provider(name: &str) -> bool {
+    name == builtin_provider().name
+}
+
 fn builtin_grants() -> BTreeMap<String, Entry> {
     let github = Grant {
         description: Some("GitHub, through the GitHub CLI login (`gh auth login`).".into()),
@@ -376,14 +381,14 @@ pub fn stamp(root: &Path) -> Stamp {
     found
 }
 
-/// The line that gives an editor the JSON Schema of `credentials.yaml`.
-fn header() -> String {
-    format!("# yaml-language-server: $schema={}\n", cdsbx_spec::schema::schema_url("credentials"))
+/// The line that gives an editor the JSON Schema of a kind of file: `credentials` or `provider`.
+fn header(kind: &str) -> String {
+    format!("# yaml-language-server: $schema={}\n", cdsbx_spec::schema::schema_url(kind))
 }
 
 /// What a new `credentials.yaml` starts as.
 pub fn skeleton() -> String {
-    format!("{}version: 1\nkind: Credentials\ncredentials: {{}}\n", header())
+    format!("{}version: 1\nkind: Credentials\ncredentials: {{}}\n", header("credentials"))
 }
 
 /// The text of `credentials.yaml`, or the skeleton when there is none yet.
@@ -463,7 +468,7 @@ pub fn edit(root: &Path, change: impl FnOnce(&mut Grants) -> Result<()>) -> Resu
         None => Grants::default(),
     };
     change(&mut grants)?;
-    let text = format!("{}{}", header(), serde_yaml::to_string(&grants)?);
+    let text = format!("{}{}", header("credentials"), serde_yaml::to_string(&grants)?);
     let report = check_text(&text);
     if let Some(error) = report.first_error() {
         bail!("{}", error.text());
@@ -473,6 +478,112 @@ pub fn edit(root: &Path, change: impl FnOnce(&mut Grants) -> Result<()>) -> Resu
     }
     write_atomic(&path, &text)?;
     Ok(report)
+}
+
+// Provider files: `providers/NAME.yaml`, one provider each. They are written as they are given, comments and all.
+
+fn provider_path(root: &Path, name: &str) -> Result<PathBuf> {
+    credential::check_name(name).map_err(anyhow::Error::msg)?;
+    Ok(root.join(PROVIDERS).join(format!("{name}.yaml")))
+}
+
+/// The YAML a built-in provider is defined by, so that a change to it starts from what it is.
+fn builtin_provider_text(name: &str) -> Option<String> {
+    is_builtin_provider(name).then(|| format!("{}{GH}", header("provider")))
+}
+
+/// Whether `providers/NAME.yaml` exists, usable or not.
+pub fn has_provider_file(root: &Path, name: &str) -> bool {
+    provider_path(root, name).is_ok_and(|path| path.is_file())
+}
+
+/// The text of a provider's file, whether it is usable or not. A built-in provider without a file of its own gives the
+/// YAML it is defined by: saving that is how a built-in provider is replaced.
+pub fn provider_text(root: &Path, name: &str) -> Result<String> {
+    if let Some(text) = read_limited(&provider_path(root, name)?, MAX_PROVIDER_FILE)? {
+        return Ok(text);
+    }
+    builtin_provider_text(name).with_context(|| format!("no provider is named `{name}`"))
+}
+
+/// Check the text of a provider file. Errors and warnings, each with where and what to write.
+pub fn check_provider_text(text: &str) -> Report {
+    match parse(text) {
+        Ok(doc) => credential::check_provider(&doc),
+        Err(e) => {
+            let mut report = Report::default();
+            report.error("bad-yaml", "", e.to_string());
+            report
+        }
+    }
+}
+
+/// The `name:` that the text of a provider gives itself, which is also the name of its file.
+pub fn provider_named(text: &str) -> Result<String> {
+    let doc = parse(text)?;
+    match doc.get("name") {
+        Some(serde_yaml::Value::String(name)) => Ok(name.clone()),
+        _ => bail!("the provider has no `name:`"),
+    }
+}
+
+/// Write `providers/NAME.yaml`. The text must have no errors and say `name: NAME`. With `create`, a provider file that
+/// exists is refused. The file it replaces is kept as `NAME.yaml.bak`.
+pub fn write_provider(root: &Path, name: &str, text: &str, create: bool) -> Result<Report> {
+    let path = provider_path(root, name)?;
+    ensure!(
+        text.len() as u64 <= MAX_PROVIDER_FILE,
+        "a provider file is larger than {} KiB",
+        MAX_PROVIDER_FILE / 1024
+    );
+    let mut report = check_provider_text(text);
+    if let Some(error) = report.first_error() {
+        bail!("{}", error.text());
+    }
+    let said = provider_named(text)?;
+    ensure!(
+        said == name,
+        "this is {PROVIDERS}/{name}.yaml, so it says `name: {name}`, not `name: {said}`; to rename a provider, create the new one and remove this one"
+    );
+    let _lock = lock(root)?;
+    let exists = path.is_file();
+    ensure!(!(create && exists), "{PROVIDERS}/{name}.yaml exists already; edit it instead");
+    if exists {
+        let _ = fs::copy(&path, path.with_extension("yaml.bak"));
+    } else {
+        let files = fs::read_dir(root.join(PROVIDERS)).map_or(0, |dir| {
+            dir.filter_map(|e| e.ok())
+                .filter(|e| e.path().extension().is_some_and(|x| x == "yaml"))
+                .count()
+        });
+        ensure!(files < MAX_PROVIDERS, "at most {MAX_PROVIDERS} provider files");
+        if is_builtin_provider(name) {
+            report.warning(
+                "replaces-builtin",
+                "name",
+                format!("`{name}` takes the place of the built-in provider of that name; removing the file brings the built-in one back"),
+            );
+        }
+    }
+    write_atomic(&path, text)?;
+    Ok(report)
+}
+
+/// Take `providers/NAME.yaml` away, keeping it as `NAME.yaml.bak`. A built-in provider has no file of its own to remove,
+/// unless a file replaced it.
+pub fn remove_provider(root: &Path, name: &str) -> Result<()> {
+    let path = provider_path(root, name)?;
+    let _lock = lock(root)?;
+    match fs::rename(&path, path.with_extension("yaml.bak")) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if is_builtin_provider(name) {
+                bail!("provider `{name}` is built in; there is no {PROVIDERS}/{name}.yaml to remove");
+            }
+            bail!("there is no {PROVIDERS}/{name}.yaml")
+        }
+        Err(e) => Err(e).with_context(|| format!("cannot remove {}", path.display())),
+    }
 }
 
 #[cfg(test)]
@@ -609,7 +720,72 @@ mod tests {
         assert!(err.to_string().contains("not a credential name"), "{err}");
         assert!(write_text(root, "version: 1\nkind: Credentials\ncredentials: {x: {env: A B, scopes: [GET https://a.org/**]}}").is_err());
         let canonical = serde_yaml::to_string(&Grants::default()).unwrap();
-        assert_eq!(read_text(root).unwrap().trim_end(), format!("{}{canonical}", header()).trim_end());
+        assert_eq!(read_text(root).unwrap().trim_end(), format!("{}{canonical}", header("credentials")).trim_end());
+    }
+
+    #[test]
+    fn a_provider_file_is_written_checked_kept_and_removed() {
+        let dir = temp();
+        let root = dir.path();
+        let text = credential::provider_skeleton("acme");
+        assert!(!write_provider(root, "acme", &text, true).unwrap().has_errors());
+        assert_eq!(provider_text(root, "acme").unwrap(), text, "the file is kept as it was written, comments and all");
+        assert_eq!(Registry::load(Some(root)).providers["acme"].origin, Origin::File);
+        assert_eq!(provider_named(&text).unwrap(), "acme");
+
+        assert!(write_provider(root, "acme", &text, true).unwrap_err().to_string().contains("exists already"));
+        write_provider(root, "acme", &text.replace("ttl: 5m", "ttl: 9m"), false).unwrap();
+        assert!(fs::read_to_string(root.join(PROVIDERS).join("acme.yaml.bak")).unwrap().contains("ttl: 5m"));
+        assert_eq!(Registry::load(Some(root)).providers.len(), 2, "gh and acme: a backup is not a provider");
+
+        for (name, body, why) in [
+            ("acme", text.replace("command: [my-tool, token]", "command: []"), "command"),
+            ("acme", text.replace("name: acme", "name: other"), "not `name: other`"),
+            ("acme", "a: [".to_owned(), "not valid YAML"),
+            ("..", text.clone(), "not a credential name"),
+            ("a/b", text.clone(), "not a credential name"),
+            ("acme", format!("{text}# {}", "x".repeat(70_000)), "larger than 64 KiB"),
+        ] {
+            let err = write_provider(root, name, &body, false).unwrap_err().to_string();
+            assert!(err.contains(why), "{name}: {err}");
+        }
+        assert!(provider_named("version: 1").is_err());
+
+        // A built-in provider is changed by writing a file of its name: its own text is the starting point.
+        let builtin = provider_text(root, "gh").unwrap();
+        assert!(builtin.starts_with("# yaml-language-server: $schema=") && builtin.contains("name: gh"), "{builtin}");
+        let report = write_provider(root, "gh", &builtin.replace("ttl: 5m", "ttl: 1m"), false).unwrap();
+        assert!(report.items.iter().any(|d| d.code == "replaces-builtin"), "{report:?}");
+        assert_eq!(Registry::load(Some(root)).providers["gh"].origin, Origin::File);
+        remove_provider(root, "gh").unwrap();
+        assert_eq!(Registry::load(Some(root)).providers["gh"].origin, Origin::Builtin, "the built-in one is back");
+        assert!(remove_provider(root, "gh").unwrap_err().to_string().contains("built in"));
+
+        remove_provider(root, "acme").unwrap();
+        let kept = fs::read_to_string(root.join(PROVIDERS).join("acme.yaml.bak")).unwrap();
+        assert!(kept.contains("ttl: 9m"), "a removed file is kept aside: {kept}");
+        assert!(!root.join(PROVIDERS).join("acme.yaml").exists());
+        assert!(remove_provider(root, "acme").unwrap_err().to_string().contains("no providers/acme.yaml"));
+        assert!(provider_text(root, "nope").unwrap_err().to_string().contains("no provider is named `nope`"));
+    }
+
+    #[test]
+    fn a_broken_provider_file_can_still_be_read_to_be_fixed_and_there_are_only_so_many() {
+        let dir = temp();
+        let root = dir.path();
+        fs::create_dir(root.join(PROVIDERS)).unwrap();
+        fs::write(root.join(PROVIDERS).join("bad.yaml"), "version: 1\nkind: CredentialProvider\nname: other\ncommand: [x]\n").unwrap();
+        let registry = Registry::load(Some(root));
+        assert!(registry.problems.contains_key("bad.yaml"));
+        let broken = provider_text(root, "bad").unwrap();
+        write_provider(root, "bad", &broken.replace("name: other", "name: bad"), false).unwrap();
+        assert!(Registry::load(Some(root)).problems.is_empty());
+        for i in 1..MAX_PROVIDERS {
+            write_provider(root, &format!("p{i}"), &credential::provider_skeleton(&format!("p{i}")), true).unwrap();
+        }
+        let err = write_provider(root, "one-too-many", &credential::provider_skeleton("one-too-many"), true).unwrap_err();
+        assert!(err.to_string().contains("at most 64 provider files"), "{err}");
+        write_provider(root, "p1", &credential::provider_skeleton("p1"), false).unwrap();
     }
 
     #[test]

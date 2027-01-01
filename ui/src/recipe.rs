@@ -1438,6 +1438,67 @@ custom: kept
     }
 
     #[test]
+    fn a_call_begins_from_a_credential_and_is_named_after_it() {
+        let mut call = policy::Call::new();
+        assert!(call.untouched());
+        call.use_credential(" model-api ");
+        assert_eq!((call.credential.as_str(), call.name.as_str()), ("model-api", "MODEL_API"));
+        assert!(!call.untouched());
+        call.name = "MINE".into();
+        call.use_credential("github");
+        assert_eq!(call.name, "MINE", "a name that was written stays");
+        call.use_credential("");
+        assert_eq!((call.credential.as_str(), call.name.as_str()), ("", "MINE"), "none takes the credential away and nothing else");
+        call.start_from("GET|POST", "https://api.github.com/**");
+        assert_eq!((call.method.as_str(), call.url.as_str()), ("GET|POST", "https://api.github.com/**"));
+        call.start_from("", "https://uploads.github.com/**");
+        assert_eq!((call.method.as_str(), call.url.as_str()), ("GET|POST", "https://uploads.github.com/**"), "a scope for every method leaves the methods");
+        assert_eq!(policy::Call::name_after("a-1"), Some("A_1".into()));
+        assert_eq!((policy::Call::name_after(&"a".repeat(49)), policy::Call::name_after("")), (None, None));
+    }
+
+    #[test]
+    fn a_second_address_of_a_credential_gets_a_name_of_its_own() {
+        let text = "network:
+  mode: rules
+  rules:
+    - call: GET https://api.github.com/user
+      as: GITHUB
+      credential: github
+";
+        let mut recipe = Recipe::parse(text).unwrap();
+        recipe.policy.calls.push(policy::Call::new());
+        recipe.policy.calls[1].use_credential("github");
+        assert_eq!(recipe.policy.calls[1].name, "GITHUB", "named after the credential before an address is chosen");
+        recipe.policy.start_call_from(1, "", "https://uploads.github.com/**");
+        let second = &recipe.policy.calls[1];
+        assert_eq!((second.name.as_str(), second.url.as_str()), ("GITHUB_UPLOADS", "https://uploads.github.com/**"));
+        assert_eq!(recipe.check(), Ok(()));
+
+        // The same host is one service with several operations: the name stays.
+        recipe.policy.calls.push(policy::Call::new());
+        recipe.policy.calls[2].use_credential("github");
+        recipe.policy.start_call_from(2, "GET", "https://api.github.com/repos/*/issues/**");
+        assert_eq!(recipe.policy.calls[2].name, "GITHUB");
+        assert_eq!(recipe.check(), Ok(()));
+
+        // A name that was written is never replaced.
+        recipe.policy.calls[1].name = "MINE".into();
+        recipe.policy.calls[1].url = "https://api.github.com/x".into();
+        recipe.policy.start_call_from(1, "", "https://uploads.github.com/**");
+        assert_eq!(recipe.policy.calls[1].name, "MINE");
+
+        // Written by hand, the clash is found on the card of the second call and nowhere else.
+        recipe.policy.calls[1].name = "GITHUB".into();
+        let clash: Vec<_> = recipe.policy.issues(policy::Mode::Hybrid, &[]).into_iter().filter(|i| i.call.is_some()).collect();
+        assert_eq!(clash.len(), 1, "{clash:?}");
+        assert_eq!(clash[0].call, Some(1));
+        assert!(clash[0].text.contains("`GITHUB` already names calls to api.github.com with credential `github`"), "{}", clash[0].text);
+        assert!(clash[0].text.contains("use another name"), "{}", clash[0].text);
+        assert!(recipe.check().unwrap_err().contains("already names calls to"));
+    }
+
+    #[test]
     fn bearer_is_gone_and_the_finding_says_what_to_write() {
         let old = "network:\n  mode: rules\n  rules:\n    - {call: POST https://api.example.org/v1/run, as: MODEL, bearer: dev}\n";
         let recipe = Recipe::parse(old).unwrap();

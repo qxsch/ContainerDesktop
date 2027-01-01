@@ -5,6 +5,7 @@ use cdsbx_spec::paths::{self, MAX_PATHS};
 use crate::recipe::policy as rp;
 use crate::recipe::{self, Net, Preset, Recipe, Server, MAX_SERVERS};
 
+mod pick;
 mod rules;
 
 /// The parsed recipe; every change rewrites the draft's YAML from it.

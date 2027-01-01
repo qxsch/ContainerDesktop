@@ -84,6 +84,49 @@ impl Book {
         self.define(name, grant, replace)
     }
 
+    /// The text of a provider's file, whether it can be used or not. A built-in provider that has no file of its own
+    /// gives the YAML it is defined by: saving that is how a built-in provider is replaced.
+    pub fn provider_text(&self, name: &str) -> Result<String> {
+        registry::provider_text(self.folder()?, name)
+    }
+
+    /// Whether `providers/NAME.yaml` exists, usable or not.
+    pub fn has_provider_file(&self, name: &str) -> bool {
+        self.folder().is_ok_and(|root| registry::has_provider_file(root, name))
+    }
+
+    /// Check the text of a provider file.
+    pub fn check_provider_text(text: &str) -> Report {
+        registry::check_provider_text(text)
+    }
+
+    /// The `name:` that the text of a provider gives itself, which is also the name of its file.
+    pub fn provider_named(text: &str) -> Result<String> {
+        registry::provider_named(text)
+    }
+
+    /// Write `providers/NAME.yaml`. The text must have no errors and say `name: NAME`. With `create`, a provider
+    /// that has a file already is refused. The file it replaces is kept as `NAME.yaml.bak`.
+    pub fn save_provider(&self, name: &str, text: &str, create: bool) -> Result<Report> {
+        let report = registry::write_provider(self.folder()?, name, text, create)?;
+        self.reload();
+        Ok(report)
+    }
+
+    /// Take the file of a provider away, keeping it as `NAME.yaml.bak`. A built-in provider that a file replaced is there
+    /// again. Returns the credentials that name the provider and are left without one.
+    pub fn remove_provider(&self, name: &str) -> Result<Vec<String>> {
+        registry::remove_provider(self.folder()?, name)?;
+        self.reload();
+        let registry = self.registry();
+        Ok(registry
+            .credentials
+            .iter()
+            .filter(|(_, entry)| entry.grant.provider.as_deref() == Some(name) && !registry.providers.contains_key(name))
+            .map(|(credential, _)| credential.clone())
+            .collect())
+    }
+
     /// Remove the definition of a credential from `credentials.yaml` and, unless `keep_secret`, its stored secret. A
     /// built-in credential has no definition to remove: only a definition of the same name in the file goes away, and
     /// the built-in one is there again.
