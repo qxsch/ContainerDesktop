@@ -200,6 +200,8 @@ enum Field {
     Npm,
     BuildDomains,
     Rule(usize, List),
+    /// The query parameters that a call lets the sandbox add.
+    CallQuery(usize),
 }
 
 static NO_ITEMS: Vec<String> = Vec::new();
@@ -213,6 +215,7 @@ impl Field {
             Field::Npm => &r.npm,
             Field::BuildDomains => &r.build_domains,
             Field::Rule(i, list) => r.policy.rules.get(i).map_or(&NO_ITEMS, |rule| list.of(rule)),
+            Field::CallQuery(j) => r.policy.calls.get(j).map_or(&NO_ITEMS, |call| &call.query),
         }
     }
 
@@ -224,6 +227,7 @@ impl Field {
             Field::Npm => &mut r.npm,
             Field::BuildDomains => &mut r.build_domains,
             Field::Rule(i, list) => list.of_mut(r.policy.rules.get_mut(i)?),
+            Field::CallQuery(j) => &mut r.policy.calls.get_mut(j)?.query,
         })
     }
 
@@ -250,6 +254,7 @@ impl Field {
             Field::Rule(_, List::Methods) => rp::method(text),
             Field::Rule(_, List::Paths) => rp::path(text),
             Field::Rule(_, List::Peers) => rp::peer(text),
+            Field::CallQuery(_) => rp::query_name(text),
         }
     }
 
@@ -501,10 +506,16 @@ fn live_paths(ed: Ed, live: Memo<Option<LiveMounts>>, inherited: Memo<Vec<String
                     title=move || full.get().then(|| format!("At most {MAX_PATHS} folders"))
                     on:click=add><Icon name="plus" size=14/>"Add folder"</button>
             </div>
-            <p class="field-hint">"Optional. Live folders, read-only or read-write alike, must be one of these folders or inside one."</p>
-            {move || (live.get() == Some(LiveMounts::Deny) || lockdown.get()).then(|| view! {
-                <p class="field-hint">"Live folders are off for the app and agents; these folders still limit mounts made with the command line."</p>
-            })}
+            {move || {
+                let text = if lockdown.get() {
+                    "Lockdown blocks live folders everywhere, the command line included."
+                } else if live.get() == Some(LiveMounts::Deny) {
+                    "Deny blocks live folders in the app and for agents. Commands and project files run with cdsbx can still mount folders from this list (any folder if it is empty); only Lockdown blocks those."
+                } else {
+                    return None;
+                };
+                Some(view! {<p class="field-hint">{text}</p>})
+            }}
         </div>
     }
 }

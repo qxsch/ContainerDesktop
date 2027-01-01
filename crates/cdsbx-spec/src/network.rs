@@ -4,9 +4,13 @@
 //! `any`, `call:` rules. The engine reads one canonical form, so everything that is not canonical is rewritten
 //! here, before the strict parser sees it. The visual editor uses the same function, which is what keeps the two
 //! editors saying the same thing.
+use crate::credential;
 use crate::diag::{closest, Diagnostic, Report, Severity};
+use crate::pathpat::Pattern;
+use crate::scope::{check_host, parse_methods};
 use crate::target::{self, Target, ANY, TARGET_KEYS};
 use serde_yaml::{Mapping, Value};
+use std::collections::BTreeMap;
 
 /// The modes to write in new files.
 pub const MODES: [&str; 4] = ["none", "allowlist", "denylist", "rules"];
@@ -159,67 +163,192 @@ pub fn desugar(rule: &Mapping, at: &str) -> Result<Mapping, Diagnostic> {
     Ok(long)
 }
 
-/// A `call:` rule as the service the engine runs.
-pub fn call(rule: &Mapping, at: &str) -> Result<Mapping, Diagnostic> {
+/// One `call:` rule, read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Call {
+    pub name: String,
+    pub methods: Vec<String>,
+    pub host: String,
+    pub path: Pattern,
+    pub credential: Option<String>,
+    /// The query parameters the sandbox may add.
+    pub query: Vec<String>,
+    /// Plain headers the host adds.
+    pub send: BTreeMap<String, String>,
+}
+
+/// The keys of a call rule.
+pub const CALL_KEYS: [&str; 5] = ["call", "as", "credential", "query", "send"];
+/// The most query parameters and headers that one call names.
+pub const MAX_QUERY: usize = 16;
+pub const MAX_SEND: usize = 8;
+
+fn hinted(mut d: Diagnostic, hint: &str) -> Diagnostic {
+    d.hint(hint);
+    d
+}
+
+/// Read a `call:` rule. The error says what to write instead.
+pub fn parse_call(rule: &Mapping, at: &str) -> Result<Call, Diagnostic> {
     let fail = |path: String, message: String| Diagnostic::new(Severity::Error, "bad-call", path, message);
     let here = format!("{at}.call");
     for key in rule.keys().filter_map(Value::as_str) {
-        if !matches!(key, "call" | "as" | "bearer") {
+        if key == "bearer" {
+            return Err(hinted(
+                fail(format!("{at}.bearer"), "`bearer` is gone: a call names a credential".into()),
+                "write `credential: github`; the host keeps the secret and says where it may go",
+            ));
+        }
+        if !CALL_KEYS.contains(&key) {
             return Err(fail(
                 format!("{at}.{key}"),
-                format!("`{key}` does not apply to a call; a call is one fixed request: call, as and bearer"),
+                format!("`{key}` does not apply to a call; a call takes {}", CALL_KEYS.join(", ")),
             ));
         }
     }
     let text = rule
         .get("call")
         .and_then(Value::as_str)
-        .ok_or_else(|| fail(here.clone(), "write the request as `call: POST https://api.example.org/v1/run`".into()))?;
-    let (method, url) = text
+        .ok_or_else(|| fail(here.clone(), "write the request as `call: GET https://api.example.org/v1/**`".into()))?;
+    let (method_text, url) = text
+        .trim()
         .split_once(char::is_whitespace)
         .map(|(m, u)| (m.trim(), u.trim()))
-        .ok_or_else(|| fail(here.clone(), "write the method and the URL: `call: POST https://api.example.org/v1/run`".into()))?;
+        .ok_or_else(|| fail(here.clone(), "write the method and the URL: `call: GET|POST https://api.example.org/v1/**`".into()))?;
+    let methods = parse_methods(method_text).map_err(|m| fail(here.clone(), m))?;
     let rest = url
         .strip_prefix("https://")
-        .ok_or_else(|| fail(here.clone(), "a call is an exact https:// URL".into()))?;
-    let (domain, path) = rest.split_once('/').map_or((rest, ""), |(d, p)| (d, p));
-    if domain.is_empty() || domain.contains(':') || path.contains(['?', '#']) {
-        return Err(fail(
-            here,
-            "use an exact host and path without a port or a query".into(),
-        ));
+        .ok_or_else(|| fail(here.clone(), "a call is an https:// URL".into()))?;
+    let (host, path) = rest.find('/').map_or((rest, "/"), |i| (&rest[..i], &rest[i..]));
+    if host.contains('*') {
+        return Err(fail(here, "a call names one exact host; only the path takes `*` and `**`".into()));
     }
+    check_host(host).map_err(|m| fail(here.clone(), m))?;
+    let path = Pattern::parse(path).map_err(|m| fail(here.clone(), m))?;
     let name = rule
         .get("as")
         .and_then(Value::as_str)
-        .ok_or_else(|| fail(format!("{at}.as"), "name the call with `as:`; the sandbox gets it as the variable CDSBX_NAME_URL".into()))?;
+        .ok_or_else(|| fail(format!("{at}.as"), "name the call with `as:`; the sandbox gets it as the variable CDSBX_NAME_BASE".into()))?;
     if name.is_empty() || name.len() > 48 || !name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_') {
         return Err(fail(
             format!("{at}.as"),
-            format!("{name:?} is not a name; use A-Z, 0-9 and _, for example MODEL (the sandbox gets CDSBX_MODEL_URL)"),
+            format!("{name:?} is not a name; use A-Z, 0-9 and _, for example MODEL (the sandbox gets CDSBX_MODEL_BASE)"),
         ));
     }
-    if !matches!(method.to_ascii_uppercase().as_str(), "GET" | "POST") {
-        return Err(fail(here, format!("a call is a GET or a POST, not {method:?}")));
+    let credential = match rule.get("credential") {
+        None => None,
+        Some(Value::String(name)) => {
+            credential::check_name(name).map_err(|m| fail(format!("{at}.credential"), m))?;
+            Some(name.clone())
+        }
+        Some(_) => return Err(fail(format!("{at}.credential"), "a credential is named by text, such as `github`".into())),
+    };
+    let mut query = Vec::new();
+    if let Some(value) = rule.get("query") {
+        let items: Vec<&Value> = match value {
+            Value::Sequence(items) => items.iter().collect(),
+            single => vec![single],
+        };
+        for item in items {
+            let word = item.as_str().filter(|w| {
+                (1..=64).contains(&w.len()) && w.bytes().all(|b| b.is_ascii_alphanumeric() || b"._~-".contains(&b))
+            });
+            let word = word.ok_or_else(|| fail(format!("{at}.query"), "a query parameter is a name of letters, digits and `. _ ~ -`".into()))?;
+            if !query.iter().any(|q| q == word) {
+                query.push(word.to_owned());
+            }
+        }
+        if query.len() > MAX_QUERY {
+            return Err(fail(format!("{at}.query"), format!("at most {MAX_QUERY} query parameters")));
+        }
     }
-    if domain.contains('*') || domain != domain.to_ascii_lowercase() {
-        return Err(fail(here, "a call needs one exact, lowercase host name".into()));
+    let mut send = BTreeMap::new();
+    if let Some(value) = rule.get("send") {
+        let Value::Mapping(map) = value else {
+            return Err(fail(format!("{at}.send"), "`send` is a mapping of header names to values: `send: {Accept: application/json}`".into()));
+        };
+        for (key, value) in map {
+            let name = key.as_str().unwrap_or_default();
+            let value = match value {
+                Value::String(s) => s.clone(),
+                Value::Number(n) => n.to_string(),
+                _ => return Err(fail(format!("{at}.send.{name}"), "a header value is text; quote it if it is a number or a date".into())),
+            };
+            credential::check_static_header(name, &value).map_err(|m| fail(format!("{at}.send.{name}"), m))?;
+            let clash = send.keys().any(|k: &String| k.eq_ignore_ascii_case(name));
+            if clash {
+                return Err(fail(format!("{at}.send.{name}"), format!("`{name}` is there twice")));
+            }
+            send.insert(name.to_owned(), value);
+        }
+        if send.len() > MAX_SEND {
+            return Err(fail(format!("{at}.send"), format!("at most {MAX_SEND} headers")));
+        }
     }
-    if path.contains("//")
-        || path.split('/').any(|s| matches!(s, "." | ".."))
-        || !path.bytes().all(|b| b.is_ascii_alphanumeric() || b"/_-.".contains(&b))
-    {
-        return Err(fail(here, "use an exact path of letters, digits, `/`, `_`, `-` and `.`".into()));
-    }
+    Ok(Call {
+        name: name.to_owned(),
+        methods,
+        host: host.to_owned(),
+        path,
+        credential,
+        query,
+        send,
+    })
+}
+
+/// The calls that share a name, as the one service the engine runs.
+fn service(calls: &[Call]) -> Mapping {
+    let first = &calls[0];
     let mut service = Mapping::new();
-    service.insert("name".into(), name.into());
-    service.insert("domain".into(), domain.into());
-    service.insert("path".into(), format!("/{path}").into());
-    service.insert("method".into(), method.to_ascii_uppercase().into());
-    if let Some(bearer) = rule.get("bearer") {
-        service.insert("bearer".into(), bearer.clone());
+    service.insert("name".into(), first.name.clone().into());
+    service.insert("domain".into(), first.host.clone().into());
+    if let Some(credential) = &first.credential {
+        service.insert("credential".into(), credential.clone().into());
     }
-    Ok(service)
+    let operations = calls
+        .iter()
+        .map(|call| {
+            let mut op = Mapping::new();
+            op.insert("methods".into(), Value::Sequence(call.methods.iter().map(|m| m.clone().into()).collect()));
+            op.insert("path".into(), call.path.as_str().into());
+            if !call.query.is_empty() {
+                op.insert("query".into(), Value::Sequence(call.query.iter().map(|q| q.clone().into()).collect()));
+            }
+            if !call.send.is_empty() {
+                let mut headers = Mapping::new();
+                for (name, value) in &call.send {
+                    headers.insert(name.clone().into(), value.clone().into());
+                }
+                op.insert("send".into(), Value::Mapping(headers));
+            }
+            Value::Mapping(op)
+        })
+        .collect();
+    service.insert("operations".into(), Value::Sequence(operations));
+    service
+}
+
+/// `inject:` names a credential; the host decides how it is sent.
+fn check_inject(value: &Value, at: &str) -> Result<(), Diagnostic> {
+    let fail = |path: String, message: String| Diagnostic::new(Severity::Error, "bad-inject", path, message);
+    let Value::Mapping(map) = value else {
+        return Err(fail(at.to_owned(), "`inject` is a mapping: `inject: {credential: github}`".into()));
+    };
+    for key in map.keys().filter_map(Value::as_str) {
+        if matches!(key, "bearer" | "header") {
+            return Err(hinted(
+                fail(format!("{at}.{key}"), format!("`{key}` is gone from `inject`: name a credential")),
+                "write `inject: {credential: github}`; the credential says how the secret is sent and where",
+            ));
+        }
+        if key != "credential" {
+            return Err(fail(format!("{at}.{key}"), format!("`{key}` does not apply to `inject`; it takes only `credential`")));
+        }
+    }
+    match map.get("credential") {
+        Some(Value::String(name)) => credential::check_name(name).map_err(|m| fail(format!("{at}.credential"), m)),
+        _ => Err(fail(at.to_owned(), "name the credential: `inject: {credential: github}`".into())),
+    }
 }
 
 /// Rewrite `value` (a network block) to the canonical form and report what was wrong or deprecated.
@@ -298,7 +427,7 @@ pub fn canonicalize(value: &mut Value, at: &str) -> Report {
             .error("default-allow", &format!("{at}.default"), "rules mode denies everything that no rule allows; `default: allow` does not exist here")
             .hint("write `allow: any` as a rule to open every address, and add deny rules for the exceptions");
     }
-    let mut services = Vec::new();
+    let mut calls: Vec<(String, Call)> = Vec::new();
     if let Some(rules) = map.get_mut("rules") {
         match rules {
             Value::Sequence(items) => {
@@ -314,11 +443,16 @@ pub fn canonicalize(value: &mut Value, at: &str) -> Report {
                         }
                     };
                     if rules_mode && rule.contains_key("call") {
-                        match call(&rule, &here) {
-                            Ok(service) => services.push(Value::Mapping(service)),
+                        match parse_call(&rule, &here) {
+                            Ok(call) => calls.push((here, call)),
                             Err(d) => report.push(d),
                         }
                         continue;
+                    }
+                    if let Some(inject) = rule.get("inject") {
+                        if let Err(d) = check_inject(inject, &format!("{here}.inject")) {
+                            report.push(d);
+                        }
                     }
                     if rules_mode && rule_has_shorthand(&rule) {
                         match desugar(&rule, &here) {
@@ -337,6 +471,26 @@ pub fn canonicalize(value: &mut Value, at: &str) -> Report {
             }
         }
     }
+    // Calls with the same name are one service with several operations.
+    let mut services = Vec::new();
+    let mut groups: Vec<Vec<Call>> = Vec::new();
+    for (here, call) in calls {
+        match groups.iter_mut().find(|g| g[0].name == call.name) {
+            Some(group) if group[0].host != call.host || group[0].credential != call.credential => {
+                report
+                    .error("call-conflict", &format!("{here}.as"), format!(
+                        "`{}` already names calls to {} with {}",
+                        call.name,
+                        group[0].host,
+                        group[0].credential.as_deref().map_or("no credential".to_owned(), |c| format!("credential `{c}`")),
+                    ))
+                    .hint("calls that share a name share a host and a credential; use another name");
+            }
+            Some(group) => group.push(call),
+            None => groups.push(vec![call]),
+        }
+    }
+    services.extend(groups.iter().map(|g| Value::Mapping(service(g))));
     if !services.is_empty() {
         let others = map
             .get("rules")
@@ -418,9 +572,24 @@ mod tests {
             ("mode: rulez", "unknown-mode", "did you mean `rules`"),
             ("mode: rules\nrules: [{call: POST https://api.example.org/v1/run}]", "bad-call", "as:"),
             ("mode: rules\nrules: [{call: POST https://a.org/x, as: M, paths: [/x]}]", "bad-call", "does not apply"),
-            ("mode: rules\nrules: [{call: DELETE https://a.org/x, as: M}]", "bad-call", "GET or a POST"),
+            ("mode: rules\nrules: [{call: POST https://a.org/x, as: M, bearer: dev}]", "bad-call", "`bearer` is gone"),
+            ("mode: rules\nrules: [{call: TRACE https://a.org/x, as: M}]", "bad-call", "not a method"),
             ("mode: rules\nrules: [{call: GET https://a.org/x, as: model}]", "bad-call", "is not a name"),
-            ("mode: rules\nrules: [{call: GET https://*.a.org/x, as: M}]", "bad-call", "exact, lowercase"),
+            ("mode: rules\nrules: [{call: GET https://*.a.org/x, as: M}]", "bad-call", "one exact host"),
+            ("mode: rules\nrules: [{call: GET https://A.org/x, as: M}]", "bad-call", "lowercase"),
+            ("mode: rules\nrules: [{call: GET https://a.org/x*, as: M}]", "bad-call", "whole segment"),
+            ("mode: rules\nrules: [{call: GET https://a.org/x?y=1, as: M}]", "bad-call", "no `?`"),
+            ("mode: rules\nrules: [{call: GET https://a.org/x, as: M, credential: Work}]", "bad-call", "not a credential name"),
+            ("mode: rules\nrules: [{call: GET https://a.org/x, as: M, query: 'a b'}]", "bad-call", "a query parameter"),
+            ("mode: rules\nrules: [{call: GET https://a.org/x, as: M, send: {Authorization: abc}}]", "bad-call", "secret"),
+            ("mode: rules\nrules: [{call: GET https://a.org/x, as: M, send: {Accept: [a]}}]", "bad-call", "header value is text"),
+            ("mode: rules\nrules: [{call: GET https://a.org/x, as: M},{call: GET https://b.org/x, as: M}]", "call-conflict", "share a host"),
+            ("mode: rules\nrules: [{call: GET https://a.org/x, as: M, credential: a},{call: GET https://a.org/y, as: M}]", "call-conflict", "credential `a`"),
+            ("mode: rules\nrules: [{allow: https://a.org, inspect: true, inject: {bearer: work}}]", "bad-inject", "name a credential"),
+            ("mode: rules\nrules: [{allow: https://a.org, inspect: true, inject: {header: Authorization, credential: work}}]", "bad-inject", "`header` is gone"),
+            ("mode: rules\nrules: [{allow: https://a.org, inspect: true, inject: {credential: Work}}]", "bad-inject", "not a credential name"),
+            ("mode: rules\nrules: [{allow: https://a.org, inspect: true, inject: work}]", "bad-inject", "is a mapping"),
+            ("mode: rules\nrules: [{allow: https://a.org, inspect: true, inject: {}}]", "bad-inject", "name the credential"),
             ("mode: rules\ndomains: [a.org]\nrules: [{call: GET https://a.org/x, as: M}]", "calls-with-rules", "own sandbox"),
             ("mode: rules\ndns: open\nrules: [{call: GET https://a.org/x, as: M}]", "calls-with-options", "just `mode: rules`"),
         ] {
@@ -428,20 +597,46 @@ mod tests {
             let found = report.items.iter().find(|d| d.code == code).unwrap_or_else(|| panic!("{text}: {report:?}"));
             assert!(found.text().contains(needle), "{}", found.text());
             if !matches!(code, "unknown-mode" | "default-allow" | "calls-with-rules" | "calls-with-options") {
-                assert!(found.path.starts_with("network.rules[0]"), "{}", found.path);
+                assert!(found.path.starts_with("network.rules["), "{}", found.path);
             }
         }
     }
 
     #[test]
     fn calls_become_services() {
-        let (value, report) = canonical("mode: rules\ndefault: deny\nrules:\n  - call: post https://api.example.org/v1/run\n    as: MODEL\n    bearer: dev");
+        let (value, report) = canonical("mode: rules\ndefault: deny\nrules:\n  - call: post https://api.example.org/v1/run\n    as: MODEL\n    credential: dev");
         assert!(report.items.is_empty(), "{report:?}");
         let expected: Value = serde_yaml::from_str(
-            "{mode: services, services: [{name: MODEL, domain: api.example.org, path: /v1/run, method: POST, bearer: dev}]}",
+            "{mode: services, services: [{name: MODEL, domain: api.example.org, credential: dev, operations: [{methods: [POST], path: /v1/run}]}]}",
         )
         .unwrap();
         assert_eq!(value, expected);
+    }
+
+    #[test]
+    fn calls_with_one_name_are_one_service_with_many_operations() {
+        let (value, report) = canonical(
+            "mode: rules\nrules:\n  - call: GET https://api.github.com/user\n    as: GITHUB\n    credential: github\n  - call: GET|POST https://api.github.com/repos/*/*/issues/**\n    as: GITHUB\n    credential: github\n    query: [state, per_page]\n    send: {Accept: application/vnd.github+json, X-GitHub-Api-Version: '2022-11-28'}\n  - call: GET https://api.example.org/v1/models\n    as: MODELS",
+        );
+        assert!(report.items.is_empty(), "{report:?}");
+        let expected: Value = serde_yaml::from_str(
+            "{mode: services, services: [
+              {name: GITHUB, domain: api.github.com, credential: github, operations: [
+                {methods: [GET], path: /user},
+                {methods: [GET, POST], path: '/repos/*/*/issues/**', query: [state, per_page],
+                 send: {Accept: application/vnd.github+json, X-GitHub-Api-Version: '2022-11-28'}}]},
+              {name: MODELS, domain: api.example.org, operations: [{methods: [GET], path: /v1/models}]}]}",
+        )
+        .unwrap();
+        assert_eq!(value, expected);
+    }
+
+    #[test]
+    fn a_call_reads_into_its_parts() {
+        let rule: Mapping = serde_yaml::from_str("{call: 'post|get https://api.example.org', as: M, query: page, credential: k}").unwrap();
+        let call = parse_call(&rule, "r").unwrap();
+        assert_eq!((call.methods.as_slice(), call.host.as_str(), call.path.as_str()), (&["GET".to_owned(), "POST".to_owned()][..], "api.example.org", "/"));
+        assert_eq!((call.query, call.credential.as_deref()), (vec!["page".to_owned()], Some("k")));
     }
 
     #[test]

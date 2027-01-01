@@ -11,7 +11,6 @@
 // These modules mirror the shape of NVX's API, so not every field is read on macOS.
 #![allow(dead_code)]
 
-pub(crate) mod credential;
 pub(crate) mod interfaces;
 pub(crate) mod owner;
 pub(crate) mod process;

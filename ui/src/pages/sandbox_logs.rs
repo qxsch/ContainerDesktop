@@ -141,6 +141,9 @@ fn summary(e: &NetEvent) -> String {
     if let Some(rule) = &e.rule {
         line.push_str(&format!(" [{rule}]"));
     }
+    if let Some(credential) = &e.credential {
+        line.push_str(&format!(" with credential {credential}"));
+    }
     if let Some(reason) = &e.reason {
         line.push_str(&format!(": {reason}"));
     }
@@ -153,7 +156,7 @@ fn matches(e: &NetEvent, query: &str) -> bool {
         return true;
     }
     let mut hay = format!("{} {} {}", e.sandbox, e.action, action_label(&e.action));
-    for field in [&e.protocol, &e.host, &e.address, &e.sni, &e.method, &e.path, &e.rule, &e.reason].into_iter().flatten() {
+    for field in [&e.protocol, &e.host, &e.address, &e.sni, &e.method, &e.path, &e.rule, &e.credential, &e.reason].into_iter().flatten() {
         hay.push(' ');
         hay.push_str(field);
     }
@@ -301,6 +304,7 @@ fn detail(row: &Row, profile: &str) -> impl IntoView {
         ("SNI", e.sni.clone().unwrap_or_default()),
         ("Resolved", list(&e.resolved)),
         ("Rule", e.rule.clone().unwrap_or_default()),
+        ("Credential", e.credential.clone().unwrap_or_default()),
         ("Reason", e.reason.clone().unwrap_or_default()),
         ("Traffic", traffic(e)),
     ];
@@ -351,7 +355,10 @@ fn event_row(row: Row, cx: Ctx) -> impl IntoView {
                 </span>
                 {(!sub.is_empty()).then(|| view! { <span class="nl-sub">{sub}</span> })}
             </div></td>
-            <td class="mono">{e.rule.clone().unwrap_or_default()}</td>
+            <td><div class="nl-rule">
+                <span class="mono">{e.rule.clone().unwrap_or_default()}</span>
+                {e.credential.clone().map(|c| view! { <span class="nl-credential" title="The credential the host added to this request"><Icon name="key" size=11/>{c}</span> })}
+            </div></td>
             <td><div class="names"><strong>{e.sandbox.clone()}</strong>{(!profile.is_empty()).then(|| view! { <span>{profile.clone()}</span> })}</div></td>
             <td class="faint num">{traffic}</td>
         </tr>
@@ -903,6 +910,11 @@ mod tests {
         e.rule = Some("default".into());
         e.reason = Some("no rule allows this destination".into());
         assert_eq!(summary(&e), "WOULD-DENY https pypi.org:443 GET /simple/ [default]: no rule allows this destination");
+        e.action = "allow".into();
+        e.rule = Some("github".into());
+        e.credential = Some("github".into());
+        e.reason = None;
+        assert_eq!(summary(&e), "ALLOW https pypi.org:443 GET /simple/ [github] with credential github");
         assert_eq!(destination(&NetEvent { sni: Some("a.example.org".into()), address: Some("10.0.0.1".into()), port: Some(80), ..NetEvent::default() }), "a.example.org:80");
         assert_eq!(destination(&NetEvent::default()), "");
     }
@@ -916,6 +928,8 @@ mod tests {
         assert!(matches(&e, "443 default"));
         assert!(matches(&e, "shop https"));
         assert!(!matches(&e, "pypi github"));
+        e.credential = Some("github".into());
+        assert!(matches(&e, "pypi github"), "the credential is searchable");
     }
 
     #[test]

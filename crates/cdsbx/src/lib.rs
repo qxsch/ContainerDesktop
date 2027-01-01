@@ -1,5 +1,6 @@
 //! Native microVM control. UI consumers can depend on this library with default-features = false.
 mod builder;
+pub mod credentials;
 mod machine;
 pub mod policy;
 mod ports;
@@ -357,5 +358,11 @@ impl Host {
         self.runtime(profile, true)?;
         ensure!(self.image(profile).is_file(), "missing root image");
         Ok(())
+    }
+
+    /// The credentials this host offers: the built-in ones, and what `credentials.yaml` and the providers beside it
+    /// define.
+    pub fn credentials(&self) -> credentials::Book {
+        credentials::Book::new(Some(&self.root))
     }
 }

@@ -20,7 +20,7 @@ pub enum Ty {
     Any,
 }
 
-/// Where the published JSON Schemas live, one per kind: `sandbox`, `profile` and `network`.
+/// Where the published JSON Schemas live, one per kind: `sandbox`, `profile`, `network`, `credentials` and `provider`.
 pub const SCHEMA_URL: &str = "https://raw.githubusercontent.com/qxsch/ContainerDesktop/main/docs/schemas/";
 
 /// The address of a published schema, for `# yaml-language-server: $schema=...`.
@@ -48,18 +48,18 @@ pub struct Field {
     pub required: bool,
 }
 
-const fn field(name: &'static str, doc: &'static str, node: Node) -> Field {
+pub(crate) const fn field(name: &'static str, doc: &'static str, node: Node) -> Field {
     Field { name, doc, node, required: false }
 }
-const fn required(name: &'static str, doc: &'static str, node: Node) -> Field {
+pub(crate) const fn required(name: &'static str, doc: &'static str, node: Node) -> Field {
     Field { name, doc, node, required: true }
 }
 
-const TEXT: Node = Node::Scalar(Ty::Str);
-const FLAG: Node = Node::Scalar(Ty::Bool);
-const NUMBER: Node = Node::Scalar(Ty::Int);
-const ANY: Node = Node::Scalar(Ty::Any);
-const TEXTS: Node = Node::List(&TEXT);
+pub(crate) const TEXT: Node = Node::Scalar(Ty::Str);
+pub(crate) const FLAG: Node = Node::Scalar(Ty::Bool);
+pub(crate) const NUMBER: Node = Node::Scalar(Ty::Int);
+pub(crate) const ANY: Node = Node::Scalar(Ty::Any);
+pub(crate) const TEXTS: Node = Node::List(&TEXT);
 
 /// `dns:` in every mode that has it. The firewall mode took a boolean, which still loads.
 pub const DNS: Ty = Ty::Words(&["off", "policy", "open"], &[("false", "off"), ("true", "open")]);
@@ -93,9 +93,11 @@ pub const RULE: &[Field] = &[
     field("name", "A label for logs and `cdsbx network explain`.", TEXT),
     field("allow", "Let the sandbox reach this. A URL such as https://api.example.org or tcp://10.0.0.5:5432, a list of them, or `any` for every address.", Node::Many(&TEXT)),
     field("deny", "Block this, even if another rule allows it. Same forms as `allow`.", Node::Many(&TEXT)),
-    field("call", "A fixed request the host performs for the sandbox: `POST https://api.example.org/v1/run`. The sandbox never sees the credential.", TEXT),
-    field("as", "With `call`: the name of the call; the sandbox gets CDSBX_NAME_URL.", TEXT),
-    field("bearer", "With `call`: the credential alias whose token the host sends.", TEXT),
+    field("call", "A request the host performs for the sandbox: `GET|POST https://api.example.org/v1/**`. In the path `*` is one segment and `**` everything below. The sandbox never sees the credential.", TEXT),
+    field("as", "With `call`: the name of the call. The sandbox gets CDSBX_NAME_BASE, and CDSBX_NAME_URL when the call is one fixed path. Calls with the same name to the same host share one base.", TEXT),
+    field("credential", "With `call`: the credential whose secret the host sends. The host keeps the secret and says where it may go; see `cdsbx credential ls`.", TEXT),
+    field("query", "With `call`: the query parameters the sandbox may add, such as `[state, per_page]`. None by default.", Node::Many(&TEXT)),
+    field("send", "With `call`: headers the host adds, such as `Accept: application/vnd.github+json`. Never a secret.", Node::Dict(&TEXT)),
     field("action", "Long form of `allow`/`deny`: allow or deny.", Node::Scalar(Ty::Enum(&["allow", "deny"]))),
     field("protocol", "Long form: https, http, tcp, udp, icmp or any.", Node::Scalar(Ty::Enum(&["https", "http", "tcp", "udp", "icmp", "any"]))),
     field("domains", "Long form: DNS names, `*.example.org` or `$set` references.", Node::Many(&TEXT)),
@@ -103,7 +105,7 @@ pub const RULE: &[Field] = &[
     field("except", "Networks carved out of `destinations`.", Node::Many(&TEXT)),
     field("ports", "Ports or ranges: 443, \"8000-8100\".", Node::Many(&ANY)),
     field("methods", "HTTP methods, for http rules and inspected https.", Node::Many(&TEXT)),
-    field("paths", "URL path patterns, for http rules and inspected https.", Node::Many(&TEXT)),
+    field("paths", "URL path patterns, for http rules and inspected https: `/v1/models`, `/v1/*` (one segment) or `/v1/**` (everything below).", Node::Many(&TEXT)),
     field("private", "Allow private networks listed in `destinations`.", FLAG),
     field("expires", "A date (UTC) or RFC 3339 time after which the grant stops applying.", TEXT),
     field("limits", "requestsPerMinute, bytesPerSecond, uploadBytes for this grant.", ANY),
@@ -112,7 +114,7 @@ pub const RULE: &[Field] = &[
     field("inspect", "Terminate TLS on the host to apply `headers`, `git`, `inject` and `content`.", FLAG),
     field("headers", "Header rules for inspected https.", ANY),
     field("git", "Git operation rules for inspected https.", ANY),
-    field("inject", "Credentials the host adds to inspected requests.", ANY),
+    field("inject", "A credential the host adds to inspected requests: `{credential: github}`. The credential says where it may go.", ANY),
     field("content", "Content rules for inspected https.", ANY),
 ];
 
@@ -288,6 +290,12 @@ fn check_map(fields: &[Field], value: &Value, at: &str, report: &mut Report) {
     }
 }
 
+/// Check a mapping against a table of fields: unknown keys with a suggestion, wrong types, missing keys. For the
+/// files that are not a sandbox, a profile or a network policy.
+pub fn check_fields(fields: &[Field], value: &Value, at: &str, report: &mut Report) {
+    check_map(fields, value, at, report);
+}
+
 fn check_node(node: &Node, value: &Value, at: &str, report: &mut Report) {
     match node {
         Node::Scalar(ty) => check_scalar(*ty, value, at, report),
@@ -445,6 +453,18 @@ pub fn json_schema(kind: Kind) -> Json {
 pub fn json_network_schema() -> Json {
     serde_json::from_str(include_str!("../../../docs/schemas/network.schema.json"))
         .expect("generated network schema")
+}
+
+/// The host's `credentials.yaml`.
+pub fn json_credentials_schema() -> Json {
+    serde_json::from_str(include_str!("../../../docs/schemas/credentials.schema.json"))
+        .expect("generated credentials schema")
+}
+
+/// A provider file of the host's `providers` folder.
+pub fn json_provider_schema() -> Json {
+    serde_json::from_str(include_str!("../../../docs/schemas/provider.schema.json"))
+        .expect("generated provider schema")
 }
 
 #[cfg(test)]

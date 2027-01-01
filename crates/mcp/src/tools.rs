@@ -51,6 +51,11 @@ const GUIDES: &[(&str, &str, Option<&str>)] = &[
         None,
     ),
     (
+        "cdsbx-credentials",
+        include_str!("../../../docs/cdsbx-credentials.md"),
+        None,
+    ),
+    (
         "verification-recipes",
         include_str!("../../../docs/mcp.md"),
         Some("## Verification recipes"),
@@ -154,7 +159,7 @@ pub fn agent_tools(grant: &Value) -> Result<Vec<Tool>> {
 pub fn catalog(full: bool) -> Vec<Tool> {
     let topics: Vec<_> = GUIDES.iter().map(|(key, _, _)| key).collect();
     let mut tools = vec![tool("get_documentation",
-        "Return a bundled Markdown guide: Azure VPN Gateway, WireGuard gateway/relay or spoke VNet setup; cdsbx-yaml, the one-page index of the sandbox YAML files; cdsbx-profiles, cdsbx-network and cdsbx-sets for profiles and sandboxes, network policies and IP sets in depth; or verification-recipes for containerdesktop.yaml.",
+        "Return a bundled Markdown guide: Azure VPN Gateway, WireGuard gateway/relay or spoke VNet setup; cdsbx-yaml, the one-page index of the sandbox YAML files; cdsbx-profiles, cdsbx-network and cdsbx-sets for profiles and sandboxes, network policies and IP sets in depth; cdsbx-credentials for calls, credentials and token providers; or verification-recipes for containerdesktop.yaml.",
         json!({"topic":{"type":"string","enum":topics}}), &["topic"], Read)];
     let text = json!({"type":"string","minLength":1});
     tools.extend([
@@ -254,6 +259,9 @@ mod tests {
             .unwrap()
             .contains("mode: rules"));
         assert!(documentation("cdsbx-sets").unwrap().contains("sets"));
+        assert!(documentation("cdsbx-credentials")
+            .unwrap()
+            .contains("kind: Credentials"));
         let recipes = documentation("verification-recipes").unwrap();
         assert!(recipes.starts_with("## Verification recipes"), "{recipes}");
         assert!(recipes.contains("verification:") && !recipes.contains("\n## "));

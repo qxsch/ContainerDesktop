@@ -7,13 +7,26 @@ use super::{Project, Recipe};
 use crate::{policy, validate::FileKind};
 use anyhow::Result;
 use cdsbx_spec::{
+    credential::{self, Grants, Provider, FORBIDDEN_HEADERS, FORBIDDEN_PREFIXES, MAX_CREDENTIALS, MAX_SCOPES},
+    network::CALL_KEYS,
     schema::{self, Field, Node, Ty},
+    scope::METHODS,
     target::TARGET_KEYS,
 };
 use derive::schema_for;
 use serde_json::{json, Value};
 
 const NAME: &str = "^[a-z0-9-]{1,48}$";
+/// A credential name: the same characters as `NAME`, never starting or ending with `-`.
+const CREDENTIAL: &str = "^[a-z0-9](?:[a-z0-9-]{0,46}[a-z0-9])?$";
+/// An environment variable name, as `env:` takes it.
+const ENV: &str = "^[A-Za-z_][A-Za-z0-9_]{0,127}$";
+/// A date as `expires:` takes it. The calendar is checked by `cdsbx validate`.
+const DATE: &str = "^[0-9]{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])$";
+/// A path pattern: literal segments, `*` for one segment, a last `**` for everything below.
+const PATH: &str = "^/[A-Za-z0-9._~:*/-]*$";
+/// A query parameter name.
+const QUERY_NAME: &str = "^[A-Za-z0-9._~-]{1,64}$";
 /// A fully qualified folder: a drive such as `C:\` or `\\?\C:\`, or a leading `/`.
 const FOLDER: &str = r"^(?:[A-Za-z]:[\\/]|\\\\\?\\[A-Za-z]:[\\/]|/)";
 const DURATION: &str = "^[+]?0*[1-9][0-9]*[smhd]$";
@@ -68,6 +81,26 @@ fn annotate(object: &mut Value, fields: &[Field]) {
         .collect::<Vec<_>>());
 }
 
+/// `GET` as `[gG][eE][tT]`: JSON Schema patterns have no case-insensitive flag, and the engine reads methods in any case.
+/// Characters that are not letters stay as they are.
+fn any_case(word: &str) -> String {
+    word.chars()
+        .map(|c| {
+            if c.is_ascii_alphabetic() {
+                format!("[{}{}]", c.to_ascii_lowercase(), c.to_ascii_uppercase())
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
+}
+
+/// `GET`, or `GET|POST`: one or more methods a call or a scope can name, joined by `|` with no space around it.
+fn methods_pattern() -> String {
+    let one = format!("(?:{})", METHODS.map(any_case).join("|"));
+    format!("{one}(?:\\|{one})*")
+}
+
 fn rule_schema(rule: &mut Value) -> Result<()> {
     let p = &mut rule["properties"];
     let inspection = schema_for::<policy::Inspection>()?;
@@ -80,12 +113,10 @@ fn rule_schema(rule: &mut Value) -> Result<()> {
     for key in ["headers", "content"] {
         p[key]["required"] = json!([]);
     }
-    p["inject"] = json!({"oneOf": [
-        {"type": "object", "additionalProperties": false, "required": ["bearer"],
-         "properties": {"bearer": {"type": "string", "pattern": NAME}}},
-        {"type": "object", "additionalProperties": false, "required": ["header", "credential"],
-         "properties": {"header": {"type": "string"}, "credential": {"type": "string", "pattern": "^cdsbx:[a-z0-9-]{1,48}$"}}}
-    ]});
+    p["inject"] = json!({
+        "type": "object", "additionalProperties": false, "required": ["credential"],
+        "properties": {"credential": {"type": "string", "pattern": CREDENTIAL}}
+    });
     p["limits"]["minProperties"] = 1.into();
     for limit in p["limits"]["properties"]
         .as_object_mut()
@@ -96,20 +127,29 @@ fn rule_schema(rule: &mut Value) -> Result<()> {
     }
     p["ports"]["items"] = port_or_range();
     p["name"]["pattern"] = "^[a-zA-Z0-9._ -]{1,64}$".into();
-    // These five keys are expanded by cdsbx-spec before the engine reads RuleSpec.
+    // These keys are expanded by cdsbx-spec before the engine reads RuleSpec.
     for key in ["allow", "deny"] {
         p[key] = json!({"type": "array", "minItems": 1, "items": {
             "type": "string", "pattern": "^\\s*(?:[aA][nN][yY]|(?:[hH][tT][tT][pP][sS]?|[tT][cC][pP]|[uU][dD][pP]|[iI][cC][mM][pP]|[aA][nN][yY])://\\S.*)\\s*$"
         }});
     }
-    p["call"] = json!({"type": "string", "pattern": "^(?:[gG][eE][tT]|[pP][oO][sS][tT])\\s+https://[a-z0-9.-]+(?:/[a-zA-Z0-9/_.-]*)?\\s*$"});
+    p["call"] = json!({"type": "string", "pattern": format!(
+        "^\\s*{}\\s+https://[a-z0-9.-]+(?:{})?\\s*$",
+        methods_pattern(),
+        PATH.trim_start_matches('^').trim_end_matches('$')
+    )});
     p["as"] = json!({"type": "string", "pattern": "^[A-Z0-9_]{1,48}$"});
-    p["bearer"] = json!({"type": "string", "pattern": NAME});
+    p["credential"] = json!({"type": "string", "pattern": CREDENTIAL});
+    p["query"] = json!({"type": "array", "minItems": 1, "items": {"type": "string", "pattern": QUERY_NAME}});
+    p["send"] = json!({"type": "object", "minProperties": 1, "maxProperties": 8,
+        "additionalProperties": {"type": ["string", "number"]}});
     rule["oneOf"] = json!([
         {"required": ["allow"]}, {"required": ["deny"]}, {"required": ["action"]},
-        {"required": ["call", "as"], "propertyNames": {"enum": ["call", "as", "bearer"]}}
+        {"required": ["call", "as"], "propertyNames": {"enum": CALL_KEYS}}
     ]);
-    rule["dependentRequired"] = json!({"as": ["call"], "bearer": ["call"], "call": ["as"]});
+    rule["dependentRequired"] = json!({
+        "as": ["call"], "credential": ["call"], "query": ["call"], "send": ["call"], "call": ["as"]
+    });
     rule["if"] = json!({"anyOf": [{"required": ["allow"]}, {"required": ["deny"]}]});
     rule["then"] = json!({"propertyNames": {"not": {"enum": TARGET_KEYS}}});
     Ok(())
@@ -161,7 +201,15 @@ fn network() -> Result<Value> {
     p["quic"]["const"] = "block".into();
     p["services"]["minItems"] = 1.into();
     p["services"]["maxItems"] = 32.into();
-    p["services"]["items"]["properties"]["method"]["enum"] = json!(["GET", "POST"]);
+    let service = &mut p["services"]["items"]["properties"];
+    service["credential"]["pattern"] = CREDENTIAL.into();
+    service["operations"]["minItems"] = 1.into();
+    service["operations"]["maxItems"] = 64.into();
+    service["operations"]["items"]["required"] = json!(["methods", "path"]);
+    let operation = &mut service["operations"]["items"]["properties"];
+    operation["methods"]["minItems"] = 1.into();
+    operation["methods"]["items"]["enum"] = json!(METHODS);
+    operation["path"]["pattern"] = PATH.into();
     p["rules"]["maxItems"] = policy::MAX_RULES.into();
     rule_schema(&mut p["rules"]["items"])?;
     annotate(&mut block, schema::NETWORK);
@@ -192,6 +240,136 @@ fn network() -> Result<Value> {
         json!({"required": ["transparent"], "properties": {"transparent": {"const": true}}});
     block["then"] = json!({"properties": {"dns": {"const": "policy"}}});
     Ok(block)
+}
+
+/// A scope: `[METHODS ]https://HOST/PATH`. The host is a lowercase name, or `*.` and one; the port is always 443.
+fn scope() -> Value {
+    json!({"type": "string", "pattern": format!(
+        "^\\s*(?:{}\\s+)?https://(?:\\*\\.)?[a-z0-9.-]+{}\\s*$",
+        methods_pattern(),
+        PATH.trim_start_matches('^').trim_end_matches('$')
+    )})
+}
+
+/// A header the broker will send: letters, digits and `-`, and none of those that frame or route a request. The
+/// patterns avoid look-ahead, which not every JSON Schema validator has.
+fn header_name() -> Value {
+    let barred = FORBIDDEN_HEADERS.map(any_case).join("|");
+    let families: Vec<_> = FORBIDDEN_PREFIXES.iter().map(|p| format!("{}.*", any_case(p))).collect();
+    json!({
+        "type": "string", "pattern": "^[A-Za-z0-9-]{1,64}$",
+        "not": {"type": "string", "pattern": format!("^(?:{barred}|{})$", families.join("|"))}
+    })
+}
+
+/// How a secret is sent: `bearer`, `provider`, `{basic: USER}` or `{header: NAME, prefix: TEXT}`.
+fn auth_forms() -> Value {
+    json!([
+        {"enum": ["bearer", "provider"]},
+        {"type": "object", "additionalProperties": false, "required": ["basic"],
+         "properties": {"basic": {"type": "string", "pattern": "^[ -9;-~]{1,256}$"}}},
+        {"type": "object", "additionalProperties": false, "required": ["header"],
+         "properties": {"header": {"$ref": "#/$defs/header"},
+                        "prefix": {"type": "string", "maxLength": 64, "pattern": "^[ -~]*$"}}}
+    ])
+}
+
+/// Settings of a provider: plain words, so nothing is taken for an option or a separator.
+fn settings(object: &mut Value) {
+    object["propertyNames"] = json!({"pattern": "^[A-Za-z0-9_]{1,32}$"});
+    object["additionalProperties"] = json!({"type": "string", "pattern": "^[A-Za-z0-9._:/@-]{1,256}$"});
+}
+
+/// A program and its arguments, none empty.
+fn program(command: &mut Value, at_least: u64) {
+    command["maxItems"] = 64.into();
+    command["items"]["minLength"] = 1.into();
+    if at_least > 0 {
+        command["minItems"] = at_least.into();
+    }
+}
+
+/// What a credential and a provider both say about where a secret goes and how it is put on the request. The scope
+/// and the header name are written once, in the `$defs` of the document (see `definitions`).
+fn presentation(p: &mut Value) {
+    p["scopes"]["maxItems"] = MAX_SCOPES.into();
+    p["scopes"]["items"] = json!({"$ref": "#/$defs/scope"});
+    p["ttl"]["pattern"] = DURATION.into();
+    p["auth"]["oneOf"] = auth_forms();
+    p["allowHeaders"]["items"] = json!({"$ref": "#/$defs/header"});
+}
+
+fn definitions() -> Value {
+    json!({"scope": scope(), "header": header_name()})
+}
+
+/// `allowHeaders` only makes sense when the provider chooses the headers.
+fn headers_need_a_provider() -> Value {
+    json!({"if": {"required": ["allowHeaders"], "properties": {"allowHeaders": {"minItems": 1}}},
+           "then": {"required": ["auth"], "properties": {"auth": {"const": "provider"}}}})
+}
+
+/// A grant names a command to run; an empty list is the same as none.
+fn has_command() -> Value {
+    json!({"required": ["command"], "properties": {"command": {"minItems": 1}}})
+}
+
+/// One credential of `credentials.yaml`.
+fn grant(grant: &mut Value) {
+    let p = &mut grant["properties"];
+    p["env"]["pattern"] = ENV.into();
+    settings(&mut p["with"]);
+    program(&mut p["command"], 0);
+    p["expires"]["pattern"] = DATE.into();
+    grant["not"] = json!({"anyOf": [
+        {"required": ["env", "provider"]},
+        {"required": ["env"], "allOf": [has_command()]},
+        {"required": ["provider"], "allOf": [has_command()]}
+    ]});
+    grant["dependentRequired"] = json!({"with": ["provider"], "format": ["command"]});
+    grant["allOf"] = json!([
+        // A provider brings the scopes it is allowed to send to; everything else says where.
+        {"if": {"not": {"required": ["provider"]}},
+         "then": {"required": ["scopes"], "properties": {"scopes": {"minItems": 1}}}},
+        // Only a program says how long its secret lasts; the store and the environment are read on every request.
+        {"if": {"required": ["ttl"]},
+         "then": {"anyOf": [{"required": ["provider"]}, has_command()]}},
+        {"if": {"required": ["expires"]},
+         "then": {"not": {"anyOf": [{"required": ["env"]}, {"required": ["provider"]}, has_command()]}}},
+        headers_need_a_provider()
+    ]);
+}
+
+/// `credentials.yaml`.
+fn credentials() -> Result<Value> {
+    let mut doc = schema_for::<Grants>()?;
+    annotate(&mut doc, credential::FILE);
+    doc["$defs"] = definitions();
+    let p = &mut doc["properties"];
+    p["version"]["const"] = 1.into();
+    p["credentials"]["maxProperties"] = MAX_CREDENTIALS.into();
+    p["credentials"]["propertyNames"] = json!({"pattern": CREDENTIAL});
+    let one = &mut p["credentials"]["additionalProperties"];
+    presentation(&mut one["properties"]);
+    grant(one);
+    Ok(doc)
+}
+
+/// A file of the `providers` folder.
+fn provider() -> Result<Value> {
+    let mut doc = schema_for::<Provider>()?;
+    annotate(&mut doc, credential::PROVIDER);
+    doc["$defs"] = definitions();
+    let p = &mut doc["properties"];
+    presentation(p);
+    p["version"]["const"] = 1.into();
+    p["name"]["pattern"] = CREDENTIAL.into();
+    program(&mut p["command"], 1);
+    program(&mut p["check"], 0);
+    settings(&mut p["parameters"]);
+    p["maxTtl"]["pattern"] = DURATION.into();
+    doc["allOf"] = json!([headers_need_a_provider()]);
+    Ok(doc)
 }
 
 fn document(kind: schema::Kind) -> Result<Value> {
@@ -278,11 +456,15 @@ pub fn json_schema(kind: FileKind) -> Result<Value> {
             {"type": "object", "additionalProperties": false, "required": ["network"],
              "properties": {"version": {"const": 1}, "network": {"$ref": "#/$defs/network"}}}
         ]}),
+        FileKind::Credentials => credentials()?,
+        FileKind::CredentialProvider => provider()?,
     };
     root["$schema"] = "https://json-schema.org/draft/2020-12/schema".into();
-    root["$id"] = schema::schema_url(&kind.name().to_ascii_lowercase()).into();
+    root["$id"] = schema::schema_url(kind.schema_name()).into();
     root["title"] = format!("cdsbx {}", kind.name()).into();
-    root["$defs"] = json!({"network": network()?});
+    if !matches!(kind, FileKind::Credentials | FileKind::CredentialProvider) {
+        root["$defs"] = json!({"network": network()?});
+    }
     Ok(root)
 }
 
@@ -307,6 +489,8 @@ mod tests {
         }
         compare(&schema_for::<Project>()?, schema::SANDBOX);
         compare(&schema_for::<Recipe>()?, schema::PROFILE);
+        compare(&schema_for::<Grants>()?, credential::FILE);
+        compare(&schema_for::<Provider>()?, credential::PROVIDER);
         Ok(())
     }
 
@@ -322,13 +506,16 @@ mod tests {
                 schema::json_schema(schema::Kind::Profile),
             ),
             (FileKind::Network, schema::json_network_schema()),
+            (FileKind::Credentials, schema::json_credentials_schema()),
+            (FileKind::CredentialProvider, schema::json_provider_schema()),
         ] {
             let generated = json_schema(kind)?;
             assert!(
                 generated == published,
                 "Refresh docs/schemas with `cdsbx schema {}`",
-                kind.name().to_ascii_lowercase()
+                kind.schema_name()
             );
+            assert_eq!(generated["$id"], schema::schema_url(kind.schema_name()));
         }
         Ok(())
     }

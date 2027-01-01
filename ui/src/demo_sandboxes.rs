@@ -27,6 +27,7 @@ fn sample() -> Demo {
         ("agent-dev", "dev", 2, 4096, 8192, "Allowlist"),
         ("shop-learn", "docker", 4, 8192, 32768, "Rules"),
         ("shared-dev", "dev", 2, 2048, 8192, "Offline"),
+        ("model-dev", "dev", 2, 4096, 8192, "Rules"),
     ]
     .map(|(name, parent, cpus, memory_mib, disk_mib, network)| Item {
         name: name.into(),
@@ -42,6 +43,7 @@ fn sample() -> Demo {
             "docs-preview" => "HTTPS only · example.org\nPublishes port 8080".into(),
             "agent-dev" => "HTTPS only · api.githubcopilot.com\nInstalled: GitHub Copilot CLI, Git, ripgrep".into(),
             "shared-dev" => format!("No network adapter\nLive folders limited to {SHARED_DEV_FOLDER}"),
+            "model-dev" => "Default deny · 2 calls\nGITHUB → api.github.com (credential github)\nMODEL → api.example.org (credential model-api)".into(),
             _ => "No network adapter".into(),
         },
         audit_traffic: name == "shop-learn",
@@ -71,6 +73,7 @@ fn sample() -> Demo {
         ("agent-review", 5, "running", ""),
         ("shop-learn-1", 6, "running", r"C:\src\shop"),
         ("shop-learn-2", 6, "stopped", ""),
+        ("model-agent", 8, "running", ""),
     ]
     .map(|(name, index, state, workspace)| Item {
         name: name.into(),
@@ -116,9 +119,15 @@ fn sample() -> Demo {
                 "shop-learn".into(),
                 SHOP_LEARN.into(),
             ),
+            ("model-dev".into(), MODEL_DEV.into()),
         ]),
         mcp: BTreeMap::new(),
     }
+}
+
+/// The recipes of the profiles that have one, by profile name, for what reads them across profiles.
+pub(crate) fn profile_options() -> Vec<(String, String)> {
+    DATA.with_borrow(|d| d.options.iter().map(|(name, text)| (name.clone(), text.clone())).collect())
 }
 
 /// The one folder the demo's `shared-dev` profile lets sandboxes share live; the folder chooser of the demo picks inside it.
@@ -176,6 +185,19 @@ mcpServers:
     command: /usr/local/bin/repo-mcp
     args: [--stdio]
 requiredHttps: [api.githubcopilot.com]";
+/// Calls that the host makes with a credential the sandbox never sees. `*` is one path segment, `**` all below it.
+pub(crate) const MODEL_DEV: &str = "description: Works on GitHub issues and asks a model; the host adds both credentials
+network:
+  mode: rules
+  rules:
+    - call: GET|POST https://api.github.com/repos/*/*/issues/**
+      as: GITHUB
+      credential: github
+    - call: POST https://api.example.org/v1/chat
+      as: MODEL
+      credential: model-api
+      query: stream
+      send: {x-team: platform}";
 
 fn append_mounts(details: &mut String, mounts: &[FolderMount]) {
     for mount in mounts {

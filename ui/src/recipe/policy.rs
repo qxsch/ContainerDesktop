@@ -6,7 +6,7 @@
 //! one-line `allow:` and `deny:` rules, scalars and `any` mean here exactly what they mean to the engine. A rule that
 //! was written that way is written that way again.
 
-use super::{domain, list, put, seq, some_text, text};
+use super::{domain, env_value, list, pairs, put, seq, some_text, text};
 use cdsbx_spec::diag::Severity;
 use cdsbx_spec::network as spec;
 use cdsbx_spec::target::{self, ANY};
@@ -16,7 +16,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 pub const MAX_RULES: usize = 256;
 pub const MAX_ITEMS: usize = 256;
 pub const LIMITS: [&str; 3] = ["requestsPerMinute", "bytesPerSecond", "uploadBytes"];
-const RULE_KEYS: [&str; 15] = [
+const RULE_KEYS: [&str; 16] = [
     "name",
     "action",
     "protocol",
@@ -32,8 +32,9 @@ const RULE_KEYS: [&str; 15] = [
     "host",
     "peers",
     "inspect",
+    "inject",
 ];
-const INSPECTION_KEYS: [&str; 4] = ["headers", "git", "inject", "content"];
+const INSPECTION_KEYS: [&str; 3] = ["headers", "git", "content"];
 const TEST_KEYS: [&str; 3] = ["request", "method", "expect"];
 const RESERVED: [&str; 22] = [
     "0.0.0.0/8",
@@ -199,6 +200,9 @@ pub struct Rule {
     pub limits: [Option<u64>; 3],
     pub host: bool,
     pub inspect: bool,
+    /// The credential that the host adds to the requests that the rule lets through: `inject: {credential: github}`.
+    /// Needs `inspect`.
+    pub inject: String,
     /// Not written: the kind a template chose while the lists are still empty.
     pub hint: Option<Hint>,
     /// Written as one line, `allow: https://api.github.com`, whenever the rule can say it that way.
@@ -206,16 +210,26 @@ pub struct Rule {
     original: Mapping,
 }
 
-/// A fixed request that the sandbox may make with a credential it never sees: `call: POST https://api.example.org/v1/run`.
+/// A request that the sandbox may make with a credential it never sees: `call: POST https://api.example.org/v1/**`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Call {
+    /// One or more of the methods, joined by `|`: `GET|POST`.
     pub method: String,
+    /// `https://host/path`. The path may use `*` for one segment and `**` for the rest.
     pub url: String,
-    /// The sandbox gets the address of the call as `CDSBX_NAME_URL`.
+    /// The sandbox gets the address of the call as `CDSBX_NAME_BASE`.
     pub name: String,
-    pub bearer: String,
+    /// The credential that the host adds to the request. Empty sends the request as it is.
+    pub credential: String,
+    /// The query parameters that the sandbox may add.
+    pub query: Vec<String>,
+    /// Plain headers that the host adds, as name and value.
+    pub send: Vec<(String, String)>,
     original: Mapping,
 }
+
+/// The methods a call can name, in the order that the engine writes them.
+pub const CALL_METHODS: [&str; 5] = cdsbx_spec::scope::METHODS;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Probe {
@@ -295,6 +309,13 @@ fn extras(map: &Mapping, known: &[&str]) -> Vec<String> {
         .collect()
 }
 
+/// The credential of `inject: {credential: github}`; empty when the rule names none. The engine accepts nothing else
+/// under `inject`, so nothing else is lost.
+fn injected(map: &Mapping) -> String {
+    let credential = map.get("inject").and_then(Value::as_mapping).and_then(|inject| inject.get("credential"));
+    credential.and_then(Value::as_str).unwrap_or_default().to_owned()
+}
+
 fn few(items: &[String]) -> String {
     match items.len() {
         0..=3 => items.join(", "),
@@ -342,6 +363,7 @@ impl Rule {
             limits,
             host: flag(map.get("host"), &path("host"))?,
             inspect: flag(map.get("inspect"), &path("inspect"))?,
+            inject: injected(map),
             hint: None,
             short: false,
             original: map.clone(),
@@ -372,6 +394,12 @@ impl Rule {
         put(&mut map, "host", self.host.then_some(Value::Bool(true)));
         put(&mut map, "peers", seq(&self.peers));
         put(&mut map, "inspect", self.inspect.then_some(Value::Bool(true)));
+        let credential = some_text(&self.inject).map(|name| {
+            let mut inject = Mapping::new();
+            inject.insert("credential".into(), name);
+            Value::Mapping(inject)
+        });
+        put(&mut map, "inject", credential);
         map
     }
 
@@ -398,13 +426,22 @@ impl Rule {
         Some(format!("{}: {value}", key.as_str()?))
     }
 
-    /// Keys kept as written, such as inspection's `inject` or `headers`.
+    /// What is wrong with the name of the credential that the rule adds; nothing when there is none.
+    pub fn inject_name(&self) -> Result<(), String> {
+        match self.inject.trim() {
+            "" => Ok(()),
+            name => cdsbx_spec::credential::check_name(name),
+        }
+    }
+
+    /// Keys kept as written, such as inspection's `headers`.
     pub fn extras(&self) -> Vec<String> {
         extras(&self.original, &RULE_KEYS)
     }
 
     fn inspection_extras(&self) -> bool {
-        self.original.keys().any(|k| k.as_str().is_some_and(|k| INSPECTION_KEYS.contains(&k)))
+        !self.inject.trim().is_empty()
+            || self.original.keys().any(|k| k.as_str().is_some_and(|k| INSPECTION_KEYS.contains(&k)))
     }
 
     /// Like the backend: in hybrid, a rule with domains, `host` or `peers` goes to the broker.
@@ -504,6 +541,9 @@ impl Rule {
         if !self.expires.trim().is_empty() {
             line += &format!(" until {}", self.expires.trim());
         }
+        if !self.inject.trim().is_empty() {
+            line += &format!(", adding the credential {}", self.inject.trim());
+        }
         line
     }
 
@@ -527,6 +567,7 @@ impl Rule {
             && !self.private
             && !self.host
             && !self.inspect
+            && self.inject.trim().is_empty()
             && self.expires.trim().is_empty()
             && self.limits == [None; 3]
             && self.extras().is_empty()
@@ -542,6 +583,7 @@ impl Rule {
             && !self.private
             && !self.host
             && !self.inspect
+            && self.inject.trim().is_empty()
             && self.expires.trim().is_empty()
             && self.limits == [None; 3]
             && self.extras().is_empty()
@@ -584,6 +626,9 @@ impl Rule {
             }
         }
         let literal = |d: &&String| set_name(d).is_none();
+        if let Err(problem) = self.inject_name() {
+            error(format!("{at}.inject.credential: {problem}"));
+        }
         let limited = self.limits.iter().any(Option::is_some);
         let extended = limited || self.host || !self.peers.is_empty() || self.inspect || self.inspection_extras();
         if !hybrid && (extended || !self.expires.trim().is_empty()) {
@@ -765,11 +810,18 @@ impl Call {
         let request = text(rule.get("call"), &format!("{at}.call"))?;
         let request = request.trim();
         let (method, url) = request.split_once(char::is_whitespace).map_or(("", request), |(m, u)| (m.trim(), u.trim()));
+        // One parameter may be written without the list.
+        let query = match rule.get("query") {
+            Some(Value::String(word)) => vec![word.clone()],
+            other => list(other, &format!("{at}.query"))?,
+        };
         Ok(Call {
             method: method.into(),
             url: url.into(),
             name: text(rule.get("as"), &format!("{at}.as"))?,
-            bearer: text(rule.get("bearer"), &format!("{at}.bearer"))?,
+            credential: text(rule.get("credential"), &format!("{at}.credential"))?,
+            query,
+            send: pairs(rule.get("send"), &format!("{at}.send"))?,
             original: rule.clone(),
         })
     }
@@ -780,29 +832,80 @@ impl Call {
         let request = if method.is_empty() { self.url.trim().to_owned() } else { format!("{method} {}", self.url.trim()) };
         put(&mut map, "call", Some(request.into()));
         put(&mut map, "as", some_text(&self.name));
-        put(&mut map, "bearer", some_text(&self.bearer));
+        put(&mut map, "credential", some_text(&self.credential));
+        put(&mut map, "query", seq(&self.query));
+        put(&mut map, "send", env_value(&self.send));
         map
     }
 
     /// What the engine says about the call, without the path.
     fn problem(&self) -> Option<String> {
-        spec::call(&self.to_mapping(), "call").err().map(|d| match d.hint {
+        spec::parse_call(&self.to_mapping(), "call").err().map(|d| match d.hint {
             Some(hint) => format!("{} ({hint})", d.message),
             None => d.message,
         })
     }
 
-    /// The address that the sandbox gets, e.g. `CDSBX_MODEL_URL`.
+    /// The known methods that the call names, in the order of [`CALL_METHODS`].
+    pub fn methods(&self) -> Vec<&'static str> {
+        CALL_METHODS.into_iter().filter(|m| self.method.split('|').any(|named| named.trim().eq_ignore_ascii_case(m))).collect()
+    }
+
+    /// Names a method that the call does not name yet, or drops one that it does.
+    pub fn toggle_method(&mut self, method: &str) {
+        let mut named = self.methods();
+        match named.iter().position(|m| *m == method) {
+            Some(at) => {
+                named.remove(at);
+            }
+            None => named.extend(CALL_METHODS.iter().copied().filter(|m| *m == method)),
+        }
+        named.sort_by_key(|m| CALL_METHODS.iter().position(|known| known == m));
+        self.method = named.join("|");
+    }
+
+    /// The host of the address, without a port or path.
+    pub fn host(&self) -> &str {
+        let url = self.url.trim();
+        let rest = url.strip_prefix("https://").unwrap_or(url);
+        rest.split(['/', '?', '#']).next().unwrap_or_default()
+    }
+
+    /// The path of the address; `/` when it has none.
+    pub fn path(&self) -> &str {
+        let url = self.url.trim();
+        let rest = url.strip_prefix("https://").unwrap_or(url);
+        rest.find('/').map_or("/", |at| &rest[at..])
+    }
+
+    /// The base address that the sandbox gets, e.g. `CDSBX_MODEL_BASE`.
     pub fn variable(&self) -> String {
+        format!("CDSBX_{}_BASE", self.name.trim())
+    }
+
+    /// The exact address that the sandbox also gets when [`Call::exact`] says so, e.g. `CDSBX_MODEL_URL`.
+    pub fn url_variable(&self) -> String {
         format!("CDSBX_{}_URL", self.name.trim())
     }
 
-    /// One line in plain language, e.g. "POST https://api.example.org/v1/run as CDSBX_MODEL_URL".
+    /// Whether the sandbox also gets `CDSBX_NAME_URL`: this is the only call of its name, and it names one exact path.
+    pub fn exact(&self, calls: &[Call]) -> bool {
+        let alone = calls.iter().filter(|c| c.name.trim() == self.name.trim()).count() == 1;
+        alone && cdsbx_spec::pathpat::Pattern::parse(self.path()).is_ok_and(|p| p.is_literal())
+    }
+
+    /// One line in plain language, e.g. "The sandbox may POST https://api.example.org/v1/run through CDSBX_MODEL_BASE".
     pub fn summary(&self) -> String {
-        let method = if self.method.trim().is_empty() { "…" } else { self.method.trim() };
+        let methods = self.methods();
+        let method = if methods.is_empty() { "…".to_owned() } else { methods.join(" or ") };
         let url = if self.url.trim().is_empty() { "…" } else { self.url.trim() };
         let name = if self.name.trim().is_empty() { "…".to_owned() } else { self.variable() };
-        format!("The sandbox may {method} {url} through {name}")
+        let credential = self.credential.trim();
+        if credential.is_empty() {
+            format!("The sandbox may {method} {url} through {name}")
+        } else {
+            format!("The sandbox may {method} {url} through {name}; the host adds the credential {credential}")
+        }
     }
 
     /// The call as the one-line rule it is in YAML.
@@ -837,33 +940,6 @@ impl Policy {
     /// A new policy that denies what the rules do not grant.
     pub fn deny_by_default() -> Self {
         Policy { default: "deny".into(), ..Policy::default() }
-    }
-
-    /// The retired `mode: services` as the calls that replace it; `None` when it says more than calls can.
-    pub fn from_services(map: &Mapping) -> Option<Self> {
-        if map.get("mode")?.as_str()? != "services" || map.keys().any(|k| !matches!(k.as_str(), Some("mode" | "services"))) {
-            return None;
-        }
-        let calls = map
-            .get("services")?
-            .as_sequence()?
-            .iter()
-            .map(|item| {
-                let item = item.as_mapping()?;
-                if item.keys().any(|k| !matches!(k.as_str(), Some("name" | "domain" | "path" | "method" | "bearer"))) {
-                    return None;
-                }
-                let text = |key: &str| item.get(key).and_then(Value::as_str).map(str::to_owned);
-                Some(Call {
-                    method: text("method")?,
-                    url: format!("https://{}{}", text("domain")?, text("path")?),
-                    name: text("name")?,
-                    bearer: text("bearer").unwrap_or_default(),
-                    original: Mapping::new(),
-                })
-            })
-            .collect::<Option<Vec<_>>>()?;
-        Some(Policy { default: "deny".into(), calls, ..Policy::default() })
     }
 
     /// Reads a network mapping; fails when a modelled key has a shape the editor cannot keep.
@@ -982,7 +1058,7 @@ impl Policy {
         Value::Mapping(map)
     }
 
-    /// Keys kept as written, e.g. `network.sets` or `network.rules[1].inject`.
+    /// Keys kept as written, e.g. `network.sets` or `network.rules[1].headers`.
     pub fn preserved(&self, mode: Mode) -> Vec<String> {
         let mut found: Vec<String> = extras(&self.raw, mode.managed()).into_iter().map(|k| format!("network.{k}")).collect();
         for (i, rule) in self.rules.iter().enumerate() {
@@ -1270,6 +1346,16 @@ pub fn peer(text: &str) -> Result<String, String> {
         && !name.ends_with('-')
         && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
     if valid { Ok(name) } else { Err("Use a sandbox name like webapp".into()) }
+}
+
+/// A query parameter that a call lets the sandbox add: a name of letters, digits and `. _ ~ -`.
+pub fn query_name(text: &str) -> Result<String, String> {
+    let name = text.trim();
+    if (1..=64).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._~-".contains(&b)) {
+        Ok(name.to_owned())
+    } else {
+        Err("Use the name of a parameter: letters, digits and . _ ~ -".into())
+    }
 }
 
 /// `YYYY-MM-DD` (UTC) or an RFC 3339 timestamp.

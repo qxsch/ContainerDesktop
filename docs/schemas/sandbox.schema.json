@@ -313,11 +313,17 @@
               "as": [
                 "call"
               ],
-              "bearer": [
-                "call"
-              ],
               "call": [
                 "as"
+              ],
+              "credential": [
+                "call"
+              ],
+              "query": [
+                "call"
+              ],
+              "send": [
+                "call"
               ]
             },
             "if": {
@@ -355,7 +361,9 @@
                   "enum": [
                     "call",
                     "as",
-                    "bearer"
+                    "credential",
+                    "query",
+                    "send"
                   ]
                 },
                 "required": [
@@ -391,18 +399,13 @@
                 "description": "Let the sandbox reach this. A URL such as https://api.example.org or tcp://10.0.0.5:5432, a list of them, or `any` for every address."
               },
               "as": {
-                "description": "With `call`: the name of the call; the sandbox gets CDSBX_NAME_URL.",
+                "description": "With `call`: the name of the call. The sandbox gets CDSBX_NAME_BASE, and CDSBX_NAME_URL when the call is one fixed path. Calls with the same name to the same host share one base.",
                 "pattern": "^[A-Z0-9_]{1,48}$",
                 "type": "string"
               },
-              "bearer": {
-                "description": "With `call`: the credential alias whose token the host sends.",
-                "pattern": "^[a-z0-9-]{1,48}$",
-                "type": "string"
-              },
               "call": {
-                "description": "A fixed request the host performs for the sandbox: `POST https://api.example.org/v1/run`. The sandbox never sees the credential.",
-                "pattern": "^(?:[gG][eE][tT]|[pP][oO][sS][tT])\\s+https://[a-z0-9.-]+(?:/[a-zA-Z0-9/_.-]*)?\\s*$",
+                "description": "A request the host performs for the sandbox: `GET|POST https://api.example.org/v1/**`. In the path `*` is one segment and `**` everything below. The sandbox never sees the credential.",
+                "pattern": "^\\s*(?:[gG][eE][tT]|[pP][oO][sS][tT]|[pP][uU][tT]|[pP][aA][tT][cC][hH]|[dD][eE][lL][eE][tT][eE])(?:\\|(?:[gG][eE][tT]|[pP][oO][sS][tT]|[pP][uU][tT]|[pP][aA][tT][cC][hH]|[dD][eE][lL][eE][tT][eE]))*\\s+https://[a-z0-9.-]+(?:/[A-Za-z0-9._~:*/-]*)?\\s*$",
                 "type": "string"
               },
               "content": {
@@ -458,6 +461,11 @@
                 },
                 "required": [],
                 "type": "object"
+              },
+              "credential": {
+                "description": "With `call`: the credential whose secret the host sends. The host keeps the secret and says where it may go; see `cdsbx credential ls`.",
+                "pattern": "^[a-z0-9](?:[a-z0-9-]{0,46}[a-z0-9])?$",
+                "type": "string"
               },
               "deny": {
                 "anyOf": [
@@ -577,39 +585,18 @@
                 "type": "boolean"
               },
               "inject": {
-                "description": "Credentials the host adds to inspected requests.",
-                "oneOf": [
-                  {
-                    "additionalProperties": false,
-                    "properties": {
-                      "bearer": {
-                        "pattern": "^[a-z0-9-]{1,48}$",
-                        "type": "string"
-                      }
-                    },
-                    "required": [
-                      "bearer"
-                    ],
-                    "type": "object"
-                  },
-                  {
-                    "additionalProperties": false,
-                    "properties": {
-                      "credential": {
-                        "pattern": "^cdsbx:[a-z0-9-]{1,48}$",
-                        "type": "string"
-                      },
-                      "header": {
-                        "type": "string"
-                      }
-                    },
-                    "required": [
-                      "header",
-                      "credential"
-                    ],
-                    "type": "object"
+                "additionalProperties": false,
+                "description": "A credential the host adds to inspected requests: `{credential: github}`. The credential says where it may go.",
+                "properties": {
+                  "credential": {
+                    "pattern": "^[a-z0-9](?:[a-z0-9-]{0,46}[a-z0-9])?$",
+                    "type": "string"
                   }
-                ]
+                },
+                "required": [
+                  "credential"
+                ],
+                "type": "object"
               },
               "inspect": {
                 "description": "Terminate TLS on the host to apply `headers`, `git`, `inject` and `content`.",
@@ -669,7 +656,7 @@
                     "type": "array"
                   }
                 ],
-                "description": "URL path patterns, for http rules and inspected https."
+                "description": "URL path patterns, for http rules and inspected https: `/v1/models`, `/v1/*` (one segment) or `/v1/**` (everything below)."
               },
               "peers": {
                 "anyOf": [
@@ -736,6 +723,36 @@
                   "any"
                 ],
                 "type": "string"
+              },
+              "query": {
+                "anyOf": [
+                  {
+                    "pattern": "^[A-Za-z0-9._~-]{1,64}$",
+                    "type": "string"
+                  },
+                  {
+                    "items": {
+                      "pattern": "^[A-Za-z0-9._~-]{1,64}$",
+                      "type": "string"
+                    },
+                    "maxItems": 256,
+                    "minItems": 1,
+                    "type": "array"
+                  }
+                ],
+                "description": "With `call`: the query parameters the sandbox may add, such as `[state, per_page]`. None by default."
+              },
+              "send": {
+                "additionalProperties": {
+                  "type": [
+                    "string",
+                    "number"
+                  ]
+                },
+                "description": "With `call`: headers the host adds, such as `Accept: application/vnd.github+json`. Never a secret.",
+                "maxProperties": 8,
+                "minProperties": 1,
+                "type": "object"
               }
             },
             "required": [],
@@ -763,31 +780,66 @@
           "items": {
             "additionalProperties": false,
             "properties": {
-              "bearer": {
+              "credential": {
+                "pattern": "^[a-z0-9](?:[a-z0-9-]{0,46}[a-z0-9])?$",
                 "type": "string"
               },
               "domain": {
                 "type": "string"
               },
-              "method": {
-                "enum": [
-                  "GET",
-                  "POST"
-                ],
-                "type": "string"
-              },
               "name": {
                 "type": "string"
               },
-              "path": {
-                "type": "string"
+              "operations": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "methods": {
+                      "items": {
+                        "enum": [
+                          "GET",
+                          "POST",
+                          "PUT",
+                          "PATCH",
+                          "DELETE"
+                        ],
+                        "type": "string"
+                      },
+                      "minItems": 1,
+                      "type": "array"
+                    },
+                    "path": {
+                      "pattern": "^/[A-Za-z0-9._~:*/-]*$",
+                      "type": "string"
+                    },
+                    "query": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "send": {
+                      "additionalProperties": {
+                        "type": "string"
+                      },
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "methods",
+                    "path"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 64,
+                "minItems": 1,
+                "type": "array"
               }
             },
             "required": [
               "name",
               "domain",
-              "path",
-              "method"
+              "operations"
             ],
             "type": "object"
           },

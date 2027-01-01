@@ -120,6 +120,9 @@ pub struct FieldSchema {
     /// The values that a key takes, by the path of the key (`network.rules[].allow`); they replace what the type of
     /// the field allows.
     pub values: fn(path: &str) -> Option<Named>,
+    /// The values that depend on the document or on what the host offers, by the path of the key and the text of the
+    /// document; they come before `values`.
+    pub dynamic: fn(path: &str, text: &str) -> Option<Vec<(String, String)>>,
     /// The keys of a mapping that the tables leave open, by the path of the mapping.
     pub keys: fn(path: &str) -> Option<Named>,
     pub check: fn(&str) -> Vec<Finding>,
@@ -153,6 +156,10 @@ impl complete::Source for FieldSchema {
 
     fn values(&self, path: &str) -> Option<Vec<(String, String)>> {
         (self.values)(path).map(owned)
+    }
+
+    fn values_in(&self, path: &str, text: &str) -> Option<Vec<(String, String)>> {
+        (self.dynamic)(path, text)
     }
 
     fn keys(&self, path: &str) -> Option<Vec<(String, String)>> {

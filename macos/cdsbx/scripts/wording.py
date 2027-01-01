@@ -13,8 +13,8 @@ import sys
 
 WORDING = {
     "crates/cdsbx/src/cli.rs": [
-        ("Experimental: Linux microVM sandboxes on Windows Hypervisor Platform",
-         "Experimental: Linux microVM sandboxes on Apple's Virtualization framework"),
+        ("Linux microVM sandboxes on Windows Hypervisor Platform",
+         "Linux microVM sandboxes on Apple's Virtualization framework"),
         ("separately, including Windows process startup.", "separately, including macOS process startup."),
         ("/// Forward a Windows loopback TCP port to guest loopback.",
          "/// Forward a Mac loopback TCP port to guest loopback."),

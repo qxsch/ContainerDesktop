@@ -28,6 +28,8 @@ pub(crate) use gateway::{Attachment, Gateway};
 pub use hybrid::{Enforcement, Hybrid, HybridDns, Limits};
 pub use inspect::Inspection;
 pub use log::{EventAction, NetworkEvent};
+#[cfg(test)]
+pub(crate) use log::reason_is_safe;
 pub use sets::refresh as refresh_feeds;
 pub use simulate::Decision;
 pub(crate) use yaml::{HybridOptions, Spec};

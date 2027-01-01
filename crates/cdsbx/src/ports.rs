@@ -1,4 +1,4 @@
-use crate::{machine, services, store, Config, Host, Info, State};
+use crate::{credentials, machine, store, Config, Host, Info, State};
 use anyhow::{ensure, Context, Result};
 use cdsbx_protocol::{Forward, Message, Packet, MAX_CONNECTIONS};
 use hmac::{Hmac, Mac};
@@ -162,7 +162,9 @@ struct PublishKey(Zeroizing<[u8; 32]>);
 
 impl PublishKey {
     fn load(port: PublishedPort, alias: &str) -> Result<Self> {
-        let token = services::credential(&format!("cdsbx:publish:{alias}"))?;
+        let target = format!("cdsbx:publish:{alias}");
+        let token = credentials::os::read(&target)?
+            .with_context(|| format!("no publish token is stored as {target}"))?;
         ensure!(
             token.len() >= 32,
             "publish authentication requires a random token of at least 32 characters"

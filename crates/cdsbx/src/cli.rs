@@ -19,11 +19,12 @@ mod windows;
 #[cfg(windows)]
 use windows::Terminal;
 mod check;
+mod credentials;
 
 #[derive(Parser)]
 #[command(
     version,
-    about = "Experimental: Linux microVM sandboxes on Windows Hypervisor Platform"
+    about = "Linux microVM sandboxes on Windows Hypervisor Platform"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -32,7 +33,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
-    /// Check sandbox, profile and network YAML files without starting anything. Needs no runtime.
+    /// Check sandbox, profile, network, credentials and provider YAML files without starting anything. Needs no runtime.
     Validate(check::ValidateArgs),
     /// Rewrite retired spellings to the current ones, keeping comments: `mode: hybrid|brokered|firewall`, `ro` and `rw`, `dns: true|false` and `lifecycle`.
     Fmt(check::FmtArgs),
@@ -44,6 +45,16 @@ enum Action {
     /// Print a starter file that validates cleanly: `cdsbx init NAME --profile dev` for a sandbox, or
     /// `cdsbx init profile|network NAME`.
     Init(check::InitArgs),
+    /// Manage the named credentials that rules use (`credential: github`): where each secret comes from, where it may be sent, and the secrets kept in the operating system's credential store. Needs no runtime.
+    Credential {
+        #[command(subcommand)]
+        action: credentials::Credentials,
+    },
+    /// List the providers that fetch a secret for a credential, such as the GitHub CLI. Needs no runtime.
+    Provider {
+        #[command(subcommand)]
+        action: credentials::Providers,
+    },
     /// Build and manage local profiles. No agent is bundled.
     Profile {
         #[command(subcommand)]
@@ -882,6 +893,8 @@ pub fn run() -> Result<i32> {
         Action::Fmt(args) => return check::fmt(args),
         Action::Schema { kind } => return check::schema(kind),
         Action::Init(args) => return check::init(args),
+        Action::Credential { action } => return credentials::credential(action),
+        Action::Provider { action } => return credentials::provider(action),
         other => other,
     };
     if let Action::Plan { project, .. } = &command {
@@ -893,7 +906,12 @@ pub fn run() -> Result<i32> {
     ctrlc::set_handler(|| INTERRUPTED.store(true, Ordering::Relaxed))?;
     let mut console = Console(None);
     match command {
-        Action::Validate(_) | Action::Fmt(_) | Action::Schema { .. } | Action::Init(_) => {
+        Action::Validate(_)
+        | Action::Fmt(_)
+        | Action::Schema { .. }
+        | Action::Init(_)
+        | Action::Credential { .. }
+        | Action::Provider { .. } => {
             unreachable!("handled above")
         }
         Action::Profile { action } => profiles(&host, action)?,
@@ -1007,29 +1025,20 @@ pub fn run() -> Result<i32> {
             Networks::Inspect { name } => {
                 let config = host.inspect(&name)?.config;
                 warn_policy_risks(&config.network);
+                let book = host.credentials();
                 let mut credentials = std::collections::BTreeMap::new();
-                if let Policy::Services(services) = &config.network {
-                    for service in &services.services {
-                        if let Some(target) = service.credential_target()? {
-                            credentials.insert(&service.name, target);
-                        }
-                    }
-                }
-                if let Policy::Hybrid(h) = &config.network {
-                    for rule in &h.broker.rules {
-                        if let Some(inspect) = &rule.inspection {
-                            if let Some(target) = inspect.credential_target(rule)? {
-                                credentials
-                                    .insert(rule.name.as_ref().unwrap_or(&rule.domains[0]), target);
-                            }
-                        }
-                    }
+                for need in cdsbx::credentials::inventory::needs_of(&config.network) {
+                    let status = match book.summary(&need.name) {
+                        Some(summary) => serde_json::to_value(summary)?,
+                        None => serde_json::json!({"name": need.name, "state": "undefined"}),
+                    };
+                    credentials.insert(need.name, status);
                 }
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "network": config.network, "requiredHttps": config.required_https,
-                        "lockdown": config.lockdown, "publish": config.publish, "publishAuth": config.publish_auth, "credentialTargets": credentials
+                        "lockdown": config.lockdown, "publish": config.publish, "publishAuth": config.publish_auth, "credentials": credentials
                     }))?
                 );
             }

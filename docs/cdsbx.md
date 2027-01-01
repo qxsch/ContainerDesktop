@@ -139,7 +139,7 @@ The `rules` mode combines names and addresses in one ordered list: HTTPS, plain 
 
 Rules mode can provide [filtered DNS and transparent TCP](cdsbx-guest-network.md) for applications and Docker containers. IP denies also apply to resolved addresses, but **direct IP grants are independent of domain restrictions**. Only rules-mode brokers check that a Windows loopback client belongs to the assigned VM worker. Use [authenticated publishing](cdsbx-ports.md#publish-authentication) to protect inbound ports separately.
 
-HTTPS is opaque unless you explicitly enable [inspection](cdsbx-inspection.md) for specific names. For one fixed HTTPS operation with host-only credentials, see [call rules](cdsbx-profiles.md#restrict-https-to-one-operation-instead-of-an-entire-domain). No policy prevents data transfer to permitted services or identifies all relays. `cdsbx network block --all` abruptly stops networked or published VMs in the current state directory; `cdsbx network unblock --all` permits future starts.
+HTTPS is opaque unless you explicitly enable [inspection](cdsbx-inspection.md) for specific names. For HTTPS operations that need a token, see [call rules](cdsbx-profiles.md#restrict-https-to-one-operation-instead-of-an-entire-domain) and [credentials](cdsbx-credentials.md): the host keeps the token, checks where it may be sent and adds it, and the sandbox never holds it. `github` works out of the box after `gh auth login`. No policy prevents data transfer to permitted services or identifies all relays. `cdsbx network block --all` abruptly stops networked or published VMs in the current state directory; `cdsbx network unblock --all` permits future starts.
 
 ## Private Docker
 

@@ -288,7 +288,8 @@
 .vrule-sum > .icon { flex: none; margin-top: 1px; color: color-mix(in srgb, rgb(var(--v)) 70%, var(--text)); }
 .vrule-yaml { justify-self: start; max-width: 100%; overflow-wrap: anywhere; font-family: var(--mono); font-size: 12px; color: var(--text-2); padding: 2px 8px; border-radius: 6px; background: var(--active); }
 button.vrule-yaml { font-family: inherit; }
-.vrule.vcall .vcall-method { flex: none; width: 92px; padding-left: 10px; }
+.vcall-try .vline > .input { flex: 1 1 280px; min-width: 0; width: auto; }
+.vcall-why { max-width: 100%; height: auto; white-space: normal; overflow-wrap: anywhere; }
 .vfindings { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
 .vfindings li { display: flex; align-items: flex-start; gap: 8px; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--panel); font-size: 12.5px; }
 .vfindings li.error { border-color: rgba(248, 113, 113, 0.5); }

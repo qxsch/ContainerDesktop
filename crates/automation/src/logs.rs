@@ -24,6 +24,7 @@ fn event(sandbox: &str, e: NetworkEvent) -> NetEvent {
         method: e.method,
         path: e.path,
         rule: e.rule,
+        credential: e.credential,
         reason: e.reason,
     }
 }

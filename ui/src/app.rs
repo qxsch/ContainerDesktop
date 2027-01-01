@@ -158,6 +158,7 @@ pub fn App() -> impl IntoView {
                     Page::Agents => view! { <crate::pages::sandboxes::Agents/> }.into_any(),
                     Page::Sandboxes => view! { <crate::pages::sandboxes::Sandboxes profiles=false/> }.into_any(),
                     Page::Profiles => view! { <crate::pages::sandboxes::Sandboxes profiles=true/> }.into_any(),
+                    Page::SandboxCredentials => view! { <crate::pages::sandbox_credentials::SandboxCredentials/> }.into_any(),
                     Page::SandboxLogs => view! { <crate::pages::sandbox_logs::SandboxLogs/> }.into_any(),
                     Page::Resources => view! { <Resources/> }.into_any(),
                     Page::Settings => view! { <Settings/> }.into_any(),

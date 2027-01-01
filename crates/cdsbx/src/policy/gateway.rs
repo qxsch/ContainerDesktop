@@ -8,7 +8,11 @@ use super::{
     net::GATEWAY,
     upstream, Hybrid, HybridDns, Limits, Policy,
 };
-use crate::{services::Services, Config, Host, State};
+use crate::{
+    credentials::Book,
+    services::{status_of, Seen, Services},
+    Config, Host, State,
+};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use nvx::host::network::{Access, NetworkPolicy, NetworkProxy, ProxyScheme};
 use rustls::server::Acceptor;
@@ -130,6 +134,8 @@ struct Live {
     address: IpAddr,
     streams: Vec<TcpStream>,
     started: Instant,
+    /// The credential the connection's rule adds to its requests.
+    credential: Option<String>,
 }
 
 struct Table {
@@ -145,6 +151,7 @@ struct Shared {
     stopping: AtomicBool,
     connections: AtomicUsize,
     services: Option<Services>,
+    credentials: Book,
     hybrid: Option<Hybrid>,
     authority: Option<Authority>,
     host: Option<Host>,
@@ -283,9 +290,17 @@ impl Shared {
                 address,
                 streams,
                 started: Instant::now(),
+                credential: None,
             },
         );
         Ok(id)
+    }
+
+    /// Record which credential a connection's requests carry, so that its closing event names it.
+    fn note_credential(&self, id: u64, credential: &str) {
+        if let Some(live) = self.table().active.get_mut(&id) {
+            live.credential = Some(credential.to_owned());
+        }
     }
 
     fn finish(&self, id: u64, result: Result<(u64, u64)>) -> Result<()> {
@@ -303,6 +318,7 @@ impl Shared {
             };
             let mut e = event(action, &live.request, live.protocol, &live.rule);
             e.address = Some(live.address);
+            e.credential = live.credential;
             e.duration_ms = live.started.elapsed().as_millis() as u64;
             if live.protocol == BrokerProtocol::Https {
                 e.sni = Some(live.request.host);
@@ -912,6 +928,9 @@ impl Ctx<'_> {
                 let result = (|| {
                     if let Some(rule) = self.rules.rule(&verdict).filter(|r| r.inspection.is_some())
                     {
+                        if let Some(inject) = rule.inspection.as_ref().and_then(|i| i.inject.as_ref()) {
+                            self.shared.note_credential(id, &inject.credential);
+                        }
                         return self
                             .shared
                             .authority
@@ -924,6 +943,7 @@ impl Ctx<'_> {
                                 reader,
                                 remote,
                                 &|n, up| meter.charge(n, up),
+                                &self.shared.credentials,
                             );
                     }
                     meter.charge(hello.len(), true)?;
@@ -1098,18 +1118,33 @@ impl Write for Counted<'_> {
     }
 }
 
-/// A `services` policy has no tunnel: only its exact operations, performed by the host.
+/// A `services` policy has no tunnel: only its operations, performed by the host.
 fn serve_service(shared: &Shared, services: &Services, reader: BufReader<TcpStream>, raw: &[u8]) {
     let Ok(client) = reader.get_ref().try_clone() else {
         return;
     };
-    let event = match services.serve(reader, raw) {
-        Ok(()) => NetworkEvent::new(EventAction::Allow).reason("service operation performed"),
+    let started = Instant::now();
+    let mut seen = Seen::default();
+    let result = services.serve(reader, raw, &shared.credentials, &mut seen);
+    let mut event = match &result {
+        Ok(()) => NetworkEvent::new(EventAction::Allow),
         Err(e) => {
-            reply(&client, "403 Forbidden");
-            NetworkEvent::new(EventAction::Deny).reason(format!("service: {e:#}"))
+            reply(&client, status_of(e));
+            NetworkEvent::new(EventAction::Deny).reason(format!("call: {e:#}"))
         }
     };
+    if let (Ok(()), Some(status)) = (&result, seen.status) {
+        event = event.reason(format!("status {status}"));
+    }
+    event.protocol = Some(BrokerProtocol::Https);
+    event.port = seen.host.as_ref().map(|_| 443);
+    event.host = seen.host;
+    event.method = seen.method;
+    event.path = seen.path;
+    event.rule = Some(seen.service.map_or_else(|| "call".into(), |name| format!("call {name}")));
+    event.credential = seen.credential;
+    event.bytes_in = seen.bytes;
+    event.duration_ms = started.elapsed().as_millis() as u64;
     let _ = client.shutdown(Shutdown::Both);
     shared.sink.record(&event);
 }
@@ -1482,6 +1517,7 @@ impl Gateway {
             stopping: AtomicBool::new(false),
             connections: AtomicUsize::new(0),
             services: services.clone(),
+            credentials: Book::new(context.map(|(host, _)| host.root.as_path())),
             hybrid: hybrid.cloned(),
             authority,
             host: context.map(|(host, _)| host.clone()),
@@ -1792,7 +1828,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let policy = Policy::from_yaml(
             serde_yaml::from_str(
-                "{mode: services, services: [{name: MODEL, method: POST, domain: api.example.org, path: /v1/run}]}",
+                "{mode: services, services: [{name: MODEL, domain: api.example.org, operations: [{methods: [POST], path: /v1/run}]}]}",
             )
             .unwrap(),
         )

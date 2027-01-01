@@ -74,7 +74,7 @@ Everything for macOS lives in this directory. The repository's own sources are n
 | Host interface address check for rules-mode brokers | `getifaddrs` | [`vz/interfaces.rs`](overlay/crates/cdsbx/src/vz/interfaces.rs) |
 | TCP owner table check for rules-mode brokers | `proc_pidfdinfo` socket attribution of the VMM | [`vz/owner.rs`](overlay/crates/cdsbx/src/vz/owner.rs) |
 | DPAPI | AES-256-GCM with a per-user `protect.key` (0600) in `~/Library/Application Support/cdsbx` | [`vz/secret.rs`](overlay/crates/cdsbx/src/vz/secret.rs) |
-| Credential Manager | Login Keychain generic passwords | [`vz/credential.rs`](overlay/crates/cdsbx/src/vz/credential.rs) |
+| Credential Manager | Login Keychain generic passwords, through `/usr/bin/security` | [`credentials/os/keychain.rs`](overlay/crates/cdsbx/src/credentials/os/keychain.rs) |
 | WinHTTP proxies and PAC | The Mac's network settings and PAC through CFNetwork | [`policy/upstream/system_mac.rs`](overlay/crates/cdsbx/src/policy/upstream/system_mac.rs) |
 | SSPI Negotiate | Kerberos through the GSS framework | [`policy/upstream/kerberos.rs`](overlay/crates/cdsbx/src/policy/upstream/kerberos.rs) |
 | `.Enterprise` and `.GroupPolicy` roots | Roots in the admin trust settings | [`policy/upstream/roots_mac.rs`](overlay/crates/cdsbx/src/policy/upstream/roots_mac.rs) |
@@ -157,15 +157,13 @@ stops the VM from starting rather than being ignored.
 
 ## Credentials
 
-Inspected HTTPS rules with `inject` and authenticated port publishing read a Keychain generic password. Its
-service is the same route-bound target as on Windows (`cdsbx:ALIAS:` and the route digest; cdsbx prints the exact
-name when it is missing). Store only the token:
+The secret of a [named credential](../../docs/cdsbx-credentials.md) is a Keychain generic password with the service `cdsbx:NAME` and the account `cdsbx`; an authenticated published port uses `cdsbx:publish:ALIAS`. `cdsbx credential set NAME` stores it. To store one by hand:
 
 ```sh
-security add-generic-password -U -s 'cdsbx:copilot:<digest>' -a cdsbx -w
+security add-generic-password -U -s cdsbx:NAME -a cdsbx -w
 ```
 
-Items created this way trust Apple's `security` tool, which cdsbx uses to read them, so no Keychain prompt appears.
+cdsbx reaches the Keychain only through Apple's `security` tool, by its absolute path. An item that `security` created trusts it, so no Keychain prompt appears and a rebuilt cdsbx needs no new grant. An item that Keychain Access created trusts that app instead: macOS asks once whether `security` may use it, and **Always Allow** ends the question. A secret is given to `security -i` on its input, never as an argument that another process could read, and is read back to make sure the Keychain kept it whole. Here a secret is 1 to 1280 printable ASCII characters. A request that uses a stored secret runs `security` once; a provider's token, such as the built-in `github` credential's, is kept until it expires.
 
 ## Differences from Windows
 

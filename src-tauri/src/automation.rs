@@ -2,7 +2,8 @@ use cd_automation::Broker;
 use cd_engine::EngineManager;
 use cd_models::mcp::{Admin, Dashboard};
 use cd_models::sandbox::{
-    AgentAction, Inventory, Logged, Logs, Manage, McpAction, McpInventory, Review,
+    AgentAction, CredentialAction, Credentials, Inventory, Logged, Logs, Manage, McpAction,
+    McpInventory, Review,
 };
 use std::sync::Arc;
 use tauri::{AppHandle, Manager, State};
@@ -169,6 +170,26 @@ pub async fn sandbox_logs(state: State<'_, Automation>, command: Logs) -> Result
     {
         let broker = state.0.clone()?;
         tauri::async_runtime::spawn_blocking(move || broker.logs(command).map_err(super::err))
+            .await
+            .map_err(super::err)?
+    }
+    #[cfg(not(feature = "sandbox"))]
+    {
+        let _ = (state, command);
+        Err("Sandboxes require the full edition".into())
+    }
+}
+
+/// Lists and changes the credentials that sandbox rules name. A secret goes in and is never sent back.
+#[tauri::command]
+pub async fn sandbox_credentials(
+    state: State<'_, Automation>,
+    command: CredentialAction,
+) -> Result<Credentials, String> {
+    #[cfg(feature = "sandbox")]
+    {
+        let broker = state.0.clone()?;
+        tauri::async_runtime::spawn_blocking(move || broker.credentials(command).map_err(super::err))
             .await
             .map_err(super::err)?
     }

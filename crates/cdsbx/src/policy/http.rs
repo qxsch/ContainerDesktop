@@ -174,80 +174,26 @@ pub(crate) fn absolute(target: &str) -> Result<Absolute> {
     })
 }
 
-fn hex(byte: u8) -> Option<u8> {
-    char::from(byte).to_digit(16).map(|d| d as u8)
-}
-
-/// The path without its query, with unreserved percent-escapes decoded. `None` when the path is
-/// ambiguous: encoded separators, dot segments, empty segments or backslashes.
+/// The path without its query in canonical form; see `cdsbx_spec::pathpat::canonical`. `None` when the path is
+/// ambiguous.
 pub(crate) fn canonical_path(raw: &str) -> Option<String> {
-    let path = raw.split_once('?').map_or(raw, |(p, _)| p);
-    if !path.starts_with('/') || path.contains('\\') {
-        return None;
-    }
-    let bytes = path.as_bytes();
-    let mut out = String::with_capacity(path.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            let (hi, lo) = (hex(*bytes.get(i + 1)?)?, hex(*bytes.get(i + 2)?)?);
-            let value = hi << 4 | lo;
-            if value.is_ascii_alphanumeric() || b"-._~".contains(&value) {
-                out.push(char::from(value));
-            } else if value == b'/' || value == b'\\' || !(0x20..0x7f).contains(&value) {
-                return None;
-            } else {
-                out.push_str(&format!("%{value:02X}"));
-            }
-            i += 3;
-        } else {
-            out.push(char::from(bytes[i]));
-            i += 1;
-        }
-    }
-    let segments: Vec<&str> = out[1..].split('/').collect();
-    for (k, segment) in segments.iter().enumerate() {
-        if matches!(*segment, "." | "..") || (segment.is_empty() && k + 1 != segments.len()) {
-            return None;
-        }
-    }
-    Some(out)
+    cdsbx_spec::pathpat::canonical(raw)
 }
 
+/// A path pattern as rules write it: `*` is one segment, a last `**` is everything below. See
+/// `cdsbx_spec::pathpat` for the grammar.
 pub(crate) fn check_pattern(pattern: &str) -> Result<()> {
-    ensure!(
-        pattern.starts_with('/') && pattern.len() <= 1024,
-        "path {pattern:?} must start with / and be at most 1024 characters"
-    );
-    let base = pattern.strip_suffix('*').unwrap_or(pattern);
-    ensure!(
-        base.bytes()
-            .all(|b| b > 0x20 && b < 0x7f && !b"?#%*\\".contains(&b)),
-        "path {pattern:?} may contain '*' only at the end, and no '?', '#', '%' or '\\'"
-    );
-    ensure!(
-        canonical_path(base).as_deref() == Some(base),
-        "path {pattern:?} must not contain dot segments or empty segments"
-    );
-    Ok(())
+    cdsbx_spec::pathpat::Pattern::parse(pattern)
+        .map(drop)
+        .map_err(anyhow::Error::msg)
 }
 
-/// `/x` matches exactly; `/x/*` matches everything that starts with `/x/`.
 pub(crate) fn pattern_matches(pattern: &str, path: &str, case_insensitive: bool) -> bool {
-    let (base, prefix) = match pattern.strip_suffix('*') {
-        Some(base) => (base, true),
-        None => (pattern, false),
-    };
-    let head = if prefix {
-        path.get(..base.len())
-    } else {
-        Some(path)
-    };
-    head.is_some_and(|head| {
+    cdsbx_spec::pathpat::Pattern::parse(pattern).is_ok_and(|p| {
         if case_insensitive {
-            head.eq_ignore_ascii_case(base)
+            p.matches_ignore_case(path)
         } else {
-            head == base
+            p.matches(path)
         }
     })
 }
@@ -469,37 +415,31 @@ mod tests {
     }
 
     #[test]
-    fn paths_are_canonical_or_refused() {
-        assert_eq!(
-            canonical_path("/a/%7Euser/%41?q=%2F").as_deref(),
-            Some("/a/~user/A")
-        );
-        assert_eq!(canonical_path("/a%20b/").as_deref(), Some("/a%20b/"));
-        assert_eq!(canonical_path("/").as_deref(), Some("/"));
-        for bad in [
-            "/a/../b",
-            "/a/%2e%2E/b",
-            "/a%2Fb",
-            "/a//b",
-            "/a/./b",
-            "/a\\b",
-            "a",
-            "/%zz",
-            "/%2",
-        ] {
-            assert_eq!(canonical_path(bad), None, "{bad}");
-        }
+    fn rule_paths_use_the_shared_grammar_on_canonical_paths() {
+        let path = |raw: &str| canonical_path(raw).unwrap();
+        assert_eq!(path("/a/%7Euser/%41?q=%2F"), "/a/~user/A");
+        assert_eq!(canonical_path("/a%2Fb"), None);
         assert!(pattern_matches("/v1/*", "/v1/models", false));
         assert!(!pattern_matches("/v1/*", "/v1", false));
+        assert!(!pattern_matches("/v1/*", "/v1/models/x", false));
+        assert!(pattern_matches("/v1/**", "/v1/models/x", false));
+        assert!(pattern_matches("/v1/**", &path("/v1/my%20file?x=1"), false));
         assert!(!pattern_matches("/v1/*", "/V1/models", false));
         assert!(pattern_matches("/v1/*", "/V1/models", true));
         assert!(pattern_matches("/health", "/health", false));
         assert!(!pattern_matches("/health", "/healthz", false));
-        assert!(deny_variants("/admin;jsessionid=1/").contains(&"/admin".to_owned()));
-        for bad in ["v1", "/a*b", "/a?", "/a/../b", "/a//b", "/%41"] {
+        // A deny rule sees the same resource whichever way a client spells it.
+        for spelled in ["/%61dmin", "/admin;jsessionid=1", "/admin/", "/admin;x=1/"] {
+            let variants = deny_variants(&path(spelled));
+            assert!(
+                variants.iter().any(|v| pattern_matches("/admin", v, true)),
+                "{spelled}: {variants:?}"
+            );
+        }
+        for bad in ["v1", "/a*b", "/a?", "/a/../b", "/a//b", "/%41", "/v1/**/x"] {
             assert!(check_pattern(bad).is_err(), "{bad}");
         }
-        assert!(check_pattern("/v1/*").is_ok() && check_pattern("/*").is_ok());
+        assert!(check_pattern("/v1/*").is_ok() && check_pattern("/v1/**").is_ok() && check_pattern("/**").is_ok());
     }
 
     #[test]

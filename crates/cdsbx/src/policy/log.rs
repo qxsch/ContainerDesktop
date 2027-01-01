@@ -85,6 +85,9 @@ pub struct NetworkEvent {
     /// The rule name, `rules[N]`, `default`, `allowlist` or `denylist`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule: Option<String>,
+    /// The name of the credential the request carried. Never the secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
@@ -112,6 +115,7 @@ impl NetworkEvent {
             method: None,
             path: None,
             rule: None,
+            credential: None,
             reason: None,
         }
     }
@@ -142,23 +146,34 @@ impl NetworkEvent {
         {
             self.method = None;
         }
-        if self.reason.as_deref().is_some_and(|s| {
-            let lower = s.to_ascii_lowercase();
-            s.contains(['?', '@', '\r', '\n'])
-                || [
-                    "authorization:",
-                    "cookie:",
-                    "bearer ",
-                    "password=",
-                    "token=",
-                    "api-key:",
-                ]
-                .iter()
-                .any(|key| lower.contains(key))
-        }) {
+        if self.reason.as_deref().is_some_and(|s| !reason_is_safe(s)) {
             self.reason = None;
         }
+        if self
+            .credential
+            .as_deref()
+            .is_some_and(|c| cdsbx_spec::credential::check_name(c).is_err())
+        {
+            self.credential = None;
+        }
     }
+}
+
+/// Whether a reason may be kept in the log: no query string, no address, no header line and nothing that looks like a
+/// secret. Credential refusals are written to pass.
+pub(crate) fn reason_is_safe(reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    !(reason.contains(['?', '@', '\r', '\n'])
+        || [
+            "authorization:",
+            "cookie:",
+            "bearer ",
+            "password=",
+            "token=",
+            "api-key:",
+        ]
+        .iter()
+        .any(|key| lower.contains(key)))
 }
 
 impl fmt::Display for NetworkEvent {
@@ -183,6 +198,9 @@ impl fmt::Display for NetworkEvent {
         }
         if let Some(r) = &self.rule {
             write!(f, " [{r}]")?;
+        }
+        if let Some(c) = &self.credential {
+            write!(f, " (credential {c})")?;
         }
         if let Some(r) = &self.reason {
             write!(f, ": {r}")?;

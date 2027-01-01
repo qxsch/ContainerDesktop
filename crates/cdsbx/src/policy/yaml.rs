@@ -758,18 +758,27 @@ rules:
     #[test]
     fn calls_are_the_services_of_a_rules_policy() -> Result<()> {
         let p = yaml(
-            "mode: rules\nrules:\n  - call: POST https://api.example.org/v1/run\n    as: MODEL\n    bearer: dev",
+            "mode: rules\nrules:\n  - call: POST https://api.example.org/v1/run\n    as: MODEL\n    credential: dev\n  - call: GET|POST https://api.example.org/v1/jobs/*/**\n    as: MODEL\n    credential: dev",
         )?;
         let Policy::Services(s) = &p else {
             panic!("{p:?}")
         };
-        assert_eq!(s.services[0].name, "MODEL");
-        assert_eq!(s.services[0].method, "POST");
-        assert_eq!(s.services[0].domain, "api.example.org");
-        assert_eq!(s.services[0].path, "/v1/run");
+        assert_eq!(s.services.len(), 1);
+        let model = &s.services[0];
+        assert_eq!(model.name, "MODEL");
+        assert_eq!(model.domain, "api.example.org");
+        assert_eq!(model.credential.as_deref(), Some("dev"));
+        assert_eq!(model.operations[0].methods, ["POST"]);
+        assert_eq!(model.operations[0].path, "/v1/run");
+        assert_eq!(model.operations[1].methods, ["GET", "POST"]);
+        assert_eq!(model.operations[1].path, "/v1/jobs/*/**");
         refused(
             "mode: rules\ndomains: [a.org]\nrules: [{call: GET https://a.org/x, as: A}]",
             "cannot share a policy",
+        );
+        refused(
+            "mode: rules\nrules: [{call: GET https://a.org/x, as: A, bearer: dev}]",
+            "bearer",
         );
         Ok(())
     }

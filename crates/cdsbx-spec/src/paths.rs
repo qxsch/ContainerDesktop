@@ -123,7 +123,7 @@ pub fn check(value: &Value, at: &str, report: &mut Report) {
     if items.is_empty() {
         report
             .error("empty-list", at, "list at least one folder")
-            .hint("leave the line out to allow any folder; `runtime.liveMounts: deny` turns live folders off");
+            .hint("leave the line out to allow any folder; `runtime.liveMounts: deny` keeps the app and agents from using live folders, and `lockdown: true` turns them off for everyone");
     }
     if items.len() > MAX_PATHS {
         report.error("too-many", at, format!("list at most {MAX_PATHS} folders"));

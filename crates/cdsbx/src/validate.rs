@@ -1,9 +1,9 @@
 //! `cdsbx validate`, `fmt` and `init` as a library: everything that can be said about a sandbox YAML file without
 //! starting anything or needing a runtime pack. The command line prints the findings; the desktop app and agents read
 //! them as data.
-use crate::{profiles, store, Policy};
+use crate::{credentials::Book, profiles, store, Policy};
 use cdsbx_spec::{
-    closest,
+    closest, credential,
     schema::{self, Kind},
     Diagnostic, Report, Severity,
 };
@@ -18,6 +18,10 @@ pub enum FileKind {
     Profile,
     /// A `network:` block on its own, as `cdsbx network explain` reads it.
     Network,
+    /// The host's `credentials.yaml`.
+    Credentials,
+    /// A file of the host's `providers` folder.
+    CredentialProvider,
 }
 
 impl FileKind {
@@ -26,6 +30,19 @@ impl FileKind {
             Self::Sandbox => "Sandbox",
             Self::Profile => "Profile",
             Self::Network => "network",
+            Self::Credentials => credential::KIND,
+            Self::CredentialProvider => credential::PROVIDER_KIND,
+        }
+    }
+
+    /// The name of its published JSON Schema, as `cdsbx schema` takes it.
+    pub fn schema_name(self) -> &'static str {
+        match self {
+            Self::Sandbox => "sandbox",
+            Self::Profile => "profile",
+            Self::Network => "network",
+            Self::Credentials => "credentials",
+            Self::CredentialProvider => "provider",
         }
     }
 }
@@ -252,12 +269,18 @@ pub fn check(text: &str) -> Checked {
         return Checked { kind: None, report };
     };
     let kind = match doc.get("kind") {
+        Some(Value::String(k)) if k == credential::KIND => Some(FileKind::Credentials),
+        Some(Value::String(k)) if k == credential::PROVIDER_KIND => Some(FileKind::CredentialProvider),
         Some(Value::String(k)) => match Kind::parse(k) {
             Some(Kind::Sandbox) => Some(FileKind::Sandbox),
             Some(Kind::Profile) => Some(FileKind::Profile),
             None => {
-                let d = report.error("unknown-kind", "kind", format!("kind is Sandbox or Profile, not `{k}`"));
-                if let Some(c) = closest(k, ["Sandbox", "Profile"]) {
+                let d = report.error(
+                    "unknown-kind",
+                    "kind",
+                    format!("kind is Sandbox, Profile, {} or {}, not `{k}`", credential::KIND, credential::PROVIDER_KIND),
+                );
+                if let Some(c) = closest(k, ["Sandbox", "Profile", credential::KIND, credential::PROVIDER_KIND]) {
                     d.hint(format!("did you mean `{c}`?"));
                 }
                 None
@@ -314,6 +337,8 @@ pub fn check(text: &str) -> Checked {
                 }
             }
         }
+        FileKind::Credentials => report.extend(credential::check_grants(&doc)),
+        FileKind::CredentialProvider => report.extend(credential::check_provider(&doc)),
         FileKind::Network => {
             let wrapped = doc.get("network").is_some();
             match profiles::network_block(doc.clone()) {
@@ -336,6 +361,18 @@ pub fn check(text: &str) -> Checked {
     }
     report.locate(text);
     Checked { kind: Some(kind), report }
+}
+
+/// What the credentials that the rules of a file name need on this host: that they are defined, allow what the rules
+/// send, and have a secret or a program to ask. Only the rules written in the file are read, not those of a profile
+/// it extends. Problems here are warnings about this host, not about the file, except a name nothing defines.
+pub fn check_credentials(text: &str, book: &Book) -> Report {
+    let mut report = Report::default();
+    if let Ok(doc) = serde_yaml::from_str::<Value>(text) {
+        report.extend(crate::credentials::inventory::check(&credential::needs(&doc), book));
+        report.locate(text);
+    }
+    report
 }
 
 /// One line that [`upgrade`] rewrote.
@@ -639,6 +676,22 @@ mod tests {
             kinds.push(checked.kind.map(FileKind::name));
         }
         assert_eq!(kinds, [Some("Sandbox"), Some("Profile"), Some("network"), Some("network"), Some("network")]);
+    }
+
+    #[test]
+    fn the_credentials_guide_examples_are_clean() {
+        let page = include_str!("../../../docs/cdsbx-credentials.md").replace("\r\n", "\n");
+        let mut kinds = vec![];
+        for block in page.split("```yaml\n").skip(1) {
+            let yaml = block.split("```").next().unwrap();
+            let checked = check(yaml);
+            assert!(checked.report.items.iter().all(|d| d.severity != Severity::Error && !d.code.starts_with("deprecated")), "{yaml}\n{:?}", checked.report);
+            kinds.push(checked.kind.map(FileKind::name));
+        }
+        assert_eq!(
+            kinds,
+            [Some("Profile"), Some("network"), Some("Credentials"), Some("CredentialProvider"), Some("Credentials")]
+        );
     }
 
     #[test]

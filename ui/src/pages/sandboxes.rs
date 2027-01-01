@@ -841,6 +841,13 @@ fn editor(p: Page, mut initial: Draft) -> impl IntoView {
     };
     let existing = std::mem::take(&mut initial.mounts);
     let draft = RwSignal::new(initial);
+    if profile {
+        // A rule can name a credential: ask which names to offer, and what the host says about each.
+        crate::credentials::suggest(p.store, editing.then(|| draft.with_untracked(|d| d.name.clone())));
+        leptos::task::spawn_local(async move {
+            let _ = crate::credentials::load(p.store).await;
+        });
+    }
     let review = RwSignal::new(None::<Review>);
     let error = RwSignal::new(String::new());
     let close = move || {

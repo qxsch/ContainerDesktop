@@ -1,4 +1,5 @@
 use super::{transfer, validate, BrokerRule, MAX_NAMES};
+use crate::credentials::Present;
 use anyhow::{ensure, Context, Result};
 use native_tls::TlsConnector;
 use rcgen::{
@@ -218,6 +219,7 @@ impl Authority {
         client: BufReader<TcpStream>,
         remote: TcpStream,
         charge: &dyn Fn(usize, bool) -> io::Result<()>,
+        credentials: &dyn Present,
     ) -> Result<(u64, u64)> {
         validate(rule)?;
         ensure!(
@@ -248,7 +250,7 @@ impl Authority {
         );
         timeout(socket.0.get_ref().1.get_ref(), 60)?;
         let mut guest = StreamOwned::new(conn, socket);
-        let result = transfer::exchange(rule, host, port, &mut guest, charge, || {
+        let result = transfer::exchange(rule, host, port, &mut guest, charge, credentials, || {
             // The broker has already resolved, vetted and connected this socket. Native TLS
             // validates the upstream chain and name against Windows trust, not the guest CA.
             timeout(&remote, 8)?;
@@ -373,6 +375,7 @@ mod tests {
                 reader,
                 remote,
                 &|_, _| Ok(()),
+                &crate::policy::inspect::tests::Vault::empty(),
             )?;
             server.join().unwrap()?;
             request.join().unwrap()?;

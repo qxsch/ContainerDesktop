@@ -764,21 +764,26 @@ rules:
             &["api.example.org"],
         );
         api.methods = vec!["GET".into()];
-        api.paths = vec!["/v1/*".into(), "/health".into()];
+        api.paths = vec!["/v1/**".into(), "/health".into()];
         let mut admin = rule(
             Action::Deny,
             Some(BrokerProtocol::Http),
             &["api.example.org"],
         );
-        admin.paths = vec!["/v1/admin*".into()];
+        admin.paths = vec!["/v1/admin/**".into()];
         let rules = brokered(Action::Deny, vec![admin, api]);
         let req = |m, p| http("api.example.org", 80, m, p);
         assert!(rules.decide(&req("GET", Some("/v1/models"))).allow);
+        assert!(rules.decide(&req("GET", Some("/v1"))).allow);
         assert!(rules.decide(&req("GET", Some("/health"))).allow);
         assert!(!rules.decide(&req("GET", Some("/health/x"))).allow);
         assert!(!rules.decide(&req("POST", Some("/v1/models"))).allow);
         assert!(!rules.decide(&req("GET", Some("/v1/Admin/users"))).allow);
         assert!(!rules.decide(&req("GET", Some("/v1/admin;x=1"))).allow);
+        assert!(!rules.decide(&req("GET", Some("/v1/admin"))).allow);
+        assert!(!rules.decide(&req("GET", Some("/v1/%61dmin/users"))).allow);
+        // A wildcard covers whole segments only: a neighbour of `admin` is not `admin`.
+        assert!(rules.decide(&req("GET", Some("/v1/administrator"))).allow);
         assert!(!rules.decide(&req("GET", None)).allow);
         assert!(
             !rules
