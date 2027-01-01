@@ -30,10 +30,9 @@ impl Adapter {
         if self.get_tool("verify_status").is_none() {
             return Vec::new();
         }
-        vec![RawResourceTemplate::new("job://{id}/status", "Owned job status")
+        vec![ResourceTemplate::new("job://{id}/status", "Owned job status")
             .with_description("Subscribe, then read for current status. Updates stop when your verification, sandbox or command job finishes.")
-            .with_mime_type(STATUS_MIME)
-            .no_annotation()]
+            .with_mime_type(STATUS_MIME)]
     }
 
     async fn shared_projects(&self) -> Result<Vec<String>, ErrorData> {
@@ -57,16 +56,13 @@ impl Adapter {
             resources.extend(apps::list());
             for project in self.shared_projects().await? {
                 resources.push(
-                    RawResource::new(project_uri(&project), format!("{project} status"))
-                        .with_mime_type(STATUS_MIME)
-                        .no_annotation(),
+                    Resource::new(project_uri(&project), format!("{project} status"))
+                        .with_mime_type(STATUS_MIME),
                 );
             }
         } else if self.get_tool("sandbox_status").is_some() {
             resources.push(
-                RawResource::new(SANDBOX, "Assigned sandbox status")
-                    .with_mime_type(STATUS_MIME)
-                    .no_annotation(),
+                Resource::new(SANDBOX, "Assigned sandbox status").with_mime_type(STATUS_MIME),
             );
         }
         Ok(resources)

@@ -71,7 +71,7 @@ pub fn get(request: GetPromptRequestParams) -> Result<GetPromptResult, ErrorData
         guide.description, guide.steps, serde_json::Value::Object(args)
     );
     Ok(
-        GetPromptResult::new(vec![PromptMessage::new_text(PromptMessageRole::User, text)])
+        GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
             .with_description(guide.description),
     )
 }
