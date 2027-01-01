@@ -461,7 +461,12 @@ button.card:hover {
 .ident-clear { display: flex; justify-content: center; margin-top: 10px; }
 .ident-search { display: flex; gap: 8px; }
 .ident-search .input { flex: 1; }
-.ident-apps { height: auto; margin-top: 8px; }
+.ident-apps { max-height: 260px; overflow-y: auto; margin-top: 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.ident-apps th { position: sticky; top: 0; background: var(--panel-2); }
+.ident-apps td { overflow-wrap: anywhere; }
+.ident-apps td:first-child { width: 1%; }
+.ident-apps input { display: block; accent-color: var(--accent); }
+.ident-apps td.mono { white-space: nowrap; font-size: 12px; }
 .compose-logs { height: min(620px, calc(100vh - 330px)); min-height: 360px; display: flex; flex-direction: column; }
 .compose-files { display: grid; gap: 12px; }
 .file-head { display: flex; align-items: center; gap: 10px; padding: 10px 12px 10px 16px; border-bottom: 1px solid var(--border); background: var(--panel-2); font-size: 12.5px; min-width: 0; }

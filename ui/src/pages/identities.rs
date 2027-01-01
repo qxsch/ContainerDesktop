@@ -522,12 +522,24 @@ fn AddIdentityDialog() -> impl IntoView {
                                     view! { <p class="field-hint">"No application found."</p> }.into_any()
                                 } else {
                                     view! {
-                                        <select class="input ident-apps" aria-label="Application" size="6" on:change=move |ev| app.set(event_target_value(&ev))>
-                                            {list.into_iter().map(|a| {
-                                                let selected = a.client_id == app.get_untracked();
-                                                view! { <option value=a.client_id.clone() selected=selected>{format!("{} · {}", a.display_name, a.client_id)}</option> }
-                                            }).collect_view()}
-                                        </select>
+                                        <div class="ident-apps">
+                                            <table class="table compact" role="radiogroup" aria-label="Application">
+                                                <thead><tr><th></th><th>"Name"</th><th>"Client ID"</th></tr></thead>
+                                                <tbody>
+                                                    {list.into_iter().map(|a| {
+                                                        let id = StoredValue::new(a.client_id.clone());
+                                                        let picked = move || app.with(|p| id.with_value(|id| p == id));
+                                                        view! {
+                                                            <tr class="row clickable" class:selected=picked on:click=move |_| app.set(id.get_value())>
+                                                                <td><input type="radio" name="ident-app" aria-label=a.display_name.clone() prop:checked=picked on:change=move |_| app.set(id.get_value())/></td>
+                                                                <td>{a.display_name}</td>
+                                                                <td class="mono">{a.client_id}</td>
+                                                            </tr>
+                                                        }
+                                                    }).collect_view()}
+                                                </tbody>
+                                            </table>
+                                        </div>
                                     }.into_any()
                                 })}
                             </div>
