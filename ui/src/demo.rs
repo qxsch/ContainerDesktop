@@ -491,6 +491,10 @@ pub async fn handle_async(cmd: &str, args_json: &str) -> Result<String, String> 
     if cmd == "compose_preview" {
         crate::demo_create::sleep(700).await;
     }
+    // The real lookup starts Azure PowerShell and takes a minute or more; the preview only has to show that it waits.
+    if cmd == "identity_applications" {
+        crate::demo_create::sleep(3000).await;
+    }
     handle(cmd, args_json)
 }
 

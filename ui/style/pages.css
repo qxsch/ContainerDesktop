@@ -467,6 +467,13 @@ button.card:hover {
 .ident-apps td:first-child { width: 1%; }
 .ident-apps input { display: block; accent-color: var(--accent); }
 .ident-apps td.mono { white-space: nowrap; font-size: 12px; }
+.ident-loading { display: grid; gap: 12px; padding: 14px; overflow: hidden; }
+.ident-loading-head { display: flex; align-items: center; gap: 10px; color: var(--text-2); font-size: 13px; }
+.ident-loading-head strong { font-weight: 600; }
+.ident-loading-head .faint { margin-left: auto; font-variant-numeric: tabular-nums; }
+.ident-loading-rows { display: grid; gap: 12px; }
+.ident-loading-row { display: grid; grid-template-columns: 1fr 2fr; gap: 16px; }
+.ident-loading .field-hint { margin: 0; }
 .compose-logs { height: min(620px, calc(100vh - 330px)); min-height: 360px; display: flex; flex-direction: column; }
 .compose-files { display: grid; gap: 12px; }
 .file-head { display: flex; align-items: center; gap: 10px; padding: 10px 12px 10px 16px; border-bottom: 1px solid var(--border); background: var(--panel-2); font-size: 12.5px; min-width: 0; }
