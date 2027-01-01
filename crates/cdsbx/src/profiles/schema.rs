@@ -53,7 +53,10 @@ fn annotate(object: &mut Value, fields: &[Field]) {
             }
             Node::Network => *value = json!({"$ref": "#/$defs/network"}),
             Node::Many(_) => {
-                value["maxItems"] = policy::MAX_ITEMS.into();
+                // A bound that a schema already sets, such as the addresses of a call, stays.
+                if value.get("maxItems").is_none() {
+                    value["maxItems"] = policy::MAX_ITEMS.into();
+                }
                 *value = json!({"anyOf": [value["items"], value]});
             }
             Node::Scalar(Ty::Enum(words)) if value.get("enum").is_none() => {
@@ -133,16 +136,14 @@ fn rule_schema(rule: &mut Value) -> Result<()> {
             "type": "string", "pattern": "^\\s*(?:[aA][nN][yY]|(?:[hH][tT][tT][pP][sS]?|[tT][cC][pP]|[uU][dD][pP]|[iI][cC][mM][pP]|[aA][nN][yY])://\\S.*)\\s*$"
         }});
     }
-    // One address, or a list of them that share a host: the same line a scope uses, with the methods written out.
+    // One address, or a list of them that share a host: the same line a scope uses, with the methods written out. A
+    // single address is the other form of the list, as for `allow` and `deny`.
     let address = json!({"type": "string", "pattern": format!(
         "^\\s*{}\\s+https://[a-z0-9.-]+(?:{})?\\s*$",
         methods_pattern(),
         PATH.trim_start_matches('^').trim_end_matches('$')
     )});
-    p["call"] = json!({"anyOf": [
-        address,
-        {"type": "array", "minItems": 1, "maxItems": MAX_ADDRESSES, "items": address}
-    ]});
+    p["call"] = json!({"type": "array", "minItems": 1, "maxItems": MAX_ADDRESSES, "items": address});
     p["as"] = json!({"type": "string", "pattern": "^[A-Z0-9_]{1,48}$"});
     p["credential"] = json!({"type": "string", "pattern": CREDENTIAL});
     p["query"] = json!({"type": "array", "minItems": 1, "items": {"type": "string", "pattern": QUERY_NAME}});

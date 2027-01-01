@@ -388,6 +388,9 @@ impl Broker {
         temp.write_all(data.as_bytes())?;
         temp.as_file().sync_all()?;
         let plan = host.plan_profile(temp.path(), None, None)?;
+        // The host refuses what a credential does not allow on every request, and a start refuses it too, so a profile
+        // that asks for it is not kept. A credential that this host does not define is left to a start.
+        cdsbx::credentials::inventory::ensure_within_scopes(&plan.config.network, &host.credentials())?;
         Ok((plan, data, temp))
     }
 

@@ -497,6 +497,33 @@ fn rules_must_stay_inside_the_scopes_of_their_credential_before_a_sandbox_starts
 }
 
 #[test]
+fn saving_a_profile_is_refused_for_what_a_credential_does_not_allow_and_for_nothing_else() {
+    let dir = tempfile::tempdir().unwrap();
+    file(dir.path(), "  narrow:\n    env: SET\n    scopes: ['GET https://api.example.org/v1/**']\n  open:\n    env: SET\n");
+    let (book, fake) = book(Some(dir.path()));
+    let calling = |credential: &str, call: &str| {
+        format!("mode: rules\nrules:\n  - {{call: {call}, as: API, credential: {credential}}}\n")
+    };
+    let save = |text: String| inventory::ensure_within_scopes(&policy(&text), &book);
+
+    save(calling("narrow", "'GET https://api.example.org/v1/models'")).unwrap();
+    save(calling("open", "['DELETE https://api.example.org/x', 'POST https://api.example.org/y']")).unwrap();
+    // A credential that nothing defines yet is left to a start: the profile may be written first, or for another host.
+    save(calling("nobody", "'GET https://api.example.org/x'")).unwrap();
+
+    let list = "['GET https://api.example.org/v1/models', 'DELETE https://api.example.org/v1/models']";
+    let refused = save(calling("narrow", list)).unwrap_err().to_string();
+    assert!(
+        refused.starts_with("the network rules ask more of a credential than it allows: ")
+            && refused.contains("credential `narrow` does not allow DELETE https://api.example.org/v1/models"),
+        "{refused}"
+    );
+    assert!(!refused.contains("GET"), "{refused}");
+    // Nothing is read for it, as for a start.
+    assert_eq!(fake.fetches(), 0);
+}
+
+#[test]
 fn a_provider_that_says_it_is_not_ready_is_warned_about_by_a_check() {
     let dir = tempfile::tempdir().unwrap();
     // A program that is certainly installed, so only the readiness answer decides.

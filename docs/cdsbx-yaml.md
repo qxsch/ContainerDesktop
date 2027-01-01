@@ -230,7 +230,7 @@ Where you can write one:
 
 | Where | Example | Notes |
 |---|---|---|
-| `call:` | `call: GET\|POST https://api.github.com/repos/*/*/issues/**` | One exact host. Only the path takes wildcards. |
+| `call:` | `call: GET\|POST https://api.github.com/repos/*/*/issues/**` | One exact host. Only the path takes wildcards. A list names several addresses on that host. |
 | `scopes` of a credential | `GET https://api.github.com/repos/*/*/issues/**` | The host may be `*.example.org` for every subdomain, never the apex. Without methods a scope allows all five. |
 | `paths:` of an HTTP or inspected rule | `paths: [/v1/**]` | The same patterns. |
 

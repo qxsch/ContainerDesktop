@@ -183,7 +183,7 @@ network:
       credential: work
 ```
 
-Replace the example destination with your trusted API. `as` names the variable the guest receives (`CDSBX_MODEL_BASE`, and `CDSBX_MODEL_URL` for a call that is one exact address). `credential` names a credential that the **host** defines, and is **never a token**. The path can use `*` (one segment) and `**` (everything below), so `/v1/**` covers a whole API; see [paths and wildcards](cdsbx-yaml.md#paths-and-wildcards). A sandbox with calls cannot also have allow or deny rules yet, and the former `mode: services` spelling still loads with a warning.
+Replace the example destination with your trusted API. `as` names the variable the guest receives (`CDSBX_MODEL_BASE`, and `CDSBX_MODEL_URL` for a call that is one exact address). `credential` names a credential that the **host** defines, and is **never a token**. The path can use `*` (one segment) and `**` (everything below), so `/v1/**` covers a whole API; see [paths and wildcards](cdsbx-yaml.md#paths-and-wildcards). A call can also be a list of addresses on the same host, which share the credential and the variable. A sandbox with calls cannot also have allow or deny rules yet, and the former `mode: services` spelling still loads with a warning.
 
 Define the credential once on the host and reuse it in any number of calls and profiles. `github` is built in and uses the login of the GitHub CLI. For your own:
 

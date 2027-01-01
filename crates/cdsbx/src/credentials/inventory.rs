@@ -248,9 +248,24 @@ impl Index {
     }
 }
 
+/// What a rule that names a credential asks beyond what the credential allows. A rule must stay inside the scopes of its
+/// credential, so going beyond them is an error, not a warning.
+fn check_scopes(need: &Need, resolved: &Resolved, report: &mut Report) {
+    for scope in &need.scopes {
+        if let Some(refused) = uncovered(&resolved.scopes, scope) {
+            report
+                .error(
+                    "credential-scope",
+                    &need.at,
+                    format!("credential `{}` does not allow {}, so these requests are refused", need.name, refused.text()),
+                )
+                .hint("narrow the rule to what the credential allows, or widen the credential's scopes");
+        }
+    }
+}
+
 /// What the definitions alone say about one rule that names a credential: the credential is defined and can be used,
-/// and allows everything the rule sends. A rule must stay inside the scopes of its credential, so going beyond them is
-/// an error, not a warning. Gives the credential when it can be used.
+/// and allows everything the rule sends. Gives the credential when it can be used.
 fn check_definition(need: &Need, registry: &Registry, report: &mut Report) -> Option<Resolved> {
     let resolved = match registry.resolve(&need.name) {
         Ok(resolved) => resolved,
@@ -268,17 +283,7 @@ fn check_definition(need: &Need, registry: &Registry, report: &mut Report) -> Op
             return None;
         }
     };
-    for scope in &need.scopes {
-        if let Some(refused) = uncovered(&resolved.scopes, scope) {
-            report
-                .error(
-                    "credential-scope",
-                    &need.at,
-                    format!("credential `{}` does not allow {}, so these requests are refused", need.name, refused.text()),
-                )
-                .hint("narrow the rule to what the credential allows, or widen the credential's scopes");
-        }
-    }
+    check_scopes(need, &resolved, report);
     Some(resolved)
 }
 
@@ -308,6 +313,31 @@ pub fn ensure_usable(policy: &Policy, book: &Book) -> anyhow::Result<()> {
         Ok(())
     } else {
         anyhow::bail!("the network rules cannot use their credentials: {}", errors.join("; "))
+    }
+}
+
+/// Refuses a policy whose rules ask more of a credential than its scopes allow, for the credentials that this host has.
+/// It is the gate of saving a profile: the requests would be refused by the host, so the profile is not kept. A
+/// credential that is not defined, or cannot be used, is not refused here: a profile may be written before the
+/// credential exists, or for another host, and a start and `validate --check-credentials` report it.
+pub fn ensure_within_scopes(policy: &Policy, book: &Book) -> anyhow::Result<()> {
+    let registry = book.registry();
+    let mut report = Report::default();
+    for need in needs_of(policy) {
+        if let Ok(resolved) = registry.resolve(&need.name) {
+            check_scopes(&need, &resolved, &mut report);
+        }
+    }
+    let errors: Vec<String> = report
+        .items
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .map(Diagnostic::text)
+        .collect();
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        anyhow::bail!("the network rules ask more of a credential than it allows: {}", errors.join("; "))
     }
 }
 

@@ -643,6 +643,51 @@ verification:
     }
 
     #[test]
+    fn a_profile_that_asks_more_of_a_credential_than_it_allows_is_not_saved() -> Result<()> {
+        use cd_models::sandbox::CredentialAction as Act;
+        let tmp = tempfile::tempdir()?;
+        fs::write(tmp.path().join("runtime.json"), "{}")?;
+        let b = setup(tmp.path(), tmp.path().into())?;
+        b.credentials(Act::Define {
+            name: "reader".into(),
+            yaml: "{env: CD_TEST_READER_TOKEN_NEVER_SET, scopes: ['GET https://api.example.org/v1/**']}".into(),
+            replace: false,
+        })?;
+        let draft = |name: &str, credential: &str, calls: &str| Draft {
+            name: name.into(),
+            profile: "dev".into(),
+            cpus: 2,
+            memory_mib: 1024,
+            disk_mib: 2048,
+            options: Some(format!(
+                "network:\n  mode: rules\n  rules:\n    - call: {calls}\n      as: API\n      credential: {credential}\n"
+            )),
+            ..Draft::default()
+        };
+        let checked = |draft: &Draft| -> Result<String> {
+            let review = b.manage(Manage::Check { draft: draft.clone() })?;
+            Ok(review.check.context("a check answers")?.error)
+        };
+        let inside = draft("inside", "reader", "'GET https://api.example.org/v1/models'");
+        assert_eq!(checked(&inside)?, "");
+        save(&b, &inside)?;
+
+        let beyond = draft("beyond", "reader", "['GET https://api.example.org/v1/models', 'POST https://api.example.org/v1/models']");
+        let shown = checked(&beyond)?;
+        assert!(shown.contains("credential `reader` does not allow POST https://api.example.org/v1/models"), "{shown}");
+        assert!(!shown.contains("GET"), "only the address beyond the scopes is named: {shown}");
+        let refused = b.manage(Manage::Save { draft: beyond.clone(), approval: None }).unwrap_err();
+        assert!(format!("{refused:#}").contains("does not allow POST"), "{refused:#}");
+        assert!(!b.inventory()?.profiles.iter().any(|p| p.name == "beyond"), "nothing was kept");
+
+        // A credential that nothing defines here is left to a start: the profile may be written for another host.
+        let elsewhere = draft("elsewhere", "nobody", "'POST https://api.example.org/v1/models'");
+        assert_eq!(checked(&elsewhere)?, "");
+        save(&b, &elsewhere)?;
+        Ok(())
+    }
+
+    #[test]
     fn credentials_are_defined_listed_and_suggested_without_a_secret() -> Result<()> {
         use cd_models::sandbox::{CredentialAction as Act, SecretText};
         let tmp = tempfile::tempdir()?;

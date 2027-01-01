@@ -399,7 +399,7 @@
                 "description": "Let the sandbox reach this. A URL such as https://api.example.org or tcp://10.0.0.5:5432, a list of them, or `any` for every address."
               },
               "as": {
-                "description": "With `call`: the name of the call. The sandbox gets CDSBX_NAME_BASE, and CDSBX_NAME_URL when the call is one fixed path. Calls with the same name to the same host share one base.",
+                "description": "With `call`: the name of the call. The sandbox gets CDSBX_NAME_BASE, and CDSBX_NAME_URL when the name stands for one fixed address. Calls with the same name to the same host share one base.",
                 "pattern": "^[A-Z0-9_]{1,48}$",
                 "type": "string"
               },
@@ -419,7 +419,7 @@
                     "type": "array"
                   }
                 ],
-                "description": "A request the host performs for the sandbox: `GET|POST https://api.example.org/v1/**`. In the path `*` is one segment and `**` everything below. The sandbox never sees the credential."
+                "description": "Requests the host performs for the sandbox: `GET|POST https://api.example.org/v1/**`, or a list of them, all to one host. In the path `*` is one segment and `**` everything below. The sandbox never sees the credential."
               },
               "content": {
                 "additionalProperties": false,
@@ -476,7 +476,7 @@
                 "type": "object"
               },
               "credential": {
-                "description": "With `call`: the credential whose secret the host sends. The host keeps the secret and says where it may go; see `cdsbx credential ls`.",
+                "description": "With `call`: the credential whose secret the host sends. The host keeps the secret. The scopes of the credential say where it may go, and the call has to stay inside them; see `cdsbx credential ls`.",
                 "pattern": "^[a-z0-9](?:[a-z0-9-]{0,46}[a-z0-9])?$",
                 "type": "string"
               },

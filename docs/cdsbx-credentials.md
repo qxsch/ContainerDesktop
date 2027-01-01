@@ -74,13 +74,27 @@ A `call` lets a sandbox make exactly one kind of HTTPS request, with no tunnel. 
 
 | Key | What it sets |
 |---|---|
-| `call` | Required. `METHODS https://HOST/PATH`: one or more of `GET`, `POST`, `PUT`, `PATCH` and `DELETE` joined with `\|`, one exact lowercase host and a [path pattern](cdsbx-yaml.md#paths-and-wildcards). The port is always 443. `GET\|POST https://api.example.org/v1/**` |
-| `as` | Required. The name of the call, from `A-Z`, `0-9` and `_`, up to 48 characters. The sandbox gets `CDSBX_NAME_BASE`, and `CDSBX_NAME_URL` for a call that is one exact address. |
+| `call` | Required. `METHODS https://HOST/PATH`: one or more of `GET`, `POST`, `PUT`, `PATCH` and `DELETE` joined with `\|`, one exact lowercase host and a [path pattern](cdsbx-yaml.md#paths-and-wildcards). The port is always 443. `GET\|POST https://api.example.org/v1/**`. A list names several addresses, up to 32, all on the same host. |
+| `as` | Required. The name of the call, from `A-Z`, `0-9` and `_`, up to 48 characters. The sandbox gets `CDSBX_NAME_BASE`, and `CDSBX_NAME_URL` when the name stands for one exact address. |
 | `credential` | Optional. The credential that signs the request. Without one, the request goes out as it is. |
-| `query` | Optional. The query parameters the sandbox may add, such as `[state, page]`. Any other parameter is refused. Without `query`, no query is allowed. |
+| `query` | Optional. The query parameters the sandbox may add, such as `[state, page]`, to any address of the call. Any other parameter is refused. Without `query`, no query is allowed. |
 | `send` | Optional. Up to 8 plain headers the host adds, such as `Accept`. A header that carries a secret (`Authorization`, `X-Api-Key`, ...) is refused: that is what a credential is for. |
 
-Rules with the same `as` are one service with several operations. They must name the same host and the same credential. That is how the example above puts two operations behind `$CDSBX_GITHUB_BASE`.
+Several addresses on one host are one rule with a list. They share the credential, the query parameters and the headers, and the sandbox gets one `$CDSBX_GITHUB_BASE` for all of them:
+
+```yaml
+network:
+  mode: rules
+  rules:
+    - call:
+        - GET https://api.github.com/repos/*/*/issues/**
+        - POST https://api.github.com/repos/*/*/issues/*/comments
+      as: GITHUB
+      credential: github
+      query: [state, labels, per_page, page]
+```
+
+Rules with the same `as` are one service with several operations too. They must name the same host and the same credential. Write separate rules when the operations need their own query parameters or headers, as in the example at the top. Only a name that stands for one address has a `CDSBX_NAME_URL`.
 
 ### The address of a call and the scopes of a credential
 
@@ -91,7 +105,7 @@ A credential already lists where its secret may go, so why does a call name an a
 | `scopes` of the credential | `credentials.yaml`, on the host | The most that the secret may ever be used for, by any sandbox | The host, on every request |
 | `call` | A profile or a sandbox | What this sandbox may ask for, and under which name | The host matches requests against it, and the sandbox gets `CDSBX_NAME_BASE` |
 
-So a call can be narrower than its credential: `github` allows all of `api.github.com`, and a sandbox that only reads issues gets a call for `GET https://api.github.com/repos/*/*/issues/**` and nothing more. A credential that reaches several hosts, as `github` does with `api.github.com` and `uploads.github.com`, needs one call for each host, because a call names one exact host and the sandbox needs a base URL for each. A call that is wider than its credential is not an error: the host answers the part that the scopes do not allow with a `403`, and the editors warn about it first.
+So a call can be narrower than its credential: `github` allows all of `api.github.com`, and a sandbox that only reads issues gets a call for `GET https://api.github.com/repos/*/*/issues/**` and nothing more. A credential that reaches several hosts, as `github` does with `api.github.com` and `uploads.github.com`, needs one call for each host, because the addresses of a call share one host and the sandbox needs a base URL for each. A call can never be wider than its credential: an address that the scopes do not allow is the error `credential-scope`. `cdsbx validate --check-credentials` and `cdsbx credential check` report it, a start refuses the sandbox, and the desktop app marks the address and does not save the profile. A request that got through anyway would get a `403`. A credential that names no scopes allows any address and any method.
 
 You do not have to type the address. In the desktop, pick the credential and the scopes that it allows are offered as starting points (see [in the desktop app](#in-the-desktop-app)), and `cdsbx credential show NAME` lists them in a terminal. A wildcard host in a scope, such as `*.example.org`, is not offered, because a call names one exact host.
 
@@ -147,7 +161,7 @@ credentials:
 | Key | What it sets |
 |---|---|
 | `description` | What the credential is for. Shown by `cdsbx credential ls`. |
-| `scopes` | Where the secret may be sent: `[METHODS ]https://HOST/PATH`, at most 32. Required, unless a provider says it. |
+| `scopes` | Where the secret may be sent: `[METHODS ]https://HOST/PATH`, at most 32. Without scopes the secret may be sent to any address, with any method, and `cdsbx validate` warns about it. A provider can bring its own. |
 | `env` | Take the secret from this environment variable of the process that runs the sandbox. |
 | `provider` and `with` | Ask a provider for the secret, with its settings: `provider: gh`, `with: {hostname: github.example.org}`. |
 | `command` and `format` | Ask a program for the secret: the program and its arguments, with no shell. `format` is `text` (the default) or `json`. |
@@ -156,7 +170,7 @@ credentials:
 | `auth` | How the secret is put on the request. See below. The default is `bearer`. |
 | `allowHeaders` | With `auth: provider`: the headers the provider may set. The default is `[Authorization]`. |
 
-A credential has at most one source: `env`, `provider`, `command` or none, which means the operating system's credential store. `scopes` are needed with every source except a `provider` that brings its own.
+A credential has at most one source: `env`, `provider`, `command` or none, which means the operating system's credential store. Name `scopes` for every source: without them the secret may go to any address, and `cdsbx validate` warns about it (`no-scopes`). A `provider` can bring its own.
 
 ```powershell
 cdsbx credential add model-api --scope "POST https://api.example.org/v1/chat" --scope "GET https://api.example.org/v1/models"
@@ -187,7 +201,7 @@ A scope is `[METHODS ]https://HOST/PATH`. It is checked for every request, befor
 | `HOST` | An exact lowercase name such as `api.github.com`, or `*.example.org` for every subdomain at any depth, never the apex itself. The port is always 443. |
 | `PATH` | A [path pattern](cdsbx-yaml.md#paths-and-wildcards): `*` is one segment, a last `**` is everything below. A scope names a path, so write `/**` for a whole host. |
 
-A credential is sent only inside its scopes, whatever a rule asks for, so a broad rule cannot leak a narrow credential to another API. If a rule asks for more than its credential allows, the request gets a `403` that says so, and `cdsbx credential check` warns about it before anything runs. The check compares each method alone and a path with one scope at a time: two scopes of `GET` and `POST` together allow a call for `GET|POST`.
+A credential is sent only inside its scopes, whatever a rule asks for, so a broad rule cannot leak a narrow credential to another API. A rule that asks for more than its credential allows is an error (`credential-scope`): `cdsbx credential check` finds it before anything runs, a start refuses it, and a request that got through anyway gets a `403` that says so. The check compares each method alone and a path with one scope at a time: two scopes of `GET` and `POST` together allow a call for `GET|POST`. A credential with no scopes at all may be sent to any address, with any method, so give every credential the scopes of what it is for.
 
 ### How the secret is sent: `auth`
 
@@ -339,12 +353,12 @@ cdsbx validate cdsbx.yaml --check-credentials
 |---|---|---|
 | `credential-unknown` | Error | No file defines the name. `cdsbx credential add NAME`, or fix the typo. |
 | `credential-unusable` | Error | The definition is broken. The message says why. |
-| `credential-scope` | Warning | The credential does not allow what the rule sends, so those requests get a `403`. Widen the scopes or narrow the rule. |
+| `credential-scope` | Error | The credential does not allow what the rule sends. A start refuses the sandbox, the desktop does not save the profile, and the host would answer those requests with a `403`. Widen the scopes or narrow the rule. |
 | `credential-secret-missing`, `credential-provider-missing` | Warning | This host has no secret, or does not have the program. The file is fine, the host is not ready. |
 | `credential-provider-not-ready` | Warning | The provider's `check` program failed, for example `gh` is logged out. The message says what to do. |
 | `credential-expired` | Warning | The `expires` reminder has passed. |
 
-Missing secrets are warnings because the same profile runs on other hosts, where the secret is somebody else's business. Use `--deny-warnings` to fail on them as well. `cdsbx validate` alone never looks at the host, and `cdsbx validate credentials.yaml` checks the file itself. `cdsbx network inspect NAME` shows the credentials a sandbox names, each with its state.
+Missing secrets are warnings because the same profile runs on other hosts, where the secret is somebody else's business. Use `--deny-warnings` to fail on them as well. `cdsbx validate` alone never looks at the host, and `cdsbx validate credentials.yaml` checks the file itself, including a credential that names no scopes (`no-scopes`, a warning). `cdsbx network inspect NAME` shows the credentials a sandbox names, each with its state.
 
 **Where the names come from.** cdsbx builds its list of credentials from the YAML it already has: the built-in names, `credentials.yaml` and the rules of every profile and saved sandbox. It never lists the contents of Credential Manager or the Keychain. A secret is looked up by name, one at a time, when there is a reason to warn. The same index gives editors their suggestions: while you type `credential:`, the names already used in the file you are editing come first, then the ones used in your other profiles and sandboxes, then the rest.
 
@@ -365,11 +379,13 @@ The providers are listed below the table, with whether their program is installe
 
 The form and the row actions write `credentials.yaml` in canonical form, like `credential add`. **Edit YAML** keeps your text, comments included, and the version it replaces is kept as `credentials.yaml.bak`. The form cannot show a credential whose command has a script of several lines: the page says so, and **Edit YAML** keeps the script.
 
-In a profile, the **Calls** section has a card for each `call:` rule: the address with its `*` and `**`, the methods, the credential, the name (`CDSBX_NAME_BASE`, and `CDSBX_NAME_URL` when the call is one exact address), the query parameters and the headers.
+In a profile, the **Calls** section has a card for each `call:` rule: the credential, the addresses with their methods and their `*` and `**`, the name (`CDSBX_NAME_BASE`, and `CDSBX_NAME_URL` when the name stands for one exact address), the query parameters and the headers.
 
 - **Credential picker.** The credential is chosen from a list, not typed. When the call has an address, the credentials that allow it come first. Within each group, the ones that this profile uses come first, then the ones that the host defines, then names that only other profiles use. Each entry shows its state, what it is, who uses it and what it allows, and says **Allows these requests** or **Does not allow these requests**. Type in the box to filter the list, or to use a name that nothing defines yet, for a profile that you share with a computer that does. Picking a credential names a call that has no name yet after it: `model-api` becomes `MODEL_API`. When another call already has that name for a different host, starting from a scope gives the call its host as well, so the second address of `github` is `GITHUB_UPLOADS`: calls that share a name share a host.
-- **Start from a scope.** With a credential chosen, its scopes are offered under the address as **Where the credential may be sent**. One click fills in the address, and the methods when the scope names any. Then narrow the path and the methods down to what the sandbox needs.
-- **Notes and trying.** A note says when the name is not defined, has no secret yet or does not allow what the call sends. A card also says when another call has its name but another host or credential. **Try a request** says whether the call lets a request through, and why not, before anything runs. A new card stays calm until you have left the address or the name, so an empty call is not shown as a mistake.
+- **Addresses.** A call has a row for each address: switch on the methods that may be used and write the address. Methods typed in front of the address, as in YAML (`GET|POST https://...`), are picked for you. **Add address** adds a row on the host that the call has, and a row can be removed while another is left. The YAML shown under the card becomes a list as soon as there are several addresses.
+- **Start from the scopes.** A call that has no address yet gets the scopes that the credential has on its first host as its addresses, when you pick the credential. A scope that names no method starts with `GET`, so that the other methods are switched on on purpose. The other scopes are offered as **Add from where the credential may be sent**: one on the host of the call adds a row, and one on another host adds a call of its own with the same credential. What you have written is never widened. Then narrow the paths and the methods down to what the sandbox needs.
+- **A call stays inside its credential.** An address that the credential does not allow is marked on its row, and the profile cannot be saved until it is narrowed or the scopes are widened. The same goes for an inspected rule that adds a credential. The app checks against the credentials that this computer defines: a credential that it does not know is left to the computer that runs the sandbox, and nothing is checked while `credentials.yaml` cannot be read.
+- **Notes and trying.** A note says when the name is not defined or has no secret yet. A card also says when another call has its name but another host or credential. **Try a request** says whether one of the addresses lets a request through, and why not, before anything runs. A new card stays calm until you have left an address or the name, so an empty call is not shown as a mistake.
 
 An inspected HTTPS rule has the same credential picker under **More**. **Sandboxes > Logs** shows the name of the credential that a request used, never the secret.
 
@@ -392,6 +408,7 @@ On macOS an app that was started from the Dock has a shorter `PATH` than a termi
 
 - **The sandbox never holds a secret.** A call keeps the request on the host. An injected header is added on the host. No secret enters a sandbox, an environment variable, a log, an error message or a plan.
 - **Scopes are checked for every request**, against the canonical form of the method, host and path, so a credential cannot be sent where its file does not say, and an escaped or dotted path cannot sneak out of a scope.
+- **A credential without scopes can go anywhere.** It may be sent to any address, with any method, so a profile that somebody else wrote can send it to any host that it names. `cdsbx validate` warns about it (`no-scopes`). Give every credential the scopes of what it is for.
 - **A broken `credentials.yaml` fails closed.** Nothing is presented until it is fixed, so a half-read file cannot bring back a broader credential. A broken provider file only takes away the credentials that use it.
 - **The host's files decide.** Credentials and providers are defined on the host, never in a profile, a sandbox or a repository's YAML, so a project cannot grant itself a secret. Builds (`build.network`) never use credentials.
 - **A sandbox can use what it is granted.** Any code in the sandbox can make the requests its rules allow and incur their costs. Grant a token that has the least privilege, and narrow the scopes to the operations that are needed.
@@ -402,7 +419,7 @@ On macOS an app that was started from the Dock has a shorter `PATH` than a termi
 | What the sandbox or the command says | What happened | What to do |
 |---|---|---|
 | `credential NAME is not defined` | A rule names a credential that no file defines. | `cdsbx credential ls`, then `cdsbx credential add NAME`, or fix the typo. |
-| `credential NAME does not allow GET https://...` | The request is outside the credential's scopes. | Widen the scopes, or narrow the rule. `cdsbx credential check` finds it before you run. |
+| `credential NAME does not allow GET https://...` | The rule asks for more than the credential's scopes allow. The sandbox does not start and the desktop does not save the profile. | Widen the scopes, or narrow the rule. `cdsbx credential check` finds it before you run. |
 | `credential NAME has no secret` | Nothing is stored, or the variable is not set. | `cdsbx credential set NAME`, or start the process with the variable. |
 | `NAME is not installed or not on the PATH` | A provider's program is not there. | Install it. For `github`, install the GitHub CLI and run `gh auth login`. |
 | `the program exited with code 1` | The program ran and failed, for example `gh` is logged out. | Run `cdsbx credential test NAME`, then what its `hint` says. |
