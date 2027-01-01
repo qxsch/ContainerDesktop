@@ -450,12 +450,14 @@ button.card:hover {
 .ident-endpoint .names > span { white-space: normal; overflow-wrap: anywhere; }
 .ident-id { font-size: 12px; }
 .ident-sub { font-size: 11.5px; }
+.table td.ident-client { width: 100%; max-width: 0; }
+.ident-client .names > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.table td.ident-secret { white-space: nowrap; }
 .ident-problem { margin-top: 4px; }
 .ident-detail { margin-left: 8px; }
 .ident-select { min-width: 220px; }
 .ident-filters { display: flex; gap: 8px; margin-left: auto; }
 .ident-card .ident-filters .ident-app { width: 300px; }
-.ident-card > .card-head .hint { min-width: 0; }
 .ident-clear { display: flex; justify-content: center; margin-top: 10px; }
 .ident-search { display: flex; gap: 8px; }
 .ident-search .input { flex: 1; }

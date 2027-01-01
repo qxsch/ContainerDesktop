@@ -116,13 +116,13 @@ fn identity_row(store: Store, identity: Identity, assigned: usize, filter: Filte
                     </span>
                 </div>
             </td>
-            <td>
+            <td class="ident-client">
                 <span class="names">
                     <span class="mono ident-id">{identity.client_id.clone()}</span>
                     <span class="faint ident-sub" title=identity.context.clone()>{identity.context.clone()}</span>
                 </span>
             </td>
-            <td>
+            <td class="ident-secret">
                 <span class="names">
                     <span>{format!("expires {}", date(identity.expires))}</span>
                     <span class=if days <= 5 { "badge warn" } else { "faint ident-sub" }>{renewal}</span>
@@ -219,7 +219,7 @@ fn identities_card(store: Store, identities: Vec<Identity>, containers: &[Identi
     };
     view! {
         <section class="card flush ident-card">
-            <div class="card-head"><h3>"Service principals"</h3><span class="hint">"Secrets are valid for 30 days and renewed 5 days before they expire."</span></div>
+            <div class="card-head"><h3>"Service principals"</h3></div>
             {table}
         </section>
     }
@@ -294,7 +294,6 @@ fn containers_card(store: Store, identities: Memo<Vec<Identity>>, containers: Me
         <section class="card flush ident-card" node_ref=filter.table>
             <div class="card-head">
                 <h3>"Containers"</h3>
-                <span class="hint">"The endpoint recognizes a container by its private IP address."</span>
                 {filter_controls(identities, filter, "containers")}
             </div>
             {table}
