@@ -9,6 +9,20 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 
+/// The IPv4 address in an address that `getifaddrs` returned: none for a null address and for any other family.
+///
+/// # Safety
+///
+/// `address` is null or points to an address that `freeifaddrs` has not freed.
+unsafe fn ipv4(address: *const libc::sockaddr) -> Option<Ipv4Addr> {
+    let generic = unsafe { address.as_ref() }?;
+    if i32::from(generic.sa_family) != libc::AF_INET {
+        return None;
+    }
+    let inet = unsafe { address.cast::<libc::sockaddr_in>().as_ref() }?;
+    Some(Ipv4Addr::from(u32::from_be(inet.sin_addr.s_addr)))
+}
+
 pub(crate) fn reject_host_addresses(addresses: &[SocketAddr]) -> Result<()> {
     struct List(*mut libc::ifaddrs);
     impl Drop for List {
@@ -24,9 +38,7 @@ pub(crate) fn reject_host_addresses(addresses: &[SocketAddr]) -> Result<()> {
     let mut entry = list.0;
     // getifaddrs returns a linked list that stays valid until freeifaddrs.
     while let Some(ifa) = unsafe { entry.as_ref() } {
-        if !ifa.ifa_addr.is_null() && i32::from(unsafe { (*ifa.ifa_addr).sa_family }) == libc::AF_INET {
-            let address = unsafe { &*ifa.ifa_addr.cast::<libc::sockaddr_in>() };
-            let local = Ipv4Addr::from(u32::from_be(address.sin_addr.s_addr));
+        if let Some(local) = unsafe { ipv4(ifa.ifa_addr) } {
             ensure!(
                 !addresses.iter().any(|a| a.ip() == local),
                 "host destination denied"
@@ -35,4 +47,31 @@ pub(crate) fn reject_host_addresses(addresses: &[SocketAddr]) -> Result<()> {
         entry = ifa.ifa_next;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_ipv4_address_yields_an_address() {
+        assert_eq!(unsafe { ipv4(std::ptr::null()) }, None);
+
+        let mut other: libc::sockaddr = unsafe { std::mem::zeroed() };
+        other.sa_family = libc::AF_INET6 as libc::sa_family_t;
+        assert_eq!(unsafe { ipv4(&other) }, None);
+
+        let mut inet: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        inet.sin_family = libc::AF_INET as libc::sa_family_t;
+        inet.sin_addr.s_addr = u32::from_ne_bytes([10, 1, 2, 3]);
+        let address = (&inet as *const libc::sockaddr_in).cast::<libc::sockaddr>();
+        assert_eq!(unsafe { ipv4(address) }, Some(Ipv4Addr::new(10, 1, 2, 3)));
+    }
+
+    #[test]
+    fn the_loopback_address_of_this_mac_is_refused_and_another_is_not() {
+        let error = reject_host_addresses(&[SocketAddr::from(([127, 0, 0, 1], 80))]).unwrap_err();
+        assert_eq!(error.to_string(), "host destination denied");
+        assert!(reject_host_addresses(&[SocketAddr::from(([203, 0, 113, 7], 80))]).is_ok());
+    }
 }
