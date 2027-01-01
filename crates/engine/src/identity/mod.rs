@@ -1,5 +1,5 @@
-//! Managed identities for containers. A small helper on the engine's VM redirects
-//! 169.254.169.254:80 to itself and hands every request to the app, which finds the calling
+//! Managed identities for containers. A small server (`crates/imds-agent`) in the built-in engine's VM
+//! redirects 169.254.169.254:80 to itself and hands every request to the app, which finds the calling
 //! container by its address and answers with a token of the service principal assigned to it.
 //! Client secrets never leave this computer.
 
@@ -13,24 +13,20 @@ use bollard::models as bm;
 use bollard::query_parameters as qp;
 use cd_models::*;
 use credentials::SpSecret;
-use futures_util::{Stream, StreamExt};
 use imds::{Answer, Token, TokenRequest};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
+use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::pin::Pin;
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
-const DOCKERFILE: &str = include_str!("Dockerfile");
-const AGENT: &str = include_str!("agent.py");
-const HELPER_KIND: &str = "identity";
-const HELPER_NAME: &str = "container-desktop-identity";
+const AGENT: &str = "/usr/local/sbin/cd-imds";
 const LOG_LIMIT: usize = 100;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -70,17 +66,18 @@ impl Store {
 
 struct Session {
     engine: Engine,
-    container: String,
+    agent: Child,
     task: JoinHandle<()>,
 }
 
 impl Session {
-    async fn stop(self) {
-        // SIGTERM lets the agent remove its redirect rules; the container then removes itself.
-        let docker = self.engine.docker();
-        let _ = docker.stop_container(&self.container, Some(qp::StopContainerOptionsBuilder::default().t(3).build())).await;
-        let _ = docker.remove_container(&self.container, Some(qp::RemoveContainerOptionsBuilder::default().force(true).build())).await;
+    async fn stop(mut self) {
+        // The task holds the agent's stdin; closing it makes the agent remove its redirect rules and end.
         self.task.abort();
+        let _ = self.task.await;
+        if tokio::time::timeout(Duration::from_secs(5), self.agent.wait()).await.is_err() {
+            let _ = self.agent.kill().await;
+        }
     }
 }
 
@@ -163,79 +160,11 @@ fn not_found() -> Answer {
     Answer::error(400, "invalid_request", "Identity not found")
 }
 
-async fn build_image(engine: &Engine) -> Result<String> {
-    let hash = Sha256::digest(format!("{DOCKERFILE}{AGENT}").replace('\r', "").as_bytes());
-    let tag = format!("container-desktop-identity:{}", hash[..6].iter().map(|b| format!("{b:02x}")).collect::<String>());
-    let docker = engine.docker();
-    if docker.inspect_image(&tag).await.is_ok() {
-        return Ok(tag);
-    }
-    let mut tar = tar::Builder::new(Vec::new());
-    for (name, text) in [("Dockerfile", DOCKERFILE), ("agent.py", AGENT)] {
-        let data = text.replace("\r\n", "\n").into_bytes();
-        let mut header = tar::Header::new_gnu();
-        header.set_size(data.len() as u64);
-        header.set_mode(0o644);
-        header.set_cksum();
-        tar.append_data(&mut header, name, data.as_slice())?;
-    }
-    let context = bytes::Bytes::from(tar.into_inner()?);
-    let opts = qp::BuildImageOptionsBuilder::default().dockerfile("Dockerfile").t(&tag).rm(true).forcerm(true).build();
-    let mut stream = docker.build_image(opts, None, Some(bollard::body_full(context)));
-    let mut last = String::new();
-    while let Some(item) = stream.next().await {
-        let info = item.map_err(|e| anyhow!("could not build the identity endpoint image: {e}"))?;
-        if let Some(err) = info.error.or(info.error_detail.and_then(|d| d.message)) {
-            bail!("could not build the identity endpoint image: {}", err.trim());
-        }
-        if let Some(line) = info.stream.filter(|l| !l.trim().is_empty()) {
-            last = line.trim().to_string();
-        }
-    }
-    docker.inspect_image(&tag).await.map_err(|_| anyhow!("the identity endpoint image was not built ({last})"))?;
-    Ok(tag)
-}
-
-async fn remove_helpers(engine: &Engine) {
-    let docker = engine.docker();
-    let filters = HashMap::from([("label".to_string(), vec![format!("{}={HELPER_KIND}", crate::fs::HELPER_LABEL)])]);
-    let opts = qp::ListContainersOptionsBuilder::default().all(true).filters(&filters).build();
-    for c in docker.list_containers(Some(opts)).await.unwrap_or_default() {
-        if let Some(id) = c.id {
-            let _ = docker.stop_container(&id, Some(qp::StopContainerOptionsBuilder::default().t(3).build())).await;
-            let _ = docker.remove_container(&id, Some(qp::RemoveContainerOptionsBuilder::default().force(true).build())).await;
-        }
-    }
-}
-
-/// The agent's output, split into lines whatever the frame boundaries.
-struct Lines {
-    output: Pin<Box<dyn Stream<Item = Result<bollard::container::LogOutput, bollard::errors::Error>> + Send>>,
-    buffer: Vec<u8>,
-    stderr: String,
-}
-
-impl Lines {
-    /// Cancel safe: nothing is lost when dropped between frames.
-    async fn next(&mut self) -> Option<Value> {
-        loop {
-            if let Some(end) = self.buffer.iter().position(|&b| b == b'\n') {
-                let line: Vec<u8> = self.buffer.drain(..=end).collect();
-                match serde_json::from_slice(&line) {
-                    Ok(v) => return Some(v),
-                    Err(_) => continue,
-                }
-            }
-            match self.output.next().await? {
-                Ok(bollard::container::LogOutput::StdOut { message }) => self.buffer.extend_from_slice(&message),
-                Ok(bollard::container::LogOutput::StdErr { message }) => {
-                    if self.stderr.len() < 2000 {
-                        self.stderr.push_str(&String::from_utf8_lossy(&message));
-                    }
-                }
-                Ok(_) => {}
-                Err(_) => return None,
-            }
+/// The agent's next JSON line, until it ends. Cancel safe.
+async fn next_message(lines: &mut Lines<BufReader<ChildStdout>>) -> Option<Value> {
+    loop {
+        if let Ok(message) = serde_json::from_str(&lines.next_line().await.ok()??) {
+            return Some(message);
         }
     }
 }
@@ -507,57 +436,50 @@ impl Identities {
     }
 
     async fn start(self: &Arc<Self>, engine: Engine) -> Result<Session> {
-        remove_helpers(&engine).await;
-        let image = build_image(&engine).await?;
-        let docker = engine.docker();
-        let body = bm::ContainerCreateBody {
-            image: Some(image),
-            labels: Some(HashMap::from([(crate::fs::HELPER_LABEL.to_string(), HELPER_KIND.to_string())])),
-            open_stdin: Some(true),
-            stdin_once: Some(true),
-            attach_stdin: Some(true),
-            attach_stdout: Some(true),
-            attach_stderr: Some(true),
-            host_config: Some(bm::HostConfig {
-                network_mode: Some("host".into()),
-                cap_add: Some(vec!["NET_ADMIN".into()]),
-                auto_remove: Some(true),
-                ..Default::default()
-            }),
-            ..Default::default()
+        ensure!(crate::backend::owns(&engine.endpoint), "Managed identities need Container Desktop's built-in engine, running and selected");
+        let mut agent = crate::backend::guest_command()?
+            .arg(AGENT)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("could not start the identity endpoint")?;
+        let (Some(input), Some(output), Some(mut errors)) = (agent.stdin.take(), agent.stdout.take(), agent.stderr.take()) else {
+            bail!("the identity endpoint has no input or output");
         };
-        let opts = qp::CreateContainerOptionsBuilder::default().name(HELPER_NAME).build();
-        let container = docker.create_container(Some(opts), body).await.context("could not create the identity endpoint")?.id;
-        let attach = qp::AttachContainerOptionsBuilder::default().stdin(true).stdout(true).stderr(true).stream(true).build();
-        let attached = docker.attach_container(&container, Some(attach)).await?;
-        docker.start_container(&container, None::<qp::StartContainerOptions>).await.context("could not start the identity endpoint")?;
-        let mut lines = Lines { output: attached.output, buffer: Vec::new(), stderr: String::new() };
-        let first = tokio::time::timeout(Duration::from_secs(20), lines.next()).await.ok().flatten();
+        let mut lines = BufReader::new(output).lines();
+        let first = tokio::time::timeout(Duration::from_secs(20), next_message(&mut lines)).await.ok().flatten();
         if first.as_ref().and_then(|v| v.get("ready")).is_none() {
-            let reason = first
-                .as_ref()
-                .and_then(|v| v.get("error"))
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .unwrap_or_else(|| lines.stderr.trim().to_string());
-            let _ = docker.remove_container(&container, Some(qp::RemoveContainerOptionsBuilder::default().force(true).build())).await;
+            let _ = agent.kill().await;
+            let mut reason = match first.as_ref().and_then(|v| v.get("error")).and_then(Value::as_str) {
+                Some(error) => error.to_string(),
+                None => {
+                    let mut text = Vec::new();
+                    let _ = tokio::time::timeout(Duration::from_secs(2), errors.read_to_end(&mut text)).await;
+                    String::from_utf8_lossy(&text).trim().to_string()
+                }
+            };
+            if reason.contains(AGENT) && reason.contains("No such file") {
+                reason = "the engine's system is older than this app. Restart Container Desktop to update it".into();
+            }
             bail!("the identity endpoint did not start{}{reason}", if reason.is_empty() { "" } else { ": " });
         }
-        let task = tokio::spawn(self.clone().serve(engine.clone(), lines, attached.input));
-        Ok(Session { engine, container, task })
+        let task = tokio::spawn(self.clone().serve(engine.clone(), lines, input));
+        Ok(Session { engine, agent, task })
     }
 
-    async fn serve(self: Arc<Self>, engine: Engine, mut lines: Lines, mut input: Pin<Box<dyn AsyncWrite + Send>>) {
+    async fn serve(self: Arc<Self>, engine: Engine, mut lines: Lines<BufReader<ChildStdout>>, mut input: ChildStdin) {
         let (answers, mut outgoing) = tokio::sync::mpsc::unbounded_channel::<String>();
         loop {
             tokio::select! {
-                line = lines.next() => {
-                    let Some(line) = line else { break };
-                    let Ok(request) = serde_json::from_value::<AgentRequest>(line) else { continue };
+                message = next_message(&mut lines) => {
+                    let Some(message) = message else { break };
+                    let Ok(request) = serde_json::from_value::<AgentRequest>(message) else { continue };
                     let (this, engine, answers) = (self.clone(), engine.clone(), answers.clone());
                     tokio::spawn(async move {
                         let answer = this.answer(&engine, &request).await;
-                        let _ = answers.send(json!({ "id": request.id, "status": answer.status, "body": answer.body }).to_string() + "\n");
+                        // The body is compact JSON, so it has no line breaks.
+                        let _ = answers.send(format!("{} {} {}\n", request.id, answer.status, answer.body));
                     });
                 }
                 Some(line) = outgoing.recv() => {

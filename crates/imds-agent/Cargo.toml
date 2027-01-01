@@ -1,0 +1,11 @@
+# The managed identity endpoint inside the built-in engine's VM. It depends on nothing and inherits nothing from
+# the workspace, so that backend\Dockerfile and scripts/fetch-macos-tools.sh build it with plain rustc.
+[package]
+name = "cd-imds"
+description = "The managed identity endpoint (169.254.169.254) inside Container Desktop's engine VM."
+version = "0.0.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]

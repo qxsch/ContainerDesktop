@@ -9,8 +9,14 @@
 
 ARG ALPINE_VERSION=3
 ARG BINFMT_IMAGE=tonistiigi/binfmt
+ARG RUST_IMAGE=rust:1-alpine
 
 FROM ${BINFMT_IMAGE} AS binfmt
+
+# The managed identity endpoint (crates/imds-agent, the build context "imds-agent"): one static binary.
+FROM ${RUST_IMAGE} AS imds
+COPY --from=imds-agent src/main.rs /src/main.rs
+RUN rustc --edition 2021 --crate-name cd_imds -C opt-level=s -C panic=abort -C strip=symbols -o /cd-imds /src/main.rs
 
 FROM alpine:${ALPINE_VERSION} AS engine
 ARG TARGETARCH
@@ -51,6 +57,7 @@ RUN set -e; \
     ls /usr/bin/qemu-*
 
 COPY rootfs/ /
+COPY --from=imds /cd-imds /usr/local/sbin/cd-imds
 # A checkout with CRLF line endings would break the scripts' shebang lines, so normalise them here too.
 RUN find /etc/wsl.conf /etc/docker /usr/local/sbin -type f -exec sed -i 's/\r$//' {} + \
  && chmod 0755 /usr/local/sbin/cd-init /usr/local/sbin/cd-stop /usr/local/sbin/cd-snapshot \
@@ -62,7 +69,7 @@ RUN find /etc/wsl.conf /etc/docker /usr/local/sbin -type f -exec sed -i 's/\r$//
 # What the app and cd-init rely on: the build fails when one of them is missing.
 RUN set -e; \
     case "$TARGETARCH" in amd64) emulator=qemu-aarch64 ;; arm64) emulator=qemu-x86_64 ;; esac; \
-    for c in cd-init cd-stop cd-snapshot dockerd containerd docker socat nc mkfs.btrfs btrfs e2fsck resize2fs blkid "$emulator"; do \
+    for c in cd-init cd-stop cd-snapshot cd-imds dockerd containerd docker socat nc mkfs.btrfs btrfs e2fsck resize2fs blkid "$emulator"; do \
       command -v "$c" > /dev/null || { echo "missing in the root file system: $c"; exit 1; }; \
     done; \
     test -f /etc/wsl.conf; \

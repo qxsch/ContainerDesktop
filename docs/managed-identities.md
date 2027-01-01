@@ -19,7 +19,7 @@ Azure SDKs using `ManagedIdentityCredential` or `DefaultAzureCredential` call th
 
 ## How it works
 
-While at least one container has an identity, a small helper container (`container-desktop-identity`) runs in the engine VM's host network with `NET_ADMIN`. It redirects `169.254.169.254:80` from containers to itself and passes each request to the app over the Docker API. The app finds the caller by its private IP address and requests the token from Entra ID with the service principal's secret.
+While at least one container has an identity, the app runs a small server (`cd-imds`, from `crates/imds-agent`) as a process in the built-in engine's VM: the `container-desktop` WSL distribution on Windows, the Lima VM on macOS. It is not a container and does not show up in Docker. It redirects `169.254.169.254:80` from containers to itself and passes each request to the app over its standard input and output. The app finds the caller by its private IP address and requests the token from Entra ID with the service principal's secret. The server holds no credentials, and stops when nothing is assigned or the app quits.
 
 The secret never enters a container, its environment or the engine. It is kept in your operating system's credential store; names, IDs and assignments are in `identities.json` in the app's data folder.
 
@@ -29,6 +29,7 @@ Each secret is valid for 30 days. The app renews it 5 days before it expires and
 
 ## Limitations
 
+- Identities work only with Container Desktop's built-in engine (full edition), while it is the selected engine. Docker Desktop, Rancher Desktop and remote engines are not supported.
 - Tokens are only available while Container Desktop runs (closing the window to the tray is fine).
 - Containers with `host` or `none` networking cannot be assigned, and containers only on `--internal` networks have no route to the endpoint.
 - The caller is identified by IP address. A container with the `NET_RAW` capability (Docker's default) could spoof the address of another container on the same bridge network. Put containers with different identities on separate networks, or drop `NET_RAW`, if you do not trust all of them.

@@ -781,6 +781,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "cd-imds"
+version = "0.0.0"
+
+[[package]]
 name = "cd-mcp"
 version = "0.25.0"
 dependencies = [
