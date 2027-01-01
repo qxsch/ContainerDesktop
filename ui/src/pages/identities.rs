@@ -22,8 +22,8 @@ fn resource_label(resource: &str) -> String {
     resource.trim_start_matches("https://").trim_end_matches('/').to_string()
 }
 
-fn endpoint_card(status: &IdentitiesStatus) -> impl IntoView {
-    let (badge, label, text) = match &status.endpoint {
+fn endpoint_card(endpoint: &EndpointState) -> impl IntoView {
+    let (badge, label, text) = match endpoint {
         EndpointState::Off => ("badge", "Off", "Assign an identity to a running container to start the endpoint.".to_string()),
         EndpointState::Starting => ("badge", "Starting", "Building and starting the endpoint on the engine…".to_string()),
         EndpointState::Listening => ("badge ok", "Listening", format!("Containers get tokens from http://{IMDS_HOST}/metadata/identity/oauth2/token. The client secret never enters them.")),
@@ -38,7 +38,29 @@ fn endpoint_card(status: &IdentitiesStatus) -> impl IntoView {
     }
 }
 
-fn identity_row(store: Store, identity: Identity, used_by: Vec<String>) -> impl IntoView {
+/// The filters of a table.
+#[derive(Clone, Copy)]
+struct Filter {
+    name: RwSignal<String>,
+    /// An application (client) ID; empty shows every container.
+    app: RwSignal<String>,
+    table: NodeRef<leptos::html::Section>,
+}
+
+impl Filter {
+    fn matches(&self, container: &str, identities: &[Identity], uses: impl Fn(&Identity) -> bool) -> bool {
+        let name = self.name.with(|n| n.trim().to_lowercase());
+        let app = self.app.get();
+        container.to_lowercase().contains(&name) && (app.is_empty() || identities.iter().any(|i| i.client_id == app && uses(i)))
+    }
+
+    fn clear(&self) {
+        self.name.set(String::new());
+        self.app.set(String::new());
+    }
+}
+
+fn identity_row(store: Store, identity: Identity, assigned: usize, filter: Filter) -> impl IntoView {
     let days = days_until(identity.expires);
     let renew_in = days_until(identity.renews_at());
     let renewal = if renew_in <= 0 { "renewal due".to_string() } else { format!("renews in {}", fmt::count(renew_in as u64, "day")) };
@@ -47,6 +69,20 @@ fn identity_row(store: Store, identity: Identity, used_by: Vec<String>) -> impl 
     let name = identity.name.clone();
     let client_id = identity.client_id.clone();
     let app_created = identity.app_created;
+    let filter_id = identity.client_id.clone();
+    let filtered = Memo::new(move |_| filter.app.get() == filter_id);
+    let filter_id = identity.client_id.clone();
+    let show_assigned = move |_| {
+        if filtered.get_untracked() {
+            filter.app.set(String::new());
+        } else {
+            filter.name.set(String::new());
+            filter.app.set(filter_id.clone());
+            if let Some(table) = filter.table.get_untracked() {
+                table.scroll_into_view_with_bool(false);
+            }
+        }
+    };
     let delete = move |_| {
         let remove = |delete_app: bool| {
             let id = id.clone();
@@ -93,14 +129,10 @@ fn identity_row(store: Store, identity: Identity, used_by: Vec<String>) -> impl 
                 </span>
                 {identity.problem.clone().map(|p| view! { <span class="badge warn ident-problem" title=p.clone()><Icon name="alert" size=12/>"Problem"</span> })}
             </td>
-            <td>
-                {if used_by.is_empty() {
-                    view! { <span class="faint">"—"</span> }.into_any()
-                } else {
-                    used_by.into_iter().map(|c| view! { <span class="chip tone-violet"><Icon name="box" size=12/><span>{c}</span></span> }).collect_view().into_any()
-                }}
-            </td>
             <td class="right"><span class="row-actions">
+                <button class="btn icon-only sm" class:ghost=move || !filtered.get() class:primary=move || filtered.get()
+                    title=format!("Filter containers by this identity ({assigned} assigned)") aria-pressed=move || filtered.get().to_string()
+                    on:click=show_assigned><Icon name="filter" size=15/></button>
                 <button class="btn ghost icon-only sm" title="Copy client ID" on:click=move |_| {
                     api::copy_text(&client_id);
                     store.toast(ToastKind::Info, "Client ID copied");
@@ -161,8 +193,8 @@ fn container_row(store: Store, container: IdentityContainer, identities: &[Ident
     }
 }
 
-fn body(store: Store, status: IdentitiesStatus) -> impl IntoView {
-    let identities = if status.identities.is_empty() {
+fn identities_card(store: Store, identities: Vec<Identity>, containers: &[IdentityContainer], filter: Filter) -> impl IntoView {
+    let table = if identities.is_empty() {
         view! {
             <div class="card-body">
                 {empty_state("key", "No identities yet", "Add a service principal, then assign it to a running container as its system-assigned managed identity.")}
@@ -170,26 +202,86 @@ fn body(store: Store, status: IdentitiesStatus) -> impl IntoView {
         }
         .into_any()
     } else {
-        let rows = status
-            .identities
-            .iter()
+        let rows = identities
+            .into_iter()
             .map(|i| {
-                let used_by = status.containers.iter().filter(|c| c.identity.as_deref() == Some(i.id.as_str())).map(|c| c.name.clone()).collect();
-                identity_row(store, i.clone(), used_by)
+                let assigned = containers.iter().filter(|c| c.identity.as_ref() == Some(&i.id)).count();
+                identity_row(store, i, assigned, filter)
             })
             .collect_view();
         view! {
             <table class="table">
-                <thead><tr><th>"Identity"</th><th>"Application (client) ID"</th><th>"Client secret"</th><th>"Assigned to"</th><th class="right">"Actions"</th></tr></thead>
+                <thead><tr><th>"Identity"</th><th>"Application (client) ID"</th><th>"Client secret"</th><th class="right">"Actions"</th></tr></thead>
                 <tbody>{rows}</tbody>
             </table>
         }
         .into_any()
     };
-    let containers = if status.containers.is_empty() {
-        view! { <div class="card-body">{empty_state("box", "No running containers", "Start a container to give it an identity.")}</div> }.into_any()
-    } else {
-        let rows = status.containers.iter().map(|c| container_row(store, c.clone(), &status.identities)).collect_view();
+    view! {
+        <section class="card flush ident-card">
+            <div class="card-head"><h3>"Service principals"</h3><span class="hint">"Secrets are valid for 30 days and renewed 5 days before they expire."</span></div>
+            {table}
+        </section>
+    }
+}
+
+/// The name and application ID filters in a card head; `what` names the filtered rows.
+fn filter_controls(identities: Memo<Vec<Identity>>, filter: Filter, what: &'static str) -> impl IntoView {
+    let options = move || {
+        let mut seen = std::collections::BTreeMap::new();
+        identities.with(|l| l.iter().for_each(|i| seen.entry(i.client_id.clone()).or_insert_with(Vec::new).push(i.name.clone())));
+        seen.into_iter()
+            .map(|(client_id, names)| {
+                let label = format!("{client_id} ({})", names.join(", "));
+                let value = client_id.clone();
+                view! { <option value=value selected=move || filter.app.get() == client_id>{label}</option> }
+            })
+            .collect_view()
+    };
+    // A removed identity must not keep filtering by an application that is no longer listed.
+    Effect::new(move |_| {
+        let app = filter.app.get();
+        if !app.is_empty() && !identities.with(|l| l.iter().any(|i| i.client_id == app)) {
+            filter.app.set(String::new());
+        }
+    });
+    view! {
+        <div class="ident-filters">
+            <div class="input-wrap">
+                <Icon name="search" size=16/>
+                <input class="input" placeholder="Filter by name…" aria-label=format!("Filter {what} by container name")
+                    prop:value=move || filter.name.get() on:input=move |ev| filter.name.set(event_target_value(&ev))/>
+            </div>
+            <select class="input ident-app" aria-label=format!("Filter {what} by application ID") on:change=move |ev| filter.app.set(event_target_value(&ev))>
+                <option value="" selected=move || filter.app.with(String::is_empty)>"All application IDs"</option>
+                {options}
+            </select>
+        </div>
+    }
+}
+
+fn no_match(filter: Filter, title: &'static str, text: &'static str) -> impl IntoView {
+    view! {
+        <div class="card-body">
+            {empty_state("search", title, text)}
+            <div class="ident-clear"><button class="btn" on:click=move |_| filter.clear()>"Clear filter"</button></div>
+        </div>
+    }
+}
+
+/// The head stays in place while the rows change, so typing a filter keeps the focus.
+fn containers_card(store: Store, identities: Memo<Vec<Identity>>, containers: Memo<Vec<IdentityContainer>>, filter: Filter) -> impl IntoView {
+    let table = move || {
+        let identities = identities.get();
+        let all = containers.get();
+        if all.is_empty() {
+            return view! { <div class="card-body">{empty_state("box", "No running containers", "Start a container to give it an identity.")}</div> }.into_any();
+        }
+        let shown: Vec<_> = all.into_iter().filter(|c| filter.matches(&c.name, &identities, |i| c.identity.as_ref() == Some(&i.id))).collect();
+        if shown.is_empty() {
+            return no_match(filter, "No containers match", "No running container matches the filter.").into_any();
+        }
+        let rows = shown.into_iter().map(|c| container_row(store, c, &identities)).collect_view();
         view! {
             <table class="table">
                 <thead><tr><th>"Container"</th><th>"Private IP"</th><th>"System-assigned identity"</th></tr></thead>
@@ -198,47 +290,68 @@ fn body(store: Store, status: IdentitiesStatus) -> impl IntoView {
         }
         .into_any()
     };
-    let requests = (!status.requests.is_empty()).then(|| {
-        view! {
-            <section class="card flush ident-card">
-                <div class="card-head"><h3>"Recent token requests"</h3></div>
-                <table class="table compact">
-                    <thead><tr><th>"When"</th><th>"Container"</th><th>"Identity"</th><th>"Resource"</th><th>"Result"</th></tr></thead>
-                    <tbody>
-                        {status.requests.iter().take(20).map(|r| view! {
-                            <tr class="row">
-                                <td class="muted">{fmt::ago_unix(r.time)}</td>
-                                <td>{r.container.clone()}</td>
-                                <td class="muted">{if r.identity.is_empty() { "—".to_string() } else { r.identity.clone() }}</td>
-                                <td class="mono ident-id" title=r.resource.clone()>{resource_label(&r.resource)}</td>
-                                <td title=r.detail.clone()>
-                                    <span class=if r.status == 200 { "badge ok" } else { "badge warn" }>{r.status}</span>
-                                    <span class="muted ident-detail">{r.detail.clone()}</span>
-                                </td>
-                            </tr>
-                        }).collect_view()}
-                    </tbody>
-                </table>
-            </section>
-        }
-    });
     view! {
-        {endpoint_card(&status)}
-        <section class="card flush ident-card">
-            <div class="card-head"><h3>"Service principals"</h3><span class="hint">"Secrets are valid for 30 days and renewed 5 days before they expire."</span></div>
-            {identities}
+        <section class="card flush ident-card" node_ref=filter.table>
+            <div class="card-head">
+                <h3>"Containers"</h3>
+                <span class="hint">"The endpoint recognizes a container by its private IP address."</span>
+                {filter_controls(identities, filter, "containers")}
+            </div>
+            {table}
         </section>
+    }
+}
+
+fn requests_card(identities: Memo<Vec<Identity>>, requests: Memo<Vec<TokenRequestEntry>>, filter: Filter) -> impl IntoView {
+    let table = move || {
+        let identities = identities.get();
+        let shown: Vec<_> = requests.get().into_iter().filter(|r| filter.matches(&r.container, &identities, |i| i.name == r.identity)).take(20).collect();
+        if shown.is_empty() {
+            return no_match(filter, "No requests match", "No recent token request matches the filter.").into_any();
+        }
+        view! {
+            <table class="table compact">
+                <thead><tr><th>"When"</th><th>"Container"</th><th>"Identity"</th><th>"Resource"</th><th>"Result"</th></tr></thead>
+                <tbody>
+                    {shown.into_iter().map(|r| view! {
+                        <tr class="row">
+                            <td class="muted">{fmt::ago_unix(r.time)}</td>
+                            <td>{r.container.clone()}</td>
+                            <td class="muted">{if r.identity.is_empty() { "—".to_string() } else { r.identity.clone() }}</td>
+                            <td class="mono ident-id" title=r.resource.clone()>{resource_label(&r.resource)}</td>
+                            <td title=r.detail.clone()>
+                                <span class=if r.status == 200 { "badge ok" } else { "badge warn" }>{r.status}</span>
+                                <span class="muted ident-detail">{r.detail.clone()}</span>
+                            </td>
+                        </tr>
+                    }).collect_view()}
+                </tbody>
+            </table>
+        }
+        .into_any()
+    };
+    view! {
         <section class="card flush ident-card">
-            <div class="card-head"><h3>"Containers"</h3><span class="hint">"The endpoint recognizes a container by its private IP address."</span></div>
-            {containers}
+            <div class="card-head">
+                <h3>"Recent token requests"</h3>
+                {filter_controls(identities, filter, "token requests")}
+            </div>
+            {table}
         </section>
-        {requests}
     }
 }
 
 #[component]
 pub fn Identities() -> impl IntoView {
     let store = expect_context::<Store>();
+    let filter = Filter { name: RwSignal::new(String::new()), app: RwSignal::new(String::new()), table: NodeRef::new() };
+    let loaded = Memo::new(move |_| store.identities.with(Option::is_some));
+    let identities = Memo::new(move |_| store.identities.with(|s| s.as_ref().map(|s| s.identities.clone()).unwrap_or_default()));
+    let containers = Memo::new(move |_| store.identities.with(|s| s.as_ref().map(|s| s.containers.clone()).unwrap_or_default()));
+    let endpoint = Memo::new(move |_| store.identities.with(|s| s.as_ref().map(|s| s.endpoint.clone()).unwrap_or_default()));
+    let requests = Memo::new(move |_| store.identities.with(|s| s.as_ref().map(|s| s.requests.clone()).unwrap_or_default()));
+    let has_requests = Memo::new(move |_| requests.with(|r| !r.is_empty()));
+    let request_filter = Filter { name: RwSignal::new(String::new()), app: RwSignal::new(String::new()), table: NodeRef::new() };
     view! {
         <div class="page">
             {page_head(
@@ -251,9 +364,15 @@ pub fn Identities() -> impl IntoView {
                     <button class="btn primary" on:click=move |_| store.identity_add.set(true)><Icon name="plus" size=15/>"Add identity"</button>
                 },
             )}
-            {move || match store.identities.get() {
-                Some(status) => body(store, status).into_any(),
-                None => skeleton_rows(4).into_any(),
+            {move || if loaded.get() {
+                view! {
+                    {move || endpoint_card(&endpoint.get())}
+                    {move || containers.with(|c| identities_card(store, identities.get(), c, filter))}
+                    {containers_card(store, identities, containers, filter)}
+                    {move || has_requests.get().then(|| requests_card(identities, requests, request_filter))}
+                }.into_any()
+            } else {
+                skeleton_rows(4).into_any()
             }}
         </div>
     }

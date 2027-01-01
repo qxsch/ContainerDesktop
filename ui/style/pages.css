@@ -453,6 +453,10 @@ button.card:hover {
 .ident-problem { margin-top: 4px; }
 .ident-detail { margin-left: 8px; }
 .ident-select { min-width: 220px; }
+.ident-filters { display: flex; gap: 8px; margin-left: auto; }
+.ident-card .ident-filters .ident-app { width: 300px; }
+.ident-card > .card-head .hint { min-width: 0; }
+.ident-clear { display: flex; justify-content: center; margin-top: 10px; }
 .ident-search { display: flex; gap: 8px; }
 .ident-search .input { flex: 1; }
 .ident-apps { height: auto; margin-top: 8px; }
