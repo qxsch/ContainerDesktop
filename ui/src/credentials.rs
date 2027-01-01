@@ -12,12 +12,16 @@ use cdsbx_spec::pathpat::Pattern;
 use cdsbx_spec::scope::{check_host, uncovered, Scope, METHODS};
 use leptos::prelude::{Set, WithUntracked};
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 
 thread_local! {
     /// The names the host last offered, as the editors read them.
     static OFFERED: RefCell<Vec<CredentialSuggestion>> = const { RefCell::new(Vec::new()) };
     /// The providers of the host, as the editor of `credentials.yaml` offers them.
     static PROVIDERS: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
+    /// Where each credential of the host may be sent, as the checks of a policy read it. A credential that the host
+    /// does not know is not here, and one that names no scopes has an empty list: it may be sent anywhere.
+    static SCOPES: RefCell<BTreeMap<String, Vec<Scope>>> = const { RefCell::new(BTreeMap::new()) };
 }
 
 /// Asks the host. The answer never holds a secret.
@@ -34,6 +38,35 @@ pub fn keep(list: Vec<CredentialSuggestion>) {
 pub fn keep_providers(providers: &[ProviderItem]) {
     let list = providers.iter().map(|p| (p.name.clone(), p.description.clone())).collect();
     PROVIDERS.with_borrow_mut(|kept| *kept = list);
+}
+
+/// Keeps where each credential may be sent, for the checks of a policy: what a call or a rule sends with a credential
+/// must stay inside it. Nothing is kept while `credentials.yaml` cannot be used, because nothing can be checked then.
+pub fn keep_scopes(list: &Credentials) {
+    let scopes = match list.broken {
+        Some(_) => BTreeMap::new(),
+        None => list
+            .credentials
+            .iter()
+            .map(|c| (c.name.clone(), c.scopes.iter().filter_map(|s| Scope::parse(s).ok()).collect()))
+            .collect(),
+    };
+    SCOPES.with_borrow_mut(|kept| *kept = scopes);
+}
+
+/// Where the credential `name` may be sent; `None` when the host does not know it.
+pub fn scopes_of(name: &str) -> Option<Vec<Scope>> {
+    SCOPES.with_borrow(|kept| kept.get(name).cloned())
+}
+
+/// What is said when a request goes beyond what the credential allows, or `None` when `want` stays inside `allowed`.
+pub fn refusal(name: &str, allowed: &[Scope], want: &Scope) -> Option<String> {
+    uncovered(allowed, want).map(|refused| {
+        format!(
+            "Credential {name} does not allow {}, so the host refuses these requests. Narrow the address to what the credential allows, or widen the scopes of the credential.",
+            refused.text()
+        )
+    })
 }
 
 /// The providers of the host, with what each one is.
@@ -57,13 +90,20 @@ pub fn suggest(store: Store, profile: Option<String>) {
     });
 }
 
+/// Keeps what the host offers where the checks and the editors read it: the scopes, the providers and the list itself,
+/// for the page and for the hints of the editors.
+pub fn keep_list(store: Store, reply: &Credentials) {
+    keep_providers(&reply.providers);
+    keep_scopes(reply);
+    if store.credentials.with_untracked(|old| old.as_ref() != Some(reply)) {
+        store.credentials.set(Some(reply.clone()));
+    }
+}
+
 /// Asks for what the host offers and keeps it, for the page and for the hints of the editors.
 pub async fn load(store: Store) -> Result<Credentials, String> {
     let reply = ask(CredentialAction::List).await?;
-    keep_providers(&reply.providers);
-    if store.credentials.with_untracked(|old| old.as_ref() != Some(&reply)) {
-        store.credentials.set(Some(reply.clone()));
-    }
+    keep_list(store, &reply);
     Ok(reply)
 }
 
@@ -136,9 +176,9 @@ pub struct Note {
     pub text: String,
 }
 
-/// What the host's list says about the credential `name` for rules that want to send `wants`: not defined, no secret
-/// yet, or not allowing the request.
-pub fn check(name: &str, wants: &[Scope], list: &Credentials) -> Vec<Note> {
+/// What the host's list says about the credential `name`: not defined, or no secret yet. Where it may be sent is not a
+/// note: what goes beyond it is an error of the call or the rule (see [`refusal`]).
+pub fn check(name: &str, list: &Credentials) -> Vec<Note> {
     let name = name.trim();
     if name.is_empty() {
         return Vec::new();
@@ -157,30 +197,25 @@ pub fn check(name: &str, wants: &[Scope], list: &Credentials) -> Vec<Note> {
         let why = plain(item.note.as_deref().unwrap_or("it is not ready"));
         notes.push(Note { warning: true, text: format!("Credential {name}: {why}") });
     }
-    let allowed: Vec<Scope> = item.scopes.iter().filter_map(|s| Scope::parse(s).ok()).collect();
-    for want in wants {
-        if let Some(refused) = uncovered(&allowed, want) {
-            notes.push(Note {
-                warning: true,
-                text: format!("Credential {name} does not allow {}, so the host refuses these requests.", refused.text()),
-            });
-        }
-    }
     notes
 }
 
-/// What a call asks of its credential: its methods on its host and path. Nothing while the address is not one yet.
+/// What a call asks of its credential: the methods of each address on its host and path. An address that is not one yet
+/// asks nothing.
 pub fn wants_of(call: &Call) -> Vec<Scope> {
-    let Ok(path) = Pattern::parse(call.path()) else { return Vec::new() };
-    if call.host().is_empty() {
-        return Vec::new();
-    }
-    vec![Scope { methods: call.methods().into_iter().map(String::from).collect(), host: call.host().to_owned(), path }]
+    call.addresses
+        .iter()
+        .filter_map(|address| {
+            let path = Pattern::parse(address.path()).ok()?;
+            let methods: Vec<String> = address.methods().into_iter().map(String::from).collect();
+            (!address.host().is_empty() && !methods.is_empty()).then(|| Scope { methods, host: address.host().to_owned(), path })
+        })
+        .collect()
 }
 
 /// What the list says about the credential of a call.
 pub fn call_notes(call: &Call, list: &Credentials) -> Vec<Note> {
-    check(&call.credential, &wants_of(call), list)
+    check(&call.credential, list)
 }
 
 /// What an inspected rule sends with its credential: its methods on its hosts and paths. A host that is a `$set`, or not
@@ -211,7 +246,7 @@ pub fn wants_of_rule(rule: &Rule) -> Vec<Scope> {
 
 /// What the list says about the credential that a rule adds.
 pub fn rule_notes(rule: &Rule, list: &Credentials) -> Vec<Note> {
-    check(&rule.inject, &wants_of_rule(rule), list)
+    check(&rule.inject, list)
 }
 
 /// A path that the pattern lets through, as a hint of what to type: `*` becomes `name` and `**` becomes `a/b`.
@@ -224,7 +259,7 @@ pub fn example_of(pattern: &str) -> String {
 }
 
 /// Whether the call lets a request through, written as `METHOD https://host/path?query` (`GET` when the method is left
-/// out), or the first reason it does not.
+/// out), or the first reason it does not. One of its addresses has to allow the method and the path.
 pub fn tries(call: &Call, request: &str) -> Result<(), String> {
     let request = request.trim();
     let (method, url) = match request.split_once(char::is_whitespace) {
@@ -234,7 +269,7 @@ pub fn tries(call: &Call, request: &str) -> Result<(), String> {
     let rest = url.strip_prefix("https://").ok_or("write the request as METHOD https://host/path")?;
     let (host, target) = rest.find(['/', '?']).map_or((rest, "/"), |at| (&rest[..at], &rest[at..]));
     let target = if target.starts_with('?') { format!("/{target}") } else { target.to_owned() };
-    let methods = call.methods();
+    let methods: Vec<&str> = METHODS.into_iter().filter(|m| call.addresses.iter().any(|a| a.methods().contains(m))).collect();
     if methods.is_empty() {
         return Err("choose the methods of the call first".into());
     }
@@ -244,10 +279,24 @@ pub fn tries(call: &Call, request: &str) -> Result<(), String> {
     if !host.eq_ignore_ascii_case(call.host()) {
         return Err(format!("the call is for {}, not {host}", call.host()));
     }
-    let pattern = Pattern::parse(call.path()).map_err(|e| format!("the path of the call is not valid yet: {e}"))?;
     let path = cdsbx_spec::pathpat::canonical(&target).ok_or("the host refuses this path: it is ambiguous or not absolute")?;
-    if !pattern.matches(&path) {
-        return Err(format!("{path} does not match {pattern}"));
+    // The addresses that allow the method, and whether the path is one of theirs.
+    let (mut patterns, mut unreadable, mut found) = (Vec::new(), None, false);
+    for address in call.addresses.iter().filter(|a| a.methods().contains(&method.as_str())) {
+        match Pattern::parse(address.path()) {
+            Ok(pattern) if pattern.matches(&path) => {
+                found = true;
+                break;
+            }
+            Ok(pattern) => patterns.push(pattern.to_string()),
+            Err(e) => unreadable = Some(e),
+        }
+    }
+    if !found {
+        return Err(match (patterns.is_empty(), unreadable) {
+            (true, Some(e)) => format!("the path of the call is not valid yet: {e}"),
+            _ => format!("{path} does not match {}", patterns.join(" or ")),
+        });
     }
     let query = target.split_once('?').map_or("", |(_, q)| q);
     for name in query.split('&').filter(|pair| !pair.is_empty()).map(|pair| pair.split('=').next().unwrap_or_default()) {
@@ -450,9 +499,19 @@ pub fn starts(scopes: &[String]) -> Vec<(String, String)> {
     found
 }
 
+/// The same for the credential `name` of the host's list: nothing while the list is not known or cannot be used, or when
+/// no credential has that name.
+pub fn starts_of(list: Option<&Credentials>, name: &str) -> Vec<(String, String)> {
+    list.filter(|list| list.broken.is_none())
+        .and_then(|list| list.credentials.iter().find(|c| c.name == name.trim()))
+        .map(|c| starts(&c.scopes))
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::recipe::policy::Address;
     use cd_models::sandbox::CredentialItem;
 
     fn item(name: &str, state: &str, scopes: &[&str], note: Option<&str>) -> CredentialItem {
@@ -468,8 +527,7 @@ mod tests {
 
     fn call(method: &str, url: &str, credential: &str) -> Call {
         let mut call = Call::new();
-        call.method = method.into();
-        call.url = url.into();
+        call.addresses = vec![Address { method: method.into(), url: url.into() }];
         call.credential = credential.into();
         call
     }
@@ -529,9 +587,41 @@ mod tests {
         assert_eq!(tries(&call("", "https://a.org/x", ""), "GET https://a.org/x"), Err("choose the methods of the call first".into()));
         assert_eq!(example_of("/repos/*/*/issues/**"), "/repos/name/name/issues/a/b");
         assert_eq!((example_of("/"), example_of("/**")), ("/".to_owned(), "/a/b".to_owned()));
-        assert_eq!(tries(&issues, &format!("GET https://api.github.com{}", example_of(issues.path()))), Ok(()), "the hint passes");
+        assert_eq!(tries(&issues, &format!("GET https://api.github.com{}", example_of(issues.addresses[0].path()))), Ok(()), "the hint passes");
         let exact = call("GET", "https://a.org/v1/models", "");
         assert_eq!(tries(&exact, "GET https://a.org"), Err("/ does not match /v1/models".into()), "a host alone asks for /");
+    }
+
+    #[test]
+    fn a_call_with_several_addresses_lets_a_request_through_when_one_of_them_does() {
+        let mut several = call("GET", "https://api.github.com/user", "github");
+        several.addresses.push(Address { method: "GET|POST".into(), url: "https://api.github.com/repos/*/issues/**".into() });
+        several.addresses.push(Address { method: "DELETE".into(), url: "https://api.github.com/repos/*/*/git/refs/**".into() });
+        for ok in [
+            "GET https://api.github.com/user",
+            "POST https://api.github.com/repos/acme/issues/7/comments",
+            "DELETE https://api.github.com/repos/acme/app/git/refs/heads/x",
+        ] {
+            assert_eq!(tries(&several, ok), Ok(()), "{ok}");
+        }
+        for (request, why) in [
+            ("PUT https://api.github.com/user", "PUT is not one of the methods of this call: GET, POST, DELETE"),
+            ("POST https://api.github.com/user", "/user does not match /repos/*/issues/**"),
+            ("GET https://api.github.com/repos", "/repos does not match /user or /repos/*/issues/**"),
+            ("DELETE https://api.github.com/user", "/user does not match /repos/*/*/git/refs/**"),
+            ("GET https://uploads.github.com/user", "the call is for api.github.com, not uploads.github.com"),
+        ] {
+            assert_eq!(tries(&several, request), Err(why.to_owned()), "{request}");
+        }
+        several.query = vec!["page".into()];
+        assert_eq!(tries(&several, "GET https://api.github.com/user?page=2"), Ok(()), "the query belongs to the whole call");
+        assert_eq!(
+            wants_of(&several).iter().map(Scope::text).collect::<Vec<_>>(),
+            ["GET https://api.github.com/user", "GET|POST https://api.github.com/repos/*/issues/**", "DELETE https://api.github.com/repos/*/*/git/refs/**"],
+            "each address asks for its own scope",
+        );
+        several.addresses.push(Address { method: String::new(), url: "https://api.github.com/x".into() });
+        assert_eq!(wants_of(&several).len(), 3, "an address with no methods yet asks for nothing");
     }
 
     #[test]
@@ -548,10 +638,19 @@ mod tests {
         let model = rule("{action: allow, protocol: https, domains: [api.example.org, '*.example.net'], inspect: true, methods: [POST, GET], paths: ['/v1/**'], inject: {credential: reader}}");
         assert_eq!(model.inject, "reader");
         assert_eq!(wants(&model), ["GET|POST https://api.example.org/v1/**", "GET|POST https://*.example.net/v1/**"]);
-        let notes = rule_notes(&model, &list);
-        assert_eq!(notes.len(), 2, "{notes:?}");
-        assert!(notes[0].text.contains("does not allow POST https://api.example.org/v1/**"), "{notes:?}");
-        assert!(notes[1].text.contains("GET|POST https://*.example.net/v1/**"), "{notes:?}");
+        assert!(rule_notes(&model, &list).is_empty(), "where it may be sent is an error of the rule, not a note");
+        keep_scopes(&list);
+        let mut policy = crate::recipe::policy::Policy::default();
+        policy.rules = vec![model.clone()];
+        let found: Vec<_> = policy
+            .issues(crate::recipe::policy::Mode::Hybrid, &[])
+            .into_iter()
+            .filter(|i| i.rule == Some(0) && i.text.starts_with("Credential reader does not allow"))
+            .collect();
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found.iter().all(|i| !i.warning), "the host refuses these requests, so it blocks the save: {found:?}");
+        assert!(found[0].text.contains("does not allow POST https://api.example.org/v1/**"), "{found:?}");
+        assert!(found[1].text.contains("GET|POST https://*.example.net/v1/**"), "{found:?}");
         let open = rule("{allow: 'https://api.example.org', inspect: true, inject: {credential: reader}}");
         assert_eq!(wants(&open), ["https://api.example.org/**"], "no methods and no paths ask for everything");
         let sets = rule("{action: allow, protocol: https, domains: ['$corp'], inspect: true, inject: {credential: reader}}");
@@ -559,6 +658,7 @@ mod tests {
         let head = rule("{action: allow, protocol: https, domains: [api.example.org], inspect: true, methods: [HEAD], inject: {credential: reader}}");
         assert_eq!(wants(&head), Vec::<String>::new(), "a method that no credential covers asks nothing of it");
         assert!(rule_notes(&rule("{allow: 'https://api.example.org', inspect: true}"), &list).is_empty(), "no credential, nothing to say");
+        keep_scopes(&Credentials::default());
     }
 
     #[test]
@@ -590,15 +690,77 @@ mod tests {
         assert!(call_notes(&call("GET", "https://api.example.org/anything", ""), &list).is_empty(), "no credential, nothing to say");
         let unknown = call_notes(&call("GET", "https://api.example.org/x", "nope"), &list);
         assert!(unknown[0].text.starts_with("No credential is named nope"), "{unknown:?}");
-        let narrow = call_notes(&call("GET|POST", "https://api.example.org/v1/run", "reader"), &list);
-        assert_eq!(narrow.len(), 1, "{narrow:?}");
-        assert_eq!(narrow[0].text, "Credential reader does not allow POST https://api.example.org/v1/run, so the host refuses these requests.");
-        let elsewhere = call_notes(&call("GET", "https://api.example.org/v2/run", "reader"), &list);
-        assert!(elsewhere[0].text.contains("GET https://api.example.org/v2/run"), "{elsewhere:?}");
+        assert!(
+            call_notes(&call("GET|POST", "https://api.example.org/v1/run", "reader"), &list).is_empty(),
+            "where it may be sent is an error of the call, not a note"
+        );
         let empty = call_notes(&call("GET", "https://api.example.org/x", "empty"), &list);
         assert_eq!(empty[0].text, "Credential empty: store it with cdsbx credential set empty");
         let broken = Credentials { broken: Some("line 3".into()), ..Credentials::default() };
         assert!(call_notes(&call("GET", "https://api.example.org/x", "github"), &broken)[0].text.contains("line 3"));
+    }
+
+    #[test]
+    fn what_a_credential_allows_is_kept_for_the_checks_and_what_goes_beyond_it_is_refused_in_words() {
+        let list = Credentials {
+            credentials: vec![
+                item("reader", "ready", &["GET https://api.example.org/v1/**"], None),
+                item("anywhere", "ready", &[], None),
+                item("odd", "ready", &["not a scope"], None),
+            ],
+            ..Credentials::default()
+        };
+        keep_scopes(&list);
+        assert_eq!(scopes_of("reader").map(|s| s.iter().map(Scope::text).collect::<Vec<_>>()), Some(vec!["GET https://api.example.org/v1/**".to_owned()]));
+        assert_eq!(scopes_of("anywhere"), Some(Vec::new()), "a credential without scopes is known, and allows everything");
+        assert_eq!(scopes_of("odd"), Some(Vec::new()), "what cannot be read is the host's to report");
+        assert_eq!(scopes_of("nope"), None, "a credential that the host does not know has nothing to check against");
+        let reader = scopes_of("reader").unwrap();
+        let want = Scope::parse("GET|POST https://api.example.org/v1/run").unwrap();
+        assert_eq!(
+            refusal("reader", &reader, &want).as_deref(),
+            Some("Credential reader does not allow POST https://api.example.org/v1/run, so the host refuses these requests. Narrow the address to what the credential allows, or widen the scopes of the credential.")
+        );
+        assert_eq!(refusal("reader", &reader, &Scope::parse("GET https://api.example.org/v1/x").unwrap()), None);
+        assert_eq!(refusal("anywhere", &[], &want), None, "no scopes allow any address and any method");
+        keep_scopes(&Credentials { broken: Some("line 3".into()), credentials: list.credentials.clone(), ..Credentials::default() });
+        assert_eq!(scopes_of("reader"), None, "nothing is checked while credentials.yaml cannot be used");
+    }
+
+    #[test]
+    fn an_address_beyond_the_scopes_of_its_credential_is_an_error_of_its_row() {
+        let text = "network:\n  mode: rules\n  rules:\n    - call:\n        - GET https://api.example.org/v1/a\n        - POST https://api.example.org/v1/b\n        - DELETE https://api.example.org/v1/c\n      as: READER\n      credential: reader\n";
+        let recipe = crate::recipe::Recipe::parse(text).unwrap();
+        let rows = |recipe: &crate::recipe::Recipe| {
+            let issues = recipe.policy.issues(crate::recipe::policy::Mode::Hybrid, &[]);
+            issues.into_iter().filter(|i| i.call == Some(0)).map(|i| (i.row, i.warning)).collect::<Vec<_>>()
+        };
+        assert_eq!(rows(&recipe), Vec::new(), "nothing is known about the credential yet, so nothing is checked");
+        assert!(recipe.check().is_ok());
+
+        let list = Credentials { credentials: vec![item("reader", "ready", &["GET https://api.example.org/v1/**"], None)], ..Credentials::default() };
+        keep_scopes(&list);
+        assert_eq!(rows(&recipe), [(Some(1), false), (Some(2), false)], "the rows beyond the scopes are flagged, and block the save");
+        let refused = recipe.check().unwrap_err();
+        assert!(refused.contains("Credential reader does not allow POST https://api.example.org/v1/b"), "{refused}");
+
+        keep_scopes(&Credentials { credentials: vec![item("reader", "ready", &[], None)], ..Credentials::default() });
+        assert!(recipe.check().is_ok(), "a credential without scopes allows every address");
+        keep_scopes(&Credentials::default());
+    }
+
+    #[test]
+    fn where_a_credential_may_be_sent_is_offered_from_the_list_of_the_host() {
+        let list = Credentials {
+            credentials: vec![item("reader", "ready", &["GET https://api.example.org/v1/**", "https://*.example.org/**"], None), item("anywhere", "ready", &[], None)],
+            ..Credentials::default()
+        };
+        assert_eq!(starts_of(Some(&list), " reader "), [("GET".to_owned(), "https://api.example.org/v1/**".to_owned())]);
+        assert!(starts_of(Some(&list), "anywhere").is_empty(), "no scopes name no address to begin with");
+        assert!(starts_of(Some(&list), "nope").is_empty());
+        assert!(starts_of(None, "reader").is_empty(), "the list is not known yet");
+        let broken = Credentials { broken: Some("line 3".into()), ..list };
+        assert!(starts_of(Some(&broken), "reader").is_empty(), "nothing is offered while credentials.yaml cannot be used");
     }
 
     fn defined(name: &str, description: &str, scopes: &[&str], state: &str) -> CredentialItem {

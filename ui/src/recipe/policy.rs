@@ -178,6 +178,8 @@ pub struct Issue {
     pub rule: Option<usize>,
     /// The call (its index among the calls) that the issue is about.
     pub call: Option<usize>,
+    /// The address of that call (its index among the addresses) that the issue is about; `None` for the call as a whole.
+    pub row: Option<usize>,
     pub text: String,
     pub warning: bool,
 }
@@ -210,13 +212,21 @@ pub struct Rule {
     original: Mapping,
 }
 
-/// A request that the sandbox may make with a credential it never sees: `call: POST https://api.example.org/v1/**`.
+/// One address of a call: some methods on an exact host, at a path.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Call {
+pub struct Address {
     /// One or more of the methods, joined by `|`: `GET|POST`.
     pub method: String,
     /// `https://host/path`. The path may use `*` for one segment and `**` for the rest.
     pub url: String,
+}
+
+/// Requests that the sandbox may make with a credential it never sees: `call: POST https://api.example.org/v1/**`, or a
+/// list of such addresses on one host.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Call {
+    /// The addresses, all on one host.
+    pub addresses: Vec<Address>,
     /// The sandbox gets the address of the call as `CDSBX_NAME_BASE`.
     pub name: String,
     /// The credential that the host adds to the request. Empty sends the request as it is.
@@ -776,7 +786,16 @@ impl Rule {
                 found.push((true, format!("The sandbox stops at {expires}: native grants cannot expire while it runs")));
             }
         }
-        out.extend(found.into_iter().map(|(warning, text)| Issue { rule: Some(i), call: None, text, warning }));
+        // What the credential that the rule adds does not allow: the host refuses these requests, and so does a start.
+        let credential = self.inject.trim();
+        if let Some(allowed) = crate::credentials::scopes_of(credential) {
+            for want in crate::credentials::wants_of_rule(self) {
+                if let Some(text) = crate::credentials::refusal(credential, &allowed, &want) {
+                    found.push((false, text));
+                }
+            }
+        }
+        out.extend(found.into_iter().map(|(warning, text)| Issue { rule: Some(i), call: None, row: None, text, warning }));
     }
 
     /// A broad public destination that this native grant opens on web ports.
@@ -800,91 +819,62 @@ fn covers(ports: &str, port: u32) -> bool {
     }
 }
 
-impl Call {
-    /// A call with a method already chosen, for a new card.
+impl Address {
+    /// A row with a method already chosen, for a new address.
     pub fn new() -> Self {
-        Call { method: "POST".into(), url: "https://".into(), ..Call::default() }
+        Address { method: "POST".into(), url: "https://".into() }
     }
 
-    /// Nothing has been written into the card since it was added.
-    pub fn untouched(&self) -> bool {
-        *self == Call::new()
+    /// Begins from one scope of a credential: the methods that it names, or `GET` when it allows every method, so that
+    /// a call starts with reading and the other methods are added on purpose.
+    pub fn from_scope(methods: &str, address: &str) -> Self {
+        Address { method: if methods.is_empty() { "GET" } else { methods }.to_owned(), url: address.to_owned() }
     }
 
-    /// The name that the sandbox's variable gets after a credential: `model-api` is `MODEL_API`, so the sandbox gets
-    /// `CDSBX_MODEL_API_BASE`. `None` when that would not be a name.
-    pub fn name_after(credential: &str) -> Option<String> {
-        let name: String = credential.trim().chars().map(|c| if c == '-' { '_' } else { c.to_ascii_uppercase() }).collect();
-        let valid = (1..=48).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
-        valid.then_some(name)
-    }
-
-    /// Takes a credential, or none with an empty name. A call that has no name yet is named after it, because the
-    /// sandbox needs one.
-    pub fn use_credential(&mut self, credential: &str) {
-        self.credential = credential.trim().to_owned();
-        if self.name.trim().is_empty() {
-            if let Some(name) = Call::name_after(credential) {
-                self.name = name;
-            }
-        }
-    }
-
-    /// Begins from one scope of a credential: its address, and its methods when it names any. A scope that allows every
-    /// method leaves the methods of the call as they are.
-    pub fn start_from(&mut self, methods: &str, address: &str) {
-        if !methods.is_empty() {
-            self.method = methods.to_owned();
-        }
-        self.url = address.to_owned();
-    }
-
-    fn parse(rule: &Mapping, at: &str) -> Result<Self, String> {
-        let request = text(rule.get("call"), &format!("{at}.call"))?;
+    fn parse(request: &str) -> Self {
         let request = request.trim();
         let (method, url) = request.split_once(char::is_whitespace).map_or(("", request), |(m, u)| (m.trim(), u.trim()));
-        // One parameter may be written without the list.
-        let query = match rule.get("query") {
-            Some(Value::String(word)) => vec![word.clone()],
-            other => list(other, &format!("{at}.query"))?,
-        };
-        Ok(Call {
-            method: method.into(),
-            url: url.into(),
-            name: text(rule.get("as"), &format!("{at}.as"))?,
-            credential: text(rule.get("credential"), &format!("{at}.credential"))?,
-            query,
-            send: pairs(rule.get("send"), &format!("{at}.send"))?,
-            original: rule.clone(),
-        })
+        Address { method: method.into(), url: url.into() }
     }
 
-    fn to_mapping(&self) -> Mapping {
-        let mut map = self.original.clone();
+    /// The address as it is written in YAML: `GET|POST https://host/path`.
+    pub fn text(&self) -> String {
         let method = self.method.trim().to_ascii_uppercase();
-        let request = if method.is_empty() { self.url.trim().to_owned() } else { format!("{method} {}", self.url.trim()) };
-        put(&mut map, "call", Some(request.into()));
-        put(&mut map, "as", some_text(&self.name));
-        put(&mut map, "credential", some_text(&self.credential));
-        put(&mut map, "query", seq(&self.query));
-        put(&mut map, "send", env_value(&self.send));
-        map
+        if method.is_empty() {
+            self.url.trim().to_owned()
+        } else {
+            format!("{method} {}", self.url.trim())
+        }
     }
 
-    /// The call as the engine reads it, or what the engine says is wrong with it, without the path.
-    fn parsed(&self) -> Result<spec::Call, String> {
-        spec::parse_call(&self.to_mapping(), "call").map_err(|d| match d.hint {
-            Some(hint) => format!("{} ({hint})", d.message),
-            None => d.message,
-        })
+    /// Takes what was typed into the address field. Methods typed in front of it, as in YAML, are picked.
+    pub fn type_url(&mut self, typed: &str) {
+        let typed = typed.trim();
+        if let Some((first, rest)) = typed.split_once(char::is_whitespace) {
+            if let Some(named) = Some(first).filter(|f| !f.contains("://")).and_then(|f| cdsbx_spec::scope::parse_methods(f).ok()) {
+                let mut all = self.methods();
+                let added: Vec<&'static str> = CALL_METHODS.into_iter().filter(|m| named.iter().any(|n| n == m) && !all.contains(m)).collect();
+                all.extend(added);
+                all.sort_by_key(|m| CALL_METHODS.iter().position(|known| known == m));
+                self.method = all.join("|");
+                self.url = rest.trim().to_owned();
+                return;
+            }
+        }
+        self.url = typed.to_owned();
     }
 
-    /// The known methods that the call names, in the order of [`CALL_METHODS`].
+    /// No host has been written yet.
+    pub fn blank(&self) -> bool {
+        self.host().is_empty()
+    }
+
+    /// The known methods that the address names, in the order of [`CALL_METHODS`].
     pub fn methods(&self) -> Vec<&'static str> {
         CALL_METHODS.into_iter().filter(|m| self.method.split('|').any(|named| named.trim().eq_ignore_ascii_case(m))).collect()
     }
 
-    /// Names a method that the call does not name yet, or drops one that it does.
+    /// Names a method that the address does not name yet, or drops one that it does.
     pub fn toggle_method(&mut self, method: &str) {
         let mut named = self.methods();
         match named.iter().position(|m| *m == method) {
@@ -910,6 +900,115 @@ impl Call {
         let rest = url.strip_prefix("https://").unwrap_or(url);
         rest.find('/').map_or("/", |at| &rest[at..])
     }
+}
+
+impl Call {
+    /// A call with one address that has a method already chosen, for a new card.
+    pub fn new() -> Self {
+        Call { addresses: vec![Address::new()], ..Call::default() }
+    }
+
+    /// Nothing has been written into the card since it was added.
+    pub fn untouched(&self) -> bool {
+        *self == Call::new()
+    }
+
+    /// No address has a host yet.
+    pub fn blank(&self) -> bool {
+        self.addresses.iter().all(Address::blank)
+    }
+
+    /// The host that the addresses share: the first one that has been written.
+    pub fn host(&self) -> &str {
+        self.addresses.iter().map(Address::host).find(|host| !host.is_empty()).unwrap_or_default()
+    }
+
+    /// Another address, on the host that the call has, because all of its addresses share one.
+    pub fn add_address(&mut self) {
+        if self.addresses.len() >= spec::MAX_ADDRESSES {
+            return;
+        }
+        let mut row = Address::new();
+        if !self.host().is_empty() {
+            row.url = format!("https://{}/", self.host());
+        }
+        self.addresses.push(row);
+    }
+
+    /// The name that the sandbox's variable gets after a credential: `model-api` is `MODEL_API`, so the sandbox gets
+    /// `CDSBX_MODEL_API_BASE`. `None` when that would not be a name.
+    pub fn name_after(credential: &str) -> Option<String> {
+        let name: String = credential.trim().chars().map(|c| if c == '-' { '_' } else { c.to_ascii_uppercase() }).collect();
+        let valid = (1..=48).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+        valid.then_some(name)
+    }
+
+    /// Takes a credential, or none with an empty name. A call that has no name yet is named after it, because the
+    /// sandbox needs one.
+    pub fn use_credential(&mut self, credential: &str) {
+        self.credential = credential.trim().to_owned();
+        if self.name.trim().is_empty() {
+            if let Some(name) = Call::name_after(credential) {
+                self.name = name;
+            }
+        }
+    }
+
+    fn parse(rule: &Mapping, at: &str) -> Result<Self, String> {
+        // One address is text; several are a list of text.
+        let here = format!("{at}.call");
+        let addresses = match rule.get("call") {
+            Some(Value::Sequence(items)) => items
+                .iter()
+                .enumerate()
+                .map(|(i, item)| text(Some(item), &format!("{here}[{i}]")).map(|request| Address::parse(&request)))
+                .collect::<Result<_, _>>()?,
+            other => vec![Address::parse(&text(other, &here)?)],
+        };
+        // One parameter may be written without the list.
+        let query = match rule.get("query") {
+            Some(Value::String(word)) => vec![word.clone()],
+            other => list(other, &format!("{at}.query"))?,
+        };
+        Ok(Call {
+            addresses,
+            name: text(rule.get("as"), &format!("{at}.as"))?,
+            credential: text(rule.get("credential"), &format!("{at}.credential"))?,
+            query,
+            send: pairs(rule.get("send"), &format!("{at}.send"))?,
+            original: rule.clone(),
+        })
+    }
+
+    fn to_mapping(&self) -> Mapping {
+        let mut map = self.original.clone();
+        // A call that was written as a list stays a list; a new one becomes a list when it names several addresses.
+        let listed = self.addresses.len() != 1 || matches!(self.original.get("call"), Some(Value::Sequence(_)));
+        let request = if listed {
+            Value::Sequence(self.addresses.iter().map(|a| a.text().into()).collect())
+        } else {
+            self.addresses[0].text().into()
+        };
+        put(&mut map, "call", Some(request));
+        put(&mut map, "as", some_text(&self.name));
+        put(&mut map, "credential", some_text(&self.credential));
+        put(&mut map, "query", seq(&self.query));
+        put(&mut map, "send", env_value(&self.send));
+        map
+    }
+
+    /// The call as the engine reads it, or what the engine says is wrong with it, and which address it is about.
+    fn parsed(&self) -> Result<spec::Call, (Option<usize>, String)> {
+        spec::parse_call(&self.to_mapping(), "call").map_err(|d| {
+            // A single address is not a list: the engine points at the call, and the only row is the one meant.
+            let row = index_after(&d.path, "call.call[").or_else(|| (d.path == "call.call" && self.addresses.len() == 1).then_some(0));
+            let text = match d.hint {
+                Some(hint) => format!("{} ({hint})", d.message),
+                None => d.message,
+            };
+            (row, text)
+        })
+    }
 
     /// The base address that the sandbox gets, e.g. `CDSBX_MODEL_BASE`.
     pub fn variable(&self) -> String {
@@ -921,30 +1020,78 @@ impl Call {
         format!("CDSBX_{}_URL", self.name.trim())
     }
 
-    /// Whether the sandbox also gets `CDSBX_NAME_URL`: this is the only call of its name, and it names one exact path.
+    /// Whether the sandbox also gets `CDSBX_NAME_URL`: the calls of this name name one address between them, and its
+    /// path is exact.
     pub fn exact(&self, calls: &[Call]) -> bool {
-        let alone = calls.iter().filter(|c| c.name.trim() == self.name.trim()).count() == 1;
-        alone && cdsbx_spec::pathpat::Pattern::parse(self.path()).is_ok_and(|p| p.is_literal())
+        let mut addresses = calls.iter().filter(|c| c.name.trim() == self.name.trim()).flat_map(|c| c.addresses.iter());
+        match (addresses.next(), addresses.next()) {
+            (Some(only), None) => cdsbx_spec::pathpat::Pattern::parse(only.path()).is_ok_and(|p| p.is_literal()),
+            _ => false,
+        }
     }
 
     /// One line in plain language, e.g. "The sandbox may POST https://api.example.org/v1/run through CDSBX_MODEL_BASE".
     pub fn summary(&self) -> String {
-        let methods = self.methods();
-        let method = if methods.is_empty() { "…".to_owned() } else { methods.join(" or ") };
-        let url = if self.url.trim().is_empty() { "…" } else { self.url.trim() };
+        let requests: Vec<String> = self
+            .addresses
+            .iter()
+            .map(|a| {
+                let methods = a.methods();
+                let method = if methods.is_empty() { "…".to_owned() } else { methods.join(" or ") };
+                format!("{method} {}", if a.url.trim().is_empty() { "…" } else { a.url.trim() })
+            })
+            .collect();
+        let requests = match requests.as_slice() {
+            [] => "…".to_owned(),
+            [only] => only.clone(),
+            [all @ .., last] => format!("{} and {last}", all.join(", ")),
+        };
         let name = if self.name.trim().is_empty() { "…".to_owned() } else { self.variable() };
         let credential = self.credential.trim();
         if credential.is_empty() {
-            format!("The sandbox may {method} {url} through {name}")
+            format!("The sandbox may {requests} through {name}")
         } else {
-            format!("The sandbox may {method} {url} through {name}; the host adds the credential {credential}")
+            format!("The sandbox may {requests} through {name}; the host adds the credential {credential}")
         }
     }
 
-    /// The call as the one-line rule it is in YAML.
+    /// The call as the rule it is in YAML: one line for one address, a list for several.
     pub fn line(&self) -> String {
-        let request = format!("{} {}", self.method.trim().to_ascii_uppercase(), self.url.trim());
-        format!("call: {}", serde_yaml::to_string(&request).map(|s| s.trim().to_owned()).unwrap_or(request))
+        let quoted = |request: String| serde_yaml::to_string(&request).map(|s| s.trim().to_owned()).unwrap_or(request);
+        match self.addresses.as_slice() {
+            [only] => format!("call: {}", quoted(only.text())),
+            all => std::iter::once("call:".to_owned()).chain(all.iter().map(|a| format!("  - {}", quoted(a.text())))).collect::<Vec<_>>().join("\n"),
+        }
+    }
+
+    /// What is wrong with the call `j`: what the engine says of it, a name that a call to another host or with another
+    /// credential already has, and what its credential does not allow. `firsts` are the calls before it, as read.
+    fn issues(&self, j: usize, firsts: &mut Vec<spec::Call>, out: &mut Vec<Issue>) {
+        let mut found = |row: Option<usize>, text: String| out.push(Issue { rule: None, call: Some(j), row, text, warning: false });
+        // The engine can only say that it cannot read such a row; the card can say what to do.
+        if let Some(k) = self.addresses.iter().position(|a| !a.blank() && a.method.trim().is_empty()) {
+            return found(Some(k), "choose the methods of this address".into());
+        }
+        let parsed = match self.parsed() {
+            Ok(parsed) => parsed,
+            Err((row, text)) => return found(row, text),
+        };
+        match firsts.iter().find(|first| first.name == parsed.name) {
+            Some(first) => {
+                if let Some(text) = spec::call_conflict(first, &parsed) {
+                    found(None, format!("{text} ({})", spec::CALL_CONFLICT_HINT));
+                }
+            }
+            None => firsts.push(parsed.clone()),
+        }
+        let credential = self.credential.trim();
+        if let Some(allowed) = crate::credentials::scopes_of(credential) {
+            for (k, address) in parsed.addresses.iter().enumerate() {
+                if let Some(text) = crate::credentials::refusal(credential, &allowed, &address.scope()) {
+                    found(Some(k), text);
+                }
+            }
+        }
     }
 }
 
@@ -1186,12 +1333,52 @@ impl Policy {
         }
     }
 
-    /// Begins the call `j` from one scope of its credential, see [`Call::start_from`]. A call that is named after its
-    /// credential, and whose name a call to another host has already, takes the first label of its own host as well:
-    /// the second address of `github` becomes `GITHUB_UPLOADS`, because calls that share a name share a host.
-    pub fn start_call_from(&mut self, j: usize, methods: &str, address: &str) {
-        let Some(mut call) = self.calls.get(j).cloned() else { return };
-        call.start_from(methods, address);
+    /// Gives the call `j` the credential `name`, which may be used for `starts` (see [`Call::use_credential`]). A call
+    /// with no address yet begins from where the credential may be sent: the scopes on its first host become its
+    /// addresses. What was written is left as it is.
+    pub fn pick_credential(&mut self, j: usize, name: &str, starts: &[(String, String)]) {
+        let Some(call) = self.calls.get_mut(j) else { return };
+        call.use_credential(name);
+        let rows: Vec<Address> = starts.iter().map(|(methods, address)| Address::from_scope(methods, address)).collect();
+        if let (true, Some(host)) = (call.blank(), rows.first().map(|a| a.host().to_owned())) {
+            call.addresses = rows.into_iter().filter(|a| a.host() == host).take(spec::MAX_ADDRESSES).collect();
+        }
+        self.name_apart(j);
+    }
+
+    /// Adds one scope of the credential of the call `j`: as its first address while it has none, as another address
+    /// when the host is the call's own, and as a call of its own, with the same credential, for another host, because
+    /// the addresses of a call share one.
+    pub fn add_scope(&mut self, j: usize, methods: &str, address: &str) {
+        let row = Address::from_scope(methods, address);
+        let Some(call) = self.calls.get_mut(j) else { return };
+        let at = if call.blank() {
+            call.addresses = vec![row];
+            j
+        } else if call.host().eq_ignore_ascii_case(row.host()) {
+            if call.addresses.len() < spec::MAX_ADDRESSES {
+                call.addresses.push(row);
+            }
+            return;
+        } else {
+            let mut other = Call::new();
+            other.use_credential(&call.credential);
+            other.addresses = vec![row];
+            self.calls.insert(j + 1, other);
+            j + 1
+        };
+        self.name_apart(at);
+    }
+
+    /// A call that is named after its credential, and whose name a call to another host has already, takes the first
+    /// label of its own host as well: the second host of `github` becomes `GITHUB_UPLOADS`, because calls that share a
+    /// name share a host.
+    fn name_apart(&mut self, j: usize) {
+        let Some(call) = self.calls.get(j) else { return };
+        // Without a host there is no label to take yet.
+        if call.host().is_empty() {
+            return;
+        }
         let taken = |name: &str| {
             self.calls
                 .iter()
@@ -1199,20 +1386,21 @@ impl Policy {
                 .any(|(i, c)| i != j && c.name.trim() == name && (c.host() != call.host() || c.credential.trim() != call.credential.trim()))
         };
         let named_after_it = Call::name_after(&call.credential).is_some_and(|name| name == call.name.trim());
-        if named_after_it && taken(call.name.trim()) {
-            let label = call.host().split('.').next().unwrap_or_default();
-            if let Some(name) = Call::name_after(&format!("{}-{label}", call.credential.trim())).filter(|name| !taken(name)) {
-                call.name = name;
-            }
+        if !(named_after_it && taken(call.name.trim())) {
+            return;
         }
-        self.calls[j] = call;
+        let label = call.host().split('.').next().unwrap_or_default();
+        let renamed = Call::name_after(&format!("{}-{label}", call.credential.trim())).filter(|name| !taken(name));
+        if let Some(name) = renamed {
+            self.calls[j].name = name;
+        }
     }
 
     /// Errors as the backend reports them, then warnings the backend accepts.
     pub fn issues(&self, mode: Mode, domains: &[String]) -> Vec<Issue> {
         let hybrid = mode == Mode::Hybrid;
         let mut out = Vec::new();
-        let mut global = |text: String, warning: bool| out.push(Issue { rule: None, call: None, text, warning });
+        let mut global = |text: String, warning: bool| out.push(Issue { rule: None, call: None, row: None, text, warning });
         if !matches!(self.default.as_str(), "" | "deny" | "allow") {
             global("network.default must be allow or deny".into(), false);
         }
@@ -1289,19 +1477,7 @@ impl Policy {
         // Calls with one name are one service: the first of a name decides its host and its credential.
         let mut firsts: Vec<spec::Call> = Vec::new();
         for (j, call) in self.calls.iter().enumerate() {
-            let text = match call.parsed() {
-                Err(text) => Some(text),
-                Ok(parsed) => match firsts.iter().find(|first| first.name == parsed.name) {
-                    Some(first) => spec::call_conflict(first, &parsed).map(|text| format!("{text} ({})", spec::CALL_CONFLICT_HINT)),
-                    None => {
-                        firsts.push(parsed);
-                        None
-                    }
-                },
-            };
-            if let Some(text) = text {
-                out.push(Issue { rule: None, call: Some(j), text, warning: false });
-            }
+            call.issues(j, &mut firsts, &mut out);
         }
         out
     }

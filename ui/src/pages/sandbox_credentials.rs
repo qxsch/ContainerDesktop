@@ -62,6 +62,7 @@ impl Page {
     async fn apply(self, action: CredentialAction) -> Result<Credentials, String> {
         let reply = host::ask(action).await?;
         host::keep_providers(&reply.providers);
+        host::keep_scopes(&reply);
         self.store.credentials.set(Some(reply.clone()));
         Ok(reply)
     }

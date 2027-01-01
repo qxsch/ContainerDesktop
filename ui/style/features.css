@@ -287,11 +287,22 @@
 .vrule-sum { display: flex; align-items: flex-start; gap: 6px; font-size: 12px; color: var(--text-2); overflow-wrap: anywhere; }
 .vrule-sum > .icon { flex: none; margin-top: 1px; color: color-mix(in srgb, rgb(var(--v)) 70%, var(--text)); }
 .vrule-yaml { justify-self: start; max-width: 100%; overflow-wrap: anywhere; font-family: var(--mono); font-size: 12px; color: var(--text-2); padding: 2px 8px; border-radius: 6px; background: var(--active); }
+code.vrule-yaml { white-space: pre-wrap; }
 button.vrule-yaml { font-family: inherit; }
 .vcall-try .vline > .input { flex: 1 1 280px; min-width: 0; width: auto; }
 .vcall-why { max-width: 100%; height: auto; white-space: normal; overflow-wrap: anywhere; }
 .vcall-hint { margin: 0; }
 .vcall-name { max-width: 280px; }
+/* The addresses of a call, one row each: the methods, the address and the button that takes it out. */
+.vcall-addrs { display: grid; gap: 8px; }
+.vcall-addr { display: grid; gap: 4px; }
+.vcall-addr-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.vcall-addr-row .chip-toggles { flex: none; flex-wrap: nowrap; gap: 4px; }
+.vcall-addr-row > .input { flex: 1 1 240px; min-width: 0; width: auto; }
+.vcall-addr-row > .btn { flex: none; }
+.vcall-addr-row.invalid > .input { border-color: rgba(248, 113, 113, 0.6); }
+.vcall-from { display: grid; gap: 6px; }
+.vcall-from .field-hint { margin: 0; }
 .vcall-from .chip { max-width: 100%; height: auto; min-height: 23px; padding-top: 2px; padding-bottom: 2px; white-space: normal; overflow-wrap: anywhere; text-align: left; }
 /* The picker of a credential: the choice so far on a button, and the list right under it. */
 .vpick-btn.input { display: flex; align-items: center; gap: 8px; width: 100%; padding: 0 10px; text-align: left; cursor: pointer; color: var(--text); }
