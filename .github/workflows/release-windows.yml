@@ -62,6 +62,10 @@ env:
   ATTACH: ${{ github.event_name == 'release' || inputs.attach }}
   # Files for a release always come from its tag, whatever branch the workflow is started on.
   REF: ${{ (github.event_name == 'release' || inputs.attach) && format('refs/tags/{0}', github.event.release.tag_name || inputs.tag) || github.sha }}
+  # actions/checkout runs git init, which warns about the future default branch name unless one is configured.
+  GIT_CONFIG_COUNT: 1
+  GIT_CONFIG_KEY_0: init.defaultBranch
+  GIT_CONFIG_VALUE_0: main
 
 jobs:
   # A release that "Prepare release" built has its files already when it is published.
@@ -110,7 +114,7 @@ jobs:
         arch: [x64, arm64]
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ env.REF }}
 
@@ -124,7 +128,7 @@ jobs:
         run: ./backend/build-rootfs.ps1 -Arch ${{ matrix.arch }} -Output backend/dist/backend
 
       # Holds backend/ (the disk and its manifest), licenses/system/ and licenses/sources.txt.
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: backend-rootfs-${{ matrix.arch }}
           path: |
@@ -146,7 +150,7 @@ jobs:
       contents: read
       actions: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ env.REF }}
 
@@ -173,7 +177,7 @@ jobs:
 
       - name: Keep the kernels
         if: steps.kernels.outputs.fresh != 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: cdsbx-kernels-${{ steps.key.outputs.key }}
           path: |
@@ -187,7 +191,7 @@ jobs:
 
       # Holds bin/cdsbx-runtime/ and licenses/cdsbx/, with the source links that stage.ps1 adds to
       # licenses/sources.txt.
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: cdsbx-runtime
           path: |
@@ -220,7 +224,7 @@ jobs:
             arch: arm64
             tauri-config: --target aarch64-pc-windows-msvc --config src-tauri/tauri.full.conf.json --config src-tauri/tauri.full.arm64.conf.json
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ env.REF }}
 
@@ -239,7 +243,7 @@ jobs:
         if: matrix.arch == 'arm64'
         run: rustup target add aarch64-pc-windows-msvc
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: ui-dist
           path: ui/dist
@@ -254,7 +258,7 @@ jobs:
       # tauri.full.conf.json bundles backend\dist: the system disk with its notices, from versions.json
       # with verified checksums, docker.exe with the Compose and buildx plugins and their license
       # files and, on x64 only, the experimental cdsbx.exe with its runtime.
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         if: matrix.edition == 'full'
         with:
           name: backend-rootfs-${{ matrix.arch }}
@@ -271,7 +275,7 @@ jobs:
           echo "::error::The cdsbx runtime was not built, and the full edition bundles it."
           exit 1
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         if: matrix.edition == 'full' && matrix.arch == 'x64'
         with:
           name: cdsbx-runtime
@@ -319,7 +323,7 @@ jobs:
             Copy-Item backend/dist/licenses/sources.txt (Join-Path $out "ContainerDesktop-$env:VERSION$suffix-sources.txt")
           }
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ steps.msi.outputs.name }}
           path: dist-release/*

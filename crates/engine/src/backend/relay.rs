@@ -6,6 +6,7 @@
 //! connections are kept ready) and only learns that the engine closed a connection once `nc` has exited. The pipe
 //! is only open to the account that created it (and administrators).
 
+#[cfg(windows)]
 use super::proxy::{self, Rewrite};
 use futures_util::future::BoxFuture;
 use std::collections::VecDeque;

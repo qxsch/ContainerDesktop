@@ -533,6 +533,18 @@ diff --git a/crates/cdsbx/src/policy/upstream/tunnel.rs b/crates/cdsbx/src/polic
  pub(super) fn dial(
      proxy: &str,
      port: u16,
+diff --git a/crates/cdsbx-init/Cargo.toml b/crates/cdsbx-init/Cargo.toml
+--- a/crates/cdsbx-init/Cargo.toml
++++ b/crates/cdsbx-init/Cargo.toml
+@@ -9,5 +9,7 @@
+ cdsbx-protocol = { path = "../cdsbx-protocol" }
+ libc = "0.2"
+ nix = { version = "0.31", default-features = false, features = ["mount","hostname"] }
+-nvx = { version = "=0.2.0-alpha.29", default-features = false, features = ["guest"] }
+ sha2 = "0.10"
++
++[target.'cfg(all(target_os = "linux", not(target_arch = "aarch64")))'.dependencies]
++nvx = { version = "=0.2.0-alpha.29", default-features = false, features = ["guest"] }
 diff --git a/crates/cdsbx-init/src/guest.rs b/crates/cdsbx-init/src/guest.rs
 --- a/crates/cdsbx-init/src/guest.rs
 +++ b/crates/cdsbx-init/src/guest.rs

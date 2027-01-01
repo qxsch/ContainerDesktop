@@ -20,3 +20,10 @@ codegen-units = 1
 strip = true
 panic = "abort"
 opt-level = "s"
+
+# wasm-bindgen reads which Wasm features the UI uses from the target_features section, which strip = true removes, and
+# warns about it. Trunk builds the UI with this profile instead, and wasm-opt (ui/index.html) drops the function names that
+# strip = "debuginfo" leaves in.
+[profile.release-ui]
+inherits = "release"
+strip = "debuginfo"
