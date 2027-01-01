@@ -733,7 +733,7 @@ dependencies = [
 
 [[package]]
 name = "cd-automation"
-version = "0.26.0"
+version = "0.27.0"
 dependencies = [
  "anyhow",
  "cap-std",
@@ -754,7 +754,7 @@ dependencies = [
 
 [[package]]
 name = "cd-engine"
-version = "0.26.0"
+version = "0.27.0"
 dependencies = [
  "age",
  "anyhow",
@@ -786,7 +786,7 @@ version = "0.0.0"
 
 [[package]]
 name = "cd-mcp"
-version = "0.26.0"
+version = "0.27.0"
 dependencies = [
  "anyhow",
  "cd-models",
@@ -799,7 +799,7 @@ dependencies = [
 
 [[package]]
 name = "cd-models"
-version = "0.26.0"
+version = "0.27.0"
 dependencies = [
  "cdsbx-spec",
  "serde",
@@ -808,7 +808,7 @@ dependencies = [
 
 [[package]]
 name = "cd-ui"
-version = "0.26.0"
+version = "0.27.0"
 dependencies = [
  "base64 0.23.1",
  "cd-models",
@@ -827,7 +827,7 @@ dependencies = [
 
 [[package]]
 name = "cd-wsl-setup"
-version = "0.26.0"
+version = "0.27.0"
 dependencies = [
  "anyhow",
  "reqwest",
@@ -839,7 +839,7 @@ dependencies = [
 
 [[package]]
 name = "cdsbx"
-version = "0.26.0"
+version = "0.27.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -871,7 +871,7 @@ dependencies = [
 
 [[package]]
 name = "cdsbx-init"
-version = "0.26.0"
+version = "0.27.0"
 dependencies = [
  "anyhow",
  "cdsbx-protocol",
@@ -883,7 +883,7 @@ dependencies = [
 
 [[package]]
 name = "cdsbx-protocol"
-version = "0.26.0"
+version = "0.27.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -891,7 +891,7 @@ dependencies = [
 
 [[package]]
 name = "cdsbx-spec"
-version = "0.26.0"
+version = "0.27.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1150,7 +1150,7 @@ dependencies = [
 
 [[package]]
 name = "containerdesktop"
-version = "0.26.0"
+version = "0.27.0"
 dependencies = [
  "base64 0.23.1",
  "block2",
