@@ -10,7 +10,7 @@
 //!   one (a reset of the system as well);
 //! * `lima/_disks/cd-data/datadisk`: the data disk, a sparse raw disk with images, containers, volumes, the build
 //!   cache and `/etc/docker/daemon.json`, which outlives every update; its limit starts at 32 GiB and can be raised;
-//! * `docker.sock`: the engine's socket, forwarded by Lima, which the `container-desktop` Docker context points at;
+//! * `docker.sock`: the app's relay to Lima's `lima/engine.sock`, used by the `container-desktop` Docker context;
 //! * `limits.json`: the VM's memory and CPU limits from the Resources page.
 //!
 //! The home folder, `/Volumes` and the temporary folders under `/var/folders` are shared with the VM at the same
@@ -37,7 +37,7 @@ const DATA_MOUNT: &str = "/mnt/lima-cd-data";
 const GUEST_MOUNT: &str = "/opt/container-desktop";
 const PROVISION: &str = "cd-provision";
 /// Bumped when the VM's configuration changes in a way that needs a new VM (the data disk stays).
-const TEMPLATE: u32 = 2;
+const TEMPLATE: u32 = 3;
 const GIB: u64 = 1 << 30;
 const INITIAL_DATA_LIMIT: u64 = 32 * GIB;
 /// The largest data disk this app makes: Lima's disks are files on the Mac's disk, so the drive limits them anyway.
@@ -161,6 +161,10 @@ pub fn data_disk_path() -> PathBuf {
 /// The engine's socket on the Mac.
 pub fn socket_path() -> PathBuf {
     data_dir().join("docker.sock")
+}
+
+fn forwarded_socket() -> PathBuf {
+    lima_home().join("engine.sock")
 }
 
 pub(super) fn endpoint() -> String {
@@ -410,7 +414,7 @@ fn lima_config(pkg: &Package, cpus: u32, memory_mb: u64, rosetta: bool) -> serde
         "probes": [{ "mode": "readiness", "description": "the Docker engine", "script": probe, "hint": "See journalctl -u docker in the VM" }],
         "hostResolver": { "hosts": { "host.docker.internal": "host.lima.internal" } },
         "portForwards": [
-            { "guestSocket": "/var/run/docker.sock", "hostSocket": socket_path().to_string_lossy() },
+            { "guestSocket": "/var/run/docker.sock", "hostSocket": forwarded_socket().to_string_lossy() },
             // systemd-resolved's LLMNR and mDNS listen in the VM: they are not for the Mac.
             { "guestPortRange": [5353, 5355], "proto": "any", "ignore": true },
         ],
@@ -540,6 +544,72 @@ pub(super) fn is_alive() -> bool {
 static WANTED: AtomicBool = AtomicBool::new(false);
 /// Counts the starts, so that the monitor of an earlier run ends.
 static RUN: AtomicU64 = AtomicU64::new(0);
+static RELAY: Mutex<Option<SocketRelay>> = Mutex::new(None);
+
+struct SocketRelay {
+    task: tokio::task::JoinHandle<()>,
+    path: PathBuf,
+    inode: u64,
+}
+
+impl Drop for SocketRelay {
+    fn drop(&mut self) {
+        use std::os::unix::fs::MetadataExt;
+        self.task.abort();
+        if std::fs::symlink_metadata(&self.path).is_ok_and(|m| m.ino() == self.inode) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Keep the Docker context stable. Only the relay talks to Lima's forward; the app, CLI and Compose all
+/// pass through the public socket, including connections that are upgraded for attach or exec.
+async fn serve_socket(path: PathBuf, upstream: PathBuf, defaults: proxy::ContainerDefaults) -> Result<SocketRelay> {
+    use std::io::ErrorKind;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+    use tokio::net::{UnixListener, UnixStream};
+
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        // Only a stale socket from a previous run can be removed, never a live listener or a symlink.
+        if !meta.file_type().is_socket() || !matches!(UnixStream::connect(&path).await, Err(e) if e.kind() == ErrorKind::ConnectionRefused) {
+            return Err(anyhow!("The Docker socket {} is already in use", path.display()));
+        }
+        std::fs::remove_file(&path)?;
+    }
+    let listener = UnixListener::bind(&path)?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    let inode = std::fs::symlink_metadata(&path)?.ino();
+    let opts = proxy::Rewrite { defaults, ..Default::default() };
+    let task = tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                Some(_) = connections.join_next(), if !connections.is_empty() => {}
+                result = listener.accept() => {
+                    let Ok((client, _)) = result else {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        continue;
+                    };
+                    let (upstream, opts) = (upstream.clone(), opts.clone());
+                    connections.spawn(async move {
+                        let guest = UnixStream::connect(upstream).await?;
+                        proxy::serve(client, guest, opts).await
+                    });
+                }
+            }
+        }
+    });
+    Ok(SocketRelay { task, path, inode })
+}
+
+async fn connect_engine() -> Result<()> {
+    if RELAY.lock().unwrap().is_none() {
+        let defaults = network::load_container_defaults().await?;
+        let relay = serve_socket(socket_path(), forwarded_socket(), defaults).await.context("Cannot serve the Docker socket")?;
+        *RELAY.lock().unwrap() = Some(relay);
+    }
+    wait_for_ping().await
+}
 
 /// What `limactl start` reports, in the app's words.
 fn start_progress(msg: &str) -> Option<&'static str> {
@@ -676,6 +746,7 @@ fn spawn_monitor() {
         while RUN.load(Ordering::SeqCst) == run {
             if !is_alive() {
                 if WANTED.swap(false, Ordering::SeqCst) {
+                    RELAY.lock().unwrap().take();
                     set_error(Some(format!("The backend stopped unexpectedly. Its log is {}.", distro_dir().join("ha.stderr.log").display())));
                     notify();
                 }
@@ -710,7 +781,7 @@ async fn start_inner(pkg: &Package) -> Result<()> {
         start_vm().await?;
     }
     WANTED.store(true, Ordering::SeqCst);
-    if let Err(e) = wait_for_ping().await {
+    if let Err(e) = connect_engine().await {
         WANTED.store(false, Ordering::SeqCst);
         stop_inner().await;
         return Err(e);
@@ -730,6 +801,7 @@ async fn start_inner(pkg: &Package) -> Result<()> {
 async fn stop_inner() {
     WANTED.store(false, Ordering::SeqCst);
     RUN.fetch_add(1, Ordering::SeqCst);
+    RELAY.lock().unwrap().take();
     if !is_alive() {
         return;
     }
@@ -850,6 +922,7 @@ pub async fn install_wsl() -> Result<()> {
 
 /// Stops the VM this process started, without needing the async runtime (the app is exiting).
 pub fn shutdown_blocking() {
+    RELAY.lock().unwrap().take();
     if !WANTED.swap(false, Ordering::SeqCst) || !is_alive() {
         return;
     }
@@ -948,6 +1021,8 @@ mod tests {
         assert_eq!(config["additionalDisks"][0]["mount"], false);
         assert_eq!(config["vmOpts"]["vz"]["rosetta"]["enabled"], true);
         assert_eq!(config["hostResolver"]["hosts"]["host.docker.internal"], "host.lima.internal");
+        assert_eq!(config["portForwards"][0]["hostSocket"], forwarded_socket().to_string_lossy().as_ref());
+        assert_ne!(forwarded_socket(), socket_path());
         assert!(config["provision"][0]["script"].as_str().unwrap().contains(DATA_MOUNT));
         let mounts = config["mounts"].as_array().unwrap();
         assert!(mounts.iter().any(|m| m["mountPoint"] == GUEST_MOUNT && m["writable"] == false));
@@ -962,6 +1037,33 @@ mod tests {
         assert_eq!(config["images"][0]["location"], image.to_string_lossy().as_ref());
         let _ = std::fs::remove_file(&image);
         assert!(serde_yaml::to_string(&config).unwrap().contains("vmType: vz"));
+    }
+
+    #[tokio::test]
+    async fn mac_clients_reach_the_forward_with_container_defaults() {
+        use tokio::net::{UnixListener, UnixStream};
+        let dir = std::env::temp_dir().join(format!("cd-sock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let public = dir.join("d");
+        let upstream = dir.join("u");
+        let server = UnixListener::bind(&upstream).unwrap();
+        let defaults = proxy::ContainerDefaults { env: vec![("HTTPS_PROXY".into(), "http://proxy:8080".into())], ca_bundle: true };
+        let relay = serve_socket(public.clone(), upstream.clone(), defaults).await.unwrap();
+        let mut client = UnixStream::connect(&public).await.unwrap();
+        let body = r#"{"Image":"test"}"#;
+        let request = format!("POST /containers/create HTTP/1.1\r\nHost: docker\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        client.write_all(request.as_bytes()).await.unwrap();
+        client.shutdown().await.unwrap();
+        let (mut guest, _) = server.accept().await.unwrap();
+        let mut received = String::new();
+        tokio::time::timeout(Duration::from_secs(5), guest.read_to_string(&mut received)).await.unwrap().unwrap();
+        assert!(received.contains("HTTPS_PROXY=http://proxy:8080"));
+        assert!(received.contains("ca-certificates.crt:ro"));
+        drop(relay);
+        assert!(!public.exists());
+        drop(server);
+        std::fs::remove_file(upstream).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]

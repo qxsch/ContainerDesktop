@@ -8,7 +8,7 @@ use cd_models::VolumeSummary;
 use leptos::prelude::*;
 
 /// Asks once, then deletes the volumes one after another and reports once.
-fn delete_volumes(store: Store, picked: Vec<VolumeSummary>) {
+pub(crate) fn delete_volumes(store: Store, picked: Vec<VolumeSummary>) {
     let n = picked.len();
     if n == 0 {
         return;

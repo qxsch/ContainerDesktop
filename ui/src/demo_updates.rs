@@ -75,7 +75,6 @@ impl State {
                     certificate(DEMO_CA, "CN=Contoso Root CA 2024, O=Contoso Ltd, C=US", "CN=Contoso Root CA 2024, O=Contoso Ltd, C=US", now + 9 * 365 * 86400, true),
                     certificate(&inspection, "CN=Contoso TLS Inspection CA, OU=Network Security, O=Contoso Ltd", "CN=Contoso Root CA 2024, O=Contoso Ltd, C=US", now + 19 * 86400, true),
                 ],
-                containers_supported: !crate::platform::is_mac(),
                 restart_needed: false,
             },
             checks: HashMap::new(),
@@ -295,6 +294,9 @@ fn roll_back(reference: &str) -> Result<RollbackPoint, String> {
         .find(|p| p.reference == reference)
         .ok_or_else(|| format!("{reference} has no image to go back to"))?;
     let key = canonical_image(reference);
+    if !with(|d| d.images.iter().any(|i| i.id == point.current_id && i.repo_tags.iter().any(|t| canonical_image(t) == key))) {
+        return Err(format!("{reference} has changed or was removed since this rollback point was created. The tag was not overwritten."));
+    }
     // Move the tag the way `docker tag` does: off the image it is on, onto the other one.
     with(|d| {
         let mut name = reference.to_string();
@@ -350,7 +352,6 @@ fn engine_network(save: Option<EngineNetwork>) -> Result<EngineNetwork, String> 
         next.http_proxy = next.http_proxy.trim().into();
         next.https_proxy = next.https_proxy.trim().into();
         state(|s| {
-            next.containers_supported = s.network.containers_supported;
             next.restart_needed = true;
             s.network = next;
         });
@@ -377,7 +378,7 @@ pub fn handle(cmd: &str, args: &Value) -> Result<String, String> {
                 }
             };
             let check = verify(&reference, &digest);
-            state(|s| s.signatures.insert(digest, check.clone()));
+            state(|s| s.signatures.insert(signature_key(&reference, &digest), check.clone()));
             ok(check)
         }
         "image_signatures" => ok(state(|s| s.signatures.values().cloned().collect::<Vec<_>>())),

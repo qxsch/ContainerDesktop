@@ -649,7 +649,7 @@ pub fn StatusBar() -> impl IntoView {
 pub fn Toasts() -> impl IntoView {
     let store = expect_context::<Store>();
     view! {
-        <div class="toasts">
+        <div class="toasts" role="status" aria-live="polite">
             <For each=move || store.toasts.get() key=|t| t.id let:toast>
                 <div class=match toast.kind { ToastKind::Ok => "toast ok", ToastKind::Bad => "toast bad", ToastKind::Info => "toast info" }>
                     <Icon name=match toast.kind { ToastKind::Ok => "check", ToastKind::Bad => "alert", ToastKind::Info => "info" } size=18/>
@@ -685,7 +685,7 @@ pub fn ConfirmModal() -> impl IntoView {
                             </ul>
                         })}
                         {(!c.choices.is_empty()).then(|| view! {
-                            <div class="choice-list" role="radiogroup">
+                            <div class="choice-list" role="radiogroup" aria-label="Options">
                                 {c.choices.iter().enumerate().map(|(i, ch)| view! {
                                     <label class="choice" class:on=move || picked.get() == i class:danger=ch.danger>
                                         <input type="radio" name="confirm-choice" prop:checked=move || picked.get() == i on:change=move |_| picked.set(i)/>

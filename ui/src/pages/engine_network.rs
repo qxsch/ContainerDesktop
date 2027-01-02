@@ -1,5 +1,4 @@
-//! Settings → Proxies and certificates: how the built-in engine of the full edition, and on Windows its new
-//! containers, reach a corporate network.
+//! Settings → Proxies and certificates: how the built-in engine and its new containers reach a corporate network.
 
 use crate::{api, components::*, store::*};
 use cd_models::engine_network::*;
@@ -30,6 +29,7 @@ fn restart(store: Store, done: impl Fn() + 'static) {
         store.toast(ToastKind::Info, "Restarting the built-in engine…");
         if let Err(e) = api::rd_stop().await {
             store.toast(ToastKind::Bad, e);
+            done();
             return;
         }
         for _ in 0..180 {
@@ -38,11 +38,13 @@ fn restart(store: Store, done: impl Fn() + 'static) {
                 let stopped = rd.phase == RdPhase::Stopped && rd.busy.is_none();
                 store.rd.set(rd);
                 if stopped {
-                    break;
+                    start_engine(store);
+                    done();
+                    return;
                 }
             }
         }
-        start_engine(store);
+        store.toast(ToastKind::Bad, "The built-in engine did not stop in time. Check its status before restarting.");
         done();
     });
 }
@@ -52,7 +54,7 @@ pub fn EngineNetworkSettings() -> impl IntoView {
     let store = expect_context::<Store>();
     let available = move || store.rd.with(|r| r.kind == BackendKind::Bundled) && store.connected();
     view! {
-        <div class="card engine-network" id="engine-network" style="margin-top:16px">
+        <div class="card engine-network" id="engine-network" tabindex="-1" style="margin-top:16px">
             <div class="card-head">
                 <h3>"Proxies and certificates"</h3>
                 <span class="hint">"built-in engine · corporate networks"</span>
@@ -134,7 +136,11 @@ fn Editor() -> impl IntoView {
         }
         error.set(String::new());
         leptos::task::spawn_local(async move {
-            match api::engine_certificates_parse(&text).await {
+            let result = api::engine_certificates_parse(&text).await;
+            if form.is_disposed() {
+                return;
+            }
+            match result {
                 Ok(list) => {
                     let mut added = 0;
                     form.update(|f| {
@@ -166,27 +172,31 @@ fn Editor() -> impl IntoView {
         let Some(files) = input.files() else { return };
         let files: Vec<web_sys::File> = (0..files.length()).filter_map(|i| files.get(i)).collect();
         input.set_value("");
+        let mut text = pasted.get_untracked();
+        error.set(String::new());
         leptos::task::spawn_local(async move {
-            let mut text = pasted.get_untracked();
             for file in files {
-                if let Ok(value) = wasm_bindgen_futures::JsFuture::from(file.text()).await {
-                    if !text.is_empty() && !text.ends_with('\n') {
-                        text.push('\n');
-                    }
-                    text.push_str(&value.as_string().unwrap_or_default());
+                let Some(value) = wasm_bindgen_futures::JsFuture::from(file.text()).await.ok().and_then(|s| s.as_string()) else {
+                    error.try_set(format!("Could not read certificate file {}.", file.name()));
+                    return;
+                };
+                if !text.is_empty() && !text.ends_with('\n') {
+                    text.push('\n');
                 }
+                text.push_str(&value);
             }
-            pasted.set(text);
+            pasted.try_set(text);
         });
     };
 
-    let toggle = move |read: fn(&EngineNetwork) -> bool, write: fn(&mut EngineNetwork, bool)| {
+    let toggle = move |label: &'static str, read: fn(&EngineNetwork) -> bool, write: fn(&mut EngineNetwork, bool)| {
         view! {
             <button
                 class=move || if form.with(|f| f.as_ref().is_some_and(read)) { "switch on" } else { "switch" }
                 role="switch"
+                aria-labelledby=label
                 aria-checked=move || if form.with(|f| f.as_ref().is_some_and(read)) { "true" } else { "false" }
-                disabled=move || busy.get() || form.with(|f| f.as_ref().is_none_or(|f| !f.containers_supported))
+                disabled=move || busy.get() || form.with(Option::is_none)
                 on:click=move |_| edit(&|f| { let value = !read(f); write(f, value) })
             ></button>
         }
@@ -202,7 +212,7 @@ fn Editor() -> impl IntoView {
                     <span>"Saved settings wait for a restart of the built-in engine."</span>
                     <button class="btn sm" disabled=move || restarting.get() on:click=move |_| {
                         restarting.set(true);
-                        restart(store, move || restarting.set(false));
+                        restart(store, move || { restarting.try_set(false); });
                     }>{move || if restarting.get() { "Restarting…" } else { "Restart engine" }}</button>
                 </div>
             </Show>
@@ -211,35 +221,37 @@ fn Editor() -> impl IntoView {
                 <h4>"Proxy"</h4>
                 <p class="field-hint">"The engine uses these for pulls, pushes and the images that builds start from. The address must be reachable from the engine's VM."</p>
                 <div class="form-grid">
-                    <label class="field">
-                        <span class="field-label">"HTTP proxy"</span>
-                        <input class="input mono" placeholder="http://proxy.corp.example:8080" spellcheck="false"
+                    <div class="field">
+                        <label class="field-label" for="engine-http-proxy">"HTTP proxy"</label>
+                        <input id="engine-http-proxy" class="input mono" placeholder="http://proxy.corp.example:8080" spellcheck="false"
+                            aria-describedby="engine-http-error" aria-invalid=move || proxy_error(|f| f.http_proxy.clone())().is_some().to_string()
                             prop:value=field(|f| f.http_proxy.clone())
                             on:input=move |ev| { let v = event_target_value(&ev); edit(&|f| f.http_proxy = v.clone()) }/>
-                        {move || proxy_error(|f| f.http_proxy.clone())().map(|e| view! { <span class="field-hint bad">{e}</span> })}
-                    </label>
-                    <label class="field">
+                        <span id="engine-http-error" class="field-hint bad" aria-live="polite">{proxy_error(|f| f.http_proxy.clone())}</span>
+                    </div>
+                    <div class="field">
                         <span class="field-label-row">
-                            <span class="field-label">"HTTPS proxy"</span>
+                            <label class="field-label" for="engine-https-proxy">"HTTPS proxy"</label>
                             <button class="btn ghost sm" type="button"
                                 disabled=move || form.with(|f| f.as_ref().is_none_or(|f| f.http_proxy.trim().is_empty() || f.http_proxy == f.https_proxy))
                                 on:click=move |ev| { ev.prevent_default(); edit(&|f| f.https_proxy = f.http_proxy.clone()) }>"Same as HTTP"</button>
                         </span>
-                        <input class="input mono" placeholder="http://proxy.corp.example:8080" spellcheck="false"
+                        <input id="engine-https-proxy" class="input mono" placeholder="http://proxy.corp.example:8080" spellcheck="false"
+                            aria-describedby="engine-https-error" aria-invalid=move || proxy_error(|f| f.https_proxy.clone())().is_some().to_string()
                             prop:value=field(|f| f.https_proxy.clone())
                             on:input=move |ev| { let v = event_target_value(&ev); edit(&|f| f.https_proxy = v.clone()) }/>
-                        {move || proxy_error(|f| f.https_proxy.clone())().map(|e| view! { <span class="field-hint bad">{e}</span> })}
-                    </label>
-                    <label class="field span-2">
-                        <span class="field-label">"Bypass the proxy for"</span>
-                        <input class="input mono" placeholder="localhost,127.0.0.1,.corp.example,10.0.0.0/8" spellcheck="false"
+                        <span id="engine-https-error" class="field-hint bad" aria-live="polite">{proxy_error(|f| f.https_proxy.clone())}</span>
+                    </div>
+                    <div class="field span-2">
+                        <label class="field-label" for="engine-no-proxy">"Bypass the proxy for"</label>
+                        <input id="engine-no-proxy" class="input mono" placeholder="localhost,127.0.0.1,.corp.example,10.0.0.0/8" spellcheck="false"
+                            aria-describedby="engine-no-proxy-hint" aria-invalid=move || no_proxy_error().is_some().to_string()
                             prop:value=field(|f| f.no_proxy.clone())
                             on:input=move |ev| { let v = event_target_value(&ev); edit(&|f| f.no_proxy = v.clone()) }/>
-                        {move || match no_proxy_error() {
-                            Some(e) => view! { <span class="field-hint bad">{e}</span> }.into_any(),
-                            None => view! { <span class="field-hint">"Hosts, domains starting with a dot, IP ranges and *, separated by commas."</span> }.into_any(),
-                        }}
-                    </label>
+                        <span id="engine-no-proxy-hint" class="field-hint" class:bad=move || no_proxy_error().is_some() aria-live="polite">
+                            {move || no_proxy_error().unwrap_or_else(|| "Hosts, domains starting with a dot, IP ranges and *, separated by commas.".into())}
+                        </span>
+                    </div>
                 </div>
             </div>
 
@@ -248,7 +260,7 @@ fn Editor() -> impl IntoView {
                     <h4>"Trusted CA certificates"
                         <span class="count">{move || form.with(|f| f.as_ref().map_or(0, |f| f.certificates.len()))}</span>
                     </h4>
-                    <button class="btn sm" disabled=busy on:click=move |_| adding.update(|a| *a = !*a)>
+                    <button class="btn sm" disabled=busy aria-expanded=move || adding.get().to_string() on:click=move |_| adding.update(|a| *a = !*a)>
                         <Icon name="plus" size=14/>"Add certificate"
                     </button>
                 </div>
@@ -276,7 +288,7 @@ fn Editor() -> impl IntoView {
                         return view! { <p class="muted net-empty">"No certificates added. The engine trusts the public roots only."</p> }.into_any();
                     }
                     view! {
-                        <div class="table-wrap">
+                        <div class="table-wrap" role="region" aria-label="Trusted CA certificates" tabindex="0">
                             <table class="table compact">
                                 <thead><tr><th>"Certificate"</th><th>"Issued by"</th><th>"Expires"</th><th>"SHA-256"</th><th></th></tr></thead>
                                 <tbody>
@@ -318,19 +330,16 @@ fn Editor() -> impl IntoView {
 
             <div class="net-section">
                 <h4>"New containers"</h4>
-                <Show when=move || form.with(|f| f.as_ref().is_some_and(|f| !f.containers_supported))>
-                    <p class="field-hint">"On macOS the engine's socket reaches the Mac untouched, so containers are not changed. Set proxies in ~/.docker/config.json to have the docker CLI pass them on."</p>
-                </Show>
                 <div class="stack net-toggles">
                     <div class="row-between">
-                        <span class="names"><strong>"Pass the proxy to new containers"</strong>
+                        <span class="names"><strong id="pass-proxy">"Pass the proxy to new containers"</strong>
                             <span class="faint">"HTTP_PROXY, HTTPS_PROXY and NO_PROXY, in both spellings, unless the container sets its own."</span></span>
-                        {toggle(|f| f.container_proxy, |f, v| f.container_proxy = v)}
+                        {toggle("pass-proxy", |f| f.container_proxy, |f, v| f.container_proxy = v)}
                     </div>
                     <div class="row-between">
-                        <span class="names"><strong>"Trust these certificates in new containers"</strong>
+                        <span class="names"><strong id="pass-certificates">"Trust these certificates in new containers"</strong>
                             <span class="faint">"Mounts the engine's CA bundle read-only at /etc/ssl/certs/ca-certificates.crt and sets SSL_CERT_FILE, NODE_EXTRA_CA_CERTS, REQUESTS_CA_BUNDLE and CURL_CA_BUNDLE, unless the container mounts or sets its own."</span></span>
-                        {toggle(|f| f.container_certificates, |f, v| f.container_certificates = v)}
+                        {toggle("pass-certificates", |f| f.container_certificates, |f, v| f.container_certificates = v)}
                     </div>
                 </div>
             </div>

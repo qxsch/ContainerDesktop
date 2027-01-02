@@ -17,20 +17,21 @@ button:focus-visible,
 a:focus-visible,
 summary:focus-visible,
 select:focus-visible,
+textarea:focus-visible,
+input:focus-visible,
 [tabindex]:focus-visible {
-  outline: 2px solid rgba(var(--accent-rgb), 0.85);
+  outline: 2px solid var(--text);
   outline-offset: 2px;
 }
 .nav-item:focus-visible,
 .nav-search:focus-visible {
-  outline: none;
-  box-shadow: var(--ctl-ring);
+  outline-offset: -3px;
 }
 tr.row[tabindex]:focus-visible {
-  outline: 2px solid rgba(var(--accent-rgb), 0.75);
+  outline: 2px solid var(--text);
   outline-offset: -2px;
 }
-tr.row[tabindex]:focus-visible .row-actions {
+tr.row:focus-within .row-actions {
   opacity: 1;
 }
 .main:focus {
@@ -140,6 +141,12 @@ kbd {
   font-size: 15px;
   user-select: text;
 }
+.palette-input:focus-visible {
+  outline: none;
+}
+.palette-search:focus-within {
+  border-color: var(--text-2);
+}
 .palette-input::placeholder {
   color: var(--text-3);
 }
@@ -169,13 +176,16 @@ kbd {
 .palette-item.on {
   background: rgba(var(--accent-rgb), 0.12);
   color: var(--text);
-  box-shadow: inset 2px 0 0 var(--accent);
 }
+.palette-item.on .palette-title { font-weight: 600; }
 .palette-item .icon {
   color: var(--text-3);
 }
 .palette-item.on .icon {
   color: var(--accent);
+}
+:root[data-theme="light"] .palette-item.on .icon {
+  color: color-mix(in srgb, var(--accent) 35%, var(--text));
 }
 .palette-title {
   flex: 0 1 auto;
@@ -220,6 +230,13 @@ kbd {
 }
 .palette-foot .grow {
   flex: 1;
+}
+@media (max-width: 480px) {
+  .palette-foot { flex-wrap: wrap; gap: 6px 10px; }
+  .palette-foot .grow { display: none; }
+  .palette-item { flex-wrap: wrap; gap: 4px 8px; }
+  .palette-title { flex: 1; white-space: normal; overflow-wrap: anywhere; }
+  .palette-detail { flex-basis: 100%; margin-left: 24px; }
 }
 
 /* ---------- Shortcuts help ---------- */

@@ -36,6 +36,8 @@ fn DrawerBody(id: String) -> impl IntoView {
         Some("terminal") => Tab::Terminal,
         Some("files") => Tab::Files,
         Some("logs") => Tab::Logs,
+        Some("stats") => Tab::Stats,
+        Some("topology") => Tab::Topology,
         Some("connections") => Tab::Connections,
         Some("config") => Tab::Config,
         _ => Tab::Overview,
@@ -75,27 +77,13 @@ fn DrawerBody(id: String) -> impl IntoView {
             let id = id.clone();
             view! { <button class="btn sm" on:click=move |_| store.container_action(id.clone(), action)><Icon name=icon size=14/>{label}</button> }
         };
-        let remove = {
-            let id = id_actions.clone();
-            let name = c.name.clone();
+        let controls = super::lifecycle::controls(&c.state).iter().map(|&(icon, label, action)| btn(icon, label, action)).collect_view();
+        let remove = (!super::lifecycle::options(&c).is_empty()).then(|| {
             view! {
-                <button class="btn sm danger" on:click=move |_| {
-                    let id = id.clone();
-                    store.confirm(
-                        format!("Delete {name}?"),
-                        "The container and its writable layer are removed. Named volumes are kept.",
-                        "Delete",
-                        true,
-                        move || store.container_action(id.clone(), ContainerAction::Remove),
-                    );
-                }><Icon name="trash" size=14/>"Delete"</button>
+                <button class="btn sm danger" on:click=move |_| super::lifecycle::open(store, &c, super::lifecycle::Action::Delete)><Icon name="trash" size=14/>"Delete"</button>
             }
-        };
-        match c.state.as_str() {
-            "running" | "restarting" => view! { {btn("pause", "Pause", ContainerAction::Pause)} {btn("stop", "Stop", ContainerAction::Stop)} {btn("restart", "Restart", ContainerAction::Restart)} {remove} }.into_any(),
-            "paused" => view! { {btn("play", "Resume", ContainerAction::Unpause)} {btn("stop", "Stop", ContainerAction::Stop)} {remove} }.into_any(),
-            _ => view! { {btn("play", "Start", ContainerAction::Start)} {remove} }.into_any(),
-        }
+        });
+        view! { {controls} {remove} }.into_any()
     };
 
     let tabs = [
@@ -116,12 +104,13 @@ fn DrawerBody(id: String) -> impl IntoView {
 
     view! {
         <div class="scrim" on:click=close></div>
-        <aside class=move || if dragging.get() { "drawer dragging" } else { "drawer" } style=move || format!("width:min({}px,96vw)", store.drawer_width.get())>
+        <aside role="dialog" aria-modal="true" aria-labelledby="container-drawer-title"
+            class=move || if dragging.get() { "drawer dragging" } else { "drawer" } style=move || format!("width:min({}px,96vw)", store.drawer_width.get())>
             {drawer_resizer(store, dragging)}
             <div class="drawer-head">
                 {move || summary.get().map(|c| view! { <span class=format!("dot {}", c.state)></span> })}
                 <div class="titles">
-                    <h2>{move || summary.get().map(|c| c.name).unwrap_or_else(|| "Container".to_string())}</h2>
+                    <h2 id="container-drawer-title">{move || summary.get().map(|c| c.name).unwrap_or_else(|| "Container".to_string())}</h2>
                     <div class="sub">{move || summary.get().map(|c| format!("{} · {}", c.image, short_id(&c.id))).unwrap_or_default()}</div>
                 </div>
                 <span class="drawer-actions">{actions}</span>
@@ -129,10 +118,10 @@ fn DrawerBody(id: String) -> impl IntoView {
             </div>
             <div class="tabs">
                 {tabs.into_iter().map(|(t, label)| view! {
-                    <button class=move || if tab.get() == t { "on" } else { "" } on:click=move |_| tab.set(t)>{label}</button>
+                    <button class:on=move || tab.get() == t aria-pressed=move || (tab.get() == t).to_string() on:click=move |_| tab.set(t)>{label}</button>
                 }).collect_view()}
             </div>
-            <div class=move || match tab.get() {
+            <div tabindex="0" class=move || match tab.get() {
                 Tab::Logs | Tab::Terminal | Tab::Files => "drawer-body flush",
                 Tab::Topology => "drawer-body topology-panel",
                 _ => "drawer-body",

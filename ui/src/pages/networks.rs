@@ -6,6 +6,19 @@ use crate::store::*;
 use cd_models::{s2s_applicable, NetworkDiagnostic, S2sHub};
 use leptos::prelude::*;
 
+pub(crate) fn delete_network(store: Store, id: String, label: &str) {
+    store.confirm(
+        format!("Delete network {label}?"),
+        "Containers attached to it lose connectivity on this network.",
+        "Delete",
+        true,
+        move || {
+            let id = id.clone();
+            store.run(async move { api::remove_network(&id).await.map(|_| "Network deleted".to_string()) });
+        },
+    );
+}
+
 /// One card per Azure connection: its state, its networks and the traffic.
 fn hub_card(store: Store, hub: S2sHub) -> impl IntoView {
     let ranges = hub.remote_prefixes.join(", ");
@@ -252,17 +265,7 @@ pub fn Networks() -> impl IntoView {
                                                     {(!builtin).then(|| view! {
                                                         <button class="btn ghost icon-only sm" title="Delete" on:click=move |ev| {
                                                             ev.stop_propagation();
-                                                            let id = id.clone();
-                                                            store.confirm(
-                                                                format!("Delete network {label}?"),
-                                                                "Containers attached to it lose connectivity on this network.",
-                                                                "Delete",
-                                                                true,
-                                                                move || {
-                                                                    let id = id.clone();
-                                                                    store.run(async move { api::remove_network(&id).await.map(|_| "Network deleted".to_string()) });
-                                                                },
-                                                            );
+                                                            delete_network(store, id.clone(), &label);
                                                         }><Icon name="trash" size=15/></button>
                                                     })}
                                                 </span></td>

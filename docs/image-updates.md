@@ -55,9 +55,9 @@ The **Trusted signers** card at the bottom of the tab lists whose signatures cou
 
 - **Keyless identity**: the certificate identity (an e-mail address or a URI; a trailing `*` matches a prefix, such as `https://github.com/acme/app/.github/workflows/*`) and the OIDC issuer, such as `https://token.actions.githubusercontent.com` for GitHub Actions or `https://accounts.google.com`.
 - **Public key**: the contents of `cosign.pub`.
-- **Repositories**: a repository prefix with its registry, such as `ghcr.io/acme/` or `docker.io/library/`. Empty covers every repository.
+- **Repositories**: a repository or namespace with its registry, such as `ghcr.io/acme/` or `docker.io/library/`. A scope matches that name and its descendants, not similarly named repositories such as `ghcr.io/acme-other`. Empty covers every repository.
 
-The list is saved in `trusted-signers.json` in the app's data folder. Saving it verifies the images checked so far again.
+The list is saved in `trusted-signers.json` in the app's data folder. Verification results belong to a repository and digest, not just the digest. Saving the list invalidates earlier results and verifies the images checked so far again.
 
 ## Roll back
 
@@ -71,4 +71,4 @@ The **Roll back** card lists the points of the selected engine with:
 - **Compare**, which opens the image comparison of the two images,
 - **Roll back**, which points the tag at the older image again. Containers keep the image they were created from; create them again to run the older one. **Use newer image** undoes the rollback.
 
-A tag that was rolled back shows **Update available** again after the next check. Rollback points are saved per engine in `image-rollbacks.json` in the app's data folder.
+A tag that was rolled back shows **Update available** again after the next check. Rollback points are saved per engine in `image-rollbacks.json` in the app's data folder. The pull reports a warning if it cannot record a rollback point. If the tag was removed or now refers to another image, rollback stops rather than overwriting the change.

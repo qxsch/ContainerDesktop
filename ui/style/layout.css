@@ -261,6 +261,19 @@ button.nav-label:focus-visible .icon,
   flex-direction: column;
 }
 
+@media (max-width: 760px) {
+  .app { --sidebar-w: 72px; grid-template-rows: minmax(0, 1fr) auto; }
+  .app .statusbar { flex-wrap: wrap; gap: 4px 12px; padding: 6px 12px; }
+  .statusbar .stat:first-child { white-space: normal; overflow-wrap: anywhere; }
+  .app .sidebar :is(.brand-text, .nav-label, .nav-item .label, .nav-badge, .engine-text, .nav-search .label, .nav-search-keys) { display: none; }
+  .app .sidebar :is(.brand, .nav-item, .nav-search) { justify-content: center; padding-inline: 0; }
+  .app .nav-group.closed .nav-group-items { grid-template-rows: 1fr; }
+  .sidebar .foot-actions { flex-direction: column; }
+  .main .page { padding: 14px 10px; }
+  .main .banner { margin: 8px; padding: 8px; flex-wrap: wrap; gap: 6px; }
+  .main .banner-body { flex-basis: 100%; overflow-wrap: anywhere; }
+}
+
 /* ---------- Main ---------- */
 .main {
   grid-area: main;

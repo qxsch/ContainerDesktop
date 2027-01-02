@@ -198,10 +198,13 @@ async fn pull_job(app: AppHandle, engine: Engine, id: String, reference: String)
             })
         }
     };
-    let previous = engine.image_id_of(&reference).await.ok().flatten();
+    let previous = engine.image_id_of(&reference).await.map_err(err);
     engine.registry_pull(&reference, &report).await.map_err(err)?;
     let current = engine.inspect_image(&reference).await.map(|image| image.id).map_err(err)?;
-    crate::image_updates::record_pull(&app, &engine, &reference, previous.as_deref(), &current);
+    let rollback = previous.and_then(|previous| crate::image_updates::record_pull(&app, &engine, &reference, previous.as_deref(), &current));
+    if let Err(reason) = rollback {
+        update(&app, &id, |job| job.error = format!("The pull succeeded, but rollback could not be recorded: {reason}"));
+    }
     crate::image_updates::refresh_tag(&engine, &reference).await;
     Ok(current)
 }

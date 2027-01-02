@@ -242,7 +242,7 @@ pub fn Images() -> impl IntoView {
                                                             </span>
                                                         })}
                                                         {move || ops.is_pinned(&pin_id).then(|| view! {
-                                                            <span class="badge accent iop-pinmark" title="Pinned: the app's prune leaves this image alone" aria-label="Pinned"><Icon name="pin" size=12/></span>
+                                                            <span class="badge accent iop-pinmark" role="img" title="Pinned: the app's prune leaves this image alone" aria-label="Pinned"><Icon name="pin" size=12/></span>
                                                         })}
                                                         {move || store.image_updates.with(|l| l.iter().any(|u| u.image_id == update_id && u.state == UpdateState::Available)).then(|| view! {
                                                             <button class="badge accent upd-mark" title="The registry has a newer image under this tag: open Updates"

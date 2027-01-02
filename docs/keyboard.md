@@ -8,15 +8,17 @@ Press `Ctrl+K` (`⌘K` on macOS), or `Ctrl+Shift+P`, anywhere in the app, includ
 
 - **Go to**: every page, including the Images tabs (**Images: Updates**, **Images: Registries**) and, in the full edition, the sandbox pages.
 - **Actions**: new container, pull an image, load a TAR archive, check images for updates, deploy a compose file, new build, new volume, create a network, engine proxy and certificates, and start or stop the built-in engine.
-- **Containers**: open, logs, terminal, start, stop and restart for every container, and every Compose project.
-- **Images**, **Volumes** and **Networks**: open any of them, or run a container from an image.
+- **Containers**: open any container by name or ID, view logs, terminal, files, stats, connections, topology or configuration, and use the same lifecycle commands as the row and drawer. Running containers offer Pause, Stop and Restart; paused containers offer Resume and Stop. Edit, rename, restart policy, duplicate, commit, export and delete respect the same managed-container and Compose restrictions and confirmations as the menu.
+- **Compose**: open a project or run its available actions. Down still asks what to do with volumes.
+- **Images**, **Volumes** and **Networks**: open resources and tabs, run or pull tags, check for updates, verify a checked digest, roll back, scan, push, retag, pin, save, clone or back up a volume, inspect networks and more. Deletion still requires confirmation.
+- **On this screen**: **Focus** commands move the keyboard to an enabled control on the current screen, including context-specific actions such as filters and form submissions. Review the target and press `Space` or `Enter` to activate it. Inside a modal or menu only that layer's controls are offered; close it before navigating elsewhere.
 - **App**: switch the theme, collapse the sidebar, refresh the page, keyboard shortcuts and check for app updates.
 
 Matching ignores case. Every word you type must appear in the command's name or keywords, in any order, so `nginx log` finds the logs of the nginx container; letters in order from the start of a word, such as `shw` for `shop-web`, match too. `↑` and `↓` move through the results (`Page Up` and `Page Down` jump eight), `Enter` runs the highlighted one and `Esc` closes the palette. `?` in an empty search lists all shortcuts. The palette shows each command's shortcut, if it has one.
 
 ## Shortcuts
 
-Press `?` to see them in the app.
+Press `?` to see them in the app. **Settings → Keyboard** lets you turn off single-key shortcuts without losing the palette or the help button.
 
 | Keys | Does |
 |---|---|
@@ -28,6 +30,8 @@ Press `?` to see them in the app.
 | `g` then `o`, `c`, `p`, `i`, `u`, `v`, `n`, `b`, `k`, `d`, `r`, `s` | Go to Overview, Containers, Compose, Images, Image updates, Volumes, Networks, Builds & cache, Kubernetes, Diagnostics, Resources or Settings |
 | `Tab`, `Shift+Tab` | Move between controls; inside a dialog, focus stays in the dialog |
 | `Enter` | Open the focused row of a list |
+| `Left`, `Right`, `Home`, `End` | Change the selected Images tab while the tab list has focus |
+| `Shift+Esc` | Leave the embedded terminal without sending a key to the shell |
 
 Single-key shortcuts (`?`, `/` and the `g` pairs) are ignored while a text field or the terminal has focus, and while a dialog or the palette is open. Press the second key of a `g` pair within 1.5 seconds.
 
@@ -40,14 +44,8 @@ Single-key shortcuts (`?`, `/` and the `g` pairs) are ignored while a text field
 - **Navigation**: the sidebar marks the current page with `aria-current`, and the Images tabs are a tab list.
 - **Command palette**: the search field is a combobox that tells screen readers which result is highlighted and how many results there are.
 
-## Known gaps
+## Accessibility evaluation
 
-This is not a WCAG conformance claim. The app has not been audited against WCAG 2.2, and some parts fall short:
-
-- Charts and the network topology are drawn as graphics without a text alternative for every value; the numbers are in the tables and drawers next to them.
-- Menus, such as an image's **More** menu, cannot yet be moved through with the arrow keys; use `Tab`.
-- Status colours (severity, health, container state) usually come with a label, but not everywhere.
-- The terminal (xterm.js) takes the keys it gets, including `Tab`, so leaving it needs the mouse.
-- Contrast was checked by eye in the light and dark themes, not measured for every accent colour.
+See the [WCAG 2.2 AA conformance report](accessibility.md) for the tested workflows, results and remaining limitations. The report is a self-evaluation, not a certification.
 
 Report problems in the [issue tracker](https://github.com/qxsch/ContainerDesktop/issues).

@@ -15,8 +15,12 @@ fn now() -> i64 {
 
 /// The last check of each engine, so the Updates tab shows it again after the window went elsewhere.
 static UPDATES: LazyLock<Mutex<HashMap<String, Vec<ImageUpdate>>>> = LazyLock::new(Default::default);
-/// Signature checks by image digest; trusting another signer clears them.
-static SIGNATURES: LazyLock<Mutex<HashMap<String, SignatureCheck>>> = LazyLock::new(Default::default);
+#[derive(Default)]
+struct SignatureCache {
+    generation: u64,
+    checks: HashMap<String, SignatureCheck>,
+}
+static SIGNATURES: LazyLock<Mutex<SignatureCache>> = LazyLock::new(Default::default);
 
 fn rollback_store(app: &AppHandle) -> Result<RollbackStore, String> {
     Ok(RollbackStore::new(app.path().app_local_data_dir().map_err(err)?.join("image-rollbacks.json")))
@@ -32,10 +36,11 @@ pub fn keep_ids(app: &AppHandle, engine: &Engine) -> Result<HashSet<String>, Str
 }
 
 /// Remembers the image a pull replaced under `reference`. A failure only costs the rollback, never the pull.
-pub fn record_pull(app: &AppHandle, engine: &Engine, reference: &str, previous: Option<&str>, current: &str) {
-    if let (Some(previous), Ok(store)) = (previous, rollback_store(app)) {
-        let _ = store.record(&crate::image_ops::pin_key(engine), reference, previous, current, now());
+pub fn record_pull(app: &AppHandle, engine: &Engine, reference: &str, previous: Option<&str>, current: &str) -> Result<(), String> {
+    if let Some(previous) = previous {
+        rollback_store(app)?.record(&crate::image_ops::pin_key(engine), reference, previous, current, now()).map_err(err)?;
     }
+    Ok(())
 }
 
 /// Brings the checked row of a tag that was just pulled or rolled back up to date, without asking the registry again:
@@ -140,16 +145,21 @@ pub async fn image_verify(app: AppHandle, state: State<'_, AppState>, reference:
             recorded_digest(&tag.reference, &tag.repo_digests).ok_or("This image was built or loaded here, so it has no registry digest to verify.")?
         }
     };
+    let generation = SIGNATURES.lock().unwrap().generation;
     let signers = signer_store(&app)?.list().map_err(err)?;
     let check = cd_engine::registry::verify_signature(&reference, &digest, &signers, now()).await;
-    SIGNATURES.lock().unwrap().insert(digest, check.clone());
+    let mut cache = SIGNATURES.lock().unwrap();
+    if generation != cache.generation {
+        return Err("Trusted signers changed during verification. Verify the signature again.".into());
+    }
+    cache.checks.insert(cd_models::signature_key(&reference, &digest), check.clone());
     Ok(check)
 }
 
-/// The signature checks made since the app started, by image digest.
+/// The signature checks made since the app started, by repository and digest.
 #[tauri::command(rename_all = "snake_case")]
 pub fn image_signatures() -> Vec<SignatureCheck> {
-    SIGNATURES.lock().unwrap().values().cloned().collect()
+    SIGNATURES.lock().unwrap().checks.values().cloned().collect()
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -160,8 +170,10 @@ pub fn image_signers(app: AppHandle) -> Result<Vec<TrustedSigner>, String> {
 /// Replaces the trusted signers. Earlier checks are forgotten, as they were made against the old list.
 #[tauri::command(rename_all = "snake_case")]
 pub fn image_signers_save(app: AppHandle, signers: Vec<TrustedSigner>) -> Result<Vec<TrustedSigner>, String> {
+    let mut cache = SIGNATURES.lock().unwrap();
     let saved = signer_store(&app)?.save(signers).map_err(err)?;
-    SIGNATURES.lock().unwrap().clear();
+    cache.generation += 1;
+    cache.checks.clear();
     Ok(saved)
 }
 
@@ -184,6 +196,9 @@ pub async fn image_rollback(app: AppHandle, state: State<'_, AppState>, referenc
     let present = engine.image_ids().await.map_err(err)?;
     if !present.contains(&point.previous_id) {
         return Err("The earlier image was removed from the engine, so there is nothing to go back to.".into());
+    }
+    if engine.image_id_of(&reference).await.map_err(err)?.as_deref() != Some(point.current_id.as_str()) {
+        return Err(format!("{reference} has changed or was removed since this rollback point was created. The tag was not overwritten."));
     }
     engine.move_tag(&point.previous_id, &reference).await.map_err(err)?;
     let point = store.swap(&key, &reference, now()).map_err(err)?;

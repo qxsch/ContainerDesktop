@@ -3,8 +3,8 @@
 //! - the proxies in `/etc/docker/daemon.json` (`proxies`), for the engine's own pulls and pushes;
 //! - the certificates in `/etc/docker/container-desktop/ca/<sha256>.crt`, which the guest adds to its trust store
 //!   before dockerd starts (`cd-init`, `cd-provision`);
-//! - what new containers get in `/etc/docker/container-desktop/network.json`. On Windows the engine's pipe adds it
-//!   to every new container ([`super::proxy::ContainerDefaults`]); on macOS Lima forwards the socket untouched.
+//! - what new containers get in `/etc/docker/container-desktop/network.json`. The pipe and Unix socket relays
+//!   apply the same [`super::proxy::ContainerDefaults`] to container create requests.
 //!
 //! Everything takes effect when the engine starts next.
 
@@ -40,7 +40,7 @@ const READ: &str = r#"
 cd /etc/docker
 cat daemon.json
 printf '\0'
-cat container-desktop/network.json 2>/dev/null || true
+if [ -f container-desktop/network.json ]; then cat container-desktop/network.json; fi
 printf '\0'
 cat /run/container-desktop/network.sha256 2>/dev/null || true
 printf '\0'
@@ -175,13 +175,12 @@ fn describe(stored: Stored) -> Result<EngineNetwork> {
         container_proxy: stored.options.container_proxy,
         container_certificates: stored.options.container_certificates,
         certificates,
-        containers_supported: cfg!(windows),
         restart_needed: stored.restart_needed,
     })
 }
 
 /// What new containers get, from what the guest keeps on its data disk.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 pub(crate) fn container_defaults(daemon: &Value, options: &Options) -> super::proxy::ContainerDefaults {
     let mut env = Vec::new();
     if options.container_proxy {
@@ -196,17 +195,17 @@ pub(crate) fn container_defaults(daemon: &Value, options: &Options) -> super::pr
 }
 
 /// Reads what new containers should get, while the engine starts (the caller already holds the operation lock).
-#[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) async fn load_container_defaults() -> super::proxy::ContainerDefaults {
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+pub(crate) async fn load_container_defaults() -> Result<super::proxy::ContainerDefaults> {
     let read = async {
         let stored = parse_stored(&guest(READ, None).await?)?;
         let daemon: Value = serde_json::from_slice(&stored.daemon)?;
         anyhow::Ok(container_defaults(&daemon, &stored.options))
     };
-    match tokio::time::timeout(Duration::from_secs(20), read).await {
-        Ok(Ok(defaults)) => defaults,
-        _ => Default::default(),
-    }
+    tokio::time::timeout(Duration::from_secs(20), read)
+        .await
+        .context("Reading container network settings timed out")?
+        .context("Could not load the built-in engine's container network settings")
 }
 
 fn validate(network: &EngineNetwork) -> Result<(String, Vec<(String, Vec<u8>)>)> {

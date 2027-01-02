@@ -280,30 +280,12 @@ fn render_row(store: Store, row: Row, collapsed: RwSignal<HashSet<String>>, sele
                     if busy() {
                         return view! { <button class="btn ghost icon-only sm spinning" disabled=true><Icon name="refresh" size=15/></button> }.into_any();
                     }
-                    match state.as_str() {
-                        "running" | "restarting" => view! {
-                            {tab_btn(store, id.clone(), "terminal", "Open a terminal", "terminal")}
-                            {tab_btn(store, id.clone(), "folder", "Browse files", "files")}
-                            {act_btn(store, id.clone(), "pause", "Pause", ContainerAction::Pause)}
-                            {act_btn(store, id.clone(), "stop", "Stop", ContainerAction::Stop)}
-                            {act_btn(store, id.clone(), "restart", "Restart", ContainerAction::Restart)}
-                            {more_btn(store, container.clone())}
-                        }
-                        .into_any(),
-                        "paused" => view! {
-                            {tab_btn(store, id.clone(), "folder", "Browse files", "files")}
-                            {act_btn(store, id.clone(), "play", "Resume", ContainerAction::Unpause)}
-                            {act_btn(store, id.clone(), "stop", "Stop", ContainerAction::Stop)}
-                            {more_btn(store, container.clone())}
-                        }
-                        .into_any(),
-                        _ => view! {
-                            {tab_btn(store, id.clone(), "folder", "Browse files", "files")}
-                            {act_btn(store, id.clone(), "play", "Start", ContainerAction::Start)}
-                            {more_btn(store, container.clone())}
-                        }
-                        .into_any(),
-                    }
+                    view! {
+                        {matches!(state.as_str(), "running" | "restarting").then(|| tab_btn(store, id.clone(), "terminal", "Open a terminal", "terminal"))}
+                        {tab_btn(store, id.clone(), "folder", "Browse files", "files")}
+                        {super::lifecycle::controls(&state).iter().map(|&(icon, label, action)| act_btn(store, id.clone(), icon, label, action)).collect_view()}
+                        {more_btn(store, container.clone())}
+                    }.into_any()
                 }
             };
 

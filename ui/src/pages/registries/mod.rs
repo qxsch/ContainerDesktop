@@ -19,34 +19,46 @@ async fn call(host: String, request: Request) -> Result<Response, String> {
     api::call("registry_action", &Args { host, request }).await
 }
 
-#[derive(Clone, Copy)]
-struct Workspace {
-    push: RwSignal<Option<ImageSummary>>,
-}
-
 #[component]
 pub fn ImagesWorkspace(children: ChildrenFn) -> impl IntoView {
     let store = expect_context::<Store>();
-    let workspace = Workspace { push: RwSignal::new(None) };
-    provide_context(workspace);
+    on_cleanup(move || { store.push_image.try_set(None); });
     crate::pages::image_updates::watch(store, expect_context::<crate::pages::image_ops::ImageOps>());
     let view_is = move |v: ImagesView| store.images_view.get() == v;
     let pick = move |v: ImagesView| {
         if v != ImagesView::Registries {
-            workspace.push.set(None);
+            store.push_image.set(None);
         }
         store.images_view.set(v);
     };
     let available = move || store.image_updates.with(|l| l.iter().filter(|u| u.state == UpdateState::Available).count());
+    let tabs = [(ImagesView::Local, "local-tab", "Local"), (ImagesView::Updates, "updates-tab", "Updates"), (ImagesView::Registries, "registries-tab", "Registries")];
+    let selected = move || tabs.iter().position(|(v, _, _)| view_is(*v)).unwrap_or_default();
+    let navigate = move |ev: web_sys::KeyboardEvent| {
+        let next = match ev.key().as_str() {
+            "Home" => 0,
+            "End" => tabs.len() - 1,
+            "ArrowLeft" => (selected() + tabs.len() - 1) % tabs.len(),
+            "ArrowRight" => (selected() + 1) % tabs.len(),
+            _ => return,
+        };
+        ev.prevent_default();
+        pick(tabs[next].0);
+        if let Some(tab) = document().get_element_by_id(tabs[next].1).and_then(|el| wasm_bindgen::JsCast::dyn_into::<web_sys::HtmlElement>(el).ok()) {
+            let _ = tab.focus();
+        }
+    };
     view! {
-        <div class="tabs images-tabs" role="tablist" aria-label="Images">
-            <button role="tab" aria-selected=move || view_is(ImagesView::Local).to_string() class:on=move || view_is(ImagesView::Local) on:click=move |_| pick(ImagesView::Local)>"Local"</button>
-            <button role="tab" aria-selected=move || view_is(ImagesView::Updates).to_string() class:on=move || view_is(ImagesView::Updates) on:click=move |_| pick(ImagesView::Updates)>
-                "Updates"
-                {move || (available() > 0).then(|| view! { <span class="count" title="Images with a newer build in their registry">{available()}</span> })}
-            </button>
-            <button role="tab" aria-selected=move || view_is(ImagesView::Registries).to_string() class:on=move || view_is(ImagesView::Registries) on:click=move |_| pick(ImagesView::Registries)>"Registries"</button>
+        <div class="tabs images-tabs" role="tablist" aria-label="Images" on:keydown=navigate>
+            {tabs.into_iter().map(|(v, id, label)| view! {
+                <button role="tab" id=id aria-controls="images-panel" tabindex=move || if view_is(v) { 0 } else { -1 }
+                    aria-selected=move || view_is(v).to_string() class:on=move || view_is(v) on:click=move |_| pick(v)>
+                    {label}
+                    {move || (v == ImagesView::Updates && available() > 0).then(|| view! { <span class="count" title="Images with a newer build in their registry">{available()}</span> })}
+                </button>
+            }).collect_view()}
         </div>
+        <div role="tabpanel" id="images-panel" aria-labelledby=move || tabs[selected()].1>
         {move || match store.images_view.get() {
             ImagesView::Registries => view! {
                 <div class="page">
@@ -57,16 +69,16 @@ pub fn ImagesWorkspace(children: ChildrenFn) -> impl IntoView {
             ImagesView::Updates => view! { <crate::pages::image_updates::Updates/> }.into_any(),
             ImagesView::Local => children().into_any(),
         }}
+        </div>
     }
 }
 
 #[component]
 pub fn PushButton(image: ImageSummary) -> impl IntoView {
     let store = expect_context::<Store>();
-    let workspace = expect_context::<Workspace>();
     view! {
         <button class="btn ghost icon-only sm" title="Push to a registry" on:click=move |_| {
-            workspace.push.set(Some(image.clone()));
+            store.push_image.set(Some(image.clone()));
             store.images_view.set(ImagesView::Registries);
         }><Icon name="upload" size=15/></button>
     }

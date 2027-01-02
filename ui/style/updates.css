@@ -83,6 +83,9 @@
 .upd-sig.warn { --sig: 251, 191, 36; }
 .upd-sig.bad { --sig: 248, 113, 113; }
 .upd-sig.none { color: var(--text-3); }
+:root[data-theme="light"] .upd-sig:not(.none) { color: color-mix(in srgb, rgb(var(--sig)) 35%, var(--text)); }
+:root[data-theme="light"] .upd-tile-value { color: color-mix(in srgb, rgb(var(--tile)) 35%, var(--text)); }
+:root[data-theme="light"] .upd-rbmark { color: #6141a6; }
 .upd-signer {
   min-width: 0;
   max-width: 200px;
@@ -193,7 +196,7 @@
 /* The button must not make this label taller than the one beside it. */
 .net-section .field-label-row { height: 18px; min-height: 0; margin-bottom: 6px; }
 .net-section .field-label-row .field-label { margin: 0; }
-.net-section .field-label-row .btn { height: 22px; }
+.net-section .field-label-row .btn { height: 24px; }
 .net-section .table-wrap { box-shadow: none; }
 .net-add { display: grid; gap: 10px; margin-bottom: 12px; }
 .net-add textarea { width: 100%; font-family: var(--mono); font-size: 12px; }
@@ -203,4 +206,19 @@
 .net-toggles .names .faint { font-size: 12px; line-height: 1.45; }
 .net-toggles .switch { flex: none; }
 .net-actions { padding-top: 14px; border-top: 1px solid var(--border); }
-.btn:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
+.btn:has(input:focus-visible) { outline: 2px solid var(--text); outline-offset: 2px; }
+
+@media (max-width: 860px) {
+  .settings .grid.cols-2, .settings .form-grid, .upd .form-grid { grid-template-columns: minmax(0, 1fr); }
+  .settings .card-head, .settings .row-between, .upd .card-head, .upd-head-actions { flex-wrap: wrap; }
+  .net-section .field-label-row { height: auto; flex-wrap: wrap; gap: 4px; }
+  .settings .card, .upd-card { min-width: 0; padding: 12px; overflow-wrap: anywhere; }
+  .settings .net-toggles .names { flex: 1; }
+  .upd-tiles { grid-template-columns: repeat(auto-fit, minmax(min(140px, 100%), 1fr)); }
+  .upd-tile-label { white-space: normal; }
+  .upd-rbs, .upd-rb-body { grid-template-columns: minmax(0, 1fr); }
+  .upd-rb-ids { flex-wrap: wrap; }
+  .upd .seg, .settings .seg { max-width: 100%; flex-wrap: wrap; }
+  .tabs.images-tabs { padding-inline: 6px; flex-wrap: wrap; }
+  .tabs.images-tabs button { padding-inline: 6px; }
+}

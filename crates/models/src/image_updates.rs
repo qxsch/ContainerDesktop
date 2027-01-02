@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 /// How long the image a pull replaced stays available to roll back to.
 pub const ROLLBACK_DAYS: i64 = 7;
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum UpdateState {
     /// Not checked, or no registry digest to compare (built or loaded locally).
@@ -21,7 +21,7 @@ pub enum UpdateState {
 }
 
 /// One local tag compared with its registry.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
 pub struct ImageUpdate {
     pub image_id: String,
     /// The tag as the engine lists it, such as `postgres:17-alpine`.
@@ -100,8 +100,8 @@ impl TrustedSigner {
 
     /// Whether this signer covers `repository` (`host/path`, with `docker.io/library/` for official images).
     pub fn covers(&self, repository: &str) -> bool {
-        let scope = self.scope.trim();
-        scope.is_empty() || repository == scope.trim_end_matches('/') || repository.starts_with(scope)
+        let scope = self.scope.trim().trim_end_matches('/');
+        self.scope.trim().is_empty() || repository == scope || repository.strip_prefix(scope).is_some_and(|s| s.starts_with('/'))
     }
 
     /// Whether a keyless certificate's identity and issuer belong to this signer.
@@ -161,6 +161,11 @@ pub fn qualified_repository(reference: &str) -> String {
     }
 }
 
+/// Signatures and trusted signer policies are repository-specific, even for identical manifests.
+pub fn signature_key(reference: &str, digest: &str) -> String {
+    format!("{}@{digest}", qualified_repository(reference))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -190,6 +195,16 @@ mod tests {
         assert!(actions.matches("https://github.com/acme/app/.github/workflows/release.yml@refs/tags/v1", "https://token.actions.githubusercontent.com"));
         assert!(!actions.matches("https://github.com/evil/app/.github/workflows/x.yml", "https://token.actions.githubusercontent.com"));
         assert!(TrustedSigner { name: "x".into(), ..Default::default() }.validate().is_err());
+    }
+
+    #[test]
+    fn same_digest_shares_a_check_only_within_the_same_repository() {
+        let key = signature_key("nginx:1", "sha256:abc");
+        assert_eq!(key, signature_key("docker.io/library/nginx:2", "sha256:abc"));
+        assert_ne!(key, signature_key("mirror.test/library/nginx:1", "sha256:abc"));
+        let signer = TrustedSigner { scope: "ghcr.io/acme".into(), ..Default::default() };
+        assert!(signer.covers("ghcr.io/acme/app"));
+        assert!(!signer.covers("ghcr.io/acme-other/app"));
     }
 
     #[test]

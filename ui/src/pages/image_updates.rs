@@ -37,7 +37,7 @@ fn order(state: UpdateState) -> u8 {
 }
 
 /// The image a decision is about: the registry's newer one when there is an update, the local one otherwise.
-fn target_digest(update: &ImageUpdate) -> Option<String> {
+pub(crate) fn target_digest(update: &ImageUpdate) -> Option<String> {
     match update.state {
         UpdateState::Available => update.remote_digest.clone(),
         _ => update.local_digest.clone(),
@@ -105,7 +105,7 @@ pub fn check_all(store: Store) {
     check(store, None);
 }
 
-fn check(store: Store, ids: Option<Vec<String>>) {
+pub(crate) fn check(store: Store, ids: Option<Vec<String>>) {
     if store.image_updates_busy.get_untracked() {
         return;
     }
@@ -151,6 +151,8 @@ pub fn check_summary(list: &[ImageUpdate]) -> (ToastKind, String) {
         n => format!(" {n} tags could not be checked."),
     };
     match available {
+        0 if list.is_empty() => (ToastKind::Info, "No local image tags to check.".into()),
+        0 if failed == 0 && count(UpdateState::Unknown) > 0 => (ToastKind::Info, "No updates found. Some tags have no registry digest to compare.".into()),
         0 if failed == 0 => (ToastKind::Ok, "Every image is up to date with its registry.".into()),
         0 => (ToastKind::Info, format!("No updates found.{failed_text}")),
         1 => (ToastKind::Info, format!("1 image has an update.{failed_text}")),
@@ -159,25 +161,30 @@ pub fn check_summary(list: &[ImageUpdate]) -> (ToastKind, String) {
 }
 
 async fn verify_one(store: Store, reference: String, digest: String) {
-    if store.image_verifying.with_untracked(|v| v.contains(&digest)) {
+    let key = signature_key(&reference, &digest);
+    let generation = store.signer_generation.get_untracked();
+    if store.image_verifying.with_untracked(|v| v.contains(&key)) {
         return;
     }
     store.image_verifying.update(|v| {
-        v.insert(digest.clone());
+        v.insert(key.clone());
     });
     let result = api::image_verify(&reference, Some(&digest)).await;
+    if generation != store.signer_generation.get_untracked() {
+        return;
+    }
     store.image_verifying.update(|v| {
-        v.remove(&digest);
+        v.remove(&key);
     });
     match result {
         Ok(check) => store.image_signatures.update(|m| {
-            m.insert(digest, check);
+            m.insert(key, check);
         }),
         Err(e) => store.toast(ToastKind::Bad, format!("Could not verify {reference}: {e}")),
     }
 }
 
-fn verify(store: Store, reference: String, digest: String) {
+pub(crate) fn verify(store: Store, reference: String, digest: String) {
     leptos::task::spawn_local(verify_one(store, reference, digest));
 }
 
@@ -185,7 +192,7 @@ fn verify(store: Store, reference: String, digest: String) {
 fn verify_all(store: Store, list: Vec<(String, String)>, again: bool) {
     leptos::task::spawn_local(async move {
         for (reference, digest) in list {
-            if !again && store.image_signatures.with_untracked(|m| m.contains_key(&digest)) {
+            if !again && store.image_signatures.with_untracked(|m| m.contains_key(&signature_key(&reference, &digest))) {
                 continue;
             }
             verify_one(store, reference, digest).await;
@@ -209,11 +216,12 @@ pub fn watch(store: Store, ops: ImageOps) {
 }
 
 /// Reads what the backend already knows: the last check, earlier signature checks and the rollback points.
-fn load(store: Store) {
+pub(crate) fn load(store: Store) {
     if !store.connected() {
         return;
     }
     let source = store.engine_scope();
+    let generation = store.signer_generation.get_untracked();
     leptos::task::spawn_local(async move {
         let updates = api::image_updates().await;
         let signatures = api::image_signatures().await;
@@ -226,10 +234,10 @@ fn load(store: Store) {
                 store.image_updates.set(list);
             }
         }
-        if let Ok(list) = signatures {
+        if let (Ok(list), true) = (signatures, generation == store.signer_generation.get_untracked()) {
             store.image_signatures.update(|m| {
                 for check in list {
-                    m.insert(check.digest.clone(), check);
+                    m.insert(signature_key(&check.reference, &check.digest), check);
                 }
             });
         }
@@ -253,6 +261,7 @@ struct SignerForm {
 #[derive(Clone, Copy)]
 struct Signers {
     list: RwSignal<Vec<TrustedSigner>>,
+    loaded: RwSignal<bool>,
     form: RwSignal<Option<SignerForm>>,
     saving: RwSignal<bool>,
 }
@@ -280,23 +289,26 @@ impl Signers {
 
     /// Saves the list; the signatures checked against the old list are verified again.
     fn save(self, store: Store, list: Vec<TrustedSigner>) {
-        if self.saving.get_untracked() {
+        if !self.loaded.get_untracked() || self.saving.get_untracked() {
             return;
         }
         self.saving.set(true);
         leptos::task::spawn_local(async move {
             let result = api::image_signers_save(&list).await;
-            self.saving.set(false);
+            self.saving.try_set(false);
             match result {
                 Ok(saved) => {
-                    self.list.set(saved);
-                    self.form.set(None);
+                    self.list.try_set(saved);
+                    self.form.try_set(None);
                     let checked: Vec<(String, String)> =
                         store.image_signatures.with_untracked(|m| m.values().map(|c| (c.reference.clone(), c.digest.clone())).collect());
+                    store.signer_generation.update(|n| *n += 1);
+                    store.image_verifying.update(|v| v.clear());
                     store.image_signatures.set(HashMap::new());
                     store.toast(ToastKind::Ok, "Trusted signers saved.");
                     verify_all(store, checked, true);
                 }
+                Err(e) if self.form.is_disposed() => store.toast(ToastKind::Bad, e),
                 Err(e) => self.form.update(|f| match f {
                     Some(f) => f.error = e.clone(),
                     None => store.toast(ToastKind::Bad, e.clone()),
@@ -307,14 +319,10 @@ impl Signers {
 }
 
 fn scroll_to_signers() {
-    leptos::prelude::request_animation_frame(|| {
-        if let Some(el) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.get_element_by_id("trusted-signers")) {
-            el.scroll_into_view();
-        }
-    });
+    crate::palette::scroll_to("trusted-signers");
 }
 
-fn roll_back(store: Store, point: RollbackPoint) {
+pub(crate) fn roll_back(store: Store, point: RollbackPoint) {
     let (title, text, label) = if point.rolled_back {
         (
             format!("Use the newer {} again?", point.reference),
@@ -371,14 +379,14 @@ enum Filter {
 fn needs_attention(store: Store, update: &ImageUpdate) -> bool {
     update.state == UpdateState::Failed
         || target_digest(update).is_some_and(|d| {
-            store.image_signatures.with(|m| m.get(&d).is_some_and(|c| matches!(c.state, SignatureState::Invalid | SignatureState::Failed)))
+            store.image_signatures.with(|m| m.get(&signature_key(&update.reference, &d)).is_some_and(|c| matches!(c.state, SignatureState::Invalid | SignatureState::Failed)))
         })
 }
 
 #[component]
 pub fn Updates() -> impl IntoView {
     let store = expect_context::<Store>();
-    let signers = Signers { list: RwSignal::new(Vec::new()), form: RwSignal::new(None), saving: RwSignal::new(false) };
+    let signers = Signers { list: RwSignal::new(Vec::new()), loaded: RwSignal::new(false), form: RwSignal::new(None), saving: RwSignal::new(false) };
     provide_context(signers);
     let filter = RwSignal::new(Filter::All);
 
@@ -390,8 +398,12 @@ pub fn Updates() -> impl IntoView {
         }
     });
     leptos::task::spawn_local(async move {
-        if let Ok(list) = api::image_signers().await {
-            signers.list.set(list);
+        match api::image_signers().await {
+            Ok(list) => {
+                signers.list.try_set(list);
+                signers.loaded.try_set(true);
+            }
+            Err(e) => store.toast(ToastKind::Bad, format!("Could not read trusted signers: {e}")),
         }
     });
 
@@ -460,11 +472,11 @@ pub fn Updates() -> impl IntoView {
             </div>
             <div class="page-actions iop-tools">
                 <div class="seg" role="group" aria-label="Show">
-                    <button class=move || if filter.get() == Filter::All { "on" } else { "" } on:click=move |_| filter.set(Filter::All)>"All"</button>
-                    <button class=move || if filter.get() == Filter::Available { "on" } else { "" } on:click=move |_| filter.set(Filter::Available)>
+                    <button aria-pressed=move || (filter.get() == Filter::All).to_string() class:on=move || filter.get() == Filter::All on:click=move |_| filter.set(Filter::All)>"All"</button>
+                    <button aria-pressed=move || (filter.get() == Filter::Available).to_string() class:on=move || filter.get() == Filter::Available on:click=move |_| filter.set(Filter::Available)>
                         "Updates"<span class="count">{move || count(UpdateState::Available)}</span>
                     </button>
-                    <button class=move || if filter.get() == Filter::Attention { "on" } else { "" } on:click=move |_| filter.set(Filter::Attention)>
+                    <button aria-pressed=move || (filter.get() == Filter::Attention).to_string() class:on=move || filter.get() == Filter::Attention on:click=move |_| filter.set(Filter::Attention)>
                         "Needs attention"<span class="count">{move || attention()}</span>
                     </button>
                 </div>
@@ -474,7 +486,7 @@ pub fn Updates() -> impl IntoView {
                     <Icon name="download" size=15/>"Update all"
                 </button>
             </div>
-            <div class="table-wrap upd-table">
+            <div class="table-wrap upd-table" role="region" aria-label="Image update results" tabindex="0">
                 {move || {
                     if store.image_updates.with(|l| l.is_empty()) {
                         return if store.image_updates_busy.get() {
@@ -504,7 +516,7 @@ pub fn Updates() -> impl IntoView {
                                 <th class="right">"Actions"</th>
                             </tr></thead>
                             <tbody>
-                                <For each=move || rows.get() key=|u| format!("{}|{}|{:?}|{}", u.reference, u.image_id, u.state, u.checked) let:update>
+                                <For each=move || rows.get() key=|u| u.clone() let:update>
                                     <UpdateRow update=update/>
                                 </For>
                             </tbody>
@@ -605,7 +617,8 @@ fn UpdateRow(update: ImageUpdate) -> impl IntoView {
                         }
                     })}
                     {verify_target.map(|digest| {
-                        let (busy_digest, checked_digest) = (digest.clone(), digest.clone());
+                        let busy_digest = signature_key(&verify_ref, &digest);
+                        let checked_digest = busy_digest.clone();
                         let checked = move || store.image_signatures.with(|m| m.contains_key(&checked_digest));
                         view! {
                             <button class="btn ghost icon-only sm" title="Verify the Cosign signature again"
@@ -630,13 +643,14 @@ fn signature_cell(store: Store, signers: Signers, reference: String, digest: Opt
         return view! { <span class="faint" title="No registry digest, so there is nothing to verify">"—"</span> }.into_any();
     };
     let whose = if update { "the newer image" } else { "this image" };
+    let key = signature_key(&reference, &digest);
     view! {
         <div class="upd-sig-cell">
             {move || {
-                if store.image_verifying.with(|v| v.contains(&digest)) {
+                if store.image_verifying.with(|v| v.contains(&key)) {
                     return view! { <span class="sec-state scanning"><span class="spin-dot"></span>"Verifying…"</span> }.into_any();
                 }
-                match store.image_signatures.with(|m| m.get(&digest).cloned()) {
+                match store.image_signatures.with(|m| m.get(&key).cloned()) {
                     None => {
                         let (reference, digest) = (reference.clone(), digest.clone());
                         view! {
@@ -835,24 +849,28 @@ fn SignerList() -> impl IntoView {
         });
     };
     view! {
-        <div class="card upd-card" id="trusted-signers">
+        <div class="card upd-card" id="trusted-signers" tabindex="-1">
             <div class="card-head">
                 <h3>"Trusted signers"<span class="count">{move || signers.list.with(|l| l.len())}</span></h3>
                 <span class="row-actions pinned upd-head-actions">
-                    <button class="btn sm" on:click=move |_| add(true)><Icon name="plus" size=14/>"Keyless identity"</button>
-                    <button class="btn sm" on:click=move |_| add(false)><Icon name="key" size=14/>"Public key"</button>
+                    <button class="btn sm" disabled=move || !signers.loaded.get() on:click=move |_| add(true)><Icon name="plus" size=14/>"Keyless identity"</button>
+                    <button class="btn sm" disabled=move || !signers.loaded.get() on:click=move |_| add(false)><Icon name="key" size=14/>"Public key"</button>
                 </span>
             </div>
             <p class="field-hint">
                 "A valid Cosign signature from a trusted signer shows as Verified. Keyless signatures are checked against the Sigstore public-good Fulcio and Rekor roots built into this version, key signatures against the public keys here. Images signed only with Sigstore bundles (OCI referrers) show as Not verifiable."
             </p>
-            {move || signers.form.get().map(|_| view! { <SignerEditor/> })}
+            <Show when=move || signers.form.with(Option::is_some)><SignerEditor/></Show>
             {move || {
+                if !signers.loaded.get() {
+                    return view! { <p class="muted">"Signers cannot be changed until the saved list is loaded."</p> }.into_any();
+                }
                 let list = signers.list.get();
                 if list.is_empty() {
                     return view! { <p class="muted">"No trusted signers yet. Signed images show who signed them; choose Trust… to add that signer."</p> }.into_any();
                 }
                 view! {
+                    <div class="table-wrap" role="region" aria-label="Trusted signers" tabindex="0">
                     <table class="table compact upd-signers">
                         <thead><tr><th>"Name"</th><th>"Repositories"</th><th>"Trusts"</th><th></th></tr></thead>
                         <tbody>
@@ -866,7 +884,7 @@ fn SignerList() -> impl IntoView {
                                 view! {
                                     <tr class="row">
                                         <td><strong>{s.name.clone()}</strong></td>
-                                        <td class="mono">{if s.scope.is_empty() { "All repositories".to_string() } else { format!("{}*", s.scope) }}</td>
+                                        <td class="mono">{if s.scope.is_empty() { "All repositories".to_string() } else { format!("{}/*", s.scope.trim_end_matches('/')) }}</td>
                                         <td>{trusts}</td>
                                         <td class="right">
                                             <button class="btn ghost icon-only sm" title="Edit" on:click=move |_| signers.form.set(Some(SignerForm {
@@ -879,6 +897,7 @@ fn SignerList() -> impl IntoView {
                             }).collect_view()}
                         </tbody>
                     </table>
+                    </div>
                 }.into_any()
             }}
         </div>
@@ -955,11 +974,11 @@ fn SignerEditor() -> impl IntoView {
                     </label>
                 </Show>
             </div>
-            {move || form.with(|f| f.as_ref().map(|f| f.error.clone())).filter(|e| !e.is_empty()).map(|e| view! { <div class="form-error">{e}</div> })}
+            {move || form.with(|f| f.as_ref().map(|f| f.error.clone())).filter(|e| !e.is_empty()).map(|e| view! { <div class="form-error" role="alert">{e}</div> })}
             <div class="reg-line">
                 <span style="flex:1"></span>
                 <button class="btn ghost sm" on:click=move |_| form.set(None)>"Cancel"</button>
-                <button class="btn primary sm" disabled=move || signers.saving.get() on:click=move |_| save()>
+                <button class="btn primary sm" disabled=move || !signers.loaded.get() || signers.saving.get() on:click=move |_| save()>
                     {move || if signers.saving.get() { "Saving…" } else { "Save signer" }}
                 </button>
             </div>
@@ -998,6 +1017,8 @@ mod tests {
     fn a_check_is_summed_up_in_one_line() {
         let row = |state| ImageUpdate { state, ..Default::default() };
         assert_eq!(check_summary(&[row(UpdateState::Current)]).1, "Every image is up to date with its registry.");
+        assert!(matches!(check_summary(&[row(UpdateState::Unknown)]).0, ToastKind::Info));
+        assert!(matches!(check_summary(&[]).0, ToastKind::Info));
         assert_eq!(check_summary(&[row(UpdateState::Available), row(UpdateState::Failed)]).1, "1 image has an update. One registry could not be asked.");
         assert_eq!(short_digest("sha256:0123456789abcdef"), "0123456789ab");
     }

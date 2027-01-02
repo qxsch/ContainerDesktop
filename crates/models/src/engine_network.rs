@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-/// What the engine and, on Windows, new containers use to reach the network.
+/// What the built-in engine and new containers use to reach the network.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct EngineNetwork {
     /// For plain HTTP, such as `http://proxy.corp.example:8080`. Empty for none.
@@ -16,10 +16,6 @@ pub struct EngineNetwork {
     /// New containers get the engine's CA bundle, with these certificates, at `/etc/ssl/certs/ca-certificates.crt`.
     pub container_certificates: bool,
     pub certificates: Vec<CaCertificate>,
-    /// Whether this platform can pass the proxy and certificates on to new containers (Windows only: the engine's pipe
-    /// adjusts every new container; on macOS Lima forwards the socket untouched).
-    #[serde(default)]
-    pub containers_supported: bool,
     /// The saved settings differ from the ones the running engine started with.
     #[serde(default)]
     pub restart_needed: bool,
