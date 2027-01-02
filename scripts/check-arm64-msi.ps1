@@ -25,8 +25,10 @@ if ($installer.SummaryInformation($Path, 0).Property(7) -notmatch '^Arm64;') { t
 $work = [IO.Directory]::CreateTempSubdirectory('cd-arm64-msi-').FullName
 try {
     $source = Join-Path $work 'installer.wxs'
-    # -sw1059 hides dialog rows dark cannot decompile; only the File, Directory and Binary tables are read here
-    & $dark -nologo -sw1059 -x $work -o $source $Path
+    # dark folds the stock WixUI dialogs into a UIRef. It then prints DARK1059 for the 7 ControlEvent rows that match no stock
+    # row (3 are Tauri's own, 4 differ from a stock row by a resolved WiX variable), because it folded their Control rows away.
+    # The MSI has them all. The warnings stay visible. Only the File, Directory and Binary tables are read here.
+    & $dark -nologo -x $work -o $source $Path
     if ($LASTEXITCODE) { throw "Could not inspect $Path" }
     [xml]$wix = Get-Content -Raw -LiteralPath $source
     $files = @($wix.GetElementsByTagName('File'))
