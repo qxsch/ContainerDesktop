@@ -35,6 +35,10 @@ env:
   TAP: ${{ vars.HOMEBREW_TAP || 'qxsch/homebrew-tap' }}
   HOMEBREW_NO_AUTO_UPDATE: "1"
   HOMEBREW_NO_ANALYTICS: "1"
+  # actions/checkout runs git init, which warns about the future default branch name unless one is configured.
+  GIT_CONFIG_COUNT: 1
+  GIT_CONFIG_KEY_0: init.defaultBranch
+  GIT_CONFIG_VALUE_0: main
 
 jobs:
   homebrew:
@@ -42,7 +46,7 @@ jobs:
     # Homebrew checks packages for macOS on Linux too, where nobody waits for a runner.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Find the Latest release
         id: latest
@@ -66,7 +70,7 @@ jobs:
 
       - name: Check out the tap
         if: ${{ !inputs.dry_run }}
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: ${{ env.TAP }}
           ssh-key: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
@@ -107,7 +111,7 @@ jobs:
             fi
           done
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: homebrew-tap-${{ steps.version.outputs.version }}
           path: |

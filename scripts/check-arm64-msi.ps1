@@ -25,7 +25,8 @@ if ($installer.SummaryInformation($Path, 0).Property(7) -notmatch '^Arm64;') { t
 $work = [IO.Directory]::CreateTempSubdirectory('cd-arm64-msi-').FullName
 try {
     $source = Join-Path $work 'installer.wxs'
-    & $dark -nologo -x $work -o $source $Path
+    # -sw1059 hides dialog rows dark cannot decompile; only the File, Directory and Binary tables are read here
+    & $dark -nologo -sw1059 -x $work -o $source $Path
     if ($LASTEXITCODE) { throw "Could not inspect $Path" }
     [xml]$wix = Get-Content -Raw -LiteralPath $source
     $files = @($wix.GetElementsByTagName('File'))

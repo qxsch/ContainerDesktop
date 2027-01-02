@@ -79,6 +79,8 @@ text = open(sys.argv[1]).read()
 members = '["crates/cdsbx", "crates/cdsbx-spec", "crates/cdsbx-protocol", "crates/cdsbx-init"]'
 text = re.sub(r'^members = \[.*?\]$', f'members = {members}', text, count=1, flags=re.M)
 text = re.sub(r'^default-members = \[.*?\]$', 'default-members = ["crates/cdsbx"]', text, count=1, flags=re.M)
+# Cargo warns about a field of [workspace.package] that no member inherits. Only src-tauri, which is not copied, uses this one.
+text = re.sub(r'^repository = .*\n', '', text, count=1, flags=re.M)
 open(sys.argv[2], "w").write(text)
 EOF
 # Messages name macOS instead of Windows; the patch is relative to this wording.

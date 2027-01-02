@@ -26,7 +26,9 @@
     <script src="xterm/addon-fit.js"></script>
     <script src="xterm/term-bridge.js"></script>
     <link data-trunk rel="icon" href="assets/logo.svg" />
-    <link data-trunk rel="rust" data-wasm-opt="0" />
+    <!-- Trunk builds the release UI with the release-ui profile, which keeps the section wasm-bindgen reads its Wasm
+         features from. wasm-opt then drops the function names that come with it. -->
+    <link data-trunk rel="rust" data-wasm-opt="s" />
   </head>
   <body></body>
 </html>

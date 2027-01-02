@@ -13,12 +13,18 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # actions/checkout runs git init, which warns about the future default branch name unless one is configured.
+  GIT_CONFIG_COUNT: 1
+  GIT_CONFIG_KEY_0: init.defaultBranch
+  GIT_CONFIG_VALUE_0: main
+
 jobs:
   tests:
     name: Tests
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: ./.github/actions/setup-windows
 
@@ -61,7 +67,7 @@ jobs:
     needs: rootfs
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-windows
       - run: rustup target add aarch64-pc-windows-msvc
       - run: cargo tauri build --ci --target aarch64-pc-windows-msvc
@@ -72,7 +78,7 @@ jobs:
           if ($built.Count -ne 1) { throw "Expected one MSI, found: $($built.Name -join ', ')" }
           ./scripts/check-arm64-msi.ps1 -Path $built[0].FullName
           ./scripts/check-msi-runtime.ps1 -Path $built[0].FullName
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: backend-rootfs-arm64
           path: backend/dist
@@ -97,7 +103,7 @@ jobs:
     outputs:
       macos: ${{ steps.decide.outputs.macos }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -136,7 +142,7 @@ jobs:
     # Intel Macs are slower, but free when Apple silicon ones are not.
     runs-on: ${{ github.run_attempt == 1 && 'macos-latest' || 'macos-15-intel' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: ./.github/actions/setup-macos
 
@@ -182,7 +188,7 @@ jobs:
         arch: [x64, arm64]
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Check the guest scripts
         run: |
@@ -228,7 +234,7 @@ jobs:
           if grep '^  [a-z]' "$sources" | grep -v '^  [a-z]*  *\(https\?\|ftp\)://[^ ]*$'; then echo "not a link"; exit 1; fi
           echo "sources.txt: $(grep -c '^  [a-z]' "$sources") links, $(wc -c < "$sources") bytes"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: matrix.arch == 'arm64'
         with:
           name: backend-rootfs-arm64
