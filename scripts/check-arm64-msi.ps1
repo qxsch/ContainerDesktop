@@ -25,8 +25,9 @@ if ($installer.SummaryInformation($Path, 0).Property(7) -notmatch '^Arm64;') { t
 $work = [IO.Directory]::CreateTempSubdirectory('cd-arm64-msi-').FullName
 try {
     $source = Join-Path $work 'installer.wxs'
-    # -sw1059 hides dialog rows dark cannot decompile; only the File, Directory and Binary tables are read here
-    & $dark -nologo -sw1059 -x $work -o $source $Path
+    # dark 3.14 prints DARK1059 for some WiX dialog rows whose Control rows it cannot match, although the MSI has them.
+    # The warnings come from dark and stay visible. Only the File, Directory and Binary tables are read here.
+    & $dark -nologo -x $work -o $source $Path
     if ($LASTEXITCODE) { throw "Could not inspect $Path" }
     [xml]$wix = Get-Content -Raw -LiteralPath $source
     $files = @($wix.GetElementsByTagName('File'))
