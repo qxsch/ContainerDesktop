@@ -216,6 +216,18 @@
 .vgrid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; align-items: end; }
 .grant-grid.one { grid-template-columns: minmax(0, 1fr); }
 .vline { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.vline .seg { flex-wrap: wrap; max-width: 100%; }
+.build-commands { display: grid; gap: 6px; }
+.build-command { display: grid; grid-template-columns: 2ch minmax(0, 1fr) auto; align-items: center; gap: 6px; }
+.build-command textarea.input { height: auto; min-height: 34px; padding: 7px 10px; field-sizing: content; resize: vertical; }
+.build-command .chip-error { grid-column: 2 / -1; margin: 0; }
+.vpackages .chip-field .chip { max-width: 100%; height: auto; min-height: 23px; white-space: normal; overflow-wrap: anywhere; }
+@media (min-width: 561px) {
+  .vgrid.vpackages { align-items: stretch; row-gap: 0; }
+  /* Share rows for labels, wrapping package inputs and optional errors. */
+  .vpackages > .field { display: grid; grid-row: span 3; grid-template-rows: subgrid; }
+  .vpackages .chip-field { align-content: start; }
+}
 .vsect-actions { display: flex; gap: 8px; }
 .chip-field {
   display: flex; align-items: center; flex-wrap: wrap; gap: 5px; min-height: 34px; padding: 4px 6px; cursor: text;
@@ -353,7 +365,7 @@ button.vrule-yaml { font-family: inherit; }
 .vrule-more-body .grant-grid:empty { display: none; }
 .vexpires .input { max-width: 220px; }
 .vexpires .input[aria-invalid="true"] { border-color: rgba(248, 113, 113, 0.6); }
-.vgrid.vlimits { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.vgrid.vlimits, .vgrid.vpackages { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .vrule-add { flex-wrap: wrap; margin-top: 8px; }
 .row-grid.tests { grid-template-columns: minmax(0, 1fr) 84px minmax(120px, auto) 28px; }
 .row-grid.tests.invalid .input { border-color: rgba(248, 113, 113, 0.6); }
@@ -363,7 +375,7 @@ button.vrule-yaml { font-family: inherit; }
   .rows.tests > .row-grid.tests { grid-column: 1 / -1; grid-template-columns: subgrid; }
 }
 @media (max-width: 560px) {
-  .grant-grid.three, .vgrid.vlimits { grid-template-columns: 1fr; }
+  .grant-grid.three, .vgrid.vlimits, .vgrid.vpackages { grid-template-columns: 1fr; }
   .vrule-tools { margin-left: 0; }
   .row-grid.tests { grid-template-columns: minmax(0, 1fr) 64px 28px; }
   .rows.tests { grid-template-columns: minmax(0, 1fr) 64px 28px; }

@@ -279,7 +279,7 @@ fn sets(cx: Ctx) -> impl IntoView {
                         };
                         view! {<span class="chip tone-violet" title=tip>{format!("${name}")}</span>}
                     }).collect_view()}
-                    <button type="button" class="btn ghost sm" on:click=move |_| cx.visual.set(false)>
+                    <button type="button" class="btn ghost sm" disabled=move || cx.ed.build_invalid.get() on:click=move |_| cx.visual.set(false)>
                         <Icon name="braces" size=14/>"Edit in YAML"</button>
                 </div>
             </div>
@@ -576,7 +576,7 @@ fn card(cx: Ctx, i: usize) -> impl IntoView {
             {move || { let keys = rule.with(rp::Rule::extras); (!keys.is_empty()).then(|| view! {
                 <div class="recipe-note"><Icon name="braces" size=14/>
                     <span>"Kept from YAML: "<code>{keys.join(", ")}</code></span>
-                    <button type="button" class="btn ghost sm" on:click=move |_| cx.visual.set(false)>"Edit in YAML"</button>
+                    <button type="button" class="btn ghost sm" disabled=move || cx.ed.build_invalid.get() on:click=move |_| cx.visual.set(false)>"Edit in YAML"</button>
                 </div>
             })}}
             {move || mine.get().into_iter().map(|x| if x.warning {

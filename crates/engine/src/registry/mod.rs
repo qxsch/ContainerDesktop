@@ -2,15 +2,120 @@
 
 mod auth;
 mod browse;
+mod cosign;
 mod files;
 mod http;
+
+pub use cosign::{public_key, PublicKey};
 
 use crate::Engine;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use bollard::{auth::DockerCredentials, errors::Error, query_parameters as qp};
-use cd_models::{registry::*, PullProgress};
+use cd_models::{registry::*, PullProgress, SignatureCheck, SignatureState, TrustedSigner};
 use futures_util::StreamExt;
 use http::Registry;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// Where an image reference lives: the registry host, the repository on it, and the tag or digest.
+fn locate(reference: &str) -> Result<(String, String, String)> {
+    let host = target(reference)?;
+    let (name, tag) = cd_models::split_image(reference);
+    let repo = match name.split_once('/') {
+        Some((first, rest)) if first.contains(['.', ':']) || first == "localhost" => rest.to_string(),
+        _ => name.clone(),
+    };
+    let repo = if host == HUB && !repo.contains('/') { format!("library/{repo}") } else { repo };
+    Ok((host, repo, tag))
+}
+
+/// A registry client with the desktop's access settings. Docker identity tokens only work for engine transfers, so
+/// reads fall back to anonymous access with them.
+async fn reader(host: &str) -> Result<Registry> {
+    let auth = auth::get(host, true).await.ok().and_then(|(_, auth)| auth).filter(|a| a.identitytoken.is_none());
+    Registry::new(host, auth)
+}
+
+/// What each tag points at in its registry now, asked a few at a time and once per registry for credentials.
+pub async fn tag_digests(references: &[String]) -> Vec<Result<String>> {
+    let mut readers: HashMap<String, Arc<Registry>> = HashMap::new();
+    let mut work = Vec::new();
+    for reference in references {
+        let located = locate(reference).and_then(|(host, repo, tag)| {
+            ensure!(valid_tag(&tag), "Pinned to a digest, so it cannot move");
+            Ok((host, repo, tag))
+        });
+        let job = match located {
+            Ok((host, repo, tag)) => {
+                let registry = match readers.get(&host) {
+                    Some(registry) => Ok(registry.clone()),
+                    None => reader(&host).await.map(|r| {
+                        let r = Arc::new(r);
+                        readers.insert(host.clone(), r.clone());
+                        r
+                    }),
+                };
+                registry.map(|registry| (registry, repo, tag))
+            }
+            Err(e) => Err(e),
+        };
+        work.push(job);
+    }
+    futures_util::stream::iter(work.into_iter().map(|job| async move {
+        let (registry, repo, tag) = job?;
+        tokio::time::timeout(std::time::Duration::from_secs(45), registry.manifest_digest(&repo, &tag))
+            .await
+            .context("The registry did not answer in time")?
+    }))
+    .buffered(4)
+    .collect()
+    .await
+}
+
+/// Verifies the Cosign signatures of the image `digest` in the repository of `reference`.
+pub async fn verify_signature(reference: &str, digest: &str, signers: &[TrustedSigner], now: i64) -> SignatureCheck {
+    let mut check = SignatureCheck { reference: reference.into(), digest: digest.into(), checked: now, ..Default::default() };
+    let outcome = async {
+        ensure!(valid_digest(digest), "Only images pulled from a registry have a digest to verify");
+        let (host, repo, _) = locate(reference)?;
+        let qualified = cd_models::qualified_repository(reference);
+        let registry = reader(&host).await?;
+        tokio::time::timeout(std::time::Duration::from_secs(60), registry.verify(&repo, &qualified, digest, signers))
+            .await
+            .context("The registry did not answer in time")?
+    }
+    .await;
+    match outcome {
+        Ok((state, finding)) => {
+            check.state = state;
+            match finding {
+                cosign::Finding::Verified { signer, issuer, method, logged } => {
+                    check.signer = signer;
+                    check.issuer = issuer;
+                    check.method = method.into();
+                    check.logged = logged;
+                    check.detail = match method {
+                        "keyless" => "Keyless signature from a trusted identity, with a valid Fulcio certificate and Rekor entry.".into(),
+                        _ => "Signature verified with a trusted signer's public key.".into(),
+                    };
+                }
+                cosign::Finding::Signed { signer, issuer, method, logged, detail } => {
+                    check.signer = signer;
+                    check.issuer = issuer;
+                    check.method = method.into();
+                    check.logged = logged;
+                    check.detail = detail;
+                }
+                cosign::Finding::Invalid(detail) => check.detail = detail,
+            }
+        }
+        Err(e) => {
+            check.state = SignatureState::Failed;
+            check.detail = e.to_string();
+        }
+    }
+    check
+}
 
 fn target(reference: &str) -> Result<String> {
     let (name, tag) = cd_models::split_image(reference);
@@ -162,6 +267,41 @@ mod tests {
         assert!(!local("tcp://localhost:2375"));
         assert!(!local("npipe:////other/pipe/docker_engine"));
         assert!(local("unix:///var/run/docker.sock"));
+    }
+
+    #[test]
+    fn references_are_located_like_docker_does() {
+        let located = |r: &str| locate(r).unwrap();
+        assert_eq!(located("nginx:1.27"), (HUB.into(), "library/nginx".into(), "1.27".into()));
+        assert_eq!(located("docker.io/library/nginx"), (HUB.into(), "library/nginx".into(), "latest".into()));
+        assert_eq!(located("grafana/grafana:11"), (HUB.into(), "grafana/grafana".into(), "11".into()));
+        assert_eq!(located("ghcr.io/acme/web:2"), ("ghcr.io".into(), "acme/web".into(), "2".into()));
+        assert_eq!(located("localhost:5000/app:dev"), ("localhost:5000".into(), "app".into(), "dev".into()));
+    }
+
+    /// Asks real registries; run with `cargo test -p cd-engine -- --ignored live_`.
+    #[tokio::test]
+    #[ignore]
+    async fn live_distroless_is_signed_keyless_by_google() {
+        let reference = "gcr.io/distroless/static-debian12:nonroot";
+        let digest = tag_digests(&[reference.to_string()]).await.remove(0).unwrap();
+        assert!(valid_digest(&digest), "{digest}");
+        let check = verify_signature(reference, &digest, &[], 0).await;
+        println!("{check:?}");
+        assert_eq!(check.state, SignatureState::Signed, "{}", check.detail);
+        assert_eq!(check.signer, "keyless@distroless.iam.gserviceaccount.com");
+        assert_eq!(check.issuer, "https://accounts.google.com");
+        let trusted = TrustedSigner {
+            name: "Distroless".into(),
+            scope: "gcr.io/distroless/".into(),
+            identity: check.signer.clone(),
+            issuer: check.issuer.clone(),
+            ..Default::default()
+        };
+        let check = verify_signature(reference, &digest, &[trusted], 0).await;
+        assert_eq!(check.state, SignatureState::Verified, "{}", check.detail);
+        let hub = tag_digests(&["alpine:3".to_string()]).await.remove(0).unwrap();
+        assert_eq!(verify_signature("alpine:3", &hub, &[], 0).await.state, SignatureState::Unsigned);
     }
 
     #[tokio::test]

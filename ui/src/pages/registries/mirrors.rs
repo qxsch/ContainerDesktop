@@ -32,7 +32,7 @@ pub(super) fn Mirrors() -> impl IntoView {
     });
     let busy = move || panel.busy.get();
     view! {
-        <div class="card">
+        <div class="card" id="engine-mirrors" tabindex="-1">
             <div class="reg-line"><h3>"Docker Hub mirrors"</h3></div>
             <Show when=move || store.rd.with(|r| r.kind==BackendKind::Bundled) && store.connected()
                 fallback=||view!{<p class="muted">"Only the connected, built-in engine supports mirror editing. Manage external engines in their own settings."</p>}>

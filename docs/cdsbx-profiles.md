@@ -226,6 +226,31 @@ Save as `project-tools.yaml`, review `cdsbx profile plan .\project-tools.yaml`, 
 
 The two allow rules above are **independent**. Putting `domains` and `destinations` in the same rule instead restricts where that name can resolve and grants no direct IP access. See the [rules guide](cdsbx-firewall.md#rules-mode) for DNS options, expiry, quotas, inspection and example policies, and [YAML at a glance](cdsbx-yaml.md) for the shorthand. Check any file with `cdsbx validate`.
 
+## Packages and build commands
+
+In **Profiles > New profile > Build**, installation always runs in this order, regardless of the order of keys in YAML: **Alpine packages → npm packages → PyPI packages → build commands**. The Alpine step automatically adds `nodejs` and `npm` for npm packages and `python3` and `py3-pip` for PyPI packages. You can still list these prerequisites explicitly to pin their versions.
+
+Enter PyPI requirements separated by spaces or Enter. Commas stay inside a requirement such as `requests[socks]>=2,<3`. The builder installs packages in `/opt/cdsbx-pypi` and puts its `bin` directory first on the default build and runtime `PATH`. If you set your own `PATH`, include that directory or use the full executable path. Packages without compatible wheels may require additional Alpine build tools.
+
+Use **Add command** for each step after package installation. Move rows up or down to change their order. Each row is a program and its arguments, not a shell script: `python3 -c 'import requests'` becomes `[python3, -c, 'import requests']`. For pipes or redirection, use the guest shell explicitly, e.g. `/bin/sh -ec 'echo ready > /etc/motd'`.
+
+The visual editor selects **Allowlist** for new profiles. The builder stays offline until you add a host or select a policy that grants access. Enter the hosts you need, pick from the suggestions, or choose **Custom** to edit just the contents of `build.network`, starting with `mode:`. Do not include the `build:` or `network:` keys in that editor. For example, the following **profile options** let the builder install and check a Python package without enabling runtime networking:
+
+```yaml
+build:
+  pypi: [requests==2.32.5]
+  commands:
+    - [python3, -c, 'import requests']
+  network:
+    mode: rules
+    rules:
+      - allow: https://dl-cdn.alpinelinux.org
+      - allow: https://pypi.org
+      - allow: https://files.pythonhosted.org
+network:
+  mode: none
+```
+
 ## How permissions and inheritance work
 
 | Field | What it does |
@@ -233,7 +258,7 @@ The two allow rules above are **independent**. Putting `domains` and `destinatio
 | `version`, `kind`, `name` | Use `1`, `Profile`, and a lowercase name up to 48 characters using letters, digits and `-`. Built-in names cannot be replaced. |
 | `extends` | Use one installed parent. The resolved parent is captured at build time. A later parent update requires rebuilding the child to pick it up. |
 | `resources` | Override individual `cpus`, `memory`, `disk` values; omitted values are inherited. Sizes use `MiB` or `GiB`; bare integers are MiB. The host must be able to supply the requested resources. |
-| `build.packages`, `build.npm`, `build.commands` | Run in this order in the builder only. Packages and npm entries are strings. Each command is a list of arguments, e.g. `[['/bin/sh', '-ec', 'mkdir -p /opt/tools']]`. Use exact package versions where possible. |
+| `build.packages`, `build.npm`, `build.pypi`, `build.commands` | Run in this order in the builder only. Package entries are strings. Each command is a list of arguments, e.g. `[['/bin/sh', '-ec', 'mkdir -p /opt/tools']]`. Use exact package versions where possible. |
 | `build.network`, `build.environment` | Builder-only grants and non-secret settings. The builder defaults to offline and never inherits runtime network permissions, workspaces, live mounts or login state. In rules mode, `{mode: rules, dns: open, rules: [{allow: any}]}` allows public addresses with unfiltered DNS while building. Private and reserved networks stay blocked. |
 | `runtime.command` | Default argument list for `run` and `attach`. `start` boots a VM; `attach` starts the configured command, not a replay of a previous terminal. |
 | `runtime.agent` | Display name (up to 64 characters) of the agent that `runtime.command` launches. Marks the profile for ① Agent inside. Requires an effective `runtime.command`. Inherited by children. |

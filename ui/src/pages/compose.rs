@@ -54,7 +54,7 @@ fn project_state(down: bool, members: &[ContainerSummary]) -> (&'static str, &'s
     }
 }
 
-fn action_title(action: &str, services: &[String]) -> String {
+pub(crate) fn action_title(action: &str, services: &[String]) -> String {
     let verb = match action {
         "up" => "Up",
         "start" => "Start",
@@ -74,7 +74,7 @@ fn action_title(action: &str, services: &[String]) -> String {
 }
 
 /// Stops listing an application that is down; its compose file stays where it is.
-fn forget(store: Store, project: ComposeProject) {
+pub(crate) fn forget(store: Store, project: ComposeProject) {
     let file = project.config_files.first().cloned().unwrap_or_default();
     store.confirm(
         &format!("Remove {} from the list?", project.name),
@@ -236,7 +236,7 @@ pub fn Compose() -> impl IntoView {
     }
 }
 
-fn running_op(store: Store, project: &str) -> Option<Operation> {
+pub(crate) fn running_op(store: Store, project: &str) -> Option<Operation> {
     store.ops.with(|ops| ops.iter().find(|o| o.subject == project && o.kind != OpKind::Build && o.running()).cloned())
 }
 
@@ -271,6 +271,20 @@ fn project_item(store: Store, p: ComposeProject, chosen: Memo<Option<String>>) -
     }
 }
 
+pub(crate) fn take_down(store: Store, name: String) {
+    let other = name.clone();
+    store.choose(
+        format!("Take {name} down?"),
+        "Its containers and networks are removed. The images stay.",
+        vec![
+            Choice::new("Keep the volumes", "Data in named volumes stays for the next start.", "Down", true, move || run_action(store, name.clone(), "down", Vec::new(), None)),
+            Choice::new("Delete the volumes too", "Named volumes of the application are deleted with their data.", "Down and delete volumes", true, move || {
+                run_action(store, other.clone(), "down_volumes", Vec::new(), None)
+            }),
+        ],
+    );
+}
+
 #[component]
 fn ProjectDetail(name: String) -> impl IntoView {
     let store = expect_context::<Store>();
@@ -287,19 +301,7 @@ fn ProjectDetail(name: String) -> impl IntoView {
 
     let act = move |action: &'static str| move |_| run_action(store, n.get_value(), action, Vec::new(), None);
     let needs_files = "Needs the project's compose file on this machine";
-    let down = move |_| {
-        let (a, b) = (n.get_value(), n.get_value());
-        store.choose(
-            format!("Take {} down?", n.get_value()),
-            "Its containers and networks are removed. The images stay.",
-            vec![
-                Choice::new("Keep the volumes", "Data in named volumes stays for the next start.", "Down", true, move || run_action(store, a.clone(), "down", Vec::new(), None)),
-                Choice::new("Delete the volumes too", "Named volumes of the application are deleted with their data.", "Down and delete volumes", true, move || {
-                    run_action(store, b.clone(), "down_volumes", Vec::new(), None)
-                }),
-            ],
-        );
-    };
+    let down = move |_| take_down(store, n.get_value());
 
     let targets = Memo::new(move |_| {
         members.with(|list| {

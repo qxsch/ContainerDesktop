@@ -342,6 +342,11 @@ fn RetagDialog() -> impl IntoView {
 
 // ---------- Row menu ----------
 
+pub(crate) fn load_into_kube(store: Store, reference: String) {
+    store.toast(ToastKind::Info, format!("Loading {reference} into the cluster…"));
+    store.run(async move { api::kube_load_image(&reference).await.map(|_| format!("{reference} is available in the cluster")) });
+}
+
 #[component]
 fn RowMenuPopup() -> impl IntoView {
     let store = expect_context::<Store>();
@@ -364,9 +369,7 @@ fn RowMenuPopup() -> impl IntoView {
                 {kube_ref.map(|r| view! {
                     <button class="iop-menu-item" role="menuitem" disabled=!kube_ready title=if kube_ready { "" } else { "The Kubernetes cluster is not running" } on:click=move |_| {
                         ops.menu.set(None);
-                        let r = r.clone();
-                        store.toast(ToastKind::Info, format!("Loading {r} into the cluster…"));
-                        store.run(async move { api::kube_load_image(&r).await.map(|_| format!("{r} is available in the cluster")) });
+                        load_into_kube(store, r.clone());
                     }><Icon name="kube" size=15/>"Load into Kubernetes"</button>
                 })}
                 <div class="iop-menu-sep" role="separator"></div>

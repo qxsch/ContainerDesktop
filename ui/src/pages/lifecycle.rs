@@ -4,12 +4,43 @@ use crate::store::*;
 use cd_models::*;
 use leptos::prelude::*;
 
-#[derive(Clone, Copy)]
-enum Action {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Action {
     Edit,
     Duplicate,
     Rename,
     Restart,
+    Compose,
+    Commit,
+    Export,
+    Delete,
+}
+
+pub(crate) fn controls(state: &str) -> &'static [(&'static str, &'static str, ContainerAction)] {
+    use ContainerAction::*;
+    match state {
+        "running" | "restarting" => &[("pause", "Pause", Pause), ("stop", "Stop", Stop), ("restart", "Restart", Restart)],
+        "paused" => &[("play", "Resume", Unpause), ("stop", "Stop", Stop)],
+        _ => &[("play", "Start", Start)],
+    }
+}
+
+pub(crate) fn options(c: &ContainerSummary) -> Vec<(&'static str, &'static str, Action)> {
+    if c.is_s2s || managed_container_name(&c.name) {
+        return Vec::new();
+    }
+    let mut list = if c.compose_project.is_some() {
+        vec![("stack", "Edit in Compose", Action::Compose)]
+    } else {
+        vec![("edit", "Edit configuration", Action::Edit), ("tag", "Rename", Action::Rename), ("restart", "Restart policy", Action::Restart)]
+    };
+    list.extend([
+        ("copy", "Duplicate", Action::Duplicate),
+        ("save", "Commit as image", Action::Commit),
+        ("download", "Export filesystem", Action::Export),
+        ("trash", "Delete", Action::Delete),
+    ]);
+    list
 }
 
 pub fn preview(store: Store, edit: &ContainerEdit, changes: ContainerChanges, apply: impl Fn() + Send + Sync + 'static) {
@@ -71,8 +102,42 @@ fn live_change(store: Store, source: &ContainerTemplate, config: ContainerCreate
     });
 }
 
-fn open(store: Store, id: String, action: Action) {
+pub(crate) fn open(store: Store, c: &ContainerSummary, action: Action) {
+    if !options(c).iter().any(|(_, _, a)| *a == action) || store.busy.with_untracked(|busy| busy.contains(&c.id)) {
+        return;
+    }
     store.container_create.set(None);
+    let id = c.id.clone();
+    let name = &c.name;
+    match action {
+        Action::Compose => {
+            store.drawer.set(None);
+            if let Some(project) = &c.compose_project {
+                crate::pages::compose::open_project(store, project);
+            }
+            return;
+        }
+        Action::Commit => {
+            return store.prompt(format!("Commit {name} as image"), "Repository[:tag]. Docker briefly pauses a running container. Includes writable files and configuration, possibly secrets, but not mounted data.", format!("{}:snapshot", name.to_lowercase()), "Commit", move |reference| {
+                let id = id.clone();
+                store.run(async move {
+                    let image = api::commit_container(&id, &reference).await?;
+                    Ok(format!("Created {reference} ({})", short_id(&image)))
+                });
+            });
+        }
+        Action::Export => {
+            return store.confirm(format!("Export {name}?"), "Save the flattened filesystem to Downloads as a tar archive. Includes writable files, possibly secrets, but not mounted data, image history or configuration.", "Export", false, move || {
+                let id = id.clone();
+                store.run(async move { api::export_container(&id).await });
+            });
+        }
+        Action::Delete => {
+            return store.confirm(format!("Delete {name}?"), "The container and its writable layer are removed. Named volumes are kept.", "Delete", true,
+                move || store.container_action(id.clone(), ContainerAction::Remove));
+        }
+        _ => {}
+    }
     let scope = store.engine_scope();
     leptos::task::spawn_local(async move {
         let source = match api::container_template(&id).await {
@@ -120,73 +185,25 @@ fn open(store: Store, id: String, action: Action) {
                 }
                 store.container_create.set(Some(ContainerDialog::Edit { source, duplicate }));
             }
+            _ => unreachable!("only template actions need the container configuration"),
         }
     });
 }
 
 pub fn actions(c: ContainerSummary, menu: bool) -> AnyView {
     let store = expect_context::<Store>();
-    if c.is_s2s || managed_container_name(&c.name) {
+    let actions = options(&c);
+    if actions.is_empty() {
         return view! { <span class="faint">"Managed infrastructure"</span> }.into_any();
     }
-    let button = |icon, label: &'static str, action| {
-        let id = c.id.clone();
+    let c = StoredValue::new(c);
+    actions.into_iter().filter(|(_, _, a)| menu || *a != Action::Delete).map(|(icon, label, action)| {
         view! {
-            <button class="btn sm" on:click=move |_| open(store, id.clone(), action)><Icon name=icon size=14/>{label}</button>
+            <button class="btn sm" class:danger=action == Action::Delete on:click=move |_| c.with_value(|c| open(store, c, action))>
+                <Icon name=icon size=14/>{label}
+            </button>
         }
-    };
-    let editing = if let Some(project) = c.compose_project {
-        view! {
-            <button class="btn sm" on:click=move |_| {
-                store.container_create.set(None);
-                store.drawer.set(None);
-                crate::pages::compose::open_project(store, &project);
-            }><Icon name="stack" size=14/>"Edit in Compose"</button>
-        }
-        .into_any()
-    } else {
-        view! {
-            {button("edit", "Edit configuration", Action::Edit)}
-            {button("tag", "Rename", Action::Rename)}
-            {button("restart", "Restart policy", Action::Restart)}
-        }
-        .into_any()
-    };
-    let commit_id = c.id.clone();
-    let commit_name = c.name.clone();
-    let export_id = c.id.clone();
-    let export_name = c.name.clone();
-    view! {
-        {editing}
-        {button("copy", "Duplicate", Action::Duplicate)}
-        <button class="btn sm" on:click=move |_| {
-            store.container_create.set(None);
-            let id = commit_id.clone();
-            store.prompt(format!("Commit {commit_name} as image"), "Repository[:tag]. Docker briefly pauses a running container. Includes writable files and configuration, possibly secrets, but not mounted data.", format!("{}:snapshot", commit_name.to_lowercase()), "Commit", move |reference| {
-                let id = id.clone();
-                store.run(async move {
-                    let image = api::commit_container(&id, &reference).await?;
-                    Ok(format!("Created {reference} ({})", short_id(&image)))
-                });
-            });
-        }><Icon name="save" size=14/>"Commit as image"</button>
-        <button class="btn sm" on:click=move |_| {
-            store.container_create.set(None);
-            let id = export_id.clone();
-            store.confirm(format!("Export {export_name}?"), "Save the flattened filesystem to Downloads as a tar archive. Includes writable files, possibly secrets, but not mounted data, image history or configuration.", "Export", false, move || {
-                let id = id.clone();
-                store.run(async move { api::export_container(&id).await });
-            });
-        }><Icon name="download" size=14/>"Export filesystem"</button>
-        {menu.then(|| view! {
-            <button class="btn sm danger" on:click=move |_| {
-                store.container_create.set(None);
-                let id = c.id.clone();
-                store.confirm(format!("Delete {}?", c.name), "The container and its writable layer are removed. Named volumes are kept.", "Delete", true,
-                    move || store.container_action(id.clone(), ContainerAction::Remove));
-            }><Icon name="trash" size=14/>"Delete"</button>
-        })}
-    }.into_any()
+    }).collect_view().into_any()
 }
 
 pub fn menu(container: ContainerSummary, x: i32, y: i32) -> impl IntoView {

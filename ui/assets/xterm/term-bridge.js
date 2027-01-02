@@ -36,10 +36,23 @@
         cursorBlink: true,
         scrollback: 5000,
         allowProposedApi: true,
+        screenReaderMode: true,
         theme: palette(),
       });
       const fit = new FitAddon.FitAddon();
       term.loadAddon(fit);
+      term.attachCustomKeyEventHandler(event => {
+        if ((event.ctrlKey || event.metaKey) && (event.key.toLowerCase() === "k" || (event.shiftKey && event.key.toLowerCase() === "p"))) return false;
+        if (event.shiftKey && event.key === "Escape") {
+          if (event.type === "keydown") {
+            event.preventDefault();
+            event.stopPropagation();
+            el.closest(".drawer, .modal, .page")?.querySelector("button:not(:disabled)")?.focus();
+          }
+          return false;
+        }
+        return true;
+      });
       term.open(el);
       const id = ++seq;
       let timer = 0;

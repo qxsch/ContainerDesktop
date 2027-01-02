@@ -173,6 +173,34 @@ pub async fn image_pins() -> Result<Vec<ImagePin>, String> {
 pub async fn image_pin(id: &str, pinned: bool) -> Result<Vec<ImagePin>, String> {
     call("image_pin", &serde_json::json!({ "id": id, "pinned": pinned })).await
 }
+/// Compares local tags (all, or those of `ids`) with what their registries have now.
+pub async fn image_updates_check(ids: Option<&[String]>) -> Result<Vec<ImageUpdate>, String> {
+    call("image_updates_check", &serde_json::json!({ "ids": ids })).await
+}
+/// The last comparison, without asking the registries.
+pub async fn image_updates() -> Result<Vec<ImageUpdate>, String> {
+    call("image_updates", &NoArgs {}).await
+}
+/// Verifies the Cosign signatures of `digest`, or of the digest the local image was pulled as.
+pub async fn image_verify(reference: &str, digest: Option<&str>) -> Result<SignatureCheck, String> {
+    call("image_verify", &serde_json::json!({ "reference": reference, "digest": digest })).await
+}
+pub async fn image_signatures() -> Result<Vec<SignatureCheck>, String> {
+    call("image_signatures", &NoArgs {}).await
+}
+pub async fn image_signers() -> Result<Vec<TrustedSigner>, String> {
+    call("image_signers", &NoArgs {}).await
+}
+pub async fn image_signers_save(signers: &[TrustedSigner]) -> Result<Vec<TrustedSigner>, String> {
+    call("image_signers_save", &serde_json::json!({ "signers": signers })).await
+}
+pub async fn image_rollbacks() -> Result<Vec<RollbackPoint>, String> {
+    call("image_rollbacks", &NoArgs {}).await
+}
+/// Points the tag at the image it had before the last pull, or back again.
+pub async fn image_rollback(reference: &str) -> Result<RollbackPoint, String> {
+    call("image_rollback", &serde_json::json!({ "reference": reference })).await
+}
 pub async fn list_networks() -> Result<Vec<NetworkSummary>, String> {
     call("list_networks", &NoArgs {}).await
 }
@@ -574,6 +602,14 @@ pub async fn rd_start() -> Result<(), String> {
 }
 pub async fn rd_stop() -> Result<(), String> {
     call("rd_stop", &NoArgs {}).await
+}
+/// Full edition: the built-in engine's proxies and CA certificates; `save` writes them first.
+pub async fn engine_network(save: Option<&engine_network::EngineNetwork>) -> Result<engine_network::EngineNetwork, String> {
+    call("engine_network", &serde_json::json!({ "save": save })).await
+}
+/// Describes PEM certificates without saving them.
+pub async fn engine_certificates_parse(pem: &str) -> Result<Vec<engine_network::CaCertificate>, String> {
+    call("engine_certificates_parse", &serde_json::json!({ "pem": pem })).await
 }
 /// Full edition: installs WSL (Windows asks for permission).
 pub async fn wsl_install() -> Result<(), String> {

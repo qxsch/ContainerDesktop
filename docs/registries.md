@@ -22,7 +22,7 @@ Browsing supports Basic and Bearer authentication over HTTPS. Token endpoints mu
 
 ## Inspect and transfer
 
-**Inspect** reads manifest metadata and, for a single image, the config. Select an index entry to inspect a platform or attached attestation. **Find artifacts** lists OCI referrers for the displayed digest and checks legacy Cosign signature and attestation tags. The browser shows metadata and text payloads; it does **not** verify signatures or establish trust.
+**Inspect** reads manifest metadata and, for a single image, the config. Select an index entry to inspect a platform or attached attestation. **Find artifacts** lists OCI referrers for the displayed digest and checks legacy Cosign signature and attestation tags. The browser shows metadata and text payloads without verifying them. To verify the Cosign signatures of local images, and of the images an update would bring, against signers you trust, use [Images → Updates](image-updates.md#signatures).
 
 Choose a platform, then **Browse image filesystem** to download all its layers and see the paths left after overwrites and deletions. Filter by path, or choose **Browse files** on a single tar or gzip layer to see only its changes, including whiteouts. **Preview** downloads the file's source layer again to read a regular text file up to 64 KiB. No layers are imported, extracted to disk or run. Per layer the limits are 128 MiB compressed, 512 MiB expanded, 50,000 entries and 4 MiB of paths. The merged view allows up to 128 layers, 512 MiB compressed, 1 GiB expanded, 100,000 entries and 8 MiB of paths in total. Artifact previews are limited to 4 MiB and metadata responses to 8 MiB. Zstd layers are unsupported.
 
@@ -33,3 +33,5 @@ To publish, open **Images → Local**, choose the image's **Push to a registry**
 ## Docker Hub mirrors
 
 In **Settings → Docker Hub mirrors**, load the current list from the running built-in engine. Enter one trusted HTTPS origin per line, in priority order, or clear the list to remove mirrors. Health checks run from the desktop. **Save mirrors** updates only `registry-mirrors` in the guest's `/etc/docker/daemon.json` after daemon validation. Stop and start the built-in engine in **Resources** to apply the changes. External engines must be configured separately.
+
+A mirror or private registry behind a TLS-inspecting proxy, or with a certificate from an internal CA, needs that CA in **Settings → Proxies and certificates**, which also sets the engine's HTTP proxy. See [Proxies and certificates](engine-network.md).

@@ -491,6 +491,13 @@ pub async fn handle_async(cmd: &str, args_json: &str) -> Result<String, String> 
     if cmd == "compose_preview" {
         crate::demo_create::sleep(700).await;
     }
+    // Registry round trips: a check asks every registry, a verification fetches signatures and certificates.
+    match cmd {
+        "image_updates_check" => crate::demo_create::sleep(1400).await,
+        "image_verify" => crate::demo_create::sleep(500 + (rnd() * 700.0) as i32).await,
+        "engine_network" | "engine_certificates_parse" => crate::demo_create::sleep(350).await,
+        _ => {}
+    }
     // The real lookup starts Azure PowerShell and takes a minute or more; the preview only has to show that it waits.
     if cmd == "identity_applications" {
         crate::demo_create::sleep(3000).await;
@@ -541,6 +548,8 @@ pub fn handle(cmd: &str, args_json: &str) -> Result<String, String> {
             ok(())
         }
         "prune_images" => crate::demo_image_ops::prune(&args),
+        "image_updates_check" | "image_updates" | "image_verify" | "image_signatures" | "image_signers" | "image_signers_save" | "image_rollbacks"
+        | "image_rollback" | "engine_network" | "engine_certificates_parse" => crate::demo_updates::handle(cmd, &args),
         "list_networks" => ok(with(|d| d.networks.clone())),
         "remove_network" => {
             let id = arg_str(&args, "id");

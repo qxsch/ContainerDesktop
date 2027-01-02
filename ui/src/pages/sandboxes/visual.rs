@@ -13,6 +13,7 @@ mod rules;
 struct Ed {
     recipe: RwSignal<Recipe>,
     draft: RwSignal<Draft>,
+    build_invalid: RwSignal<bool>,
 }
 
 impl Ed {
@@ -81,10 +82,11 @@ const NETWORK: [Choice<Mode>; 7] = [
     (Mode::Brokered, "Brokered", "Retired: migrate to rules"),
     (Mode::Firewall, "Firewall", "Retired: migrate to rules"),
 ];
-const BUILD_NETWORK: [Choice<Mode>; 3] = [
-    (Mode::Inherit, "Offline", "The image builds without network access"),
+const BUILD_NETWORK: [Choice<Mode>; 4] = [
+    (Mode::Offline, "Offline", "The image builds without network access"),
     (Mode::Allowlist, "Allowlist", "HTTPS only to the listed domains while building"),
     (Mode::Open, "Allow all", "Any public address and protocol while building, with unfiltered DNS; private networks stay blocked"),
+    (Mode::Advanced, "Custom", "Edit just the build network in YAML"),
 ];
 const USERS: [Choice<&str>; 3] = [
     ("", "Default", "Use the parent profile's user"),
@@ -199,6 +201,7 @@ enum Field {
     RequiredHttps,
     Packages,
     Npm,
+    Pypi,
     BuildDomains,
     Rule(usize, List),
     /// The query parameters that a call lets the sandbox add.
@@ -214,6 +217,7 @@ impl Field {
             Field::RequiredHttps => &r.required_https,
             Field::Packages => &r.packages,
             Field::Npm => &r.npm,
+            Field::Pypi => &r.pypi,
             Field::BuildDomains => &r.build_domains,
             Field::Rule(i, list) => r.policy.rules.get(i).map_or(&NO_ITEMS, |rule| list.of(rule)),
             Field::CallQuery(j) => r.policy.calls.get(j).map_or(&NO_ITEMS, |call| &call.query),
@@ -226,6 +230,7 @@ impl Field {
             Field::RequiredHttps => &mut r.required_https,
             Field::Packages => &mut r.packages,
             Field::Npm => &mut r.npm,
+            Field::Pypi => &mut r.pypi,
             Field::BuildDomains => &mut r.build_domains,
             Field::Rule(i, list) => list.of_mut(r.policy.rules.get_mut(i)?),
             Field::CallQuery(j) => &mut r.policy.calls.get_mut(j)?.query,
@@ -236,6 +241,9 @@ impl Field {
     fn edit(self, r: &mut Recipe, change: impl FnOnce(&mut Vec<String>)) {
         let Some(list) = self.of_mut(r) else { return };
         change(list);
+        if self == Field::BuildDomains && !list.is_empty() {
+            r.build_network = Net::Allowlist;
+        }
         if let (Field::Rule(i, _), Net::Policy(mode)) = (self, &r.network) {
             let mode = *mode;
             if let Some(rule) = r.policy.rules.get_mut(i) {
@@ -248,7 +256,7 @@ impl Field {
         match self {
             Field::Domains | Field::BuildDomains => recipe::domain(text, true).map_err(String::from),
             Field::RequiredHttps => recipe::domain(text, false).map_err(String::from),
-            Field::Packages | Field::Npm => recipe::package(text).map_err(String::from),
+            Field::Packages | Field::Npm | Field::Pypi => recipe::package(text).map_err(String::from),
             Field::Shorthand | Field::Rule(_, List::Domains) => rp::rule_domain(text),
             Field::Rule(_, List::Destinations | List::Except) => rp::destination(text),
             Field::Rule(_, List::Ports) => rp::port(text),
@@ -270,16 +278,16 @@ impl Field {
     }
 }
 
-const SEPARATORS: [char; 6] = [',', ';', ' ', '\n', '\r', '\t'];
-
 /// Enter, comma or space adds; Backspace in the empty input removes the last chip.
 fn chips(ed: Ed, field: Field, label: &'static str, placeholder: &'static str, disabled: Signal<bool>) -> impl IntoView {
+    // Commas belong to Python extras and version ranges, e.g. uvicorn[standard]>=0.30,<1.
+    let separator = move |c: char| c.is_whitespace() || c == ';' || (c == ',' && field != Field::Pypi);
     let items = ed.memo(move |r| field.of(r).clone());
     let text = RwSignal::new(String::new());
     let error = RwSignal::new(None::<String>);
     let input = NodeRef::<leptos::html::Input>::new();
     let commit = move |typed: String, all: bool| {
-        let mut parts: Vec<&str> = typed.split(SEPARATORS).collect();
+        let mut parts: Vec<&str> = typed.split(separator).collect();
         let rest = if all { "" } else { parts.pop().unwrap_or_default() };
         let (mut added, mut rejected, mut problem) = (Vec::new(), Vec::new(), None);
         for part in parts.into_iter().filter(|p| !p.trim().is_empty()) {
@@ -324,7 +332,7 @@ fn chips(ed: Ed, field: Field, label: &'static str, placeholder: &'static str, d
                 prop:value=move || text.get()
                 on:input=move |ev| {
                     let value = event_target_value(&ev);
-                    if value.contains(SEPARATORS) { commit(value, false) } else { error.set(None); text.set(value) }
+                    if value.contains(separator) { commit(value, false) } else { error.set(None); text.set(value) }
                 }
                 on:keydown=move |ev| match ev.key().as_str() {
                     "Enter" => { ev.prevent_default(); commit(text.get_untracked(), true) }
@@ -752,7 +760,7 @@ fn network(ed: Ed, visual: RwSignal<bool>, error: Memo<String>, draft: RwSignal<
         {move || advanced.get().map(|m| view! {
             <div class="recipe-note"><Icon name="braces" size=14/>
                 <span>"The "<code>{m}</code>" network and its rules stay as written."</span>
-                <button type="button" class="btn ghost sm" on:click=move |_| visual.set(false)>"Edit in YAML"</button>
+                <button type="button" class="btn ghost sm" disabled=move || ed.build_invalid.get() on:click=move |_| visual.set(false)>"Edit in YAML"</button>
             </div>
         })}
         {move || match current.get() {
@@ -789,10 +797,99 @@ fn network(ed: Ed, visual: RwSignal<bool>, error: Memo<String>, draft: RwSignal<
     })
 }
 
-fn build(ed: Ed, visual: RwSignal<bool>) -> impl IntoView {
-    let current = ed.memo(|r| match mode(&r.build_network) {
-        Mode::Offline => Mode::Inherit,
-        other => other,
+fn build_command(line: &str) -> Result<Vec<String>, &'static str> {
+    let args = split_args(line)?;
+    if args.first().is_none_or(String::is_empty) {
+        return Err("Enter a program or remove this command");
+    }
+    if args.iter().any(|s| s.contains('\0')) {
+        return Err("Arguments cannot contain NUL");
+    }
+    Ok(args)
+}
+
+fn commands(ed: Ed, lines: RwSignal<Vec<String>>) -> impl IntoView {
+    let count = Memo::new(move |_| lines.with(Vec::len));
+    let edit = move |change: &dyn Fn(&mut Vec<String>)| {
+        lines.update(change);
+        let parsed = lines.with_untracked(|rows| rows.iter().map(|s| build_command(s)).collect::<Result<Vec<_>, _>>());
+        if let Ok(commands) = parsed {
+            ed.set(|r| r.build_commands = commands);
+        }
+    };
+    view! {
+        <div class="field">
+            <div class="field-label-row">
+                <span class="field-label">"Build commands"</span>
+                <button type="button" class="btn ghost sm" on:click=move |_| edit(&|rows| rows.push(String::new()))>
+                    <Icon name="plus" size=14/>"Add command"</button>
+            </div>
+            <div class="build-commands">
+                {move || (0..count.get()).map(|i| {
+                    let line = Memo::new(move |_| lines.with(|v| v.get(i).cloned().unwrap_or_default()));
+                    let error = Memo::new(move |_| line.with(|s| build_command(s).err()));
+                    view! {
+                        <div class="build-command">
+                            <span class="muted">{i + 1}</span>
+                            <textarea class="input mono" rows="1" spellcheck="false" placeholder="mkdir -p /opt/tools"
+                                aria-label=format!("Build command {}", i + 1) aria-invalid=move || error.get().is_some().to_string()
+                                prop:value=move || line.get()
+                                on:input=move |ev| edit(&|v| v[i] = event_target_value(&ev))></textarea>
+                            <div class="vrule-tools">
+                                <button type="button" class="btn ghost icon-only sm" title="Move up" aria-label="Move command up" disabled=i == 0
+                                    on:click=move |_| edit(&|v| v.swap(i, i - 1))><Icon name="arrow-up" size=14/></button>
+                                <button type="button" class="btn ghost icon-only sm" title="Move down" aria-label="Move command down"
+                                    disabled={move || i + 1 >= count.get()}
+                                    on:click=move |_| edit(&|v| v.swap(i, i + 1))><Icon name="arrow-down" size=14/></button>
+                                <button type="button" class="btn ghost icon-only sm" title="Remove" aria-label="Remove command"
+                                    on:click=move |_| edit(&|v| { v.remove(i); })><Icon name="x" size=14/></button>
+                            </div>
+                            {move || error.get().map(|e| view! {<span class="chip-error" role="alert">{e}</span>})}
+                        </div>
+                    }
+                }).collect_view()}
+            </div>
+        </div>
+    }
+}
+
+fn build_mode(network: &Net, editing: bool) -> Mode {
+    match network {
+        // A new profile starts with an empty allowlist. No policy is written until a host is added.
+        Net::Inherit if !editing => Mode::Allowlist,
+        Net::Inherit => Mode::Offline,
+        other => mode(other),
+    }
+}
+
+fn build(ed: Ed, editing: bool) -> impl IntoView {
+    let current = ed.memo(move |r| build_mode(&r.build_network, editing));
+    let lines = RwSignal::new(ed.recipe.with_untracked(|r| r.build_commands.iter().map(|args| guest_command(args)).collect::<Vec<_>>()));
+    let custom = RwSignal::new(ed.recipe.with_untracked(|r| matches!(r.build_network, Net::Advanced(_)).then(|| r.build_network_yaml())));
+    let policy = Memo::new(move |_| custom.with(|text| {
+        let text = text.as_deref()?;
+        let block = serde_yaml::from_str::<serde_yaml::Value>(text).ok()?;
+        (!recipe::build_network_report(&block).has_errors()).then_some(block)
+    }));
+    let edit_custom = move |text: String| {
+        custom.set(Some(text));
+        ed.set(|r| match policy.get_untracked() {
+            Some(value) => r.set_custom_build_network(value),
+            None => r.build_network = Net::Advanced("custom".into()),
+        });
+    };
+    let pick = move |m| {
+        if m == Mode::Advanced {
+            edit_custom(custom.get_untracked().unwrap_or_else(|| ed.recipe.with_untracked(Recipe::build_network_yaml)));
+        } else {
+            ed.set(|r| r.build_network = net(m));
+        }
+    };
+    // Keep unfinished quotes and YAML in their controls, never review an older valid draft.
+    Effect::new(move |_| {
+        let invalid = lines.with(|v| v.iter().any(|line| build_command(line).is_err()))
+            || (current.get() == Mode::Advanced && policy.with(Option::is_none));
+        ed.build_invalid.set(invalid);
     });
     let suggestions = ed.memo(recipe::build_suggestions);
     let summary = move || {
@@ -804,33 +901,50 @@ fn build(ed: Ed, visual: RwSignal<bool>) -> impl IntoView {
             if !r.npm.is_empty() {
                 parts.push(fmt::count(r.npm.len() as u64, "npm package"));
             }
-            if r.build_network == Net::Allowlist {
+            if !r.pypi.is_empty() {
+                parts.push(fmt::count(r.pypi.len() as u64, "PyPI package"));
+            }
+            let count = lines.with(Vec::len);
+            if count > 0 {
+                parts.push(fmt::count(count as u64, "command"));
+            }
+            if !r.build_env.is_empty() {
+                parts.push(fmt::count(r.build_env.len() as u64, "variable"));
+            }
+            if r.build_network == Net::Allowlist && !r.build_domains.is_empty() {
                 parts.push(fmt::count(r.build_domains.len() as u64, "build host"));
             }
             if r.build_network == Net::Open {
                 parts.push("any build host".into());
             }
+            if matches!(r.build_network, Net::Advanced(_)) {
+                parts.push("custom network".into());
+            }
+            if ed.build_invalid.get() {
+                parts.push("needs attention".into());
+            }
             if parts.is_empty() { "Nothing to install".into() } else { parts.join(" · ") }
         })
     };
-    let open = ed.recipe.with_untracked(|r| !r.packages.is_empty() || !r.npm.is_empty() || !r.build_env.is_empty());
+    let open = ed.recipe.with_untracked(|r| !r.packages.is_empty() || !r.npm.is_empty() || !r.pypi.is_empty()
+        || !r.build_commands.is_empty() || !r.build_env.is_empty() || matches!(r.build_network, Net::Advanced(_)));
     section("hammer", "Build", open, summary, view! {
-        <div class="vgrid">
+        <div class="vgrid vpackages">
             <div class="field"><span class="field-label">"Alpine packages"</span>
                 {chips(ed, Field::Packages, "Alpine packages", "git ripgrep", Signal::stored(false))}
             </div>
             <div class="field"><span class="field-label">"npm packages"</span>
                 {chips(ed, Field::Npm, "npm packages", "@github/copilot", Signal::stored(false))}
             </div>
+            <div class="field"><span class="field-label">"PyPI packages"</span>
+                {chips(ed, Field::Pypi, "PyPI packages", "requests pytest", Signal::stored(false))}
+            </div>
         </div>
+        {commands(ed, lines)}
         <div class="field">
             <span class="field-label">"Build network"</span>
             <div class="vline">
-                {move || if current.get() == Mode::Advanced {
-                    view! {<button type="button" class="btn ghost sm" on:click=move |_| visual.set(false)><Icon name="braces" size=14/>"Custom · Edit in YAML"</button>}.into_any()
-                } else {
-                    seg("Build network", &BUILD_NETWORK, current, Signal::stored(false), move |m| ed.set(|r| r.build_network = net(m))).into_any()
-                }}
+                {seg("Build network", &BUILD_NETWORK, current, Signal::stored(false), pick)}
                 {move || suggestions.get().into_iter().map(|host| view! {
                     <button type="button" class="chip tone-slate suggest" title="Allow while building"
                         on:click=move |_| ed.set(|r| {
@@ -843,6 +957,14 @@ fn build(ed: Ed, visual: RwSignal<bool>) -> impl IntoView {
         {move || (current.get() == Mode::Allowlist).then(|| view! {
             <div class="field"><span class="field-label">"Build hosts"</span>
                 {chips(ed, Field::BuildDomains, "Build hosts", "dl-cdn.alpinelinux.org", Signal::stored(false))}
+            </div>
+        })}
+        {move || (current.get() == Mode::Advanced).then(|| view! {
+            <div class="field">
+                <span class="field-label" id="build-network-yaml">"Build network YAML"</span>
+                <YamlEditor value=move || custom.get().unwrap_or_default() on_change=edit_custom
+                    schema={&recipe::options::BUILD_NETWORK as &'static dyn Schema} labelled_by="build-network-yaml" rows=6/>
+                <p class="field-hint">"Only the contents of "<code>"build.network"</code>". Start with "<code>"mode: rules"</code>" and add a "<code>"rules:"</code>" list. Runtime access is unchanged."</p>
             </div>
         })}
         <div class="field"><span class="field-label">"Build variables"</span>{vars(ed, Vars::Build)}</div>
@@ -973,10 +1095,10 @@ fn servers(ed: Ed, check: RwSignal<Option<Check>>) -> impl IntoView {
 
 /// Guided forms for the profile options. Only mounted while the YAML parses.
 /// `inherited` are the live folders of the parent profile, which this profile can only narrow.
-pub(super) fn visual(draft: RwSignal<Draft>, visual: RwSignal<bool>, check: RwSignal<Option<Check>>, inherited: Memo<Vec<String>>) -> impl IntoView {
+pub(super) fn visual(draft: RwSignal<Draft>, visual: RwSignal<bool>, check: RwSignal<Option<Check>>, inherited: Memo<Vec<String>>, build_invalid: RwSignal<bool>) -> impl IntoView {
     let error = Memo::new(move |_| check.with(|c| c.as_ref().map_or_else(String::new, |c| c.error.clone())));
     let source = draft.with_untracked(|d| d.options.clone().unwrap_or_default());
-    let ed = Ed { recipe: RwSignal::new(Recipe::parse(&source).unwrap_or_default()), draft };
+    let ed = Ed { recipe: RwSignal::new(Recipe::parse(&source).unwrap_or_default()), draft, build_invalid };
     let line = RwSignal::new(ed.recipe.with_untracked(|r| guest_command(&r.command)));
     let kept = ed.memo(Recipe::preserved);
     let editing = draft.with_untracked(|d| d.editing);
@@ -997,7 +1119,7 @@ pub(super) fn visual(draft: RwSignal<Draft>, visual: RwSignal<bool>, check: RwSi
             {move || { let keys = kept.get(); (!keys.is_empty()).then(|| view! {
                 <div class="recipe-note"><Icon name="braces" size=14/>
                     <span>"Kept as written: "<code>{keys.join(", ")}</code></span>
-                    <button type="button" class="btn ghost sm" on:click=move |_| visual.set(false)>"Edit in YAML"</button>
+                    <button type="button" class="btn ghost sm" disabled=move || build_invalid.get() on:click=move |_| visual.set(false)>"Edit in YAML"</button>
                 </div>
             })}}
             {move || comments.get().then(|| view! {
@@ -1006,7 +1128,7 @@ pub(super) fn visual(draft: RwSignal<Draft>, visual: RwSignal<bool>, check: RwSi
             {general(ed)}
             {runtime(ed, line, inherited)}
             {network(ed, visual, error, draft)}
-            {build(ed, visual)}
+            {build(ed, editing)}
             {environment(ed)}
             {servers(ed, check)}
         </div>
@@ -1015,7 +1137,34 @@ pub(super) fn visual(draft: RwSignal<Draft>, visual: RwSignal<bool>, check: RwSi
 
 #[cfg(test)]
 mod tests {
-    use super::path_problem;
+    use super::{build_command, build_mode, guest_command, net, path_problem, Field, Mode, Net, Recipe};
+
+    #[test]
+    fn new_build_starts_with_no_grants_and_keeps_explicit_offline() {
+        let mut r = Recipe::parse("build: {npm: [typescript]}").unwrap();
+        assert!(build_mode(&r.build_network, false) == Mode::Allowlist);
+        assert!(build_mode(&r.build_network, true) == Mode::Offline);
+        assert!(!r.to_yaml().contains("network:"));
+        Field::BuildDomains.edit(&mut r, |hosts| hosts.push("packages.example.org".into()));
+        let saved = Recipe::parse(&r.to_yaml()).unwrap();
+        assert_eq!(saved.build_network, Net::Allowlist);
+        assert_eq!(saved.build_domains, ["packages.example.org"]);
+        assert_eq!(saved.network, Net::Inherit);
+        r.build_network = net(Mode::Offline);
+        let offline = Recipe::parse(&r.to_yaml()).unwrap();
+        assert!(build_mode(&offline.build_network, false) == Mode::Offline);
+        assert!(offline.build_domains.is_empty());
+    }
+
+    #[test]
+    fn build_command_rows_keep_argument_boundaries_and_reject_incomplete_lines() {
+        let args = ["echo", "don't split", "", "a,b", "$HOME", "line\nbreak"].map(String::from);
+        assert_eq!(build_command(&guest_command(&args)).unwrap(), args);
+        assert_eq!(build_command("/bin/sh -ec 'echo a > /opt/file'").unwrap(), ["/bin/sh", "-ec", "echo a > /opt/file"]);
+        for bad in ["", "'' arg", "echo 'unclosed", "echo a\0b"] {
+            assert!(build_command(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn a_folder_row_is_judged_once_it_has_text() {

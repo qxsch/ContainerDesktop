@@ -292,15 +292,47 @@ fn validate_command(command: &[String]) -> Result<()> {
 struct Build {
     packages: Vec<String>,
     npm: Vec<String>,
+    pypi: Vec<String>,
     commands: Vec<Vec<String>>,
     #[serde(deserialize_with = "network")]
     network: Option<serde_yaml::Value>,
     environment: BTreeMap<String, String>,
 }
 
+const PYPI_ENV: &str = "/opt/cdsbx-pypi";
+
+fn python_path(env: &mut BTreeMap<String, String>) {
+    env.entry("PATH".into()).or_insert_with(|| {
+        format!("{PYPI_ENV}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+    });
+}
+
 impl Build {
-    fn commands(self) -> Result<Vec<Vec<String>>> {
+    fn commands(mut self) -> Result<Vec<Vec<String>>> {
+        ensure!(
+            self.packages.iter().chain(&self.npm).chain(&self.pypi).all(|s| {
+                !s.is_empty() && !s.starts_with('-') && !s.contains(char::is_whitespace)
+            }),
+            "invalid package name; use commands for advanced installs"
+        );
         let mut result = Vec::new();
+        // Resolve package-manager prerequisites in the Alpine step, respecting explicit pins.
+        for (requested, prerequisites) in [
+            (!self.npm.is_empty(), ["nodejs", "npm"]),
+            (!self.pypi.is_empty(), ["python3", "py3-pip"]),
+        ] {
+            if !requested {
+                continue;
+            }
+            for name in prerequisites {
+                if !self.packages.iter().any(|p| {
+                    let package = p.split(['=', '<', '>', '~', '@']).next();
+                    package == Some(name) || (name == "nodejs" && package == Some("nodejs-current"))
+                }) {
+                    self.packages.push(name.into());
+                }
+            }
+        }
         for (prefix, packages) in [
             (&["/sbin/apk", "add", "--no-cache"][..], self.packages),
             (
@@ -309,16 +341,20 @@ impl Build {
             ),
         ] {
             if !packages.is_empty() {
-                ensure!(
-                    packages.iter().all(|s| !s.is_empty()
-                        && !s.starts_with('-')
-                        && !s.contains(char::is_whitespace)),
-                    "invalid package name; use commands for advanced installs"
-                );
                 let mut args = prefix.iter().map(|s| s.to_string()).collect::<Vec<_>>();
                 args.extend(packages);
                 result.push(args);
             }
+        }
+        if !self.pypi.is_empty() {
+            // Use Alpine's pip to populate a venv without modifying its managed Python installation.
+            result.push(Vec::from(["/usr/bin/python3", "-m", "venv", "--without-pip", PYPI_ENV].map(String::from)));
+            let mut install = [
+                "/usr/bin/python3", "-m", "pip", "--python", PYPI_ENV, "install",
+                "--disable-pip-version-check", "--no-cache-dir", "--",
+            ].map(String::from).into_iter().collect::<Vec<_>>();
+            install.extend(self.pypi);
+            result.push(install);
         }
         result.extend(self.commands);
         for command in &result {
@@ -594,10 +630,11 @@ extends: {parent}\n\
 # build:\n\
 #   packages: [git, curl]\n\
 #   npm: ['@scope/tool']\n\
+#   pypi: [requests]\n\
 #   commands: [[/bin/sh, -ec, 'echo built > /etc/motd']]\n\
 #   network:\n\
 #     mode: allowlist\n\
-#     domains: [dl-cdn.alpinelinux.org, registry.npmjs.org]\n\
+#     domains: [dl-cdn.alpinelinux.org, registry.npmjs.org, pypi.org, files.pythonhosted.org]\n\
 runtime:\n\
 \x20 command: [/bin/sh, -i]\n\
 \x20 # agent: My agent\n\
@@ -888,6 +925,10 @@ impl Host {
         config.profile_name = Some(name.clone());
         config.resources.overlay(recipe.resources);
         config.env.extend(recipe.environment);
+        if !recipe.build.pypi.is_empty() {
+            python_path(&mut recipe.build.environment);
+            python_path(&mut config.env);
+        }
         recipe.runtime.apply(&mut config)?;
         ensure!(
             recipe.mcp_servers.is_empty() || !config.tools_inside_off,

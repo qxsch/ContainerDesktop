@@ -197,6 +197,25 @@ if [ -n "$platforms" ] && [ -x /usr/local/libexec/container-desktop/binfmt ]; th
     || say "could not register every emulator, see /var/log/binfmt.log"
 fi
 
+# ---- proxies and certificates ----
+# Container Desktop keeps the CA certificates the engine should trust on the data disk, next to daemon.json (which has
+# the proxies). They join the system's trust store before dockerd starts, so pulls through a TLS-inspecting proxy
+# work, and new containers can be given the same bundle. The stamp tells the app whether saved settings still wait
+# for a restart.
+NETWORK_DIR=/etc/docker/container-desktop
+exists() { for file in "$@"; do [ -e "$file" ] && return 0; done; return 1; }
+if exists "$NETWORK_DIR"/ca/*.crt /usr/local/share/ca-certificates/container-desktop-*.crt; then
+  mkdir -p /usr/local/share/ca-certificates
+  rm -f /usr/local/share/ca-certificates/container-desktop-*.crt
+  for cert in "$NETWORK_DIR"/ca/*.crt; do
+    [ -f "$cert" ] && cp "$cert" "/usr/local/share/ca-certificates/container-desktop-${cert##*/}"
+  done
+  say "updating the trusted CA certificates"
+  update-ca-certificates > /var/log/ca-certificates.log 2>&1 || say "could not update the CA certificates, see /var/log/ca-certificates.log"
+fi
+mkdir -p "$RUN_DIR"
+(cd /etc/docker && cat daemon.json container-desktop/network.json container-desktop/ca/*.crt 2>/dev/null) | sha256sum | cut -d' ' -f1 > "$RUN_DIR/network.sha256"
+
 # ---- the engine's settings ----
 # dockerd refuses a setting that is given both as a flag and in daemon.json. That file is the user's (it lives on the
 # data disk, so an update keeps it), so a setting made there wins over the default here. Two settings are how

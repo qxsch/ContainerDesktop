@@ -5,7 +5,7 @@ mod inspect;
 mod mirrors;
 
 use crate::{api, components::*, store::*};
-use cd_models::{registry::*, ImageSummary};
+use cd_models::{registry::*, ImageSummary, UpdateState};
 use leptos::prelude::*;
 use serde::Serialize;
 
@@ -19,45 +19,67 @@ async fn call(host: String, request: Request) -> Result<Response, String> {
     api::call("registry_action", &Args { host, request }).await
 }
 
-#[derive(Clone, Copy)]
-struct Workspace {
-    remote: RwSignal<bool>,
-    push: RwSignal<Option<ImageSummary>>,
-}
-
 #[component]
 pub fn ImagesWorkspace(children: ChildrenFn) -> impl IntoView {
-    let workspace = Workspace {
-        remote: RwSignal::new(false),
-        push: RwSignal::new(None),
+    let store = expect_context::<Store>();
+    on_cleanup(move || { store.push_image.try_set(None); });
+    crate::pages::image_updates::watch(store, expect_context::<crate::pages::image_ops::ImageOps>());
+    let view_is = move |v: ImagesView| store.images_view.get() == v;
+    let pick = move |v: ImagesView| {
+        if v != ImagesView::Registries {
+            store.push_image.set(None);
+        }
+        store.images_view.set(v);
     };
-    provide_context(workspace);
+    let available = move || store.image_updates.with(|l| l.iter().filter(|u| u.state == UpdateState::Available).count());
+    let tabs = [(ImagesView::Local, "local-tab", "Local"), (ImagesView::Updates, "updates-tab", "Updates"), (ImagesView::Registries, "registries-tab", "Registries")];
+    let selected = move || tabs.iter().position(|(v, _, _)| view_is(*v)).unwrap_or_default();
+    let navigate = move |ev: web_sys::KeyboardEvent| {
+        let next = match ev.key().as_str() {
+            "Home" => 0,
+            "End" => tabs.len() - 1,
+            "ArrowLeft" => (selected() + tabs.len() - 1) % tabs.len(),
+            "ArrowRight" => (selected() + 1) % tabs.len(),
+            _ => return,
+        };
+        ev.prevent_default();
+        pick(tabs[next].0);
+        if let Some(tab) = document().get_element_by_id(tabs[next].1).and_then(|el| wasm_bindgen::JsCast::dyn_into::<web_sys::HtmlElement>(el).ok()) {
+            let _ = tab.focus();
+        }
+    };
     view! {
-        <div class="tabs images-tabs">
-            <button class:on=move || !workspace.remote.get() on:click=move |_| {
-                workspace.remote.set(false);
-                workspace.push.set(None);
-            }>"Local"</button>
-            <button class:on=move || workspace.remote.get() on:click=move |_| workspace.remote.set(true)>"Registries"</button>
+        <div class="tabs images-tabs" role="tablist" aria-label="Images" on:keydown=navigate>
+            {tabs.into_iter().map(|(v, id, label)| view! {
+                <button role="tab" id=id aria-controls="images-panel" tabindex=move || if view_is(v) { 0 } else { -1 }
+                    aria-selected=move || view_is(v).to_string() class:on=move || view_is(v) on:click=move |_| pick(v)>
+                    {label}
+                    {move || (v == ImagesView::Updates && available() > 0).then(|| view! { <span class="count" title="Images with a newer build in their registry">{available()}</span> })}
+                </button>
+            }).collect_view()}
         </div>
-        {move || if workspace.remote.get() {
-            view! {
+        <div role="tabpanel" id="images-panel" aria-labelledby=move || tabs[selected()].1>
+        {move || match store.images_view.get() {
+            ImagesView::Registries => view! {
                 <div class="page">
                     {page_head("Registries", "Browse remote images without pulling them into the engine", ())}
                     <RegistryPanel browse=true/>
                 </div>
-            }.into_any()
-        } else { children().into_any() }}
+            }.into_any(),
+            ImagesView::Updates => view! { <crate::pages::image_updates::Updates/> }.into_any(),
+            ImagesView::Local => children().into_any(),
+        }}
+        </div>
     }
 }
 
 #[component]
 pub fn PushButton(image: ImageSummary) -> impl IntoView {
-    let workspace = expect_context::<Workspace>();
+    let store = expect_context::<Store>();
     view! {
         <button class="btn ghost icon-only sm" title="Push to a registry" on:click=move |_| {
-            workspace.push.set(Some(image.clone()));
-            workspace.remote.set(true);
+            store.push_image.set(Some(image.clone()));
+            store.images_view.set(ImagesView::Registries);
         }><Icon name="upload" size=15/></button>
     }
 }

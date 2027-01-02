@@ -198,8 +198,15 @@ async fn pull_job(app: AppHandle, engine: Engine, id: String, reference: String)
             })
         }
     };
+    let previous = engine.image_id_of(&reference).await.map_err(err);
     engine.registry_pull(&reference, &report).await.map_err(err)?;
-    engine.inspect_image(&reference).await.map(|image| image.id).map_err(err)
+    let current = engine.inspect_image(&reference).await.map(|image| image.id).map_err(err)?;
+    let rollback = previous.and_then(|previous| crate::image_updates::record_pull(&app, &engine, &reference, previous.as_deref(), &current));
+    if let Err(reason) = rollback {
+        update(&app, &id, |job| job.error = format!("The pull succeeded, but rollback could not be recorded: {reason}"));
+    }
+    crate::image_updates::refresh_tag(&engine, &reference).await;
+    Ok(current)
 }
 
 /// Starts pulling an image as a background job and returns it: the one entry point for every pull of the app, so local
@@ -323,7 +330,7 @@ pub async fn image_retag(state: State<'_, AppState>, id: String, target: String,
 // Serialize the engine inventory read with changes to its pins and with prune.
 static PINS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-fn pin_key(engine: &Engine) -> String {
+pub(crate) fn pin_key(engine: &Engine) -> String {
     use sha2::{Digest, Sha256};
     format!("{:x}", Sha256::digest(&engine.endpoint))
 }
@@ -368,11 +375,13 @@ pub async fn image_pin(app: AppHandle, state: State<'_, AppState>, id: String, p
     store.pin(&key, &image.id, &label, now()).map_err(err)
 }
 
-/// The app's image prune. Without pins this is exactly the engine's own prune. With pins the images are removed one
-/// by one, leaving the pinned ones out. Pins that cannot be read stop the prune, as pinned images could go otherwise.
+/// The app's image prune. Without pins or rollback points this is exactly the engine's own prune. Otherwise the images
+/// are removed one by one, leaving the pinned ones and those a rollback may need out. Pins or rollback points that
+/// cannot be read stop the prune, as those images could go otherwise.
 pub async fn prune(app: &AppHandle, engine: &Engine, all_unused: bool) -> Result<ImagePrune, String> {
     let _guard = PINS.lock().await;
-    let keep = pin_store(app)?.ids(&pin_key(engine)).map_err(err)?;
+    let mut keep = pin_store(app)?.ids(&pin_key(engine)).map_err(err)?;
+    keep.extend(crate::image_updates::keep_ids(app, engine)?);
     if keep.is_empty() {
         let pruned = engine.prune_images(all_unused).await.map_err(err)?;
         return Ok(ImagePrune { reclaimed: pruned.reclaimed, deleted: pruned.deleted, ..Default::default() });

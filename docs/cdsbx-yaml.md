@@ -131,7 +131,7 @@ network:
 | `description` | What the profile is for. |
 | `resources`, `runtime`, `environment`, `lockdown` | As in a sandbox; sandboxes and child profiles inherit them. `runtime` also takes `liveMounts` (`deny`, `read-only` or `read-write`), `liveMountPaths` (the folders live folders must be or be inside, such as `[C:\work]`), `disposableJobs` and `toolsInside`. |
 | `network` | The network of its sandboxes. In rules mode it is a ceiling that sandboxes and child profiles can only narrow. |
-| `build` | `packages`, `npm` and `commands`, run once in a builder VM, with their own `network` and `environment`. |
+| `build` | `packages`, `npm`, `pypi` and `commands`, run in that order in a builder VM, with their own `network` and `environment`. See [Packages and build commands](cdsbx-profiles.md#packages-and-build-commands). |
 | `mcpServers` | Stdio MCP servers in the guest, by name: `command`, `args`, `env`, `cwd` and `description`. |
 | `requiredHttps` | Exact names the profile needs over HTTPS. Every network below it must allow them. |
 

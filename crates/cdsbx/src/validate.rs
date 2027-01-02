@@ -210,7 +210,7 @@ fn place_fault(kind: FileKind, doc: &Value, message: &str) -> Option<String> {
             let names = doc.get("build").and_then(|b| b.get(key)).and_then(Value::as_sequence);
             names.is_some_and(|l| l.iter().filter_map(Value::as_str).any(|s| s.is_empty() || s.starts_with('-') || s.contains(char::is_whitespace)))
         };
-        return ["packages", "npm"].into_iter().find(|key| odd(key)).map(|key| format!("build.{key}"));
+        return ["packages", "npm", "pypi"].into_iter().find(|key| odd(key)).map(|key| format!("build.{key}"));
     }
     None
 }

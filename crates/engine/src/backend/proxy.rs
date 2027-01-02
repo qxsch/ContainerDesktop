@@ -1,4 +1,4 @@
-//! A transparent proxy for the Docker Engine API between the Windows named pipe and the engine in WSL.
+//! A transparent proxy for the Docker Engine API on the Windows named pipe and the Mac's Unix socket.
 //!
 //! Responses are copied back untouched. Requests are followed just far enough to find where each one
 //! ends, so that `POST /containers/create` can be adjusted on the way in:
@@ -6,6 +6,7 @@
 //! - bind mounts of Windows paths (`C:\Users\me\app:/app`) become the paths the engine sees (`/mnt/c/...`);
 //! - containers get `host.docker.internal`, pointing at the Windows host.
 //! - containers on one managed bridge use its gateway for DNS unless explicitly overridden.
+//! - containers get the engine's proxy variables and CA bundle when the engine's network settings ask for them.
 //!
 //! Everything else, including streaming bodies and upgraded connections (attach, exec, BuildKit
 //! sessions), passes through byte for byte.
@@ -25,6 +26,93 @@ const HOST_GATEWAY_ENTRY: &str = "host.docker.internal:host-gateway";
 
 // A proxy request must never recursively call back into its own Docker pipe.
 pub(crate) static BRIDGE_DNS: LazyLock<RwLock<HashMap<String, String>>> = LazyLock::new(Default::default);
+
+/// What every new container gets from the engine's network settings, unless it sets the same itself. Loaded from the
+/// data disk when the engine starts ([`super::network`]).
+#[derive(Clone, Default, PartialEq)]
+pub struct ContainerDefaults {
+    /// Proxy variables, by their upper-case names; containers get both spellings.
+    pub env: Vec<(String, String)>,
+    /// Bind the engine's CA bundle, which has the certificates of the engine's settings, over the container's.
+    pub ca_bundle: bool,
+}
+
+const CA_BUNDLE: &str = "/etc/ssl/certs/ca-certificates.crt";
+/// Variables that point common runtimes (OpenSSL, Node.js, Python requests, curl) at the bundle.
+const CA_VARIABLES: [&str; 4] = ["SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"];
+
+fn mount_target(spec: &str) -> Option<&str> {
+    // source:target[:options]; Windows sources were already rewritten to Linux paths.
+    let mut parts = spec.split(':');
+    parts.next()?;
+    parts.next()
+}
+
+/// Adds the engine's proxy variables and CA bundle to a container's configuration where it has none of its own.
+fn apply_defaults(doc: &mut Value, defaults: &ContainerDefaults) -> bool {
+    if defaults.env.is_empty() && !defaults.ca_bundle {
+        return false;
+    }
+    let Some(object) = doc.as_object_mut() else { return false };
+    let mut add: Vec<String> = Vec::new();
+    let mut bind = false;
+    {
+        let names: Vec<String> = object
+            .get("Env")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(|e| e.split('=').next().unwrap_or_default().to_ascii_uppercase())
+            .collect();
+        let set = |name: &str| names.iter().any(|n| n == name);
+        for (name, value) in &defaults.env {
+            if !set(name) {
+                add.push(format!("{name}={value}"));
+                add.push(format!("{}={value}", name.to_ascii_lowercase()));
+            }
+        }
+        if defaults.ca_bundle {
+            let host = object.get("HostConfig");
+            let binds = host.and_then(|h| h["Binds"].as_array()).into_iter().flatten().filter_map(Value::as_str).filter_map(mount_target);
+            let mounts = host.and_then(|h| h["Mounts"].as_array()).into_iter().flatten().filter_map(|m| m["Target"].as_str());
+            let taken = binds.chain(mounts).any(|t| {
+                let t = t.trim_end_matches('/');
+                t == CA_BUNDLE || t == "/etc/ssl/certs" || t == "/etc/ssl" || t == "/etc"
+            });
+            if !taken {
+                bind = true;
+                for name in CA_VARIABLES {
+                    if !set(name) {
+                        add.push(format!("{name}={CA_BUNDLE}"));
+                    }
+                }
+            }
+        }
+    }
+    if add.is_empty() && !bind {
+        return false;
+    }
+    if !add.is_empty() {
+        let env = object.entry("Env").or_insert(Value::Null);
+        if !env.is_array() {
+            *env = json!([]);
+        }
+        env.as_array_mut().unwrap().extend(add.into_iter().map(Value::String));
+    }
+    if bind {
+        let host = object.entry("HostConfig").or_insert(Value::Null);
+        if !host.is_object() {
+            *host = json!({});
+        }
+        let binds = host.as_object_mut().unwrap().entry("Binds").or_insert(Value::Null);
+        if !binds.is_array() {
+            *binds = json!([]);
+        }
+        binds.as_array_mut().unwrap().push(json!(format!("{CA_BUNDLE}:{CA_BUNDLE}:ro")));
+    }
+    true
+}
 
 fn gateway_dns<'a>(doc: &Value, bridges: &'a HashMap<String, String>) -> Option<&'a str> {
     let host = &doc["HostConfig"];
@@ -49,12 +137,13 @@ fn gateway_dns<'a>(doc: &Value, bridges: &'a HashMap<String, String>) -> Option<
     bridges.get(key).map(String::as_str)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Default)]
 pub struct Rewrite {
-    /// The engine's WSL distribution, for `\\wsl$\<distro>\...` paths.
-    pub distro: String,
+    /// None on macOS, where Lima already supplies host DNS and native bind paths.
+    pub distro: Option<String>,
     /// Add `host.docker.internal:host-gateway` to new containers.
     pub host_gateway: bool,
+    pub defaults: ContainerDefaults,
 }
 
 // ---- container create ----
@@ -75,6 +164,9 @@ fn wants_host_gateway(host: &Map<String, Value>) -> bool {
 /// needs no change (or is not the JSON it should be).
 pub fn rewrite_create(body: &[u8], opts: &Rewrite) -> Option<Vec<u8>> {
     let mut doc: Value = serde_json::from_slice(body).ok()?;
+    let Some(distro) = opts.distro.as_deref() else {
+        return apply_defaults(&mut doc, &opts.defaults).then(|| serde_json::to_vec(&doc).ok()).flatten();
+    };
     let dns = gateway_dns(&doc, &BRIDGE_DNS.read().unwrap()).map(str::to_owned);
     let host = doc.as_object_mut()?.entry("HostConfig").or_insert(Value::Null);
     if host.is_null() {
@@ -89,7 +181,7 @@ pub fn rewrite_create(body: &[u8], opts: &Rewrite) -> Option<Vec<u8>> {
 
     if let Some(Value::Array(binds)) = host.get_mut("Binds") {
         for bind in binds {
-            if let Some(new) = bind.as_str().and_then(|spec| paths::rewrite_bind(spec, &opts.distro)) {
+            if let Some(new) = bind.as_str().and_then(|spec| paths::rewrite_bind(spec, distro)) {
                 *bind = Value::String(new);
                 changed = true;
             }
@@ -99,7 +191,7 @@ pub fn rewrite_create(body: &[u8], opts: &Rewrite) -> Option<Vec<u8>> {
         for mount in mounts {
             let is_bind = mount.get("Type").and_then(Value::as_str).is_some_and(|t| t.eq_ignore_ascii_case("bind"));
             if let (true, Some(Value::String(source))) = (is_bind, mount.get_mut("Source")) {
-                if let Some(new) = paths::to_linux_path(source, &opts.distro) {
+                if let Some(new) = paths::to_linux_path(source, distro) {
                     *source = new;
                     changed = true;
                 }
@@ -115,6 +207,7 @@ pub fn rewrite_create(body: &[u8], opts: &Rewrite) -> Option<Vec<u8>> {
         }
         changed = true;
     }
+    changed |= apply_defaults(&mut doc, &opts.defaults);
     if changed {
         serde_json::to_vec(&doc).ok()
     } else {
@@ -437,7 +530,35 @@ mod tests {
     use tokio::io::duplex;
 
     fn opts() -> Rewrite {
-        Rewrite { distro: "container-desktop".to_string(), host_gateway: true }
+        Rewrite { distro: Some("container-desktop".to_string()), host_gateway: true, ..Default::default() }
+    }
+
+    #[test]
+    fn containers_get_the_engine_proxy_and_certificates_unless_they_set_their_own() {
+        let defaults = ContainerDefaults {
+            env: vec![("HTTP_PROXY".into(), "http://p:3128".into()), ("NO_PROXY".into(), "localhost".into())],
+            ca_bundle: true,
+        };
+        let mut plain = json!({"Image":"alpine"});
+        assert!(apply_defaults(&mut plain, &defaults));
+        assert_eq!(
+            plain["Env"],
+            json!([
+                "HTTP_PROXY=http://p:3128", "http_proxy=http://p:3128", "NO_PROXY=localhost", "no_proxy=localhost",
+                "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt", "NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt",
+                "REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt", "CURL_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt"
+            ])
+        );
+        assert_eq!(plain["HostConfig"]["Binds"], json!(["/etc/ssl/certs/ca-certificates.crt:/etc/ssl/certs/ca-certificates.crt:ro"]));
+
+        let mut own = json!({"Env":["http_proxy=","SSL_CERT_FILE=/x"],"HostConfig":{"Mounts":[{"Type":"bind","Source":"/c","Target":"/etc/ssl/certs/"}]}});
+        assert!(apply_defaults(&mut own, &defaults));
+        assert_eq!(own["Env"], json!(["http_proxy=", "SSL_CERT_FILE=/x", "NO_PROXY=localhost", "no_proxy=localhost"]));
+        assert!(own["HostConfig"]["Binds"].is_null());
+
+        let mut untouched = json!({"Image":"alpine"});
+        assert!(!apply_defaults(&mut untouched, &ContainerDefaults::default()));
+        assert_eq!(untouched, json!({"Image":"alpine"}));
     }
 
     #[test]
@@ -458,9 +579,13 @@ mod tests {
 
     /// Sends `input` through the proxy and returns what the engine received.
     async fn through_proxy(input: Vec<u8>) -> Vec<u8> {
+        through_relay(input, opts()).await
+    }
+
+    async fn through_relay(input: Vec<u8>, options: Rewrite) -> Vec<u8> {
         let (mut client, proxy_client) = duplex(1 << 20);
         let (proxy_guest, mut guest) = duplex(1 << 20);
-        let proxy = tokio::spawn(serve(proxy_client, proxy_guest, opts()));
+        let proxy = tokio::spawn(serve(proxy_client, proxy_guest, options));
         client.write_all(&input).await.unwrap();
         client.shutdown().await.unwrap();
         let mut received = Vec::new();
@@ -481,6 +606,27 @@ mod tests {
             body.len()
         )
         .into_bytes()
+    }
+
+    #[tokio::test]
+    async fn lima_keeps_native_binds_and_applies_only_the_selected_defaults() {
+        let body = r#"{"Image":"test","Env":["https_proxy=custom"],"HostConfig":{"Binds":["/Users/me:/src:ro"]}}"#;
+        let defaults = ContainerDefaults {
+            env: vec![("HTTP_PROXY".into(), "http://proxy".into()), ("HTTPS_PROXY".into(), "http://proxy".into())],
+            ca_bundle: true,
+        };
+        let request = create_request(body, "");
+        let received = through_relay(request.clone(), Rewrite { defaults, ..Default::default() }).await;
+        let (head, doc) = split(&received);
+        assert!(head.contains(&format!("Content-Length: {}\r\n", received.len() - head.len())));
+        assert_eq!(doc["HostConfig"]["Binds"], json!(["/Users/me:/src:ro", format!("{CA_BUNDLE}:{CA_BUNDLE}:ro")]));
+        assert!(doc["HostConfig"]["ExtraHosts"].is_null());
+        let vars = doc["Env"].as_array().unwrap();
+        assert_eq!(vars[0], "https_proxy=custom");
+        assert!(vars.contains(&json!("http_proxy=http://proxy")));
+        assert!(vars.contains(&json!(format!("SSL_CERT_FILE={CA_BUNDLE}"))));
+        assert!(!vars.contains(&json!("HTTPS_PROXY=http://proxy")));
+        assert_eq!(split(&through_relay(request, Rewrite::default()).await).1, serde_json::from_str::<Value>(body).unwrap());
     }
 
     #[tokio::test]

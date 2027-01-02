@@ -91,6 +91,23 @@ if [ ! -s /etc/docker/daemon.json ]; then
 EOF
 fi
 
+# ---- proxies and certificates ----
+# The CA certificates the engine should trust are kept on the data disk, next to daemon.json (which has the proxies).
+# They join the system's trust store before dockerd starts. The stamp tells the app whether saved settings still wait
+# for a restart.
+NETWORK_DIR=/etc/docker/container-desktop
+exists() { for file in "$@"; do [ -e "$file" ] && return 0; done; return 1; }
+if exists "$NETWORK_DIR"/ca/*.crt /usr/local/share/ca-certificates/container-desktop-*.crt; then
+  mkdir -p /usr/local/share/ca-certificates
+  rm -f /usr/local/share/ca-certificates/container-desktop-*.crt
+  for cert in "$NETWORK_DIR"/ca/*.crt; do
+    if [ -f "$cert" ]; then cp "$cert" "/usr/local/share/ca-certificates/container-desktop-${cert##*/}"; fi
+  done
+  update-ca-certificates --fresh > /var/log/ca-certificates.log 2>&1 || say "could not update the CA certificates, see /var/log/ca-certificates.log"
+fi
+mkdir -p /run/container-desktop
+(cd /etc/docker && cat daemon.json container-desktop/network.json container-desktop/ca/*.crt 2>/dev/null || true) | sha256sum | cut -d' ' -f1 > /run/container-desktop/network.sha256
+
 # ---- the engine ----
 
 archive=$(ls "$GUEST"/docker-*.tgz 2>/dev/null | head -n 1)

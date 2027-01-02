@@ -97,7 +97,11 @@ pub fn App() -> impl IntoView {
         if in_textarea {
             return;
         }
-        if store.prompt.get_untracked().is_some() {
+        if store.palette.get_untracked() {
+            store.palette.set(false);
+        } else if store.shortcuts.get_untracked() {
+            store.shortcuts.set(false);
+        } else if store.prompt.get_untracked().is_some() {
             store.prompt.set(None);
         } else if store.confirm.get_untracked().is_some() {
             store.confirm.set(None);
@@ -137,11 +141,17 @@ pub fn App() -> impl IntoView {
             store.image_drawer.set(None);
         }
     });
+    crate::palette::install(store);
 
     view! {
         <div class=move || if store.collapsed.get() { "app collapsed" } else { "app" }>
+            <button class="skip-link" on:click=|_| {
+                if let Some(main) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.get_element_by_id("main")).and_then(|m| m.dyn_into::<web_sys::HtmlElement>().ok()) {
+                    let _ = main.focus();
+                }
+            }>"Skip to content"</button>
             <Sidebar/>
-            <main class="main">
+            <main class="main" id="main" tabindex="-1">
                 <EngineBanner/>
                 <UpdateBanner/>
                 <DataDiskBanner/>
@@ -182,6 +192,8 @@ pub fn App() -> impl IntoView {
             <GrowDiskDialog/>
             <ConfirmModal/>
             <PromptModal/>
+            <crate::palette::CommandPalette/>
+            <crate::palette::ShortcutsDialog/>
             <Toasts/>
         </div>
     }

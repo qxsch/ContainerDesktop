@@ -135,6 +135,9 @@ pub fn Images() -> impl IntoView {
             1 => text.push_str(" One pinned image stays."),
             n => text.push_str(&format!(" {n} pinned images stay.")),
         }
+        if store.image_rollbacks.with_untracked(|l| !l.is_empty()) {
+            text.push_str(" Images kept for a rollback stay until their week is over.");
+        }
         store.confirm(title, text, label, true, move || {
             leptos::task::spawn_local(async move {
                 match api::prune_images(all_unused).await {
@@ -202,6 +205,8 @@ pub fn Images() -> impl IntoView {
                                         let (name, extra) = display_name(&image);
                                         let (open_id, files_id, shield_id, sec_id, pin_id, menu_id, menu_click_id) =
                                             (image.id.clone(), image.id.clone(), image.id.clone(), image.id.clone(), image.id.clone(), image.id.clone(), image.id.clone());
+                                        let update_id = image.id.clone();
+                                        let kept_id = image.id.clone();
                                         let run_image = image.repo_tags.first().cloned();
                                         let in_use = image.in_use;
                                         let full_name = std::iter::once(name.clone()).chain(extra.iter().cloned()).collect::<Vec<_>>().join("\n");
@@ -218,7 +223,7 @@ pub fn Images() -> impl IntoView {
                                         };
                                         let delete_one = image.clone();
                                         view! {
-                                            <tr class=row_class on:click=move |_| store.open_image(open_id.clone(), None)>
+                                            <tr class=row_class tabindex="0" on:click=move |_| store.open_image(open_id.clone(), None)>
                                                 <td>
                                                     <div class="cell-main">
                                                         {tick_box(
@@ -231,8 +236,19 @@ pub fn Images() -> impl IntoView {
                                                             {(!extra.is_empty()).then(|| view! { <span>{extra.join(" · ")}</span> })}
                                                         </span>
                                                         {image.dangling.then(|| view! { <span class="badge warn">"dangling"</span> })}
+                                                        {move || store.image_rollbacks.with(|l| l.iter().find(|p| p.previous_id == kept_id).map(|p| p.reference.clone())).map(|reference| view! {
+                                                            <span class="badge upd-rbmark" title=format!("Kept to roll {reference} back to; the app's prune leaves it alone for a week")>
+                                                                <Icon name="history" size=12/>"rollback"
+                                                            </span>
+                                                        })}
                                                         {move || ops.is_pinned(&pin_id).then(|| view! {
-                                                            <span class="badge accent iop-pinmark" title="Pinned: the app's prune leaves this image alone" aria-label="Pinned"><Icon name="pin" size=12/></span>
+                                                            <span class="badge accent iop-pinmark" role="img" title="Pinned: the app's prune leaves this image alone" aria-label="Pinned"><Icon name="pin" size=12/></span>
+                                                        })}
+                                                        {move || store.image_updates.with(|l| l.iter().any(|u| u.image_id == update_id && u.state == UpdateState::Available)).then(|| view! {
+                                                            <button class="badge accent upd-mark" title="The registry has a newer image under this tag: open Updates"
+                                                                on:click=move |ev| { ev.stop_propagation(); store.images_view.set(ImagesView::Updates); }>
+                                                                <Icon name="arrow-up" size=12/>"update"
+                                                            </button>
                                                         })}
                                                     </div>
                                                 </td>

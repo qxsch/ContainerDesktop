@@ -45,6 +45,14 @@ pub enum Page {
     Settings,
 }
 
+/// The tabs of the Images page.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ImagesView {
+    Local,
+    Updates,
+    Registries,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum OpKind {
     /// An action on a running Compose project.
@@ -410,6 +418,24 @@ pub struct Store {
     pub disk_grow: RwSignal<bool>,
     /// The data disk warning the user closed; a different one shows again.
     pub disk_warning_hidden: RwSignal<Option<String>>,
+    /// The command palette (Ctrl+K) is open.
+    pub palette: RwSignal<bool>,
+    /// The keyboard shortcuts help is open.
+    pub shortcuts: RwSignal<bool>,
+    pub single_keys: RwSignal<bool>,
+    pub push_image: RwSignal<Option<ImageSummary>>,
+    pub images_view: RwSignal<ImagesView>,
+    /// The last comparison of local tags with their registries.
+    pub image_updates: RwSignal<Vec<ImageUpdate>>,
+    /// A check for updates is running.
+    pub image_updates_busy: RwSignal<bool>,
+    /// Cosign checks by repository and digest, valid only for this signer policy.
+    pub signer_generation: RwSignal<u64>,
+    pub image_signatures: RwSignal<HashMap<String, SignatureCheck>>,
+    /// Repository/digest pairs whose signatures are being verified.
+    pub image_verifying: RwSignal<HashSet<String>>,
+    /// Images kept for a week after a pull replaced them, to roll back to.
+    pub image_rollbacks: RwSignal<Vec<RollbackPoint>>,
 }
 
 fn storage() -> Option<web_sys::Storage> {
@@ -533,7 +559,24 @@ impl Store {
             update_later: RwSignal::new(None),
             disk_grow: RwSignal::new(false),
             disk_warning_hidden: RwSignal::new(None),
+            palette: RwSignal::new(false),
+            shortcuts: RwSignal::new(false),
+            single_keys: RwSignal::new(load_pref("cd.singleKeys").as_deref() != Some("off")),
+            push_image: RwSignal::new(None),
+            images_view: RwSignal::new(ImagesView::Local),
+            image_updates: RwSignal::new(Vec::new()),
+            image_updates_busy: RwSignal::new(false),
+            signer_generation: RwSignal::new(0),
+            image_signatures: RwSignal::new(HashMap::new()),
+            image_verifying: RwSignal::new(HashSet::new()),
+            image_rollbacks: RwSignal::new(Vec::new()),
         }
+    }
+
+    /// Opens the Images page on one of its tabs.
+    pub fn go_images(&self, view: ImagesView) {
+        self.images_view.set(view);
+        self.go(Page::Images);
     }
 
     pub fn go(&self, page: Page) {
@@ -740,6 +783,10 @@ impl Store {
         if let Some(ops) = crate::pages::image_ops::current() {
             ops.clear_engine_views();
         }
+        self.image_updates.set(Vec::new());
+        self.push_image.set(None);
+        self.palette.set(false);
+        self.image_rollbacks.set(Vec::new());
         self.files.set(None);
         self.volume_dialog.set(None);
         self.volume_drawer_tab.set(None);

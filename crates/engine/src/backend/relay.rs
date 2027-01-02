@@ -293,7 +293,7 @@ mod tests {
     #[tokio::test]
     async fn a_pipe_client_reaches_the_engine_and_a_second_server_is_refused() {
         let name = format!(r"\\.\pipe\cd-relay-test-{}", std::process::id());
-        let opts = Rewrite { distro: "d".to_string(), host_gateway: true };
+        let opts = Rewrite { distro: Some("d".to_string()), host_gateway: true, ..Default::default() };
         let accept = serve_pipe(&name, Arc::new(Echo), opts.clone()).unwrap();
         assert!(serve_pipe(&name, Arc::new(Echo), opts).is_err());
 

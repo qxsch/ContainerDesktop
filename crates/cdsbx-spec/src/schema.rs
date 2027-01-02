@@ -194,6 +194,7 @@ const LIFECYCLE: &[Field] = &[
 const BUILD: &[Field] = &[
     field("packages", "Alpine packages to install.", TEXTS),
     field("npm", "npm packages to install globally.", TEXTS),
+    field("pypi", "Python packages to install in the image's virtual environment.", TEXTS),
     field("commands", "Commands to run, each a list.", Node::List(&TEXTS)),
     field("network", "The network while the profile is built.", Node::Network),
     field("environment", "Variables for the build.", Node::Dict(&TEXT)),

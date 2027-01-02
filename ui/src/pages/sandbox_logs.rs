@@ -344,7 +344,7 @@ fn event_row(row: Row, cx: Ctx) -> impl IntoView {
     let more = row.clone();
     let traffic = traffic(&e);
     view! {
-        <tr class=class title=tip on:click=toggle>
+        <tr class=class tabindex="0" title=tip on:click=toggle>
             <td><span class="nl-time" title=full><span class="num mono">{time}</span>{(!date.is_empty()).then(|| view! { <span class="faint">{date}</span> })}</span></td>
             <td><span class=action_tone(&e.action) title=action_hint(&e.action)>{action_label(&e.action)}</span></td>
             <td><div class="nl-dest">

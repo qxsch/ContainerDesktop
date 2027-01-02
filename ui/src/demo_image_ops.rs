@@ -30,7 +30,7 @@ fn now() -> i64 {
 }
 
 /// A stable 64-digit hex string for a name, so pulling the same name again gives the same image.
-fn hex_of(seed: &str) -> String {
+pub(crate) fn hex_of(seed: &str) -> String {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut out = String::new();
     for round in 0u64..8 {
@@ -189,8 +189,10 @@ async fn run_pull(engine: DemoEngine, id: String, reference: String) {
         return finish(&id, ImageJobState::Failed, &why, "");
     }
     let wanted = canonical_image(&reference);
+    // A tag whose registry has a newer build is downloaded again, even though the engine has the name.
+    let newer = crate::demo_updates::pull_brings_update(&reference);
     let local = engine.with(|d| d.images.iter().find(|i| i.repo_tags.iter().any(|t| canonical_image(t) == wanted)).map(|i| i.id.clone()));
-    if let Some(image_id) = local {
+    if let Some(image_id) = local.filter(|_| !newer) {
         update(&id, |job| job.status = "Up to date".into());
         sleep(700).await;
         return finish(&id, ImageJobState::Done, "", &image_id);
@@ -219,6 +221,24 @@ async fn run_pull(engine: DemoEngine, id: String, reference: String) {
         if cancelled(&id) {
             return finish(&id, ImageJobState::Cancelled, "", "");
         }
+    }
+    if newer {
+        let image_id = format!("sha256:{}", hex_of(&format!("{wanted}@{}", now())));
+        let size = total + (rnd() * 40_000_000.0) as u64;
+        let moved = engine.with(|d| {
+            let (previous, name) = d.images.iter_mut().find_map(|i| {
+                let at = i.repo_tags.iter().position(|t| canonical_image(t) == wanted)?;
+                let name = i.repo_tags.remove(at);
+                i.dangling = i.repo_tags.is_empty();
+                Some((i.id.clone(), name))
+            })?;
+            d.images.insert(0, ImageSummary { id: image_id.clone(), repo_tags: vec![name.clone()], size, created: now() - 3600 * 20, in_use: 0, dangling: false });
+            Some((previous, name))
+        });
+        if let Some((previous, name)) = moved {
+            crate::demo_updates::pulled(engine, &name, &previous, &image_id);
+        }
+        return finish(&id, ImageJobState::Done, "", &image_id);
     }
     let image_id = format!("sha256:{}", hex_of(&wanted));
     engine.with(|d| {
@@ -374,8 +394,12 @@ fn pin(args: &Value) -> Result<String, String> {
 pub fn prune(args: &Value) -> Result<String, String> {
     let all = args.get("all_unused").and_then(|v| v.as_bool()).unwrap_or(false);
     let pins = with(|d| d.image_pins.clone());
+    // Both images of a rollback point stay for their week, like pinned ones.
+    let rollback = crate::demo_updates::rollback_ids();
     let (reclaimed, deleted, kept) = with(|d| {
-        let pinned = |i: &ImageSummary| pins.iter().any(|p| normalize_image_id(&p.id) == normalize_image_id(&i.id));
+        let pinned = |i: &ImageSummary| {
+            pins.iter().any(|p| normalize_image_id(&p.id) == normalize_image_id(&i.id)) || rollback.contains(&normalize_image_id(&i.id))
+        };
         let eligible = |i: &ImageSummary| i.in_use == 0 && (all || i.dangling);
         let kept = d.images.iter().filter(|i| eligible(i) && pinned(i)).count() as u32;
         let sizes: Vec<u64> = d.images.iter().filter(|i| eligible(i) && !pinned(i)).map(|i| i.size).collect();

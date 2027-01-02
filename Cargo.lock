@@ -809,6 +809,7 @@ dependencies = [
  "libc",
  "plist",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -817,6 +818,7 @@ dependencies = [
  "tar",
  "tokio",
  "windows-sys 0.61.2",
+ "x509-parser",
 ]
 
 [[package]]

@@ -78,7 +78,7 @@ pub fn Settings() -> impl IntoView {
     let store = expect_context::<Store>();
 
     view! {
-        <div class="page">
+        <div class="page settings">
             {page_head("Settings", "Engine connection and appearance", ())}
 
             <div class="grid cols-2">
@@ -137,6 +137,25 @@ pub fn Settings() -> impl IntoView {
             </div>
 
             <crate::pages::registries::RegistrySettings/>
+            <crate::pages::engine_network::EngineNetworkSettings/>
+
+            <div class="card" style="margin-top:16px">
+                <div class="card-head">
+                    <h3>"Keyboard"</h3>
+                    <button class="btn sm" on:click=move |_| store.shortcuts.set(true)>"Keyboard shortcuts"</button>
+                </div>
+                <div class="row-between">
+                    <span class="names"><strong id="single-keys">"Single-key shortcuts"</strong>
+                        <span class="faint">"Use ? for help, / for search and g followed by a page key. The command palette works either way."</span>
+                    </span>
+                    <button role="switch" aria-labelledby="single-keys" aria-checked=move || store.single_keys.get().to_string()
+                        class="switch" class:on=move || store.single_keys.get() on:click=move |_| {
+                            let on = !store.single_keys.get_untracked();
+                            store.single_keys.set(on);
+                            save_pref("cd.singleKeys", if on { "on" } else { "off" });
+                        }></button>
+                </div>
+            </div>
 
             <div class="grid cols-2" style="margin-top:16px">
                 <div class="card">

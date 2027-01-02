@@ -17,7 +17,6 @@ fn transfer(store: Store, panel: Panel, request: Request) {
 
 #[component]
 fn Push(panel: Panel, image: ImageSummary) -> impl IntoView {
-    let workspace = expect_context::<Workspace>();
     let store = expect_context::<Store>();
     let label = image_label(&image);
     let source = image.repo_tags.first().map(|s| cd_models::split_image(s));
@@ -40,7 +39,7 @@ fn Push(panel: Panel, image: ImageSummary) -> impl IntoView {
     view! {
         <div class="card">
             <div class="reg-line"><h3>"Push local image"</h3><span class="mono">{label}</span>
-                <button class="btn ghost sm" on:click=move |_| workspace.push.set(None)>"Cancel"</button>
+                <button class="btn ghost sm" on:click=move |_| store.push_image.set(None)>"Cancel"</button>
             </div>
             <div class="reg-line">
                 <strong>{format!("{}/",panel.host.get_value())}</strong>
@@ -56,7 +55,6 @@ fn Push(panel: Panel, image: ImageSummary) -> impl IntoView {
 
 #[component]
 pub(super) fn Browser(host: String) -> impl IntoView {
-    let workspace = expect_context::<Workspace>();
     let store = expect_context::<Store>();
     let namespace = preset(&host).map(|(_, n)| n).unwrap_or_default();
     let scoped = !namespace.is_empty();
@@ -116,7 +114,7 @@ pub(super) fn Browser(host: String) -> impl IntoView {
     };
     let can_pull = move || store.connected() && !busy();
     view! {
-        {move || workspace.push.get().map(|image| view! { <Push panel=panel image=image/> })}
+        {move || store.push_image.get().map(|image| view! { <Push panel=panel image=image/> })}
         {panel.notice()}
         <div class="reg-browser">
             <div class="card">

@@ -178,7 +178,7 @@ fn render_row(store: Store, row: Row, collapsed: RwSignal<HashSet<String>>, sele
             let compose_project = project.clone();
             let (tick_ids, toggle_ids) = (ids.clone(), ids.clone());
             view! {
-                <tr class="group row clickable" on:click=move |_| collapsed.update(|s| {
+                <tr class="group row clickable" tabindex="0" on:click=move |_| collapsed.update(|s| {
                     if !s.remove(&toggle_project) {
                         s.insert(toggle_project.clone());
                     }
@@ -280,30 +280,12 @@ fn render_row(store: Store, row: Row, collapsed: RwSignal<HashSet<String>>, sele
                     if busy() {
                         return view! { <button class="btn ghost icon-only sm spinning" disabled=true><Icon name="refresh" size=15/></button> }.into_any();
                     }
-                    match state.as_str() {
-                        "running" | "restarting" => view! {
-                            {tab_btn(store, id.clone(), "terminal", "Open a terminal", "terminal")}
-                            {tab_btn(store, id.clone(), "folder", "Browse files", "files")}
-                            {act_btn(store, id.clone(), "pause", "Pause", ContainerAction::Pause)}
-                            {act_btn(store, id.clone(), "stop", "Stop", ContainerAction::Stop)}
-                            {act_btn(store, id.clone(), "restart", "Restart", ContainerAction::Restart)}
-                            {more_btn(store, container.clone())}
-                        }
-                        .into_any(),
-                        "paused" => view! {
-                            {tab_btn(store, id.clone(), "folder", "Browse files", "files")}
-                            {act_btn(store, id.clone(), "play", "Resume", ContainerAction::Unpause)}
-                            {act_btn(store, id.clone(), "stop", "Stop", ContainerAction::Stop)}
-                            {more_btn(store, container.clone())}
-                        }
-                        .into_any(),
-                        _ => view! {
-                            {tab_btn(store, id.clone(), "folder", "Browse files", "files")}
-                            {act_btn(store, id.clone(), "play", "Start", ContainerAction::Start)}
-                            {more_btn(store, container.clone())}
-                        }
-                        .into_any(),
-                    }
+                    view! {
+                        {matches!(state.as_str(), "running" | "restarting").then(|| tab_btn(store, id.clone(), "terminal", "Open a terminal", "terminal"))}
+                        {tab_btn(store, id.clone(), "folder", "Browse files", "files")}
+                        {super::lifecycle::controls(&state).iter().map(|&(icon, label, action)| act_btn(store, id.clone(), icon, label, action)).collect_view()}
+                        {more_btn(store, container.clone())}
+                    }.into_any()
                 }
             };
 
@@ -312,7 +294,7 @@ fn render_row(store: Store, row: Row, collapsed: RwSignal<HashSet<String>>, sele
             let (row_id, tick_id, click_id) = (id.clone(), id.clone(), id.clone());
             let row_class = move || if selection.has(&row_id) { "row clickable selected" } else { "row clickable" };
             view! {
-                <tr class=row_class on:click=move |_| store.drawer.set(Some(open_id.clone()))>
+                <tr class=row_class tabindex="0" aria-label=format!("{} details", c.name) on:click=move |_| store.drawer.set(Some(open_id.clone()))>
                     <td>
                         <div class="cell-main">
                             {tick_box(

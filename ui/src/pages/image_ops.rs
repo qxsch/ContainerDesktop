@@ -398,6 +398,7 @@ pub fn job_detail(job: &ImageJob) -> String {
             parts.join(" · ")
         }
         ImageJobState::Done => match job.kind {
+            ImageJobKind::Pull if !job.error.is_empty() => job.error.clone(),
             ImageJobKind::Pull if job.status == "Up to date" => "Already up to date".to_string(),
             ImageJobKind::Pull => "Ready to use".to_string(),
             ImageJobKind::Save => job.detail.clone(),
@@ -412,6 +413,7 @@ pub fn job_detail(job: &ImageJob) -> String {
 pub fn finished_notice(job: &ImageJob) -> Option<(ToastKind, String)> {
     match job.state {
         ImageJobState::Running => None,
+        ImageJobState::Done if !job.error.is_empty() => Some((ToastKind::Bad, format!("{}: {}", job.subject, job.error))),
         ImageJobState::Done => Some((ToastKind::Ok, format!("{}{}", job_title(job), match job.kind {
             ImageJobKind::Save if !job.detail.is_empty() => format!(" to {}", job.detail),
             ImageJobKind::Load => {
@@ -535,6 +537,10 @@ mod tests {
         assert_eq!(job_detail(&loaded), "app:1, app:2 and 1 more");
         assert_eq!(finished_notice(&loaded).unwrap().1, "Loaded a.tar: app:1, app:2 and 1 more");
         assert!(finished_notice(&running).is_none());
+        let mut pulled = job(ImageJobKind::Pull, ImageJobState::Done);
+        pulled.error = "The pull succeeded, but rollback could not be recorded: disk full".into();
+        assert_eq!(job_detail(&pulled), pulled.error);
+        assert!(finished_notice(&pulled).unwrap().1.contains("disk full"));
     }
 
     #[test]

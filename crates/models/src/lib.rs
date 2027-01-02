@@ -13,8 +13,11 @@ mod security;
 pub use security::*;
 mod image_analysis;
 pub use image_analysis::*;
+mod image_updates;
+pub use image_updates::*;
 
 pub mod mcp;
+pub mod engine_network;
 pub mod registry;
 pub mod sandbox;
 

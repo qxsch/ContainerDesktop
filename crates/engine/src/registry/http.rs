@@ -132,9 +132,14 @@ impl Registry {
     }
 
     pub(super) async fn get(&self, path: &str, scope: &str) -> Result<Response> {
+        self.authorized(reqwest::Method::GET, path, scope).await
+    }
+
+    /// A request to the registry origin, signing in when the registry asks for it.
+    pub(super) async fn authorized(&self, method: reqwest::Method, path: &str, scope: &str) -> Result<Response> {
         let url = self.origin.join(path)?;
         ensure!(url.origin() == self.origin.origin() && secure(&url), "Invalid registry path");
-        let request = || self.client.get(url.clone()).header(header::ACCEPT, ACCEPT);
+        let request = || self.client.request(method.clone(), url.clone()).header(header::ACCEPT, ACCEPT);
         let response = send(request()).await?;
         if response.status() != StatusCode::UNAUTHORIZED {
             return Ok(response);
@@ -157,6 +162,33 @@ impl Registry {
             .or_else(|| token["access_token"].as_str())
             .context("Registry returned no access token")?;
         send(request().bearer_auth(token)).await
+    }
+
+    /// The digest a tag points at now. HEAD first, which Docker Hub does not count against its pull limit; a GET of
+    /// the manifest when the registry does not answer HEAD with the digest.
+    pub(super) async fn manifest_digest(&self, repo: &str, reference: &str) -> Result<String> {
+        let path = format!("v2/{repo}/manifests/{reference}");
+        let scope = format!("repository:{repo}:pull");
+        let header_digest = |response: &Response| {
+            response
+                .headers()
+                .get("docker-content-digest")
+                .and_then(|v| v.to_str().ok())
+                .filter(|d| cd_models::registry::valid_digest(d))
+                .map(str::to_string)
+        };
+        let head = self.authorized(reqwest::Method::HEAD, &path, &scope).await?;
+        match head.status().as_u16() {
+            200 => {
+                if let Some(found) = header_digest(&head) {
+                    return Ok(found);
+                }
+            }
+            404 => bail!("The registry has no {reference} tag in {repo}"),
+            _ => {}
+        }
+        let response = self.get(&path, &scope).await?;
+        Ok(digest(&body(response, METADATA).await?))
     }
 
     pub(super) async fn blob(&self, repo: &str, id: &str, limit: usize) -> Result<Vec<u8>> {
