@@ -44,8 +44,4 @@ Single-key shortcuts (`?`, `/` and the `g` pairs) are ignored while a text field
 - **Navigation**: the sidebar marks the current page with `aria-current`, and the Images tabs are a tab list.
 - **Command palette**: the search field is a combobox that tells screen readers which result is highlighted and how many results there are.
 
-## Accessibility evaluation
-
-See the [WCAG 2.2 AA conformance report](accessibility.md) for the tested workflows, results and remaining limitations. The report is a self-evaluation, not a certification.
-
 Report problems in the [issue tracker](https://github.com/qxsch/ContainerDesktop/issues).
