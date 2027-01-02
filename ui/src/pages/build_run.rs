@@ -379,7 +379,7 @@ fn record_row(store: Store, r: BuildRecord, open: RwSignal<Option<String>>) -> i
     let error = r.error.clone();
     let raw = RwSignal::new(false);
     view! {
-        <tr class="row clickable" class:open=shown on:click=move |_| open.update(|o| *o = if o.as_deref() == Some(toggle.as_str()) { None } else { Some(toggle.clone()) })>
+        <tr class="row clickable" tabindex="0" class:open=shown on:click=move |_| open.update(|o| *o = if o.as_deref() == Some(toggle.as_str()) { None } else { Some(toggle.clone()) })>
             <td>
                 <div class="build-name">
                     <span class="build-state">{if running { view! { <span class="op-big working"></span> }.into_any() } else { op_icon(Some(&record_status(&r))) }}</span>

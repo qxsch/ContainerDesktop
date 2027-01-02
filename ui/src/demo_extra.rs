@@ -1462,6 +1462,7 @@ pub fn handle(cmd: &str, args: &Value) -> Result<String, String> {
         c if c.starts_with("kube_") => kube_command(c, args),
         "rd_status" => ok(shared(|e| e.rd.clone())),
         "rd_start" => {
+            crate::demo_updates::engine_started();
             rd_publish(|r| {
                 r.phase = RdPhase::Starting;
                 r.busy = Some(format!("Starting {}…", rd_engine_name()));

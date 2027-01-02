@@ -217,7 +217,7 @@ pub fn Networks() -> impl IntoView {
                                             }.into_any()).unwrap_or_else(|| view! { <span class="faint">"—"</span> }.into_any())
                                         };
                                         view! {
-                                            <tr class="row clickable" on:click=move |_| store.network_detail.set(Some(open_id.clone()))>
+                                            <tr class="row clickable" tabindex="0" on:click=move |_| store.network_detail.set(Some(open_id.clone()))>
                                                 <td>
                                                     <div class="cell-main">
                                                         <Icon name="network" size=18/>

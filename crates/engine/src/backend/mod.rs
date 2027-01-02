@@ -18,6 +18,7 @@ pub mod distro;
 pub mod hvsock;
 pub mod integration;
 pub mod mirrors;
+pub mod network;
 pub mod paths;
 pub mod proxy;
 pub mod relay;

@@ -370,7 +370,7 @@ pub fn FileBrowser(
                     <thead><tr><th>"Name"</th><th class="right">"Size"</th><th class="fb-col-time">"Modified"</th><th class="fb-col-mode">"Mode"</th><th class="right"></th></tr></thead>
                     <tbody>
                         {(!at_root).then(|| view! {
-                            <tr class="row clickable" on:click=move |_| navigate(up_target.clone())>
+                            <tr class="row clickable" tabindex="0" on:click=move |_| navigate(up_target.clone())>
                                 <td colspan="5"><div class="cell-main"><Icon name="arrow-left" size=16/><span class="muted">"Up to "{parent_of(&current)}</span></div></td>
                             </tr>
                         })}
@@ -388,6 +388,7 @@ pub fn FileBrowser(
                                 view! {
                                     <tr
                                         class="row clickable"
+                                        tabindex="0"
                                         class:fb-selected=move || selected.get().as_deref() == Some(path_sel.as_str())
                                         class:fb-deleted=deleted
                                         on:click=move |_| {

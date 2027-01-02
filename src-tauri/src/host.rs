@@ -56,6 +56,22 @@ pub async fn rd_status(state: State<'_, AppState>) -> Result<RdStatus, String> {
     Ok(host_status(state.manager.status().connected).await)
 }
 
+/// The built-in engine's proxies and CA certificates; `save` writes them first. They apply at the next engine start.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn engine_network(
+    state: State<'_, AppState>,
+    save: Option<cd_models::engine_network::EngineNetwork>,
+) -> Result<cd_models::engine_network::EngineNetwork, String> {
+    let engine = state.engine()?;
+    backend::network::configure(&engine.endpoint, save).await.map_err(err)
+}
+
+/// Describes pasted or imported PEM certificates without saving them.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn engine_certificates_parse(pem: String) -> Result<Vec<cd_models::engine_network::CaCertificate>, String> {
+    backend::network::parse_certificates(&pem).map(|list| list.into_iter().map(|(c, _)| c).collect()).map_err(err)
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub async fn rd_start(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let manager = state.manager.clone();

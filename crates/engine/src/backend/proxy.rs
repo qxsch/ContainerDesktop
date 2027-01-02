@@ -6,6 +6,7 @@
 //! - bind mounts of Windows paths (`C:\Users\me\app:/app`) become the paths the engine sees (`/mnt/c/...`);
 //! - containers get `host.docker.internal`, pointing at the Windows host.
 //! - containers on one managed bridge use its gateway for DNS unless explicitly overridden.
+//! - containers get the engine's proxy variables and CA bundle when the engine's network settings ask for them.
 //!
 //! Everything else, including streaming bodies and upgraded connections (attach, exec, BuildKit
 //! sessions), passes through byte for byte.
@@ -25,6 +26,95 @@ const HOST_GATEWAY_ENTRY: &str = "host.docker.internal:host-gateway";
 
 // A proxy request must never recursively call back into its own Docker pipe.
 pub(crate) static BRIDGE_DNS: LazyLock<RwLock<HashMap<String, String>>> = LazyLock::new(Default::default);
+
+/// What every new container gets from the engine's network settings, unless it sets the same itself. Loaded from the
+/// data disk when the engine starts ([`super::network`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ContainerDefaults {
+    /// Proxy variables, by their upper-case names; containers get both spellings.
+    pub env: Vec<(String, String)>,
+    /// Bind the engine's CA bundle, which has the certificates of the engine's settings, over the container's.
+    pub ca_bundle: bool,
+}
+
+pub(crate) static CONTAINER_DEFAULTS: LazyLock<RwLock<ContainerDefaults>> = LazyLock::new(Default::default);
+
+const CA_BUNDLE: &str = "/etc/ssl/certs/ca-certificates.crt";
+/// Variables that point common runtimes (OpenSSL, Node.js, Python requests, curl) at the bundle.
+const CA_VARIABLES: [&str; 4] = ["SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"];
+
+fn mount_target(spec: &str) -> Option<&str> {
+    // source:target[:options]; Windows sources were already rewritten to Linux paths.
+    let mut parts = spec.split(':');
+    parts.next()?;
+    parts.next()
+}
+
+/// Adds the engine's proxy variables and CA bundle to a container's configuration where it has none of its own.
+fn apply_defaults(doc: &mut Value, defaults: &ContainerDefaults) -> bool {
+    if defaults.env.is_empty() && !defaults.ca_bundle {
+        return false;
+    }
+    let Some(object) = doc.as_object_mut() else { return false };
+    let mut add: Vec<String> = Vec::new();
+    let mut bind = false;
+    {
+        let names: Vec<String> = object
+            .get("Env")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(|e| e.split('=').next().unwrap_or_default().to_ascii_uppercase())
+            .collect();
+        let set = |name: &str| names.iter().any(|n| n == name);
+        for (name, value) in &defaults.env {
+            if !set(name) {
+                add.push(format!("{name}={value}"));
+                add.push(format!("{}={value}", name.to_ascii_lowercase()));
+            }
+        }
+        if defaults.ca_bundle {
+            let host = object.get("HostConfig");
+            let binds = host.and_then(|h| h["Binds"].as_array()).into_iter().flatten().filter_map(Value::as_str).filter_map(mount_target);
+            let mounts = host.and_then(|h| h["Mounts"].as_array()).into_iter().flatten().filter_map(|m| m["Target"].as_str());
+            let taken = binds.chain(mounts).any(|t| {
+                let t = t.trim_end_matches('/');
+                t == CA_BUNDLE || t == "/etc/ssl/certs" || t == "/etc/ssl" || t == "/etc"
+            });
+            if !taken {
+                bind = true;
+                for name in CA_VARIABLES {
+                    if !set(name) {
+                        add.push(format!("{name}={CA_BUNDLE}"));
+                    }
+                }
+            }
+        }
+    }
+    if add.is_empty() && !bind {
+        return false;
+    }
+    if !add.is_empty() {
+        let env = object.entry("Env").or_insert(Value::Null);
+        if !env.is_array() {
+            *env = json!([]);
+        }
+        env.as_array_mut().unwrap().extend(add.into_iter().map(Value::String));
+    }
+    if bind {
+        let host = object.entry("HostConfig").or_insert(Value::Null);
+        if !host.is_object() {
+            *host = json!({});
+        }
+        let binds = host.as_object_mut().unwrap().entry("Binds").or_insert(Value::Null);
+        if !binds.is_array() {
+            *binds = json!([]);
+        }
+        binds.as_array_mut().unwrap().push(json!(format!("{CA_BUNDLE}:{CA_BUNDLE}:ro")));
+    }
+    true
+}
 
 fn gateway_dns<'a>(doc: &Value, bridges: &'a HashMap<String, String>) -> Option<&'a str> {
     let host = &doc["HostConfig"];
@@ -115,6 +205,8 @@ pub fn rewrite_create(body: &[u8], opts: &Rewrite) -> Option<Vec<u8>> {
         }
         changed = true;
     }
+    let defaults = CONTAINER_DEFAULTS.read().unwrap().clone();
+    changed |= apply_defaults(&mut doc, &defaults);
     if changed {
         serde_json::to_vec(&doc).ok()
     } else {
@@ -438,6 +530,34 @@ mod tests {
 
     fn opts() -> Rewrite {
         Rewrite { distro: "container-desktop".to_string(), host_gateway: true }
+    }
+
+    #[test]
+    fn containers_get_the_engine_proxy_and_certificates_unless_they_set_their_own() {
+        let defaults = ContainerDefaults {
+            env: vec![("HTTP_PROXY".into(), "http://p:3128".into()), ("NO_PROXY".into(), "localhost".into())],
+            ca_bundle: true,
+        };
+        let mut plain = json!({"Image":"alpine"});
+        assert!(apply_defaults(&mut plain, &defaults));
+        assert_eq!(
+            plain["Env"],
+            json!([
+                "HTTP_PROXY=http://p:3128", "http_proxy=http://p:3128", "NO_PROXY=localhost", "no_proxy=localhost",
+                "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt", "NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt",
+                "REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt", "CURL_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt"
+            ])
+        );
+        assert_eq!(plain["HostConfig"]["Binds"], json!(["/etc/ssl/certs/ca-certificates.crt:/etc/ssl/certs/ca-certificates.crt:ro"]));
+
+        let mut own = json!({"Env":["http_proxy=","SSL_CERT_FILE=/x"],"HostConfig":{"Mounts":[{"Type":"bind","Source":"/c","Target":"/etc/ssl/certs/"}]}});
+        assert!(apply_defaults(&mut own, &defaults));
+        assert_eq!(own["Env"], json!(["http_proxy=", "SSL_CERT_FILE=/x", "NO_PROXY=localhost", "no_proxy=localhost"]));
+        assert!(own["HostConfig"]["Binds"].is_null());
+
+        let mut untouched = json!({"Image":"alpine"});
+        assert!(!apply_defaults(&mut untouched, &ContainerDefaults::default()));
+        assert_eq!(untouched, json!({"Image":"alpine"}));
     }
 
     #[test]

@@ -449,6 +449,7 @@ fn nav_item(store: Store, page: Page, icon: &'static str, label: &'static str, b
     view! {
         <button
             class=move || if store.page.get() == page { "nav-item active" } else { "nav-item" }
+            aria-current=move || (store.page.get() == page).then_some("page")
             title=label
             on:click=move |_| store.go(page)
         >
@@ -543,6 +544,11 @@ pub fn Sidebar() -> impl IntoView {
                 <span inner_html=icons::LOGO></span>
                 <div class="brand-text"><strong>"Container Desktop"</strong><span>"Local container workspace"</span></div>
             </div>
+            <button class="nav-search" title=format!("Search pages, actions and resources ({} K)", crate::palette::mod_key()) aria-keyshortcuts="Control+K Meta+K" on:click=move |_| store.palette.set(true)>
+                <Icon name="search" size=16/>
+                <span class="label">"Search or run…"</span>
+                <span class="nav-search-keys"><kbd>{crate::palette::mod_key()}</kbd><kbd>"K"</kbd></span>
+            </button>
             <nav class="nav">
                 {nav_section(store, "Workspace", &[Page::Overview, Page::Containers, Page::Compose, Page::Images, Page::Security, Page::Volumes, Page::Networks, Page::Identities], view! {
                     {nav_item(store, Page::Overview, "dashboard", "Overview", None)}
@@ -584,11 +590,7 @@ pub fn Sidebar() -> impl IntoView {
                     <button class="btn ghost icon-only" title="Toggle theme" on:click=move |_| toggle_theme(store)>
                         {move || view! { <Icon name=if store.theme.get() == Theme::Light { "moon" } else { "sun" } size=18/> }}
                     </button>
-                    <button class="btn ghost icon-only" title="Collapse sidebar" on:click=move |_| {
-                        let next = !store.collapsed.get_untracked();
-                        store.collapsed.set(next);
-                        save_pref("cd.collapsed", if next { "1" } else { "0" });
-                    }>
+                    <button class="btn ghost icon-only" title=format!("Collapse sidebar ({} B)", crate::palette::mod_key()) on:click=move |_| crate::palette::toggle_sidebar(store)>
                         <Icon name="sidebar" size=18/>
                     </button>
                 </div>

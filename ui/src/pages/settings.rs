@@ -137,6 +137,7 @@ pub fn Settings() -> impl IntoView {
             </div>
 
             <crate::pages::registries::RegistrySettings/>
+            <crate::pages::engine_network::EngineNetworkSettings/>
 
             <div class="grid cols-2" style="margin-top:16px">
                 <div class="card">

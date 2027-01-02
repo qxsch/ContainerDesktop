@@ -352,6 +352,7 @@ fn spawn_keepalive() -> Result<Keepalive> {
 #[cfg(windows)]
 async fn start_relay(ready: &Ready) -> Result<relay::Relay> {
     use std::sync::Arc;
+    *proxy::CONTAINER_DEFAULTS.write().unwrap() = super::network::load_container_defaults().await;
     let opts = proxy::Rewrite { distro: DISTRO.to_string(), host_gateway: ready.nat };
     let pipe_error = |e: std::io::Error| anyhow!("could not open the Docker pipe {}: {e}", relay::PIPE_NAME);
     if let Some((port, vm_id)) = &ready.vsock {

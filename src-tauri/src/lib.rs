@@ -10,6 +10,7 @@ mod gpu;
 mod host;
 mod identity;
 mod image_ops;
+mod image_updates;
 mod insights;
 mod login;
 mod ops;
@@ -409,6 +410,14 @@ pub fn run() {
             image_ops::image_retag,
             image_ops::image_pins,
             image_ops::image_pin,
+            image_updates::image_updates_check,
+            image_updates::image_updates,
+            image_updates::image_verify,
+            image_updates::image_signatures,
+            image_updates::image_signers,
+            image_updates::image_signers_save,
+            image_updates::image_rollbacks,
+            image_updates::image_rollback,
             list_networks,
             remove_network,
             disk_usage,
@@ -549,6 +558,8 @@ pub fn run() {
             insights::telemetry_configure,
             insights::telemetry_test,
             host::rd_status,
+            host::engine_network,
+            host::engine_certificates_parse,
             host::rd_start,
             host::rd_stop,
             host::wsl_install,

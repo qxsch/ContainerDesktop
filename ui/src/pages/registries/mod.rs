@@ -5,7 +5,7 @@ mod inspect;
 mod mirrors;
 
 use crate::{api, components::*, store::*};
-use cd_models::{registry::*, ImageSummary};
+use cd_models::{registry::*, ImageSummary, UpdateState};
 use leptos::prelude::*;
 use serde::Serialize;
 
@@ -21,43 +21,53 @@ async fn call(host: String, request: Request) -> Result<Response, String> {
 
 #[derive(Clone, Copy)]
 struct Workspace {
-    remote: RwSignal<bool>,
     push: RwSignal<Option<ImageSummary>>,
 }
 
 #[component]
 pub fn ImagesWorkspace(children: ChildrenFn) -> impl IntoView {
-    let workspace = Workspace {
-        remote: RwSignal::new(false),
-        push: RwSignal::new(None),
-    };
+    let store = expect_context::<Store>();
+    let workspace = Workspace { push: RwSignal::new(None) };
     provide_context(workspace);
+    crate::pages::image_updates::watch(store, expect_context::<crate::pages::image_ops::ImageOps>());
+    let view_is = move |v: ImagesView| store.images_view.get() == v;
+    let pick = move |v: ImagesView| {
+        if v != ImagesView::Registries {
+            workspace.push.set(None);
+        }
+        store.images_view.set(v);
+    };
+    let available = move || store.image_updates.with(|l| l.iter().filter(|u| u.state == UpdateState::Available).count());
     view! {
-        <div class="tabs images-tabs">
-            <button class:on=move || !workspace.remote.get() on:click=move |_| {
-                workspace.remote.set(false);
-                workspace.push.set(None);
-            }>"Local"</button>
-            <button class:on=move || workspace.remote.get() on:click=move |_| workspace.remote.set(true)>"Registries"</button>
+        <div class="tabs images-tabs" role="tablist" aria-label="Images">
+            <button role="tab" aria-selected=move || view_is(ImagesView::Local).to_string() class:on=move || view_is(ImagesView::Local) on:click=move |_| pick(ImagesView::Local)>"Local"</button>
+            <button role="tab" aria-selected=move || view_is(ImagesView::Updates).to_string() class:on=move || view_is(ImagesView::Updates) on:click=move |_| pick(ImagesView::Updates)>
+                "Updates"
+                {move || (available() > 0).then(|| view! { <span class="count" title="Images with a newer build in their registry">{available()}</span> })}
+            </button>
+            <button role="tab" aria-selected=move || view_is(ImagesView::Registries).to_string() class:on=move || view_is(ImagesView::Registries) on:click=move |_| pick(ImagesView::Registries)>"Registries"</button>
         </div>
-        {move || if workspace.remote.get() {
-            view! {
+        {move || match store.images_view.get() {
+            ImagesView::Registries => view! {
                 <div class="page">
                     {page_head("Registries", "Browse remote images without pulling them into the engine", ())}
                     <RegistryPanel browse=true/>
                 </div>
-            }.into_any()
-        } else { children().into_any() }}
+            }.into_any(),
+            ImagesView::Updates => view! { <crate::pages::image_updates::Updates/> }.into_any(),
+            ImagesView::Local => children().into_any(),
+        }}
     }
 }
 
 #[component]
 pub fn PushButton(image: ImageSummary) -> impl IntoView {
+    let store = expect_context::<Store>();
     let workspace = expect_context::<Workspace>();
     view! {
         <button class="btn ghost icon-only sm" title="Push to a registry" on:click=move |_| {
             workspace.push.set(Some(image.clone()));
-            workspace.remote.set(true);
+            store.images_view.set(ImagesView::Registries);
         }><Icon name="upload" size=15/></button>
     }
 }

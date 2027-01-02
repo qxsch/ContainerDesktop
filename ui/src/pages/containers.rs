@@ -178,7 +178,7 @@ fn render_row(store: Store, row: Row, collapsed: RwSignal<HashSet<String>>, sele
             let compose_project = project.clone();
             let (tick_ids, toggle_ids) = (ids.clone(), ids.clone());
             view! {
-                <tr class="group row clickable" on:click=move |_| collapsed.update(|s| {
+                <tr class="group row clickable" tabindex="0" on:click=move |_| collapsed.update(|s| {
                     if !s.remove(&toggle_project) {
                         s.insert(toggle_project.clone());
                     }
@@ -312,7 +312,7 @@ fn render_row(store: Store, row: Row, collapsed: RwSignal<HashSet<String>>, sele
             let (row_id, tick_id, click_id) = (id.clone(), id.clone(), id.clone());
             let row_class = move || if selection.has(&row_id) { "row clickable selected" } else { "row clickable" };
             view! {
-                <tr class=row_class on:click=move |_| store.drawer.set(Some(open_id.clone()))>
+                <tr class=row_class tabindex="0" aria-label=format!("{} details", c.name) on:click=move |_| store.drawer.set(Some(open_id.clone()))>
                     <td>
                         <div class="cell-main">
                             {tick_box(

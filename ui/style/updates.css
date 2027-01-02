@@ -1,0 +1,206 @@
+/* Images → Updates (registry digests, Cosign signatures, rollback points, trusted signers) and Settings → Proxies and
+   certificates. */
+
+/* ---------- Updates ---------- */
+.upd-tiles {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 16px;
+}
+.upd-tile {
+  --tile: 148, 163, 184;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: linear-gradient(180deg, rgba(var(--tile), 0.08), rgba(var(--tile), 0.02)), var(--panel);
+  box-shadow: var(--shadow-sm);
+  min-width: 0;
+}
+.upd-tile.accent { --tile: var(--accent-rgb); }
+.upd-tile.ok { --tile: 52, 211, 153; }
+.upd-tile.warn { --tile: 251, 191, 36; }
+.upd-tile-value {
+  font-family: var(--font-display);
+  font-size: 24px;
+  font-weight: 650;
+  letter-spacing: -0.4px;
+  font-variant-numeric: tabular-nums;
+  color: rgb(var(--tile));
+}
+.upd-tile:not(.accent):not(.ok):not(.warn) .upd-tile-value { color: var(--text); }
+.upd-tile-label { color: var(--text-2); font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+@media (max-width: 1100px) {
+  .upd-tiles { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+
+.upd-table { margin-bottom: 16px; }
+.upd-list td { white-space: nowrap; }
+.upd-list td:first-child { white-space: normal; min-width: 240px; }
+.upd-list td:first-child .names strong { overflow-wrap: anywhere; }
+.upd-list td:nth-child(5) { white-space: normal; }
+.upd-list .cell-main .names span.mono { font-family: var(--mono); font-size: 11.5px; }
+.upd-digest { display: inline-flex; align-items: center; gap: 5px; }
+.upd-digest .chip { font-family: var(--mono); font-size: 11.5px; }
+.upd-digest .icon { color: var(--accent); transform: rotate(90deg); }
+/* Local above, registry below, so the column stays narrow. */
+.upd-digest.moved { flex-direction: column; gap: 1px; }
+.upd-digest.moved .icon { transform: rotate(180deg); }
+.upd-rbmark { display: inline-flex; align-items: center; gap: 4px; background: rgba(167, 139, 250, 0.14); color: #a78bfa; }
+.upd-mark {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  border: 0;
+  cursor: pointer;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 650;
+}
+.upd-mark:hover { background: rgba(var(--accent-rgb), 0.24); }
+
+.upd-sig-cell { display: inline-flex; align-items: center; gap: 6px; max-width: 320px; min-width: 0; }
+.upd-sig {
+  --sig: 148, 163, 184;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 650;
+  white-space: nowrap;
+  color: rgb(var(--sig));
+  background: rgba(var(--sig), 0.13);
+  border: 1px solid rgba(var(--sig), 0.28);
+}
+.upd-sig.ok { --sig: 52, 211, 153; }
+.upd-sig.info { --sig: 96, 165, 250; }
+.upd-sig.warn { --sig: 251, 191, 36; }
+.upd-sig.bad { --sig: 248, 113, 113; }
+.upd-sig.none { color: var(--text-3); }
+.upd-signer {
+  min-width: 0;
+  max-width: 200px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-2);
+  font-size: 12px;
+}
+.upd-trust { padding-inline: 8px; }
+
+.upd-sec { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; max-width: 300px; }
+.upd-pkgs { font-size: 12px; color: var(--text-2); white-space: nowrap; }
+.upd-fix {
+  font-size: 11px;
+  font-weight: 650;
+  padding: 1px 7px;
+  border-radius: 999px;
+  color: var(--ok);
+  background: rgba(52, 211, 153, 0.12);
+}
+.upd-actions { display: inline-flex; align-items: center; justify-content: flex-end; gap: 4px; }
+/* Until a signature was checked, the Verify button sits in the Signature column. */
+.upd-actions .upd-unchecked { visibility: hidden; }
+
+.upd-card { margin-bottom: 16px; }
+.upd-card .card-head h3 { display: inline-flex; align-items: center; gap: 8px; }
+.upd-card .card-head h3 .count,
+.net-section h4 .count {
+  font-size: 11px;
+  font-weight: 650;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--active);
+  color: var(--text-2);
+  font-family: var(--font);
+}
+.upd-card > .field-hint { margin: -6px 0 14px; }
+.upd-head-actions { display: inline-flex; gap: 6px; }
+
+.upd-rbs { display: grid; gap: 10px; }
+.upd-rb {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--panel-2);
+  overflow: hidden;
+}
+.upd-rb.rolled { border-color: rgba(167, 139, 250, 0.35); }
+.upd-rb-head { display: flex; align-items: center; gap: 10px; padding: 10px 12px; flex-wrap: wrap; }
+.upd-rb-head > .icon { color: #a78bfa; flex: none; }
+.upd-rb-head .names { display: flex; flex-direction: column; min-width: 0; }
+.upd-rb-head .names span { color: var(--text-3); font-size: 12px; }
+.upd-rb-ids { display: inline-flex; align-items: center; gap: 5px; }
+.upd-rb-ids .chip { font-family: var(--mono); font-size: 11.5px; }
+.upd-rb-ids .icon { color: var(--accent); transform: rotate(90deg); }
+.upd-rb-left { font-size: 12px; white-space: nowrap; }
+.upd-rb-body {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  padding: 10px 12px 12px 38px;
+  border-top: 1px solid var(--border);
+  font-size: 12.5px;
+}
+.upd-rb-col { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.upd-rb-label { font-size: 11px; font-weight: 650; letter-spacing: 0.6px; text-transform: uppercase; color: var(--text-3); }
+.upd-pkg-list { margin: 0; padding: 0; list-style: none; display: grid; gap: 2px; font-family: var(--mono); font-size: 11.5px; }
+.upd-pkg-list strong { font-weight: 600; }
+.upd-deltas { display: flex; flex-wrap: wrap; gap: 6px 14px; }
+.upd-delta { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; color: var(--text-2); }
+.upd-delta .sev-dot { margin-right: 2px; }
+.upd-delta.better strong { color: var(--ok); }
+.upd-delta.worse strong { color: var(--bad); }
+@media (max-width: 1000px) {
+  .upd-rb-body { grid-template-columns: 1fr; padding-left: 12px; }
+}
+
+.upd-signers td { vertical-align: top; }
+.upd-signers td .names { display: flex; flex-direction: column; }
+.upd-signers td .badge { display: inline-flex; align-items: center; gap: 4px; }
+.upd-editor {
+  margin-bottom: 14px;
+  padding: 12px 14px;
+  border: 1px solid rgba(var(--accent-rgb), 0.3);
+  border-radius: var(--radius-sm);
+  background: rgba(var(--accent-rgb), 0.04);
+}
+.upd-editor .form-error { margin-top: 10px; }
+.upd-editor .reg-line { margin-top: 12px; }
+
+/* ---------- Settings → Proxies and certificates ---------- */
+.engine-network .rd-note:first-child { margin-top: 0; margin-bottom: 14px; }
+.engine-network .rd-note .btn { margin-left: auto; }
+.net-section { padding: 14px 0; border-top: 1px solid var(--border); }
+.net-section:first-of-type { border-top: 0; padding-top: 0; }
+.net-section h4 {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 4px;
+  font-family: var(--font-display);
+  font-size: 13.5px;
+  font-weight: 650;
+}
+.net-section > .field-hint { margin: 0 0 12px; }
+.net-section .row-between + .field-hint { margin-top: 2px; }
+.net-section .form-grid { margin-top: 4px; }
+/* The button must not make this label taller than the one beside it. */
+.net-section .field-label-row { height: 18px; min-height: 0; margin-bottom: 6px; }
+.net-section .field-label-row .field-label { margin: 0; }
+.net-section .field-label-row .btn { height: 22px; }
+.net-section .table-wrap { box-shadow: none; }
+.net-add { display: grid; gap: 10px; margin-bottom: 12px; }
+.net-add textarea { width: 100%; font-family: var(--mono); font-size: 12px; }
+.net-empty { margin: 0; font-size: 12.5px; }
+.net-toggles { display: grid; gap: 12px; }
+.net-toggles .names { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.net-toggles .names .faint { font-size: 12px; line-height: 1.45; }
+.net-toggles .switch { flex: none; }
+.net-actions { padding-top: 14px; border-top: 1px solid var(--border); }
+.btn:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }

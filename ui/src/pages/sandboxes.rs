@@ -312,7 +312,7 @@ fn row(p: Page, r: Item, profiles: bool) -> impl IntoView {
     let detail = r.clone();
     let inspect = r.clone();
     view! {
-        <tr class="row clickable" on:click=move |_|p.detail.set(Some(detail.clone()))>
+        <tr class="row clickable" tabindex="0" on:click=move |_|p.detail.set(Some(detail.clone()))>
             <td><div class="cell-main">
                 {if profiles {view! {<Icon name="layers" size=17/>}.into_any()} else {view! {<span class=format!("dot {}",r.state)></span>}.into_any()}}
                 <span class="names" title=sub.clone()><strong>{name}</strong><span>{sub.clone()}</span></span>

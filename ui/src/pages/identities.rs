@@ -425,7 +425,7 @@ fn applications_table(list: Vec<AzApplication>, app: RwSignal<String>) -> impl I
                         let id = StoredValue::new(a.client_id.clone());
                         let picked = move || app.with(|p| id.with_value(|id| p == id));
                         view! {
-                            <tr class="row clickable" class:selected=picked on:click=move |_| app.set(id.get_value())>
+                            <tr class="row clickable" tabindex="0" class:selected=picked on:click=move |_| app.set(id.get_value())>
                                 <td><input type="radio" name="ident-app" aria-label=a.display_name.clone() prop:checked=picked on:change=move |_| app.set(id.get_value())/></td>
                                 <td>{a.display_name}</td>
                                 <td class="mono">{a.client_id}</td>
