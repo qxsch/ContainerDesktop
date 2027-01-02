@@ -151,10 +151,12 @@ fn activated(app: &AppHandle, choice: Choice) {
     }
 }
 
+#[cfg(windows)]
 fn escape(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;")
 }
 
+#[cfg(windows)]
 fn disk_xml(cause: DiskCause, reason: &str) -> String {
     format!(
         r#"<toast><visual><binding template="ToastGeneric"><text>{}</text><text>{}</text></binding></visual></toast>"#,
@@ -163,6 +165,7 @@ fn disk_xml(cause: DiskCause, reason: &str) -> String {
     )
 }
 
+#[cfg(windows)]
 fn update_xml(version: &str, current: &str) -> String {
     format!(
         concat!(
@@ -301,6 +304,7 @@ mod tests {
         assert!(matches!(disk_action(previous, Some(&disk)), DiskAction::Show { cause: DiskCause::WindowsDrive, silent: false, .. }));
     }
 
+    #[cfg(windows)]
     #[test]
     fn disk_notifications_have_no_update_actions() {
         let xml = disk_xml(DiskCause::DataDisk, "Space < 5 GiB & falling");
@@ -310,6 +314,7 @@ mod tests {
         assert!(disk_xml(DiskCause::WindowsDrive, "Low space").contains(&format!("The {} is almost full", escape(HOST_DRIVE))));
     }
 
+    #[cfg(windows)]
     #[test]
     fn the_notification_offers_the_update_and_escapes_text() {
         let xml = update_xml("0.6.0", "0.5.1");
@@ -317,6 +322,10 @@ mod tests {
         assert!(xml.contains("You have 0.5.1."));
         assert!(xml.contains(r#"arguments="install""#));
         assert!(update_xml("1<2&3", "x").contains("1&lt;2&amp;3"));
+    }
+
+    #[test]
+    fn only_the_install_button_installs() {
         assert_eq!(choice("install"), Choice::Install);
         assert_eq!(choice("show"), Choice::Show);
         assert_eq!(choice(""), Choice::Show);

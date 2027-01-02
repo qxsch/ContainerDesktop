@@ -5,7 +5,7 @@
   "build": {
     "beforeDevCommand": { "script": "cargo build -p cd-mcp && trunk serve", "cwd": "../ui" },
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": { "script": "trunk build --release", "cwd": "../ui" },
+    "beforeBuildCommand": { "script": "trunk build --release --cargo-profile release-ui", "cwd": "../ui" },
     "beforeBundleCommand": { "script": "cargo build --release -p cd-mcp --target %TAURI_ENV_TARGET_TRIPLE% --target-dir target", "cwd": ".." },
     "frontendDist": "../ui/dist"
   },
