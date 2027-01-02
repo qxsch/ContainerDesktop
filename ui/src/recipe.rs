@@ -15,7 +15,7 @@ pub const FORM_KEYS: [&str; 5] = ["version", "kind", "name", "extends", "resourc
 const KEYS: [&str; 8] =
     ["description", "runtime", "network", "requiredHttps", "lockdown", "build", "environment", "mcpServers"];
 const RUNTIME_KEYS: [&str; 8] = ["command", "agent", "user", "workdir", "liveMounts", "liveMountPaths", "disposableJobs", "toolsInside"];
-const BUILD_KEYS: [&str; 4] = ["packages", "npm", "network", "environment"];
+const BUILD_KEYS: [&str; 6] = ["packages", "npm", "pypi", "commands", "network", "environment"];
 const SERVER_KEYS: [&str; 5] = ["description", "command", "args", "env", "cwd"];
 pub const MAX_SERVERS: usize = 16;
 /// The backend's error for MCP servers in a profile with ③ Tools inside turned off.
@@ -90,6 +90,8 @@ pub struct Recipe {
     pub lockdown: bool,
     pub packages: Vec<String>,
     pub npm: Vec<String>,
+    pub pypi: Vec<String>,
+    pub build_commands: Vec<Vec<String>>,
     /// `Inherit` is the builder's default: offline.
     pub build_network: Net,
     pub build_domains: Vec<String>,
@@ -170,6 +172,7 @@ fn net(value: Option<&Value>) -> (Net, Vec<String>) {
 fn build_net(value: Option<&Value>) -> (Net, Vec<String>) {
     match value.and_then(Value::as_mapping) {
         Some(map) if *map == open_policy() || *map == retired_open_policy() => (Net::Open, Vec::new()),
+        Some(map) if map.get("mode").and_then(Value::as_str) == Some("denylist") => (Net::Advanced("denylist".into()), Vec::new()),
         _ => net(value),
     }
 }
@@ -305,6 +308,20 @@ impl Recipe {
         if let Some(build) = mapping(raw.get("build"), "build")? {
             r.packages = list(build.get("packages"), "build.packages")?;
             r.npm = list(build.get("npm"), "build.npm")?;
+            r.pypi = list(build.get("pypi"), "build.pypi")?;
+            if let Some(commands) = build.get("commands") {
+                let rows = commands.as_sequence().ok_or("build.commands must be a list of argument lists")?;
+                for (i, row) in rows.iter().enumerate() {
+                    let path = format!("build.commands[{i}]");
+                    if !row.is_sequence() {
+                        return Err(format!("{path} must be an argument list"));
+                    }
+                    r.build_commands.push(list(Some(row), &path)?);
+                }
+            }
+            if build.get("network").is_some_and(|block| !block.is_mapping()) {
+                return Err("build.network must be a mapping".into());
+            }
             (r.build_network, r.build_domains) = build_net(build.get("network"));
             r.build_env = pairs(build.get("environment"), "build.environment")?;
         }
@@ -325,6 +342,26 @@ impl Recipe {
         }
         r.raw = raw;
         Ok(r)
+    }
+
+    /// Seed the scoped editor from the selected preset or the original, unmodelled policy.
+    pub fn build_network_yaml(&self) -> String {
+        let value = match self.build_network {
+            Net::Advanced(_) => self.raw.get("build").and_then(|b| b.get("network")).cloned(),
+            _ => net_value(&self.build_network, &self.build_domains, &Policy::default()),
+        };
+        let Some(Value::Mapping(map)) = value else { return "mode: none".into() };
+        let mut out = String::new();
+        write_map(&mut out, &map, 0);
+        out.trim_end().to_owned()
+    }
+
+    pub fn set_custom_build_network(&mut self, value: Value) {
+        let mode = value.get("mode").and_then(Value::as_str).unwrap_or("custom");
+        self.build_network = Net::Advanced(mode.to_owned());
+        let mut build = child(&self.raw, "build");
+        build.insert("network".into(), value);
+        self.raw.insert("build".into(), Value::Mapping(build));
     }
 
     /// The options with the managed keys rewritten and every other key kept in place.
@@ -349,6 +386,12 @@ impl Recipe {
         let mut build = child(&self.raw, "build");
         put(&mut build, "packages", seq(&self.packages));
         put(&mut build, "npm", seq(&self.npm));
+        put(&mut build, "pypi", seq(&self.pypi));
+        // Unlike package names, empty and space-padded command arguments are significant.
+        let commands = (!self.build_commands.is_empty()).then(|| {
+            Value::Sequence(self.build_commands.iter().map(|args| Value::Sequence(args.iter().cloned().map(Value::from).collect())).collect())
+        });
+        put(&mut build, "commands", commands);
         if !matches!(self.build_network, Net::Advanced(_)) {
             put(&mut build, "network", net_value(&self.build_network, &self.build_domains, &Policy::default()));
         }
@@ -378,7 +421,7 @@ impl Recipe {
         out
     }
 
-    /// Keys that the visual editor keeps as written, e.g. `build.commands` or hybrid network rules.
+    /// Keys that the visual editor keeps as written, e.g. unmodelled runtime network rules.
     pub fn preserved(&self) -> Vec<String> {
         let mut found = Vec::new();
         for (key, value) in &self.raw {
@@ -390,12 +433,7 @@ impl Recipe {
                     Net::Policy(mode) => found.extend(self.policy.preserved(*mode)),
                     _ => {}
                 },
-                "build" => {
-                    extra_keys(&mut found, "build", value, &BUILD_KEYS);
-                    if let Net::Advanced(mode) = &self.build_network {
-                        found.push(format!("build.network ({mode})"));
-                    }
-                }
+                "build" => extra_keys(&mut found, "build", value, &BUILD_KEYS),
                 "mcpServers" => {
                     for (name, spec) in value.as_mapping().into_iter().flatten() {
                         extra_keys(&mut found, &format!("mcpServers.{}", name.as_str().unwrap_or("?")), spec, &SERVER_KEYS);
@@ -471,8 +509,19 @@ impl Recipe {
         if let Some(bad) = self.required_https.iter().find(|d| domain(d, false).is_err()) {
             return Err(format!("requiredHttps needs exact DNS names: {bad}"));
         }
-        if self.packages.iter().chain(&self.npm).any(|p| package(p).is_err()) {
+        if self.packages.iter().chain(&self.npm).chain(&self.pypi).any(|p| package(p).is_err()) {
             return Err("invalid package name; use commands for advanced installs".into());
+        }
+        for (i, args) in self.build_commands.iter().enumerate() {
+            if args.first().is_none_or(String::is_empty) || args.iter().any(|s| s.contains('\0')) {
+                return Err(format!("build.commands[{i}] needs a non-empty program and arguments without NUL"));
+            }
+        }
+        if matches!(self.build_network, Net::Advanced(_)) {
+            let block = self.raw.get("build").and_then(|b| b.get("network")).ok_or("Enter a custom build network")?;
+            if let Some(error) = build_network_report(block).first_error() {
+                return Err(error.text());
+            }
         }
         for (key, _) in self.environment.iter().chain(&self.build_env) {
             if !env_name(key) {
@@ -604,13 +653,27 @@ pub const COPILOT_HOSTS: [&str; 6] = [
     "api.enterprise.githubcopilot.com",
 ];
 
+pub fn build_network_report(block: &Value) -> cdsbx_spec::Report {
+    let mut report = cdsbx_spec::schema::network_report(block, "build.network");
+    if let (Net::Allowlist | Net::Denylist, domains) = net(Some(block)) {
+        if domains.is_empty() {
+            report.error("no-domains", "build.network.domains", "Supply at least one domain");
+        } else if let Some(bad) = domains.iter().find(|d| domain(d, true).is_err()) {
+            report.error("invalid-domain", "build.network.domains", format!("invalid domain: {bad}"));
+        }
+    }
+    report
+}
+
 /// Build hosts that the chosen packages need but the build network does not allow yet.
 pub fn build_suggestions(r: &Recipe) -> Vec<&'static str> {
     if matches!(r.build_network, Net::Advanced(_) | Net::Open) {
         return Vec::new();
     }
     let allowed = |host: &str| r.build_network == Net::Allowlist && r.build_domains.iter().any(|d| d == host);
-    [(!r.packages.is_empty(), ALPINE_MIRROR), (!r.npm.is_empty(), NPM_REGISTRY)]
+    let npm = !r.npm.is_empty();
+    let python = !r.pypi.is_empty();
+    [(!r.packages.is_empty() || npm || python, ALPINE_MIRROR), (npm, NPM_REGISTRY), (python, "pypi.org"), (python, "files.pythonhosted.org")]
         .into_iter()
         .filter(|(needed, host)| *needed && !allowed(host))
         .map(|(_, host)| host)
@@ -893,7 +956,7 @@ custom: kept
     fn unknown_keys_stay_where_they_were() {
         let mut recipe = Recipe::parse(HYBRID).unwrap();
         assert_eq!(recipe.network, Net::Advanced("hybrid".into()));
-        assert_eq!(recipe.preserved(), ["network (hybrid)", "build.commands", "custom"]);
+        assert_eq!(recipe.preserved(), ["network (hybrid)", "custom"]);
         recipe.packages.push("ripgrep".into());
         recipe.lockdown = true;
         let yaml = recipe.to_yaml();
@@ -917,6 +980,39 @@ custom: kept
         recipe.raw = Mapping::new();
         assert_eq!(recipe.to_yaml(), "");
         assert_eq!(Recipe::parse("# only a comment\n").unwrap(), Recipe::default());
+    }
+
+    #[test]
+    fn build_steps_and_custom_policy_round_trip_without_changing_runtime() {
+        let mut r = Recipe::parse("network: {mode: none}\nbuild:\n  pypi: ['requests[socks]>=2,<3']\n  commands: [[echo, '', '  spaced  '], [mkdir, -p, /opt/tools]]").unwrap();
+        assert_eq!(build_suggestions(&r), [ALPINE_MIRROR, "pypi.org", "files.pythonhosted.org"]);
+        assert_eq!(r.build_network_yaml(), "mode: none");
+        let custom = "mode: rules\ndns: policy\nrules:\n  - allow: https://example.org";
+        r.set_custom_build_network(yaml(custom));
+        r.build_commands.swap(0, 1);
+        assert!(build_suggestions(&r).is_empty());
+        let parsed = Recipe::parse(&r.to_yaml()).unwrap();
+        assert!(parsed.preserved().is_empty());
+        assert_eq!(parsed.pypi, ["requests[socks]>=2,<3"]);
+        assert_eq!(parsed.build_commands[0], ["mkdir", "-p", "/opt/tools"]);
+        assert_eq!(parsed.build_commands[1], ["echo", "", "  spaced  "]);
+        assert_eq!(parsed.network, Net::Offline);
+        assert_eq!(yaml(&parsed.build_network_yaml()), yaml(custom));
+        assert_eq!(parsed.check(), Ok(()));
+
+        r.build_network = Net::Inherit;
+        r.build_commands.clear();
+        assert_eq!(yaml(&r.to_yaml())["build"], yaml("pypi: ['requests[socks]>=2,<3']"));
+    }
+
+    #[test]
+    fn custom_build_network_includes_denylist_and_preserves_allowlist_seeds() {
+        let mut r = Recipe::parse("build: {network: {mode: denylist, domains: [example.org]}}").unwrap();
+        assert_eq!(r.build_network, Net::Advanced("denylist".into()));
+        assert_eq!(yaml(&r.build_network_yaml())["domains"][0], "example.org");
+        r.build_network = Net::Allowlist;
+        r.build_domains = vec!["other.org".into()];
+        assert_eq!(yaml(&r.build_network_yaml()), yaml("mode: allowlist\ndomains: [other.org]"));
     }
 
     #[test]
@@ -945,6 +1041,9 @@ custom: kept
             ("network:\n  mode: allowlist", "at least one domain"),
             ("requiredHttps: ['*.example.org']", "exact DNS"),
             ("build:\n  packages: [-x]", "package"),
+            ("build:\n  pypi: [--target]", "package"),
+            ("build:\n  commands: [[]]", "build.commands"),
+            ("build:\n  network: {mode: denylist}", "domain"),
             ("mcpServers:\n  Repo:\n    command: x", "mcpServers.Repo"),
         ] {
             assert!(check(text).unwrap_err().contains(error), "{text}");
@@ -956,6 +1055,8 @@ custom: kept
 
     #[test]
     fn presets_merge_and_suggest_build_hosts() {
+        let npm = Recipe::parse("build:\n  npm: [typescript]").unwrap();
+        assert_eq!(build_suggestions(&npm), [ALPINE_MIRROR, NPM_REGISTRY]);
         let mut recipe = Recipe::parse("build:\n  packages: [git, ripgrep]").unwrap();
         assert_eq!(build_suggestions(&recipe), [ALPINE_MIRROR]);
         recipe.preset(Preset::Copilot);

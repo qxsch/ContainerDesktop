@@ -16,6 +16,26 @@ pub static PROFILE_OPTIONS: FieldSchema = FieldSchema {
     check,
 };
 
+/// The contents of `build.network`, without the surrounding profile keys.
+pub static BUILD_NETWORK: FieldSchema = FieldSchema {
+    root: schema::NETWORK,
+    hidden: &["auditLog"],
+    retired: &["default", "services", "logging", "presets", "inject", "host", "peers", "call", "credential"],
+    exclusive: PROFILE_OPTIONS.exclusive,
+    values: |path| values(&format!("network.{path}")),
+    dynamic: |_, _| None,
+    keys: |path| keys(&format!("network.{path}")),
+    check: |text| {
+        let Ok(block) = serde_yaml::from_str::<Value>(text) else { return Vec::new() };
+        let mut report = super::build_network_report(&block);
+        for d in &mut report.items {
+            d.path = d.path.strip_prefix("build.network.").unwrap_or("").to_owned();
+        }
+        report.locate(text);
+        report.items.into_iter().map(Finding::from).collect()
+    },
+};
+
 const MODES: Named = &[
     ("none", "no network at all"),
     ("allowlist", "only the listed domains"),
@@ -255,6 +275,17 @@ mod tests {
         let all = found("network:\n  mode: rules\n  rules:\n    - allow: internet\nbuild:\n  network:\n    mode: nothing\n");
         let lines: Vec<_> = all.iter().filter(|f| f.0 == Level::Error).map(|f| f.1).collect();
         assert_eq!(lines, [Some(4), Some(7)], "{all:?}");
+    }
+
+    #[test]
+    fn scoped_build_network_checks_and_completes_only_the_inner_policy() {
+        let valid = "mode: rules\nrules:\n  - allow: https://example.org";
+        assert!(BUILD_NETWORK.validate(valid).is_empty());
+        assert_eq!(BUILD_NETWORK.validate("mode: rules\nrules:\n  - allow: internet")[0].line, Some(3));
+        assert!(BUILD_NETWORK.validate("network: {mode: none}").iter().any(|f| f.level == Level::Error));
+        let text = "mode: ";
+        let modes = BUILD_NETWORK.complete(text, text.len(), true).unwrap();
+        assert_eq!(modes.items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["none", "allowlist", "denylist", "rules"]);
     }
 
     #[test]

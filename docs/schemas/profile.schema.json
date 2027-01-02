@@ -1067,6 +1067,13 @@
             "type": "string"
           },
           "type": "array"
+        },
+        "pypi": {
+          "description": "Python packages to install in the image's virtual environment.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         }
       },
       "required": [],

@@ -1435,6 +1435,51 @@ fn built_packages_work_without_build_network() -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires Windows WHP, the dev guest and public Alpine/PyPI HTTPS"]
+fn python_profile_runs_build_commands_and_imports_offline() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let host = host(&dir)?;
+    let path = dir.path().join("python.yaml");
+    let index = std::env::var("CDSBX_TEST_PYPI_INDEX")
+        .unwrap_or_else(|_| "https://pypi.org/simple/".into());
+    let url = reqwest::Url::parse(&index)?;
+    ensure!(
+        url.scheme() == "https" && url.username().is_empty() && url.password().is_none() && url.query().is_none(),
+        "use a credential-free HTTPS test index"
+    );
+    let domain = url.host_str().context("missing Python index host")?;
+    let mut domains = vec!["dl-cdn.alpinelinux.org".to_owned(), domain.to_owned()];
+    if domain == "pypi.org" {
+        domains.push("files.pythonhosted.org".into());
+    }
+    if let Ok(extra) = std::env::var("CDSBX_TEST_PYPI_DOMAINS") {
+        domains.extend(extra.split(',').map(str::to_owned));
+    }
+    let rules: Vec<_> = domains.iter().map(|d| serde_json::json!({"allow": format!("https://{d}")})).collect();
+    let recipe = serde_json::json!({
+        "version": 1, "kind": "Profile", "name": "python-tools", "extends": "dev",
+        "build": {
+            "pypi": ["six==1.17.0"],
+            "environment": {"PIP_INDEX_URL": index},
+            "commands": [["python3", "-c", "import six; open('/opt/version', 'w').write(six.__version__)"]],
+            "network": {"mode": "rules", "rules": rules}
+        },
+        "network": {"mode": "none"}
+    });
+    std::fs::write(&path, serde_yaml::to_string(&recipe)?)?;
+    let config = host.build_profile(host.plan_profile(&path, None, None)?, false)?;
+    let mut io = Output::default();
+    let (status, _) = host.run(
+        config,
+        Launch::Cold,
+        &shell("test ! -e /sys/class/net/eth0; python3 -c 'import six; assert six.__version__ == open(\"/opt/version\").read() == \"1.17.0\"'"),
+        &mut io,
+    )?;
+    assert_eq!(status, 0, "{}", String::from_utf8_lossy(&io.err));
+    Ok(())
+}
+
+#[test]
 fn reset_recovers_after_interruption() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let state = dir.path().join("state");

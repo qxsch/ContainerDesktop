@@ -911,6 +911,7 @@ fn editor(p: Page, mut initial: Draft) -> impl IntoView {
     let invalid = Memo::new(move |_| draft.with(|d| d.options.as_deref().and_then(|o| Recipe::parse(o).err())));
     let visual = RwSignal::new(profile && invalid.with_untracked(Option::is_none));
     let show_visual = Memo::new(move |_| visual.get() && invalid.with(Option::is_none));
+    let build_invalid = RwSignal::new(false);
     if profile {
         let generation = StoredValue::new(0u64);
         let inputs = Memo::new(move |_| {
@@ -1001,10 +1002,12 @@ fn editor(p: Page, mut initial: Draft) -> impl IntoView {
                                             title=move ||invalid.get().map(|e|format!("Fix the YAML first: {e}")).unwrap_or_else(||"Guided forms".into())
                                             on:click=move |_|visual.set(true)><Icon name="sliders" size=14/>"Visual"</button>
                                         <button type="button" class:on=move ||!show_visual.get() aria-pressed=move ||(!show_visual.get()).to_string()
-                                            title="Edit the recipe as YAML" on:click=move |_|visual.set(false)><Icon name="code" size=14/>"YAML"</button>
+                                            disabled=move ||build_invalid.get()
+                                            title=move ||if build_invalid.get() {"Fix the Build fields first"} else {"Edit the recipe as YAML"}
+                                            on:click=move |_|visual.set(false)><Icon name="code" size=14/>"YAML"</button>
                                     </div>
                                 </div>
-                                {move ||show_visual.get().then(||visual::visual(draft, visual, check, roots))}
+                                {move ||show_visual.get().then(||visual::visual(draft, visual, check, roots, build_invalid))}
                                 <div class:hidden=move ||show_visual.get()>
                                     <YamlEditor
                                         value=move ||draft.with(|d|d.options.clone().unwrap_or_default())
@@ -1049,7 +1052,7 @@ fn editor(p: Page, mut initial: Draft) -> impl IntoView {
                     <button class="btn" disabled=move ||p.busy.get() on:click=move |_| if reviewing(){review.set(None)}else{close()}>
                         {move ||if reviewing() {"Back"} else {"Cancel"}}
                     </button>
-                    <button class="btn primary" disabled=move ||p.busy.get() || draft.with(|d|d.name.is_empty()) || outside() on:click=save>
+                    <button class="btn primary" disabled=move ||p.busy.get() || draft.with(|d|d.name.is_empty()) || outside() || build_invalid.get() on:click=save>
                         {move || if p.busy.get() {"Working…"} else if !reviewing() {"Review"} else if profile {"Build and save"} else if editing {"Save changes"} else {"Create sandbox"}}
                     </button>
                 </div>

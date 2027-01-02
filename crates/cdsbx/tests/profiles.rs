@@ -75,6 +75,8 @@ fn deny_wins_over_required_endpoints_and_no_implicit_build_access() -> Result<()
         "resources: {disk: 18446744073709551615GiB}",
         "extends: docker",
         "build: {npm: [--help]}",
+        "build: {pypi: [--target]}",
+        "build: {pypi: ['two words']}",
     ] {
         fs::write(&path, format!("{header}{extra}\n"))?;
         assert!(host.plan_profile(&path, None, None).is_err(), "{extra}");
@@ -103,6 +105,57 @@ fn deny_wins_over_required_endpoints_and_no_implicit_build_access() -> Result<()
         Policy::Firewall(f) if f.default == Action::Allow && f.dns && f.rules.is_empty()
     ));
     assert!(plan.config.network.allows_https("login.example.org"));
+    Ok(())
+}
+
+#[test]
+fn build_installs_prerequisites_then_npm_then_pypi_then_custom_commands() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let host = host(&dir)?;
+    let path = dir.path().join("python.yaml");
+    let recipe = "version: 1
+kind: Profile
+name: python-tools
+extends: dev
+build:
+  commands: [[python3, -c, 'import requests'], [mkdir, -p, /opt/tools]]
+  pypi: ['requests[socks]==2.32.5', 'click>=8,<9']
+  npm: [typescript]
+  packages: [git, python3=3.13.1-r0]
+";
+    fs::write(&path, recipe)?;
+    let plan = host.plan_profile(&path, None, None)?;
+    assert_eq!(plan.commands[0], ["/sbin/apk", "add", "--no-cache", "git", "python3=3.13.1-r0", "nodejs", "npm", "py3-pip"]);
+    assert_eq!(plan.commands[1], ["npm", "install", "--global", "--no-audit", "--no-fund", "typescript"]);
+    assert_eq!(plan.commands[2], ["/usr/bin/python3", "-m", "venv", "--without-pip", "/opt/cdsbx-pypi"]);
+    assert_eq!(plan.commands[3], [
+        "/usr/bin/python3", "-m", "pip", "--python", "/opt/cdsbx-pypi", "install",
+        "--disable-pip-version-check", "--no-cache-dir", "--", "requests[socks]==2.32.5", "click>=8,<9",
+    ]);
+    assert_eq!(plan.commands[4], ["python3", "-c", "import requests"]);
+    assert_eq!(plan.commands[5], ["mkdir", "-p", "/opt/tools"]);
+    assert!(plan.builder.env["PATH"].starts_with("/opt/cdsbx-pypi/bin:"));
+    assert_eq!(plan.config.env["PATH"], plan.builder.env["PATH"]);
+    assert!(matches!(plan.builder.network, Policy::None));
+
+    fs::write(&path, format!("{recipe}  environment: {{PATH: /build/bin}}\nenvironment: {{PATH: /my/bin}}\n"))?;
+    let plan = host.plan_profile(&path, None, None)?;
+    assert_eq!(plan.builder.env["PATH"], "/build/bin");
+    assert_eq!(plan.config.env["PATH"], "/my/bin");
+
+    let header = "version: 1\nkind: Profile\nname: tools\nextends: dev\nbuild:\n";
+    for (extra, expected) in [
+        ("  npm: [typescript]", vec!["nodejs", "npm"]),
+        ("  packages: [nodejs-current, npm=11.0.0-r0]\n  npm: [typescript]", vec!["nodejs-current", "npm=11.0.0-r0"]),
+        ("  pypi: [requests]", vec!["python3", "py3-pip"]),
+        ("  packages: [git]", vec!["git"]),
+    ] {
+        fs::write(&path, format!("{header}{extra}\n"))?;
+        let plan = host.plan_profile(&path, None, None)?;
+        assert_eq!(plan.commands[0][3..], expected, "{extra}");
+    }
+    fs::write(&path, format!("{header}  commands: [[echo, ready]]\n"))?;
+    assert_eq!(host.plan_profile(&path, None, None)?.commands, [["echo", "ready"]]);
     Ok(())
 }
 
