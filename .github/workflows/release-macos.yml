@@ -169,12 +169,17 @@ jobs:
           api-issuer: ${{ secrets.APPLE_API_ISSUER }}
 
       - uses: actions/download-artifact@v8
+        env:
+          # v8 calls the deprecated Buffer(), which Node reports on every download (actions/download-artifact#484).
+          NODE_OPTIONS: --no-deprecation
         with:
           name: ui-dist
           path: ui/dist
 
       - uses: actions/download-artifact@v8
         if: matrix.arch == 'arm64'
+        env:
+          NODE_OPTIONS: --no-deprecation
         with:
           name: cdsbx-macos-linux-parts
           path: target/cdsbx-macos

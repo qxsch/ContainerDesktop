@@ -244,6 +244,9 @@ jobs:
         run: rustup target add aarch64-pc-windows-msvc
 
       - uses: actions/download-artifact@v8
+        env:
+          # v8 calls the deprecated Buffer(), which Node reports on every download (actions/download-artifact#484).
+          NODE_OPTIONS: --no-deprecation
         with:
           name: ui-dist
           path: ui/dist
@@ -260,6 +263,8 @@ jobs:
       # files and, on x64 only, the experimental cdsbx.exe with its runtime.
       - uses: actions/download-artifact@v8
         if: matrix.edition == 'full'
+        env:
+          NODE_OPTIONS: --no-deprecation
         with:
           name: backend-rootfs-${{ matrix.arch }}
           path: backend/dist
@@ -277,6 +282,8 @@ jobs:
 
       - uses: actions/download-artifact@v8
         if: matrix.edition == 'full' && matrix.arch == 'x64'
+        env:
+          NODE_OPTIONS: --no-deprecation
         with:
           name: cdsbx-runtime
           path: backend/dist

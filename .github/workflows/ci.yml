@@ -79,6 +79,9 @@ jobs:
           ./scripts/check-arm64-msi.ps1 -Path $built[0].FullName
           ./scripts/check-msi-runtime.ps1 -Path $built[0].FullName
       - uses: actions/download-artifact@v8
+        env:
+          # v8 calls the deprecated Buffer(), which Node reports on every download (actions/download-artifact#484).
+          NODE_OPTIONS: --no-deprecation
         with:
           name: backend-rootfs-arm64
           path: backend/dist
